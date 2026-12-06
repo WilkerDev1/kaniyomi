@@ -438,6 +438,10 @@ pub fn resolve_launch(root: &Path) -> Result<LaunchSpec, String> {
     let source_mode = ts.is_file() && root.join("node_modules").is_dir();
 
     let forced = std::env::var_os("KANIYOMI_JS_RUNTIME").map(PathBuf::from);
+    let bundled_node = exe_names("node")
+        .into_iter()
+        .map(|n| root.join("runtime").join("bin").join(n))
+        .find(|p| p.is_file());
     let (bun, node) = match &forced {
         Some(p) => {
             let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -447,7 +451,7 @@ pub fn resolve_launch(root: &Path) -> Result<LaunchSpec, String> {
                 (None, Some(p.clone()))
             }
         }
-        None => (find_executable("bun"), find_executable("node")),
+        None => (find_executable("bun"), find_executable("node").or_else(|| bundled_node.clone())),
     };
 
     let bun_spec = |program: PathBuf, script: &Path| LaunchSpec {

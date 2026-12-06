@@ -1,0 +1,49 @@
+# Kaniyomi verification suite
+
+Two fast, dependency-free scripts (Node ≥ 20 + `tsx`, already in devDependencies). Run them from the repo root.
+
+## 1. Contract check (offline, ~1 s)
+
+```sh
+npx tsx tests/verify-contracts.mts
+```
+
+It checks three things:
+
+| Section | What it checks |
+| --- | --- |
+| **API parity** | Every method in `KaniyomiApi` (`shared/types.ts`) is implemented in `src-tauri/src/bridge.js`, which invokes the matching `snake_case` command. It is also implemented in `src/lib/mockApi.ts`. The command is registered in `generate_handler![…]` (`src-tauri/src/lib.rs`) and has a `#[tauri::command]` fn. |
+| **Extensions** | The 9 built-in sources (5 manga + 4 anime) from `extensions/{manga,anime}/index.ts` are loaded at runtime. Each needs a unique kebab-case `id`, an https `baseUrl` with no trailing slash, and a valid `lang` that matches the `-xx` suffix of its id. Each needs an entry in `MANGA_/ANIME_EXTENSION_FILES` whose file exists and declares that id. The `*_SHARED_FILES` paths must exist. |
+| **URL defaults** | `DEFAULT_SUWAYOMI_URL` (Rust and TS) and `DEFAULT_SYNC_SERVER_URL` must resolve to `https://kaniyomi.ishiroart.com`. The mock settings must match the real defaults. No product code may use `http://127.0.0.1:4567`, `http://localhost:4567` or `http://naski:8787` as a default (that is a failure). The same URL in user-facing copy is only a warning. Explicit `LAN_*` constants, code comments and `#[cfg(test)]` code are allowed. |
+
+Flags:
+
+- `--wait=120` re-checks API parity every 5 s for up to 120 s before it reports. Use it while other agents or branches are still adding commands. Failures that point at a file edited in the last 3 minutes are marked as possibly still in progress.
+- `--strict` makes warnings fail the run too.
+- `--json` prints a machine-readable report (`{ ok, pass, fail, warn, findings[] }`).
+
+Exit code `0` means OK and `1` means at least one failure.
+
+## 2. Production smoke test (live, read-only, ~1 s)
+
+```sh
+npx tsx tests/verify-production-naski.mts
+```
+
+It runs these checks in parallel against `https://kaniyomi.ishiroart.com`:
+
+| Request | Expected |
+| --- | --- |
+| `GET /api/health` | `200` with `{ "ok": true }` |
+| `GET /mirror/keiyoushi/index.pb` | `200`, larger than 100 KB |
+| `GET /mirror/yuzono-anime/index.min.json` | `200`, larger than 50 KB, a JSON array |
+| `POST /suwayomi/api/graphql` (no token) | `401`, which shows the auth guard is active |
+| `OPTIONS /api/health` with `Origin: http://tauri.localhost` | an `Access-Control-Allow-Origin` header of `*` or that origin |
+
+It never sends credentials or writes data. Options:
+
+- Point it at another server with a positional URL or `KANIYOMI_PROD_URL=https://…`.
+- Set the per-request timeout with `KANIYOMI_SMOKE_TIMEOUT_MS` (default 20000). Each request is retried once on network errors.
+- Use `--json` for machine-readable output.
+
+Exit code `0` means all 5 checks passed and `1` means at least one failed.

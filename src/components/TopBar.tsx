@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import { BookOpen, Clapperboard, CornerDownLeft, Keyboard, Layers, Search } from 'lucide-react';
+import { ArrowLeft, BookOpen, Clapperboard, CornerDownLeft, Keyboard, Layers, Search, X } from 'lucide-react';
 import { useApp, type ModeFilter } from '@/context/AppContext';
 import { useDismiss } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
 import { NAV_ITEMS } from './NavRail';
-import { Kbd, Segmented } from './ui';
+import { CrabMark, IconButton, Kbd, Segmented } from './ui';
 
 const SHORTCUTS: Array<{ group: string; items: Array<[string, string]> }> = [
   {
@@ -37,7 +37,7 @@ const SHORTCUTS: Array<{ group: string; items: Array<[string, string]> }> = [
 ];
 
 export function TopBar() {
-  const { view, mode, setMode, searchInBrowse, detail, closeDetail, navigate, reader, player } = useApp();
+  const { view, mode, setMode, searchInBrowse, detail, closeDetail, navigate, reader, player, isMobile } = useApp();
   const [query, setQuery] = useState('');
   const [showKeys, setShowKeys] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -72,6 +72,17 @@ export function TopBar() {
   }, [reader, player, navigate, mode, setMode, detail, closeDetail]);
 
   const current = NAV_ITEMS.find((n) => n.key === view);
+
+  if (isMobile) {
+    return (
+      <MobileTopBar
+        title={current?.label ?? 'Kaniyomi'}
+        mode={mode}
+        setMode={setMode}
+        onSearch={(q) => searchInBrowse(q)}
+      />
+    );
+  }
 
   return (
     <div className="relative z-20 flex h-15 shrink-0 items-center gap-4 border-b border-line bg-canvas/85 px-6 backdrop-blur-xl">
@@ -161,6 +172,95 @@ export function TopBar() {
           </div>
         )}
       </div>
+    </div>
+  );
+}
+
+/** Compact Mihon / Aniyomi top app bar: section title, type filter and an expanding search field. */
+function MobileTopBar({
+  title,
+  mode,
+  setMode,
+  onSearch,
+}: {
+  title: string;
+  mode: ModeFilter;
+  setMode: (m: ModeFilter) => void;
+  onSearch: (query: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (open) inputRef.current?.focus();
+  }, [open]);
+
+  if (open) {
+    return (
+      <form
+        className="relative z-20 flex h-14 shrink-0 items-center gap-1 border-b border-line bg-canvas/95 px-1.5 backdrop-blur-xl"
+        onSubmit={(e) => {
+          e.preventDefault();
+          const q = query.trim();
+          if (q) onSearch(q);
+          inputRef.current?.blur();
+          setOpen(false);
+        }}
+      >
+        <IconButton icon={ArrowLeft} label="Cerrar búsqueda" size={20} className="size-11 rounded-full!" type="button" onClick={() => setOpen(false)} />
+        <input
+          ref={inputRef}
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') setOpen(false);
+          }}
+          enterKeyHint="search"
+          placeholder="Buscar en la fuente activa…"
+          className="h-11 min-w-0 flex-1 bg-transparent px-1 text-[15px] text-bone placeholder:text-faint focus:outline-none"
+        />
+        {query && (
+          <IconButton icon={X} label="Limpiar" size={18} className="size-11 rounded-full!" type="button" onClick={() => setQuery('')} />
+        )}
+      </form>
+    );
+  }
+
+  return (
+    <div className="relative z-20 flex h-14 shrink-0 items-center gap-2 border-b border-line bg-canvas/95 pr-1.5 pl-4 backdrop-blur-xl">
+      <CrabMark className="size-7 shrink-0" />
+      <span className="min-w-0 flex-1 truncate font-display text-[18px] font-semibold text-bone">{title}</span>
+      <div role="tablist" aria-label="Tipo de contenido" className="flex shrink-0 items-center gap-0.5 rounded-full border border-line bg-panel p-0.5">
+        {(
+          [
+            { value: 'all', label: 'Todo', icon: Layers },
+            { value: 'manga', label: 'Manga', icon: BookOpen },
+            { value: 'anime', label: 'Anime', icon: Clapperboard },
+          ] as const
+        ).map((opt) => {
+          const on = mode === opt.value;
+          const Icon = opt.icon;
+          return (
+            <button
+              key={opt.value}
+              type="button"
+              role="tab"
+              aria-selected={on}
+              aria-label={opt.label}
+              title={opt.label}
+              onClick={() => setMode(opt.value)}
+              className={cn(
+                'flex h-9 w-10 items-center justify-center rounded-full transition-colors',
+                on ? 'bg-crab/15 text-crab' : 'text-muted active:bg-white/[0.06]',
+              )}
+            >
+              <Icon size={17} strokeWidth={on ? 2.3 : 1.9} />
+            </button>
+          );
+        })}
+      </div>
+      <IconButton icon={Search} label="Buscar" size={20} className="size-11 rounded-full!" onClick={() => setOpen(true)} />
     </div>
   );
 }

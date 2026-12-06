@@ -1,0 +1,31 @@
+// Only used when opening this library standalone (e.g. in Android Studio).
+// Inside the Tauri app, `tauri-build` wires this project into src-tauri/gen/android.
+pluginManagement {
+    repositories {
+        mavenCentral()
+        gradlePluginPortal()
+        google()
+    }
+    resolutionStrategy {
+        eachPlugin {
+            switch (requested.id.id) {
+                case "com.android.library":
+                    useVersion("8.11.0")
+                    break
+                case "org.jetbrains.kotlin.android":
+                    useVersion("2.1.20")
+                    break
+            }
+        }
+    }
+}
+
+dependencyResolutionManagement {
+    repositories {
+        mavenCentral()
+        google()
+    }
+}
+
+include ':tauri-android'
+project(':tauri-android').projectDir = new File('./.tauri/tauri-api')

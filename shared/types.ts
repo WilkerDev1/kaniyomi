@@ -188,6 +188,39 @@ export interface ExtensionHealth {
   checkedAt: number;
 }
 
+export interface UpdateInfo {
+  available: boolean;
+  currentVersion: string;
+  latestVersion: string;
+  releaseName?: string;
+  releaseNotes: string;
+  publishedAt?: string;
+  htmlUrl: string;
+  platform: string;
+  assetName?: string;
+  assetUrl?: string;
+  sizeBytes?: number;
+  sha256?: string;
+  signature?: string;
+  signed?: boolean;
+  error?: string;
+}
+
+export interface UpdateProgressEvent {
+  stage: 'downloading' | 'verifying' | 'installing' | 'ready' | 'error';
+  downloaded: number;
+  total: number;
+  percent: number;
+  message?: string;
+}
+
+export interface UpdateInstallResult {
+  ok: boolean;
+  action: 'relaunched' | 'installer-launched' | 'android-installer' | 'downloaded-only';
+  filePath?: string;
+  message: string;
+}
+
 export interface KaniyomiApi {
   // App & environment
   getAppInfo(): Promise<{
@@ -246,6 +279,15 @@ export interface KaniyomiApi {
   testSuwayomiConnection(url: string, token?: string): Promise<{ ok: boolean; version?: string; sourceCount?: number; error?: string }>;
   installSuwayomiExtension(pkgName: string): Promise<{ ok: boolean; name?: string; error?: string }>;
   pingExtensions(): Promise<ExtensionHealth[]>;
+
+  // Built-in Mihon/Aniyomi-style auto-updater (Desktop Linux/Windows + Android)
+  checkForUpdates(): Promise<UpdateInfo>;
+  downloadAndInstallUpdate(input: {
+    assetUrl: string;
+    assetName?: string;
+    expectedSha256?: string;
+    signature?: string;
+  }): Promise<UpdateInstallResult>;
 }
 
 declare global {

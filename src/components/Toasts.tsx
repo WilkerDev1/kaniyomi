@@ -3,9 +3,16 @@ import { useApp } from '@/context/AppContext';
 import { cn } from '@/lib/cn';
 
 export function Toasts() {
-  const { toasts, dismissToast } = useApp();
+  const { toasts, dismissToast, isMobile, detail } = useApp();
   return (
-    <div className="pointer-events-none fixed right-5 bottom-5 z-[90] flex w-[360px] flex-col gap-2">
+    <div
+      className={cn(
+        'pointer-events-none fixed z-[90] flex flex-col gap-2',
+        isMobile
+          ? cn('inset-x-3', detail ? 'bottom-[calc(env(safe-area-inset-bottom)+84px)]' : 'bottom-[calc(env(safe-area-inset-bottom)+80px)]')
+          : 'right-5 bottom-5 w-[360px]',
+      )}
+    >
       {toasts.map((t) => {
         const Icon = t.tone === 'success' ? CircleCheck : t.tone === 'error' ? CircleAlert : Info;
         return (

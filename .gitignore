@@ -2,6 +2,9 @@ node_modules/
 dist/
 dist-electron/
 release/
+target/
+**/target/
+src-tauri/gen/android/
 *.log
 .DS_Store
 Thumbs.db

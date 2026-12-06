@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Kaniyomi main window: core APIs + every Kaniyomi command (app commands are allowed by default).",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": ["core:default", "kaniyomi-android-installer:default"]
 }

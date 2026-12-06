@@ -20,6 +20,7 @@ import {
   Network,
   Palette,
   PlugZap,
+  RefreshCw,
   RotateCcw,
   Rows3,
   SlidersHorizontal,
@@ -29,7 +30,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import type { AppSettings, LangCode } from '@shared/types';
-import { useApp } from '@/context/AppContext';
+import { getSkippedUpdateVersion, useApp, type SettingsCategoryKey } from '@/context/AppContext';
 import { api, errorMessage } from '@/lib/api';
 import { cn } from '@/lib/cn';
 import { useStoredState } from '@/lib/hooks';
@@ -64,7 +65,7 @@ import { SyncServerSettings, TrackerSettings } from '@/components/TrackerSetting
 import { Avatar } from '@/components/social/SocialBits';
 import { ProfileStudio } from '@/components/social/ProfileStudio';
 
-type CategoryKey = 'profile' | 'appearance' | 'library' | 'reader' | 'player' | 'browse' | 'trackers' | 'backup' | 'advanced';
+type CategoryKey = SettingsCategoryKey;
 
 const CATEGORIES: Array<{ key: CategoryKey; label: string; kanji: string; icon: LucideIcon; desc: string }> = [
   { key: 'profile', label: 'Mi Perfil', kanji: '私', icon: UserRound, desc: 'Tu identidad en Kaniyomi Sync: banner, avatar, privacidad, contraseña y estadísticas.' },
@@ -75,7 +76,7 @@ const CATEGORIES: Array<{ key: CategoryKey; label: string; kanji: string; icon: 
   { key: 'browse', label: 'Explorar y Extensiones', kanji: '探索', icon: Compass, desc: 'Idiomas, fuentes +18, ping automático, carpeta local y Puente Suwayomi.' },
   { key: 'trackers', label: 'Trackers y Sincronización', kanji: '同期', icon: Link2, desc: 'Servidor Kaniyomi Sync, AniList y MyAnimeList.' },
   { key: 'backup', label: 'Respaldo y Restauración', kanji: '保存', icon: DatabaseBackup, desc: 'Exporta o importa biblioteca, progreso, repos y preferencias.' },
-  { key: 'advanced', label: 'Avanzado', kanji: '詳細', icon: SlidersHorizontal, desc: 'Proxy local, caché, versión y rutas de datos.' },
+  { key: 'advanced', label: 'Avanzado', kanji: '詳細', icon: SlidersHorizontal, desc: 'Proxy local, caché, actualizaciones, versión y rutas de datos.' },
 ];
 
 const LANG_OPTIONS: Array<{ code: LangCode; label: string; native: string }> = [
@@ -92,12 +93,14 @@ const PRESERVED_KEYS = new Set([
   'kaniyomi:social.syncMeta',
   'kaniyomi:prefs.v1',
   'kaniyomi:trackers.v1',
+  'kaniyomi:update.skippedVersion',
+  'kaniyomi:mobileRuntime.disabled',
 ]);
 
 const openUrl = (url: string) => api().openExternalUrl(url).catch(() => window.open(url, '_blank', 'noopener'));
 
 export function SettingsView(_props: { active: boolean }) {
-  const { settings } = useApp();
+  const { settings, isMobile, settingsIntent } = useApp();
   const [stored, setCategory] = useStoredState<CategoryKey>('settings.category', 'profile');
   const category = CATEGORIES.some((c) => c.key === stored) ? stored : 'profile';
   const meta = CATEGORIES.find((c) => c.key === category)!;
@@ -106,6 +109,51 @@ export function SettingsView(_props: { active: boolean }) {
   useEffect(() => {
     paneRef.current?.scrollTo({ top: 0 });
   }, [category]);
+
+  // Deep links from other screens (Mobile «Más», trackers bar…).
+  useEffect(() => {
+    if (settingsIntent) setCategory(settingsIntent.category);
+  }, [settingsIntent?.nonce]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const panes = (
+    <>
+      {category === 'profile' ? (
+        <ProfileStudio />
+      ) : !settings ? (
+        <div className="flex justify-center py-20">
+          <Spinner size={26} />
+        </div>
+      ) : (
+        <>
+          {category === 'appearance' && <AppearancePane />}
+          {category === 'library' && <LibraryPane />}
+          {category === 'reader' && <ReaderPane settings={settings} />}
+          {category === 'player' && <PlayerPane settings={settings} />}
+          {category === 'browse' && <BrowsePane settings={settings} />}
+          {category === 'trackers' && <TrackersPane />}
+          {category === 'backup' && <BackupPane />}
+          {category === 'advanced' && <AdvancedPane settings={settings} />}
+        </>
+      )}
+    </>
+  );
+
+  if (isMobile) {
+    return (
+      <div className="flex h-full min-h-0 flex-col">
+        <SettingsPills active={category} onPick={setCategory} />
+        <div ref={paneRef} className="k-scroll min-h-0 flex-1 overflow-y-auto">
+          <div className="flex flex-col gap-4 px-3 pt-4 pb-10 [&_[role=tablist]]:max-w-full [&_[role=tablist]]:overflow-x-auto [&_[role=tablist]]:[scrollbar-width:none]">
+            <header className="flex flex-col gap-0.5 px-1">
+              <h1 className="font-display text-[20px] font-semibold leading-tight text-bone">{meta.label}</h1>
+              <p className="text-[12.5px] leading-relaxed text-muted">{meta.desc}</p>
+            </header>
+            {panes}
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="flex h-full min-h-0">
@@ -117,24 +165,7 @@ export function SettingsView(_props: { active: boolean }) {
             <h1 className="relative font-display text-[28px] font-semibold leading-tight text-bone">{meta.label}</h1>
             <p className="relative text-sm text-muted">{meta.desc}</p>
           </header>
-          {category === 'profile' ? (
-            <ProfileStudio />
-          ) : !settings ? (
-            <div className="flex justify-center py-20">
-              <Spinner size={26} />
-            </div>
-          ) : (
-            <>
-              {category === 'appearance' && <AppearancePane />}
-              {category === 'library' && <LibraryPane />}
-              {category === 'reader' && <ReaderPane settings={settings} />}
-              {category === 'player' && <PlayerPane settings={settings} />}
-              {category === 'browse' && <BrowsePane settings={settings} />}
-              {category === 'trackers' && <TrackersPane />}
-              {category === 'backup' && <BackupPane />}
-              {category === 'advanced' && <AdvancedPane settings={settings} />}
-            </>
-          )}
+          {panes}
         </div>
       </div>
     </div>
@@ -200,6 +231,43 @@ function SettingsRail({ active, onPick }: { active: CategoryKey; onPick: (k: Cat
 
       <div className="mt-auto px-3 pt-6 font-mono text-[10.5px] text-faint">Kaniyomi v{appInfo?.version ?? '0.1.0'}</div>
     </aside>
+  );
+}
+
+/** Mobile: horizontal scrollable category pills (replaces the 2-column rail). */
+function SettingsPills({ active, onPick }: { active: CategoryKey; onPick: (k: CategoryKey) => void }) {
+  const refs = useRef<Partial<Record<CategoryKey, HTMLButtonElement | null>>>({});
+  useEffect(() => {
+    refs.current[active]?.scrollIntoView({ block: 'nearest', inline: 'center' });
+  }, [active]);
+  return (
+    <nav
+      aria-label="Categorías de ajustes"
+      className="k-noscroll flex shrink-0 gap-2 overflow-x-auto border-b border-line bg-canvas/95 px-3 py-2.5"
+    >
+      {CATEGORIES.map((c) => {
+        const on = c.key === active;
+        const Icon = c.icon;
+        return (
+          <button
+            key={c.key}
+            ref={(el) => {
+              refs.current[c.key] = el;
+            }}
+            type="button"
+            onClick={() => onPick(c.key)}
+            aria-current={on ? 'page' : undefined}
+            className={cn(
+              'flex h-9 shrink-0 items-center gap-1.5 rounded-full border px-3.5 text-[13px] font-medium whitespace-nowrap transition-colors',
+              on ? 'border-crab/45 bg-crab/15 text-bone' : 'border-line bg-panel text-muted active:bg-card',
+            )}
+          >
+            <Icon size={15} className={on ? 'text-crab' : 'text-faint'} />
+            {c.label}
+          </button>
+        );
+      })}
+    </nav>
   );
 }
 
@@ -850,6 +918,69 @@ function BackupPane() {
 
 /* ───────────────────────── Avanzado ───────────────────────── */
 
+function platformName(platform: string | undefined, isDesktop: boolean): string {
+  if (!isDesktop) return 'Vista previa web';
+  const p = (platform ?? '').toLowerCase();
+  if (p.includes('android')) return 'Android';
+  if (p.includes('win')) return 'Windows';
+  if (p.includes('linux')) return 'Linux';
+  if (p.includes('mac') || p.includes('darwin')) return 'macOS';
+  return platform || '—';
+}
+
+/** Built-in Mihon / Aniyomi-style updater card. */
+function UpdatesGroup() {
+  const { appInfo, isDesktop, isMobile, checkingUpdates, checkForUpdatesNow, updateInfo, openUpdateModal } = useApp();
+  const [p, set] = usePreferences();
+  const skipped = getSkippedUpdateVersion();
+  const available = Boolean(updateInfo?.available);
+  const badges = (
+    <div className={cn('flex shrink-0 flex-wrap items-center gap-1.5', !isMobile && 'justify-end')}>
+      <Pill mono tone="crab">
+        v{appInfo?.version ?? '0.1.0'}
+      </Pill>
+      <Pill>{platformName(appInfo?.platform, isDesktop)}</Pill>
+    </div>
+  );
+  return (
+    <Group
+      icon={RefreshCw}
+      title="Actualizaciones"
+      desc="Descarga e instala nuevas versiones firmadas desde GitHub Releases (Linux, Windows y Android)."
+      aside={isMobile ? undefined : badges}
+    >
+      {isMobile && <div className="px-5 py-3">{badges}</div>}
+      <Row
+        label="Buscar actualizaciones"
+        hint={
+          available && updateInfo
+            ? `Disponible: v${updateInfo.latestVersion}${updateInfo.releaseName ? ` · ${updateInfo.releaseName}` : ''}`
+            : updateInfo && !updateInfo.error
+              ? `Última comprobación: estás al día (v${updateInfo.currentVersion}).`
+              : 'Consulta la última versión publicada.'
+        }
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          {available && (
+            <Button variant="outline" onClick={openUpdateModal}>
+              Ver v{updateInfo?.latestVersion}
+            </Button>
+          )}
+          <Button variant="primary" icon={RefreshCw} loading={checkingUpdates} onClick={() => void checkForUpdatesNow(true)}>
+            Buscar actualizaciones
+          </Button>
+        </div>
+      </Row>
+      <Row
+        label="Buscar actualizaciones automáticamente al abrir"
+        hint={skipped ? `Se omite la v${skipped} en los avisos automáticos.` : 'Comprobación silenciosa unos segundos después de iniciar.'}
+      >
+        <Switch checked={p.autoCheckUpdates} onChange={(v) => set({ autoCheckUpdates: v })} label="Buscar actualizaciones automáticamente" />
+      </Row>
+    </Group>
+  );
+}
+
 function AdvancedPane({ settings }: { settings: AppSettings }) {
   const { appInfo, isDesktop, toast } = useApp();
   const save = useSaveBackend();
@@ -929,6 +1060,8 @@ function AdvancedPane({ settings }: { settings: AppSettings }) {
         </Row>
       </Group>
 
+      <UpdatesGroup />
+
       <Group icon={SlidersHorizontal} title="Acerca de">
         <Row label="Versión">
           <span className="font-mono text-[12.5px] text-bone">v{appInfo?.version ?? '0.1.0'}</span>
@@ -946,7 +1079,7 @@ function AdvancedPane({ settings }: { settings: AppSettings }) {
             {appInfo?.userExtensionsDir ?? '—'}
           </span>
         </Row>
-        <div className="relative flex items-center gap-5 overflow-hidden px-5 py-5">
+        <div className="relative flex flex-wrap items-center gap-5 overflow-hidden px-5 py-5">
           <div className="k-seigaiha pointer-events-none absolute inset-0 opacity-50 [mask-image:linear-gradient(to_left,black,transparent_70%)]" />
           <CrabMark className="relative size-14 drop-shadow-[0_10px_24px_rgb(255_106_26/0.4)]" />
           <div className="relative flex flex-1 flex-col gap-1">

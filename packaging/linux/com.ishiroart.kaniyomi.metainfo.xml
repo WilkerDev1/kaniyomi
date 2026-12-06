@@ -1,0 +1,104 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Copyright 2026 WilkerDev1 -->
+<component type="desktop-application">
+  <id>com.ishiroart.kaniyomi</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+
+  <name>Kaniyomi</name>
+  <summary>Manga reader and anime player with Mihon/Aniyomi-compatible extensions</summary>
+  <summary xml:lang="es">Lector de manga y reproductor de anime con extensiones compatibles con Mihon/Aniyomi</summary>
+
+  <developer id="com.ishiroart">
+    <name>WilkerDev1</name>
+  </developer>
+
+  <description>
+    <p>
+      Kaniyomi (蟹読み) is a manga reader and anime player built with Rust and Tauri v2.
+      It brings the Mihon and Aniyomi experience to the desktop, with the same library,
+      reader, player and extension model.
+    </p>
+    <p xml:lang="es">
+      Kaniyomi (蟹読み) es un lector de manga y reproductor de anime hecho con Rust y Tauri v2.
+      Lleva la experiencia de Mihon y Aniyomi al escritorio, con la misma biblioteca,
+      lector, reproductor y modelo de extensiones.
+    </p>
+    <p>Features:</p>
+    <p xml:lang="es">Características:</p>
+    <ul>
+      <li>9 built-in Spanish and English sources: 5 for manga, 4 for anime</li>
+      <li xml:lang="es">9 fuentes integradas en español e inglés: 5 de manga y 4 de anime</li>
+      <li>Compatible with Mihon index.pb stores and Tachiyomi/Aniyomi index.min.json repositories</li>
+      <li xml:lang="es">Compatible con tiendas Mihon index.pb y repositorios Tachiyomi/Aniyomi index.min.json</li>
+      <li>Authenticated Suwayomi bridge for Mihon APK extensions</li>
+      <li xml:lang="es">Puente Suwayomi autenticado para extensiones APK de Mihon</li>
+      <li>Multi-user community without chat: profiles, favorites, stats comparison and sharing</li>
+      <li xml:lang="es">Comunidad multiusuario sin chat: perfiles, favoritos, comparación de estadísticas y contenido compartido</li>
+      <li>AniList and MyAnimeList tracking</li>
+      <li xml:lang="es">Seguimiento con AniList y MyAnimeList</li>
+      <li>In-app automatic updates with cryptographically signed releases</li>
+      <li xml:lang="es">Actualizaciones automáticas dentro de la app con releases firmados criptográficamente</li>
+    </ul>
+  </description>
+
+  <launchable type="desktop-id">kaniyomi.desktop</launchable>
+  <icon type="stock">kaniyomi</icon>
+
+  <categories>
+    <category>AudioVideo</category>
+    <category>Graphics</category>
+  </categories>
+
+  <keywords>
+    <keyword>manga</keyword>
+    <keyword>anime</keyword>
+    <keyword>manhwa</keyword>
+    <keyword>comic</keyword>
+    <keyword>reader</keyword>
+    <keyword>player</keyword>
+    <keyword>mihon</keyword>
+    <keyword>aniyomi</keyword>
+  </keywords>
+
+  <url type="homepage">https://github.com/WilkerDev1/kaniyomi</url>
+  <url type="bugtracker">https://github.com/WilkerDev1/kaniyomi/issues</url>
+  <url type="vcs-browser">https://github.com/WilkerDev1/kaniyomi</url>
+
+  <provides>
+    <binary>kaniyomi</binary>
+  </provides>
+
+  <requires>
+    <display_length compare="ge">960</display_length>
+  </requires>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+    <control>touch</control>
+  </supports>
+
+  <content_rating type="oars-1.1" />
+
+  <releases>
+    <release version="0.2.0" date="2026-12-05" type="stable">
+      <url type="details">https://github.com/WilkerDev1/kaniyomi/releases/tag/v0.2.0</url>
+      <description>
+        <ul>
+          <li>Kaniyomi for Android with an Aniyomi/Mihon-style interface</li>
+          <li>Multi-user community without chat: profiles, favorites, stats comparison and sharing</li>
+          <li>In-app automatic updates and cryptographically signed releases</li>
+          <li>Authenticated Suwayomi bridge and Aniyomi-style settings</li>
+          <li>Linux desktop integration: launcher and AppStream metadata</li>
+          <li>Fixed MangaDex covers and pages, the cover cache, and WebKitGTK lag</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.1.0" date="2026-12-05" type="stable">
+      <url type="details">https://github.com/WilkerDev1/kaniyomi/releases/tag/v0.1.0</url>
+      <description>
+        <p>First release of Kaniyomi Desktop for Linux and Windows.</p>
+      </description>
+    </release>
+  </releases>
+</component>

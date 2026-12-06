@@ -402,26 +402,34 @@ export function PageHeader({
   subtitle,
   actions,
   children,
+  compact,
 }: {
   title: string;
   kanji?: string;
   subtitle?: ReactNode;
   actions?: ReactNode;
   children?: ReactNode;
+  /** Mobile shell: smaller title, actions take the full row. */
+  compact?: boolean;
 }) {
   return (
-    <header className="relative flex flex-col gap-5 pb-6">
-      <div className="flex flex-wrap items-end justify-between gap-4">
+    <header className={cn('relative flex flex-col', compact ? 'gap-3 pb-4' : 'gap-5 pb-6')}>
+      <div className={cn('flex flex-wrap items-end justify-between', compact ? 'gap-3' : 'gap-4')}>
         <div className="relative flex flex-col gap-1">
           {kanji && (
-            <span className="pointer-events-none absolute -top-5 -left-1 font-display text-[64px] font-bold leading-none text-crab/[0.07]">
+            <span
+              className={cn(
+                'pointer-events-none absolute -left-1 font-display font-bold leading-none text-crab/[0.07]',
+                compact ? '-top-3 text-[44px]' : '-top-5 text-[64px]',
+              )}
+            >
               {kanji}
             </span>
           )}
-          <h1 className="relative font-display text-[30px] font-semibold leading-tight text-bone">{title}</h1>
-          {subtitle && <p className="relative text-sm text-muted">{subtitle}</p>}
+          <h1 className={cn('relative font-display font-semibold leading-tight text-bone', compact ? 'text-[22px]' : 'text-[30px]')}>{title}</h1>
+          {subtitle && <p className={cn('relative text-muted', compact ? 'text-[12.5px]' : 'text-sm')}>{subtitle}</p>}
         </div>
-        {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
+        {actions && <div className={cn('flex flex-wrap items-center gap-2', compact && 'w-full')}>{actions}</div>}
       </div>
       {children}
     </header>

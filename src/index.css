@@ -31,6 +31,8 @@
   --animate-fade-in: fade-in 0.25s ease-out both;
   --animate-shimmer: shimmer 1.6s linear infinite;
   --animate-slide-in-right: slide-in-right 0.28s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  --animate-drawer-in: drawer-in 0.28s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  --animate-sheet-up: sheet-up 0.32s cubic-bezier(0.2, 0.8, 0.2, 1) both;
 
   @keyframes fade-up {
     from { opacity: 0; transform: translateY(8px); }
@@ -43,6 +45,14 @@
   @keyframes shimmer {
     from { background-position: -200% 0; }
     to { background-position: 200% 0; }
+  }
+  @keyframes drawer-in {
+    from { transform: translateX(-100%); }
+    to { transform: translateX(0); }
+  }
+  @keyframes sheet-up {
+    from { transform: translateY(100%); }
+    to { transform: translateY(0); }
   }
   @keyframes slide-in-right {
     from { opacity: 0; transform: translateX(24px); }

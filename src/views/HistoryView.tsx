@@ -10,7 +10,7 @@ import { Cover } from '@/components/Cover';
 import { Button, EmptyState, ErrorState, PageHeader, ProgressBar, Skeleton, TextInput, TypePill } from '@/components/ui';
 
 export function HistoryView({ active }: { active: boolean }) {
-  const { mode, dataVersion, navigate } = useApp();
+  const { mode, dataVersion, navigate, isMobile } = useApp();
   const [query, setQuery] = useState('');
   const history = useAsync(() => api().getHistory(300), [dataVersion], active);
 
@@ -33,13 +33,14 @@ export function HistoryView({ active }: { active: boolean }) {
 
   return (
     <div className="k-scroll h-full overflow-y-auto">
-      <div className="mx-auto flex max-w-[1100px] flex-col px-8 pt-8 pb-16">
+      <div className={cn('mx-auto flex max-w-[1100px] flex-col', isMobile ? 'px-4 pt-4 pb-8 [&_[role=tablist]]:max-w-full [&_[role=tablist]]:overflow-x-auto [&_[role=tablist]]:[scrollbar-width:none]' : 'px-8 pt-8 pb-16')}>
         <PageHeader
+          compact={isMobile}
           title="Historial"
           kanji="履歴"
           subtitle={total ? `${total} sesiones de lectura y visionado` : 'Tu actividad reciente aparecerá aquí'}
           actions={
-            <TextInput icon={Search} value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Buscar en el historial…" className="w-[280px]" />
+            <TextInput icon={Search} value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Buscar en el historial…" className={isMobile ? 'h-10 w-full rounded-xl' : 'w-[280px]'} />
           }
         />
 

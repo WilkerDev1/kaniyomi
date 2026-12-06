@@ -42,12 +42,13 @@ import {
   Pill,
   ProgressBar,
   Skeleton,
+  Spinner,
   TextInput,
   TypePill,
 } from '@/components/ui';
 
 export function DetailView({ target }: { target: DetailTarget }) {
-  const { closeDetail, openPlayback, extensionById, imageUrl, toast, dataVersion, bumpData, appInfo } = useApp();
+  const { closeDetail, openPlayback, extensionById, imageUrl, toast, dataVersion, bumpData, appInfo, isMobile } = useApp();
   const ext = extensionById(target.sourceId);
 
   const details = useAsync(() => api().getDetails(target.sourceId, target.url), [target.sourceId, target.url]);
@@ -164,6 +165,20 @@ export function DetailView({ target }: { target: DetailTarget }) {
     openPlayback({ ...media, id: mediaId }, ascending, idx, start);
   };
 
+  const openInBrowser = () => {
+    const base = ext?.baseUrl ?? '';
+    let href = media.url;
+    try {
+      href = new URL(media.url, base || undefined).toString();
+    } catch {
+      /* keep raw */
+    }
+    void api().openExternalUrl(href);
+  };
+  const continueLabel = continueInfo
+    ? `${continueInfo.label} · ${itemShort(media.type)} ${formatNumber(ascending[continueInfo.index].number)}`
+    : 'Sin contenido';
+
   const backdrop = media.thumbnailUrl ? imageUrl(media.thumbnailUrl, media.headers, media.sourceId) : '';
   const noun = itemNoun(media.type, true);
   const loadingHeader = details.loading && !details.data && !seed.title;
@@ -182,7 +197,81 @@ export function DetailView({ target }: { target: DetailTarget }) {
         <div className="absolute inset-0 bg-gradient-to-r from-canvas/90 via-transparent to-transparent" />
         <div className="k-seigaiha absolute inset-x-0 bottom-0 h-40 opacity-50 [mask-image:linear-gradient(to_top,black,transparent)]" />
 
-        <div className="relative mx-auto flex max-w-[1400px] flex-col gap-6 px-8 pt-6 pb-10">
+        <div className={cn('relative mx-auto flex max-w-[1400px] flex-col', isMobile ? 'gap-4 px-4 pt-1 pb-5' : 'gap-6 px-8 pt-6 pb-10')}>
+          {isMobile ? (
+            <>
+              <div className="-mx-2 flex items-center gap-1">
+                <IconButton icon={ArrowLeft} label="Volver" size={21} className="size-11 rounded-full!" onClick={closeDetail} />
+                <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-faint">{ext?.name ?? target.sourceId}</span>
+              </div>
+
+              <div className="flex gap-4">
+                <Cover
+                  url={media.thumbnailUrl}
+                  headers={media.headers}
+                  sourceId={media.sourceId}
+                  title={media.title || '…'}
+                  eager
+                  className="relative aspect-[2/3] w-[112px] shrink-0 rounded-xl border border-white/10 shadow-float"
+                />
+                <div className="flex min-w-0 flex-1 flex-col justify-end gap-2">
+                  {loadingHeader ? (
+                    <Skeleton className="h-7 w-4/5" />
+                  ) : (
+                    <h1 className="line-clamp-3 font-display text-[21px] leading-[1.15] font-bold tracking-tight text-bone">{media.title}</h1>
+                  )}
+                  {(media.author || media.artist) && (
+                    <span className="flex min-w-0 items-center gap-1.5 text-[12.5px] text-muted">
+                      <User size={13} className="shrink-0 text-faint" />
+                      <span className="truncate">
+                        {[media.author, media.artist && media.artist !== media.author ? media.artist : null].filter(Boolean).join(' · ')}
+                      </span>
+                    </span>
+                  )}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <TypePill type={media.type} />
+                    {media.status && <Pill tone={statusTone(media.status)}>{statusLabel(media.status, media.type)}</Pill>}
+                    {ext && <LangBadge lang={media.lang ?? ext.lang} />}
+                  </div>
+                  {ascending.length > 0 && (
+                    <span className="text-[12px] text-faint">
+                      {ascending.length} {noun.toLowerCase()}
+                      {completedCount > 0 && <span className="text-jade"> · {completedCount} completados</span>}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {/* Mihon-style action row */}
+              <div className="grid grid-cols-3 gap-1">
+                <MobileAction
+                  icon={inLibrary ? BookmarkCheck : BookmarkPlus}
+                  label={inLibrary ? 'En biblioteca' : 'Añadir'}
+                  active={Boolean(inLibrary)}
+                  busy={libBusy || inLibrary === null}
+                  onClick={toggleLibrary}
+                />
+                <MobileAction icon={Share2} label="Compartir" disabled={!media.title} onClick={() => setRecommendOpen(true)} />
+                <MobileAction icon={ExternalLink} label="WebView" disabled={!appInfo} onClick={openInBrowser} />
+              </div>
+
+              {media.genres && media.genres.length > 0 && (
+                <div className="k-noscroll -mx-4 flex gap-1.5 overflow-x-auto px-4">
+                  {media.genres.map((g) => (
+                    <span key={g} className="shrink-0 rounded-full border border-line bg-panel/70 px-3 py-1 text-xs text-muted">
+                      {g}
+                    </span>
+                  ))}
+                </div>
+              )}
+              {continueInfo?.entry && (
+                <span className="text-xs text-faint">
+                  Último: {continueInfo.entry.itemName} · {formatRelative(continueInfo.entry.updatedAt)}
+                </span>
+              )}
+            </>
+          ) : (
+          <>
           <div className="flex items-center gap-2">
             <Button variant="ghost" size="sm" icon={ArrowLeft} onClick={closeDetail}>
               Volver
@@ -255,9 +344,7 @@ export function DetailView({ target }: { target: DetailTarget }) {
                   loading={chapters.loading && !chapters.data}
                   onClick={() => continueInfo && launch(ascending[continueInfo.index], continueInfo.position)}
                 >
-                  {continueInfo
-                    ? `${continueInfo.label} · ${itemShort(media.type)} ${formatNumber(ascending[continueInfo.index].number)}`
-                    : 'Sin contenido'}
+                  {continueLabel}
                 </Button>
                 <Button
                   size="lg"
@@ -274,16 +361,7 @@ export function DetailView({ target }: { target: DetailTarget }) {
                 <IconButton
                   icon={ExternalLink}
                   label="Abrir en el navegador"
-                  onClick={() => {
-                    const base = ext?.baseUrl ?? '';
-                    let href = media.url;
-                    try {
-                      href = new URL(media.url, base || undefined).toString();
-                    } catch {
-                      /* keep raw */
-                    }
-                    void api().openExternalUrl(href);
-                  }}
+                  onClick={openInBrowser}
                   disabled={!appInfo}
                 />
               </div>
@@ -299,6 +377,8 @@ export function DetailView({ target }: { target: DetailTarget }) {
               )}
             </div>
           </div>
+          </>
+          )}
 
           {details.error ? (
             <div className="max-w-3xl">
@@ -307,13 +387,33 @@ export function DetailView({ target }: { target: DetailTarget }) {
           ) : (
             <Synopsis text={media.description} loading={details.loading && !details.data} />
           )}
+          {isMobile && media.title && <TrackerBar media={trackedMedia} maxCompleted={maxCompleted} />}
         </div>
       </div>
 
       <RecommendModal open={recommendOpen} onClose={() => setRecommendOpen(false)} media={trackedMedia} />
 
       {/* Chapters / Episodes */}
-      <div className="mx-auto max-w-[1400px] px-8 pb-16">
+      <div className={cn('mx-auto max-w-[1400px]', isMobile ? 'px-4 pb-28' : 'px-8 pb-16')}>
+        {isMobile ? (
+          <div className="sticky top-0 z-10 -mx-4 flex items-center gap-2 border-b border-line bg-canvas/95 px-4 py-2.5">
+            <h2 className="font-display text-[15px] font-semibold text-bone">{noun}</h2>
+            <span className="font-mono text-[11px] text-faint">{ascending.length}</span>
+            <TextInput
+              icon={Search}
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+              placeholder="Filtrar…"
+              className="ml-auto h-10 min-w-0 flex-1 rounded-xl"
+            />
+            <IconButton
+              icon={sortDesc ? ArrowDownWideNarrow : ArrowUpNarrowWide}
+              label={sortDesc ? 'Orden descendente' : 'Orden ascendente'}
+              className="size-10 rounded-xl border border-line bg-panel"
+              onClick={() => setSortDesc(!sortDesc)}
+            />
+          </div>
+        ) : (
         <div className="sticky top-0 z-10 -mx-8 flex flex-wrap items-center gap-3 border-b border-line bg-canvas/90 px-8 py-3 backdrop-blur-xl">
           <h2 className="font-display text-lg font-semibold text-bone">{noun}</h2>
           <span className="font-mono text-xs text-faint">{ascending.length}</span>
@@ -329,6 +429,7 @@ export function DetailView({ target }: { target: DetailTarget }) {
             {sortDesc ? 'Desc' : 'Asc'}
           </Button>
         </div>
+        )}
 
         <div className="mt-4">
           {chapters.error ? (
@@ -342,7 +443,7 @@ export function DetailView({ target }: { target: DetailTarget }) {
           ) : ascending.length === 0 ? (
             <EmptyState compact title={`Sin ${noun.toLowerCase()}`} description="La fuente no devolvió contenido para esta obra." />
           ) : (
-            <ul className="flex flex-col gap-1.5">
+            <ul className={cn('flex flex-col', isMobile ? 'gap-1' : 'gap-1.5')}>
               {visible.map((c) => (
                 <ChapterRow
                   key={c.id || c.url}
@@ -360,7 +461,49 @@ export function DetailView({ target }: { target: DetailTarget }) {
           )}
         </div>
       </div>
+
+      {isMobile && continueInfo && (
+        <button
+          type="button"
+          onClick={() => launch(ascending[continueInfo.index], continueInfo.position)}
+          className="fixed right-4 bottom-[calc(env(safe-area-inset-bottom)+16px)] z-20 flex h-14 max-w-[calc(100vw-32px)] animate-fade-up items-center gap-2.5 rounded-2xl bg-crab pr-5 pl-4 text-[14.5px] font-semibold text-[#1a0d05] shadow-[0_14px_34px_-12px_rgb(255_106_26/0.8)] active:bg-crab-deep"
+        >
+          <Play size={19} fill="currentColor" className="shrink-0" />
+          <span className="truncate">{continueLabel}</span>
+        </button>
+      )}
     </div>
+  );
+}
+
+function MobileAction({
+  icon: Icon,
+  label,
+  onClick,
+  active,
+  busy,
+  disabled,
+}: {
+  icon: typeof Play;
+  label: string;
+  onClick: () => void;
+  active?: boolean;
+  busy?: boolean;
+  disabled?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled || busy}
+      className={cn(
+        'flex min-h-[60px] flex-col items-center justify-center gap-1 rounded-xl text-[12px] font-medium transition-colors active:bg-white/[0.05] disabled:opacity-45',
+        active ? 'text-glow' : 'text-muted',
+      )}
+    >
+      {busy ? <Spinner size={20} /> : <Icon size={21} strokeWidth={active ? 2.3 : 1.9} className={active ? 'text-crab' : undefined} />}
+      <span className="max-w-full truncate px-1">{label}</span>
+    </button>
   );
 }
 
@@ -402,6 +545,7 @@ function ChapterRow({
   type: MediaItem['type'];
   onClick: () => void;
 }) {
+  const { isMobile } = useApp();
   const done = progress?.completed;
   const ratio = progress && progress.total > 0 ? progress.position / progress.total : 0;
   const started = progress && !done && progress.position > 0;
@@ -410,13 +554,19 @@ function ChapterRow({
       <button
         onClick={onClick}
         className={cn(
-          'group relative flex w-full items-center gap-4 overflow-hidden rounded-xl border px-4 py-3 text-left transition-all duration-150',
-          isCurrent ? 'border-crab/35 bg-crab/[0.06]' : 'border-transparent bg-panel hover:border-line-strong hover:bg-card',
+          'group relative flex w-full items-center overflow-hidden rounded-xl border text-left transition-all duration-150',
+          isMobile ? 'min-h-[60px] gap-3 px-3 py-2.5' : 'gap-4 px-4 py-3',
+          isCurrent
+            ? 'border-crab/35 bg-crab/[0.06]'
+            : isMobile
+              ? 'border-transparent bg-panel active:bg-card'
+              : 'border-transparent bg-panel hover:border-line-strong hover:bg-card',
         )}
       >
         <span
           className={cn(
-            'flex w-14 shrink-0 flex-col items-center justify-center font-display leading-none',
+            'flex shrink-0 flex-col items-center justify-center font-display leading-none',
+            isMobile ? 'w-10' : 'w-14',
             done ? 'text-faint' : 'text-bone',
           )}
         >
@@ -445,7 +595,7 @@ function ChapterRow({
         {isCurrent && !done && <Pill tone="crab">Siguiente</Pill>}
         {done ? (
           <CircleCheck size={19} className="shrink-0 text-jade" />
-        ) : (
+        ) : isMobile ? null : (
           <span className="flex size-8 shrink-0 items-center justify-center rounded-full border border-line text-muted opacity-0 transition-all group-hover:border-crab/50 group-hover:bg-crab group-hover:text-[#1a0d05] group-hover:opacity-100">
             <Play size={13} fill="currentColor" />
           </span>

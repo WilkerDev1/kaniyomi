@@ -48,10 +48,12 @@ type SubTab = 'native' | 'repos' | 'suwayomi';
 
 export function ExtensionsView({ active }: { active: boolean }) {
   const [tab, setTab] = useState<SubTab>('native');
+  const { isMobile } = useApp();
   return (
     <div className="k-scroll h-full overflow-y-auto">
-      <div className="mx-auto flex max-w-[1500px] flex-col px-8 pt-8 pb-16">
+      <div className={cn('mx-auto flex max-w-[1500px] flex-col', isMobile ? 'px-4 pt-4 pb-8 [&_[role=tablist]]:max-w-full [&_[role=tablist]]:overflow-x-auto [&_[role=tablist]]:[scrollbar-width:none]' : 'px-8 pt-8 pb-16')}>
         <PageHeader
+          compact={isMobile}
           title="Hub de Extensiones"
           kanji="拡張"
           subtitle="Fuentes nativas de Kaniyomi, catálogos Mihon / Aniyomi y el puente opcional a Suwayomi-Server."
@@ -79,7 +81,7 @@ export function ExtensionsView({ active }: { active: boolean }) {
 type LangFilter = 'all' | 'es' | 'en';
 
 function NativeTab() {
-  const { extensions, extensionsLoading, extensionsError, refreshExtensions, setExtensions, inspectExtension, toast, mode } = useApp();
+  const { extensions, extensionsLoading, extensionsError, refreshExtensions, setExtensions, inspectExtension, toast, mode, isMobile } = useApp();
   const [lang, setLang] = useState<LangFilter>('all');
   const [query, setQuery] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -121,11 +123,13 @@ function NativeTab() {
             { value: 'en', label: 'EN' },
           ]}
         />
-        <TextInput icon={Search} value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Buscar por nombre o ID…" className="w-[280px]" />
-        <div className="flex-1" />
-        <Button icon={FolderOpen} onClick={() => api().openExtensionsFolder().catch((e) => toast(errorMessage(e), 'error'))}>
-          Abrir carpeta
-        </Button>
+        <TextInput icon={Search} value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Buscar por nombre o ID…" className={isMobile ? 'h-10 min-w-0 flex-1 rounded-xl' : 'w-[280px]'} />
+        {!isMobile && <div className="flex-1" />}
+        {!isMobile && (
+          <Button icon={FolderOpen} onClick={() => api().openExtensionsFolder().catch((e) => toast(errorMessage(e), 'error'))}>
+            Abrir carpeta
+          </Button>
+        )}
         <Button
           variant="outline"
           icon={RefreshCw}
@@ -142,7 +146,7 @@ function NativeTab() {
       {extensionsError && <ErrorState message={extensionsError} onRetry={() => refreshExtensions()} />}
 
       {extensionsLoading && extensions.length === 0 ? (
-        <div className="grid grid-cols-[repeat(auto-fill,minmax(330px,1fr))] gap-4">
+        <div className="grid grid-cols-[repeat(auto-fill,minmax(min(330px,100%),1fr))] gap-4">
           {Array.from({ length: 6 }).map((_, i) => (
             <Skeleton key={i} className="h-[168px] rounded-2xl" />
           ))}
@@ -178,7 +182,7 @@ function ExtensionGroup({
   onToggle: (e: ExtensionMeta, v: boolean) => void;
   onInspect: (id: string) => void;
 }) {
-  const { extensionHealth } = useApp();
+  const { extensionHealth, isMobile } = useApp();
   return (
     <section className="flex flex-col gap-3">
       <div className="flex items-center gap-2">
@@ -186,7 +190,7 @@ function ExtensionGroup({
         <h2 className="font-display text-base font-semibold text-bone">{title}</h2>
         <span className="font-mono text-xs text-faint">{list.length}</span>
       </div>
-      <div className="grid grid-cols-[repeat(auto-fill,minmax(330px,1fr))] gap-4">
+      <div className="grid grid-cols-[repeat(auto-fill,minmax(min(330px,100%),1fr))] gap-4">
         {list.map((ext) => {
           const enabled = ext.enabled !== false;
           const health = extensionHealth[ext.id];
@@ -221,7 +225,7 @@ function ExtensionGroup({
               <div className="flex items-center gap-2 border-t border-line pt-3">
                 <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-faint">{hostOf(ext.baseUrl)}</span>
                 <IconButton icon={ExternalLink} label="Abrir sitio" size={15} className="size-8" onClick={() => api().openExternalUrl(ext.baseUrl)} />
-                {ext.sourceOrigin !== 'suwayomi' && (
+                {ext.sourceOrigin !== 'suwayomi' && !isMobile && (
                   <Button size="xs" variant="outline" icon={CodeXml} onClick={() => onInspect(ext.id)}>
                     Inspeccionar código
                   </Button>
@@ -238,7 +242,7 @@ function ExtensionGroup({
 /* ═════════════════════ Mihon / Aniyomi repos ═════════════════════ */
 
 function ReposTab({ active }: { active: boolean }) {
-  const { toast } = useApp();
+  const { toast, isMobile } = useApp();
   const repos = useAsync(() => api().listExternalRepos(), [], active);
   const [selected, setSelected] = useState<string | null>(null);
   const [addOpen, setAddOpen] = useState(false);
@@ -270,8 +274,8 @@ function ReposTab({ active }: { active: boolean }) {
             <h3 className="font-display text-[15px] font-semibold text-bone">Catálogos del ecosistema Mihon & Aniyomi</h3>
             <p className="text-[13px] leading-relaxed text-muted">
               Lee índices <code className="font-mono text-glow">index.pb</code> (Mihon / Keiyoushi) y{' '}
-              <code className="font-mono text-glow">index.min.json</code> (Aniyomi / Yuzono). Son APK de Android: úsalos como referencia
-              para portar fuentes en el Taller Dev o ejecútalos vía el Puente Suwayomi.
+              <code className="font-mono text-glow">index.min.json</code> (Aniyomi / Yuzono). Son APK de Android: {isMobile ? 'ejecútalos' : 'úsalos como referencia para portar fuentes en el Taller Dev o ejecútalos'} vía el
+              Puente Suwayomi.
             </p>
           </div>
           <Button variant="primary" icon={Plus} onClick={() => setAddOpen(true)}>
@@ -299,7 +303,7 @@ function ReposTab({ active }: { active: boolean }) {
           }
         />
       ) : (
-        <div className="grid grid-cols-[repeat(auto-fill,minmax(360px,1fr))] gap-4">
+        <div className="grid grid-cols-[repeat(auto-fill,minmax(min(360px,100%),1fr))] gap-4">
           {(repos.data ?? []).map((repo) => {
             const sel = repo.id === selected;
             return (
@@ -437,6 +441,7 @@ type CatalogLang = 'any' | 'es' | 'en' | 'all';
 const PAGE = 120;
 
 function RepoCatalog({ repo }: { repo: ExternalRepoConfig }) {
+  const { isMobile } = useApp();
   const catalog = useAsync(() => api().fetchExternalRepoCatalog(repo.id), [repo.id]);
   const [query, setQuery] = useState('');
   const [lang, setLang] = useState<CatalogLang>('any');
@@ -504,7 +509,7 @@ function RepoCatalog({ repo }: { repo: ExternalRepoConfig }) {
             setLimit(PAGE);
           }}
           placeholder="Nombre, paquete o dominio…"
-          className="h-8.5 w-[260px]"
+          className="h-8.5 w-[260px] max-w-full"
         />
         <IconButton icon={RefreshCw} label="Volver a descargar" onClick={catalog.reload} disabled={catalog.loading} />
       </div>
@@ -524,7 +529,7 @@ function RepoCatalog({ repo }: { repo: ExternalRepoConfig }) {
         </div>
       ) : (
         <>
-          <div className="grid grid-cols-[minmax(0,2.2fr)_minmax(0,2fr)_80px_90px_150px] gap-4 border-b border-line bg-canvas/40 px-5 py-2 text-[10.5px] font-semibold uppercase tracking-[0.12em] text-faint">
+          <div className={cn(isMobile && 'hidden', 'grid grid-cols-[minmax(0,2.2fr)_minmax(0,2fr)_80px_90px_150px] gap-4 border-b border-line bg-canvas/40 px-5 py-2 text-[10.5px] font-semibold uppercase tracking-[0.12em] text-faint')}>
             <span>Extensión</span>
             <span>Paquete</span>
             <span>Idioma</span>
@@ -553,7 +558,7 @@ function RepoCatalog({ repo }: { repo: ExternalRepoConfig }) {
 }
 
 function CatalogRow({ ext, expanded, onToggle }: { ext: ExternalRepoExtension; expanded: boolean; onToggle: () => void }) {
-  const { imageUrl, settings, refreshExtensions, toast } = useApp();
+  const { imageUrl, settings, refreshExtensions, toast, isMobile } = useApp();
   const [iconFailed, setIconFailed] = useState(false);
   const [installing, setInstalling] = useState(false);
   const [installed, setInstalled] = useState(false);
@@ -597,7 +602,12 @@ function CatalogRow({ ext, expanded, onToggle }: { ext: ExternalRepoExtension; e
 
   return (
     <li className="[content-visibility:auto] [contain-intrinsic-size:auto_58px]">
-      <div className="grid grid-cols-[minmax(0,2.1fr)_minmax(0,1.9fr)_72px_84px_185px] items-center gap-4 px-5 py-2.5 transition-colors hover:bg-white/[0.02]">
+      <div
+        className={cn(
+          'grid items-center transition-colors hover:bg-white/[0.02]',
+          isMobile ? 'grid-cols-[minmax(0,1fr)_auto] gap-3 px-3.5 py-3' : 'grid-cols-[minmax(0,2.1fr)_minmax(0,1.9fr)_72px_84px_185px] gap-4 px-5 py-2.5',
+        )}
+      >
         <button onClick={onToggle} className="flex min-w-0 items-center gap-3 text-left">
           {ext.iconUrl && !iconFailed ? (
             <img src={imageUrl(ext.iconUrl)} alt="" loading="eager" onError={() => setIconFailed(true)} className="size-8 shrink-0 rounded-lg border border-line bg-card object-cover" />
@@ -612,17 +622,22 @@ function CatalogRow({ ext, expanded, onToggle }: { ext: ExternalRepoExtension; e
               {ext.nsfw && <Pill tone="danger">+18</Pill>}
             </span>
             <span className="text-[11px] text-faint">
+              {isMobile ? `${ext.lang} · v${ext.version} · ` : ''}
               {ext.sources.length} {ext.sources.length === 1 ? 'fuente' : 'fuentes'} · {expanded ? 'ocultar' : 'ver URLs'}
             </span>
           </span>
         </button>
-        <span className="truncate font-mono text-[11px] text-muted" title={ext.pkg}>
-          {ext.pkg}
-        </span>
-        <span>
-          <LangBadge lang={ext.lang} />
-        </span>
-        <span className="font-mono text-[11.5px] text-muted">v{ext.version}</span>
+        {!isMobile && (
+          <>
+            <span className="truncate font-mono text-[11px] text-muted" title={ext.pkg}>
+              {ext.pkg}
+            </span>
+            <span>
+              <LangBadge lang={ext.lang} />
+            </span>
+            <span className="font-mono text-[11.5px] text-muted">v{ext.version}</span>
+          </>
+        )}
         <span className="flex justify-end gap-1.5">
           {ext.type === 'manga' && (
             <Button
@@ -642,15 +657,15 @@ function CatalogRow({ ext, expanded, onToggle }: { ext: ExternalRepoExtension; e
         </span>
       </div>
       {expanded && (
-        <div className="flex flex-col gap-1.5 bg-canvas/50 px-5 pt-1 pb-3 pl-16">
+        <div className={cn('flex flex-col gap-1.5 bg-canvas/50 pt-1 pb-3', isMobile ? 'px-3.5' : 'px-5 pl-16')}>
           {ext.sources.map((s) => (
             <div key={s.id} className="flex items-center gap-3 text-[12px]">
               <LangBadge lang={s.lang} />
-              <span className="w-48 truncate text-bone/90">{s.name}</span>
+              <span className={cn('truncate text-bone/90', isMobile ? 'w-24 shrink-0' : 'w-48')}>{s.name}</span>
               <button onClick={() => api().openExternalUrl(s.baseUrl)} className="flex items-center gap-1 truncate font-mono text-[11.5px] text-glow hover:text-crab">
                 {s.baseUrl} <ExternalLink size={11} />
               </button>
-              <span className="ml-auto font-mono text-[10.5px] text-faint">id {s.id}</span>
+              {!isMobile && <span className="ml-auto font-mono text-[10.5px] text-faint">id {s.id}</span>}
             </div>
           ))}
         </div>
@@ -751,8 +766,8 @@ function SuwayomiTab() {
           {[
             <>Descarga Suwayomi-Server desde su repositorio oficial y ejecútalo (requiere Java 21+ o el paquete con JRE incluido).</>,
             <>
-              Abre su WebUI en <code className="font-mono text-glow">http://127.0.0.1:4567</code> e instala extensiones desde los repos
-              (Keiyoushi para manga).
+              Usa el puente oficial de Kaniyomi (<code className="font-mono text-glow">https://kaniyomi.ishiroart.com/suwayomi</code>) con tu sesión,
+              o instala extensiones desde la WebUI de tu propio servidor Suwayomi (puerto 4567).
             </>,
             <>Vuelve aquí, pulsa «Probar conexión» y activa el puente.</>,
             <>Las fuentes de Suwayomi aparecerán en Explorar; el progreso y la biblioteca siguen siendo locales en Kaniyomi.</>,

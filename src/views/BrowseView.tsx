@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, BookOpen, Clapperboard, Clock, Flame, Puzzle, RefreshCw, Search, X } from 'lucide-react';
+import { Activity, BookOpen, ChevronsUpDown, Clapperboard, Clock, Flame, Puzzle, RefreshCw, Search, X } from 'lucide-react';
 import type { ExtensionHealth, ExtensionMeta, MediaItem, MediaType } from '@shared/types';
 import { useApp } from '@/context/AppContext';
 import { api, errorMessage } from '@/lib/api';
@@ -44,7 +44,9 @@ export function BrowseView({ active }: { active: boolean }) {
     browseIntent,
     dataVersion,
     settings,
+    isMobile,
   } = useApp();
+  const [drawerOpen, setDrawerOpen] = useState(false);
   const [storedSource, setStoredSource] = useStoredState<string>('browse.source', '');
   const [tab, setTab] = useState<Tab>('popular');
   const [query, setQuery] = useState('');
@@ -177,17 +179,21 @@ export function BrowseView({ active }: { active: boolean }) {
 
   if (!source) {
     return (
-      <div className="mx-auto max-w-2xl p-10">
+      <div className={cn('mx-auto max-w-2xl', isMobile ? 'p-4' : 'p-10')}>
         <EmptyState
           kanji="探"
           title={mode === 'all' ? 'No hay fuentes activas' : `No hay fuentes de ${mode === 'manga' ? 'manga' : 'anime'} activas`}
-          description="Activa o instala extensiones nativas de Kaniyomi desde el Hub de Extensiones, o crea la tuya en el Taller Dev."
+          description={
+            isMobile
+              ? 'Activa o instala extensiones nativas de Kaniyomi desde el Hub de Extensiones.'
+              : 'Activa o instala extensiones nativas de Kaniyomi desde el Hub de Extensiones, o crea la tuya en el Taller Dev.'
+          }
           action={
             <>
               <Button variant="primary" icon={Puzzle} onClick={() => navigate('extensions')}>
                 Abrir Extensiones
               </Button>
-              <Button onClick={() => navigate('studio')}>Ir al Taller Dev</Button>
+              {!isMobile && <Button onClick={() => navigate('studio')}>Ir al Taller Dev</Button>}
             </>
           }
         />
@@ -200,6 +206,211 @@ export function BrowseView({ active }: { active: boolean }) {
     setTab('search');
     setSubmitted(q);
   };
+
+
+  const tabOptions = [
+    { value: 'popular' as Tab, label: 'Populares', icon: Flame },
+    ...(source.supportsLatest ? [{ value: 'latest' as Tab, label: 'Recientes', icon: Clock }] : []),
+    { value: 'search' as Tab, label: 'Buscar', icon: Search },
+  ];
+  const onTabChange = (t: Tab) => {
+    setTab(t);
+    if (t === 'search') {
+      searchRef.current?.focus();
+      if (query.trim()) setSubmitted(query.trim());
+    }
+  };
+  const clearQuery = () => {
+    setQuery('');
+    if (tab === 'search') {
+      setSubmitted('');
+      setTab('popular');
+    }
+  };
+
+  const body = (
+    <>
+    {tab === 'search' && !submitted ? (
+      <EmptyState
+        compact
+        kanji="検"
+        title={`Busca en ${source.name}`}
+        description={`Escribe un título y pulsa Enter. La búsqueda se ejecuta en vivo contra ${hostOf(source.baseUrl)} (${langLabel(source.lang)}).`}
+      />
+    ) : list.error && list.items.length === 0 ? (
+      <ErrorState message={list.error} onRetry={() => fetchPage(1, true)} />
+    ) : list.loading && list.items.length === 0 ? (
+      <PosterGrid>
+        {Array.from({ length: 18 }).map((_, i) => (
+          <PosterSkeleton key={i} />
+        ))}
+      </PosterGrid>
+    ) : list.items.length === 0 ? (
+      <EmptyState
+        compact
+        title="Sin resultados"
+        description={tab === 'search' ? `La fuente no devolvió nada para «${submitted}».` : 'Esta fuente no devolvió obras.'}
+        action={
+          <Button size="sm" icon={RefreshCw} onClick={() => fetchPage(1, true)}>
+            Volver a cargar
+          </Button>
+        }
+      />
+    ) : (
+      <>
+        <PosterGrid>
+          {list.items.map((item, i) => (
+            <PosterCard
+              key={item.id}
+              index={i % 24}
+              title={item.title}
+              type={item.type}
+              thumbnailUrl={item.thumbnailUrl}
+              headers={item.headers}
+              sourceId={item.sourceId}
+              inLibrary={libraryIds.has(item.id)}
+              subtitle={item.author}
+              onClick={() => openDetail({ sourceId: item.sourceId, url: item.url, seed: item })}
+            />
+          ))}
+          {list.loading &&
+            Array.from({ length: 6 }).map((_, i) => <PosterSkeleton key={`sk-${i}`} />)}
+        </PosterGrid>
+        <div ref={sentinelRef} className="h-px" />
+        <div className="mt-10 flex justify-center">
+          {list.error ? (
+            <ErrorState compact message={list.error} onRetry={() => fetchPage(list.page + 1, false)} />
+          ) : list.hasNextPage ? (
+            <Button loading={list.loading} onClick={() => fetchPage(list.page + 1, false)}>
+              Cargar más
+            </Button>
+          ) : (
+            <span className="font-mono text-[11px] text-faint">— fin del catálogo —</span>
+          )}
+        </div>
+      </>
+    )}
+    </>
+  );
+
+  if (isMobile) {
+    const health = extensionHealth[source.id];
+    return (
+      <div className="flex h-full flex-col">
+        <div ref={scrollRef} className="k-scroll relative min-h-0 flex-1 overflow-y-auto">
+          <div className="sticky top-0 z-10 flex flex-col gap-2.5 border-b border-line bg-canvas/95 px-4 pt-3 pb-3">
+            {/* Active source selector → opens the slide-over drawer */}
+            <button
+              type="button"
+              onClick={() => setDrawerOpen(true)}
+              className="flex w-full items-center gap-3 rounded-2xl border border-line bg-panel px-3 py-2.5 text-left transition-colors active:bg-card"
+              aria-label={`Fuente activa: ${source.name}. Cambiar fuente`}
+            >
+              <span className="relative shrink-0">
+                <SourceGlyph ext={source} active />
+                <HealthDot health={health} className="absolute -right-0.5 -bottom-0.5 ring-2 ring-panel" />
+              </span>
+              <span className="flex min-w-0 flex-1 flex-col leading-tight">
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <span className="truncate font-display text-[15px] font-semibold text-bone">{source.name}</span>
+                  {source.nsfw && <Pill tone="danger">+18</Pill>}
+                </span>
+                <span className="truncate font-mono text-[11px] text-faint">
+                  {hostOf(source.baseUrl)}
+                  {health?.status === 'online' ? ` · ${health.latencyMs}ms` : ''}
+                </span>
+              </span>
+              <LangBadge lang={source.lang} />
+              <span className="flex size-8 shrink-0 items-center justify-center rounded-full bg-crab/12 text-glow">
+                <ChevronsUpDown size={16} />
+              </span>
+            </button>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                submitSearch();
+                searchRef.current?.blur();
+              }}
+            >
+              <TextInput
+                ref={searchRef}
+                icon={Search}
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                enterKeyHint="search"
+                placeholder={`Buscar en ${source.name}…`}
+                className="h-10 w-full rounded-xl"
+                trailing={
+                  query ? (
+                    <button type="button" onClick={clearQuery} className="-mr-1 flex size-8 items-center justify-center text-faint" aria-label="Limpiar">
+                      <X size={15} />
+                    </button>
+                  ) : null
+                }
+              />
+            </form>
+            <div className="flex items-center gap-2">
+              <Segmented<Tab> value={tab} onChange={onTabChange} options={tabOptions} className="max-w-full overflow-x-auto [scrollbar-width:none]" />
+            </div>
+            {tab === 'search' && submitted && (
+              <span className="truncate text-[12.5px] text-muted">
+                Resultados para <span className="font-semibold text-glow">«{submitted}»</span>
+              </span>
+            )}
+          </div>
+          <div className="px-4 pt-4 pb-8">{body}</div>
+        </div>
+
+        {drawerOpen && (
+          <div className="fixed inset-0 z-[60] flex">
+            <div className="absolute inset-0 animate-fade-in bg-black/65" onClick={() => setDrawerOpen(false)} />
+            <aside
+              role="dialog"
+              aria-modal="true"
+              aria-label="Elegir fuente"
+              className="animate-drawer-in relative flex h-full w-[86%] max-w-[340px] flex-col border-r border-line bg-panel pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] shadow-float"
+            >
+              <div className="flex items-center gap-2 border-b border-line py-2 pr-2 pl-4">
+                <span className="flex-1 font-display text-[17px] font-semibold text-bone">Fuentes</span>
+                <button
+                  onClick={() => void pingAllExtensions()}
+                  className="flex size-10 items-center justify-center rounded-full text-faint active:bg-white/[0.06]"
+                  aria-label="Ping extensiones"
+                >
+                  <Activity size={17} className={pingingHealth ? 'animate-pulse text-crab' : undefined} />
+                </button>
+                <button
+                  onClick={() => refreshExtensions(true)}
+                  className="flex size-10 items-center justify-center rounded-full text-faint active:bg-white/[0.06]"
+                  aria-label="Recargar extensiones"
+                >
+                  <RefreshCw size={17} className={extensionsLoading ? 'animate-spin' : undefined} />
+                </button>
+                <button
+                  onClick={() => setDrawerOpen(false)}
+                  className="flex size-10 items-center justify-center rounded-full text-muted active:bg-white/[0.06]"
+                  aria-label="Cerrar"
+                >
+                  <X size={19} />
+                </button>
+              </div>
+              <div className="k-scroll flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-3 py-4">
+                <SourceGroups
+                  groups={groups}
+                  selectedId={source.id}
+                  touch
+                  onPick={(id) => {
+                    setStoredSource(id);
+                    setDrawerOpen(false);
+                  }}
+                />
+              </div>
+            </aside>
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="flex h-full">
@@ -226,45 +437,7 @@ export function BrowseView({ active }: { active: boolean }) {
             </button>
           </div>
         </div>
-        {groups.map((g) => (
-          <div key={g.type} className="flex flex-col gap-2">
-            <div className="flex items-center gap-2 px-2">
-              {g.type === 'manga' ? <BookOpen size={14} className="text-crab" /> : <Clapperboard size={14} className="text-crab" />}
-              <span className="font-display text-[13px] font-semibold text-bone">{g.type === 'manga' ? 'Manga' : 'Anime'}</span>
-              <span className="font-mono text-[10px] text-faint">{g.total}</span>
-            </div>
-            {g.buckets.map((b) => (
-              <div key={b.bucket} className="flex flex-col gap-0.5">
-                <span className="px-2 pt-1 pb-0.5 font-mono text-[10px] tracking-wider text-faint">
-                  {b.bucket === 'es' ? 'ESPAÑOL' : b.bucket === 'en' ? 'ENGLISH' : 'MULTI / OTROS'}
-                </span>
-                {b.items.map((s) => {
-                  const sel = s.id === source.id;
-                  const health = extensionHealth[s.id];
-                  return (
-                    <button
-                      key={s.id}
-                      onClick={() => setStoredSource(s.id)}
-                      className={cn(
-                        'group flex items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors',
-                        sel ? 'bg-card ring-1 ring-crab/30' : 'hover:bg-white/[0.03]',
-                      )}
-                    >
-                      <span className="relative shrink-0">
-                        <SourceGlyph ext={s} active={sel} />
-                        <HealthDot health={health} className="absolute -right-0.5 -bottom-0.5 ring-2 ring-panel" />
-                      </span>
-                      <span className={cn('min-w-0 flex-1 truncate text-[13px]', sel ? 'font-semibold text-bone' : 'text-muted group-hover:text-bone')}>
-                        {s.name}
-                      </span>
-                      <LangBadge lang={s.lang} />
-                    </button>
-                  );
-                })}
-              </div>
-            ))}
-          </div>
-        ))}
+        <SourceGroups groups={groups} selectedId={source.id} onPick={setStoredSource} />
       </aside>
 
       {/* Content */}
@@ -350,69 +523,75 @@ export function BrowseView({ active }: { active: boolean }) {
         </div>
 
         <div className="px-8 pt-6 pb-16">
-          {tab === 'search' && !submitted ? (
-            <EmptyState
-              compact
-              kanji="検"
-              title={`Busca en ${source.name}`}
-              description={`Escribe un título y pulsa Enter. La búsqueda se ejecuta en vivo contra ${hostOf(source.baseUrl)} (${langLabel(source.lang)}).`}
-            />
-          ) : list.error && list.items.length === 0 ? (
-            <ErrorState message={list.error} onRetry={() => fetchPage(1, true)} />
-          ) : list.loading && list.items.length === 0 ? (
-            <PosterGrid>
-              {Array.from({ length: 18 }).map((_, i) => (
-                <PosterSkeleton key={i} />
-              ))}
-            </PosterGrid>
-          ) : list.items.length === 0 ? (
-            <EmptyState
-              compact
-              title="Sin resultados"
-              description={tab === 'search' ? `La fuente no devolvió nada para «${submitted}».` : 'Esta fuente no devolvió obras.'}
-              action={
-                <Button size="sm" icon={RefreshCw} onClick={() => fetchPage(1, true)}>
-                  Volver a cargar
-                </Button>
-              }
-            />
-          ) : (
-            <>
-              <PosterGrid>
-                {list.items.map((item, i) => (
-                  <PosterCard
-                    key={item.id}
-                    index={i % 24}
-                    title={item.title}
-                    type={item.type}
-                    thumbnailUrl={item.thumbnailUrl}
-                    headers={item.headers}
-                    sourceId={item.sourceId}
-                    inLibrary={libraryIds.has(item.id)}
-                    subtitle={item.author}
-                    onClick={() => openDetail({ sourceId: item.sourceId, url: item.url, seed: item })}
-                  />
-                ))}
-                {list.loading &&
-                  Array.from({ length: 6 }).map((_, i) => <PosterSkeleton key={`sk-${i}`} />)}
-              </PosterGrid>
-              <div ref={sentinelRef} className="h-px" />
-              <div className="mt-10 flex justify-center">
-                {list.error ? (
-                  <ErrorState compact message={list.error} onRetry={() => fetchPage(list.page + 1, false)} />
-                ) : list.hasNextPage ? (
-                  <Button loading={list.loading} onClick={() => fetchPage(list.page + 1, false)}>
-                    Cargar más
-                  </Button>
-                ) : (
-                  <span className="font-mono text-[11px] text-faint">— fin del catálogo —</span>
-                )}
-              </div>
-            </>
-          )}
+          {body}
         </div>
       </div>
     </div>
+  );
+}
+
+type SourceGroup = {
+  type: MediaType;
+  total: number;
+  buckets: Array<{ bucket: 'es' | 'en' | 'other'; items: ExtensionMeta[] }>;
+};
+
+/** Sources grouped by type → language bucket (desktop rail and mobile drawer). */
+function SourceGroups({
+  groups,
+  selectedId,
+  onPick,
+  touch,
+}: {
+  groups: SourceGroup[];
+  selectedId: string;
+  onPick: (id: string) => void;
+  touch?: boolean;
+}) {
+  const { extensionHealth } = useApp();
+  return (
+    <>
+    {groups.map((g) => (
+      <div key={g.type} className="flex flex-col gap-2">
+        <div className="flex items-center gap-2 px-2">
+          {g.type === 'manga' ? <BookOpen size={14} className="text-crab" /> : <Clapperboard size={14} className="text-crab" />}
+          <span className="font-display text-[13px] font-semibold text-bone">{g.type === 'manga' ? 'Manga' : 'Anime'}</span>
+          <span className="font-mono text-[10px] text-faint">{g.total}</span>
+        </div>
+        {g.buckets.map((b) => (
+          <div key={b.bucket} className="flex flex-col gap-0.5">
+            <span className="px-2 pt-1 pb-0.5 font-mono text-[10px] tracking-wider text-faint">
+              {b.bucket === 'es' ? 'ESPAÑOL' : b.bucket === 'en' ? 'ENGLISH' : 'MULTI / OTROS'}
+            </span>
+            {b.items.map((s) => {
+              const sel = s.id === selectedId;
+              const health = extensionHealth[s.id];
+              return (
+                <button
+                  key={s.id}
+                  onClick={() => onPick(s.id)}
+                  className={cn(
+                    'group flex items-center gap-2 rounded-lg px-2 text-left transition-colors',
+                    touch ? 'min-h-11 gap-3 py-2' : 'py-1.5',
+                    sel ? 'bg-card ring-1 ring-crab/30' : touch ? 'active:bg-white/[0.05]' : 'hover:bg-white/[0.03]',
+                  )}
+                >
+                  <span className="relative shrink-0">
+                    <SourceGlyph ext={s} active={sel} />
+                    <HealthDot health={health} className="absolute -right-0.5 -bottom-0.5 ring-2 ring-panel" />
+                  </span>
+                  <span className={cn('min-w-0 flex-1 truncate', touch ? 'text-[14px]' : 'text-[13px]', sel ? 'font-semibold text-bone' : 'text-muted group-hover:text-bone')}>
+                    {s.name}
+                  </span>
+                  <LangBadge lang={s.lang} />
+                </button>
+              );
+            })}
+          </div>
+        ))}
+      </div>
+    ))}
+    </>
   );
 }
 

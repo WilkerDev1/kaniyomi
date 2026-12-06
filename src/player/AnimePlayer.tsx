@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import Hls, { type ErrorData } from 'hls.js';
 import {
   Captions,
@@ -12,6 +12,7 @@ import {
   Minimize,
   Pause,
   Play,
+  Rewind,
   RotateCcw,
   Server,
   SkipBack,
@@ -64,7 +65,7 @@ function pickPreferredSource(list: VideoSource[], prefs: Pick<Preferences, 'play
 }
 
 export default function AnimePlayer({ session }: { session: PlaybackSession }) {
-  const { closePlayback, settings, streamUrl, toast } = useApp();
+  const { closePlayback, settings, streamUrl, toast, isMobile } = useApp();
   const { media, items } = session;
   const [prefs] = usePreferences();
   const skipSecs = prefs.playerSkipSeconds;
@@ -379,6 +380,36 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
   useEffect(() => () => window.clearTimeout(hideTimer.current), []);
   const showControls = controlsVisible || !playing || menu !== null || drawer || Boolean(playError) || autoNextIn !== null;
 
+  /* ───── Touch: tap toggles controls, double-tap left / right seeks ±10s (Aniyomi) ───── */
+  const lastTap = useRef<{ t: number; side: -1 | 1 } | null>(null);
+  const [seekFlash, setSeekFlash] = useState<{ side: -1 | 1; nonce: number } | null>(null);
+  const onVideoTap = (e: ReactMouseEvent<HTMLVideoElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = (e.clientX - rect.left) / rect.width;
+    const side: -1 | 1 = x < 0.5 ? -1 : 1;
+    const now = Date.now();
+    const prev = lastTap.current;
+    if (prev && now - prev.t < 300 && prev.side === side && (x < 0.38 || x > 0.62)) {
+      seekBy(side * 10);
+      setSeekFlash({ side, nonce: now });
+      lastTap.current = { t: now, side };
+      return;
+    }
+    lastTap.current = { t: now, side };
+    if (controlsVisible) {
+      window.clearTimeout(hideTimer.current);
+      setControlsVisible(false);
+      setMenu(null);
+    } else {
+      poke();
+    }
+  };
+  useEffect(() => {
+    if (!seekFlash) return;
+    const t = window.setTimeout(() => setSeekFlash(null), 650);
+    return () => window.clearTimeout(t);
+  }, [seekFlash]);
+
   /* ───── Keyboard ───── */
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -516,7 +547,7 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
   return (
     <div
       ref={rootRef}
-      onMouseMove={poke}
+      onMouseMove={isMobile ? undefined : poke}
       onPointerUp={() => {
         const a = document.activeElement;
         if (a instanceof HTMLButtonElement) a.blur();
@@ -532,8 +563,8 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
           ref={videoRef}
           className="absolute inset-0 h-full w-full bg-black object-contain"
           playsInline
-          onClick={togglePlay}
-          onDoubleClick={toggleFullscreen}
+          onClick={isMobile ? onVideoTap : togglePlay}
+          onDoubleClick={isMobile ? undefined : toggleFullscreen}
           onPlay={() => setPlaying(true)}
           onPause={() => {
             setPlaying(false);
@@ -586,6 +617,21 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
                 <Spinner size={42} />
               )}
             </div>
+          ) : isMobile && showControls && !playError && !listError && source && autoNextIn === null ? (
+            <div className="pointer-events-auto flex items-center gap-8">
+              <IconButton icon={SkipBack} label="Episodio anterior" tone="onMedia" size={24} className="size-14 rounded-full! bg-black/45" onClick={() => goEpisode(-1)} disabled={!hasPrev} />
+              <button
+                onClick={() => {
+                  togglePlay();
+                  poke();
+                }}
+                className="flex size-[72px] items-center justify-center rounded-full bg-crab/90 text-[#1a0d05] shadow-[0_0_50px_rgb(255_106_26/0.4)] active:scale-95"
+                aria-label={playing ? 'Pausar' : 'Reproducir'}
+              >
+                {playing ? <Pause size={30} fill="currentColor" /> : <Play size={30} fill="currentColor" className="ml-1" />}
+              </button>
+              <IconButton icon={SkipForward} label="Episodio siguiente" tone="onMedia" size={24} className="size-14 rounded-full! bg-black/45" onClick={() => goEpisode(1)} disabled={!hasNext} />
+            </div>
           ) : !playing && !playError && !listError && source && autoNextIn === null ? (
             <button
               onClick={togglePlay}
@@ -597,9 +643,24 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
           ) : null}
         </div>
 
+        {isMobile && seekFlash && (
+          <div
+            key={seekFlash.nonce}
+            className={cn(
+              'pointer-events-none absolute inset-y-0 flex w-2/5 animate-fade-in items-center justify-center bg-white/[0.06]',
+              seekFlash.side < 0 ? 'left-0 rounded-r-[50%]' : 'right-0 rounded-l-[50%]',
+            )}
+          >
+            <span className="flex items-center gap-1.5 rounded-full bg-black/60 px-3 py-1.5 font-mono text-[13px] font-semibold text-bone">
+              {seekFlash.side < 0 ? <Rewind size={15} fill="currentColor" /> : <FastForward size={15} fill="currentColor" />}
+              {seekFlash.side < 0 ? '−10s' : '+10s'}
+            </span>
+          </div>
+        )}
+
         {(listError || playError) && (
           <div className="absolute inset-0 flex items-center justify-center bg-black/70 backdrop-blur-sm">
-            <div className="flex max-w-md flex-col items-center gap-4 rounded-2xl border border-white/10 bg-panel/90 px-8 py-8 text-center">
+            <div className={cn('flex max-w-md flex-col items-center gap-4 rounded-2xl border border-white/10 bg-panel/90 text-center', isMobile ? 'mx-4 px-5 py-6' : 'px-8 py-8')}>
               <CrabMark className="size-14 opacity-80 grayscale-[40%]" />
               <p className="font-display text-lg font-semibold">
                 {listError ? 'No hay video disponible' : 'No se pudo reproducir este servidor'}
@@ -632,7 +693,8 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
           <button
             onClick={skipIntro}
             className={cn(
-              'absolute right-8 bottom-28 flex items-center gap-2 rounded-xl border border-white/15 bg-black/75 py-2.5 pr-3 pl-3.5 text-[13.5px] font-semibold text-bone shadow-float transition-all duration-300 hover:border-crab/60 hover:bg-crab hover:text-[#1a0d05]',
+              isMobile ? 'right-4 bottom-[calc(env(safe-area-inset-bottom)+124px)]' : 'right-8 bottom-28',
+              'absolute flex items-center gap-2 rounded-xl border border-white/15 bg-black/75 py-2.5 pr-3 pl-3.5 text-[13.5px] font-semibold text-bone shadow-float transition-all duration-300 hover:border-crab/60 hover:bg-crab hover:text-[#1a0d05]',
               showControls ? 'translate-y-0 opacity-100' : 'translate-y-1 opacity-80',
             )}
           >
@@ -643,7 +705,12 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
         )}
 
         {autoNextIn !== null && hasNext && (
-          <div className="absolute right-8 bottom-32 flex w-[320px] animate-slide-in-right flex-col gap-3 rounded-2xl border border-white/10 bg-panel/95 p-4 shadow-float backdrop-blur-xl">
+          <div
+            className={cn(
+              'absolute flex animate-slide-in-right flex-col gap-3 rounded-2xl border border-white/10 bg-panel/95 p-4 shadow-float backdrop-blur-xl',
+              isMobile ? 'inset-x-4 bottom-[calc(env(safe-area-inset-bottom)+132px)]' : 'right-8 bottom-32 w-[320px]',
+            )}
+          >
             <span className="text-[11px] font-semibold uppercase tracking-[0.14em] text-crab">Siguiente episodio en {autoNextIn}s</span>
             <span className="truncate font-display text-[15px] font-semibold">{items[epIdx + 1].name}</span>
             <div className="flex gap-2">
@@ -660,20 +727,23 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
         {/* Top bar */}
         <div
           className={cn(
-            'absolute inset-x-0 top-0 flex items-center gap-3 bg-gradient-to-b from-black/85 via-black/50 to-transparent px-5 pt-4 pb-12 transition-all duration-300',
+            'absolute inset-x-0 top-0 flex items-center bg-gradient-to-b from-black/85 via-black/50 to-transparent transition-all duration-300',
+            isMobile
+              ? 'gap-1.5 pt-[calc(env(safe-area-inset-top)+6px)] pr-[max(12px,env(safe-area-inset-right))] pb-10 pl-[max(4px,env(safe-area-inset-left))]'
+              : 'gap-3 px-5 pt-4 pb-12',
             showControls ? 'opacity-100' : 'pointer-events-none -translate-y-3 opacity-0',
           )}
         >
-          <IconButton icon={ChevronLeft} label="Volver (Esc)" tone="onMedia" size={20} onClick={close} />
+          <IconButton icon={ChevronLeft} label="Volver (Esc)" tone="onMedia" size={isMobile ? 24 : 20} onClick={close} className={isMobile ? 'size-11 rounded-full!' : undefined} />
           <div className="flex min-w-0 flex-1 flex-col">
-            <span className="truncate font-display text-base font-semibold">{media.title}</span>
-            <span className="truncate text-[13px] text-bone/65">
+            <span className={cn('truncate font-display font-semibold', isMobile ? 'text-[15px]' : 'text-base')}>{media.title}</span>
+            <span className={cn('truncate text-bone/65', isMobile ? 'text-[12px]' : 'text-[13px]')}>
               Episodio {episode ? formatNumber(episode.number) : '?'} · {episode?.name}
             </span>
           </div>
           {source && (
-            <span className="rounded-lg border border-white/10 bg-black/40 px-2.5 py-1 font-mono text-[11px] text-bone/80 backdrop-blur-md">
-              {source.server ?? 'Servidor'} · {source.quality} · {looksLikeHls(source.url, source.isHls) ? 'HLS' : 'MP4'}
+            <span className="shrink-0 rounded-lg border border-white/10 bg-black/40 px-2.5 py-1 font-mono text-[11px] text-bone/80 backdrop-blur-md">
+              {isMobile ? source.quality : `${source.server ?? 'Servidor'} · ${source.quality} · ${looksLikeHls(source.url, source.isHls) ? 'HLS' : 'MP4'}`}
             </span>
           )}
         </div>
@@ -681,12 +751,27 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
         {/* Bottom controls */}
         <div
           className={cn(
-            'absolute inset-x-0 bottom-0 flex flex-col gap-2 bg-gradient-to-t from-black/90 via-black/60 to-transparent px-5 pt-16 pb-4 transition-all duration-300',
+            'absolute inset-x-0 bottom-0 flex flex-col gap-2 bg-gradient-to-t from-black/90 via-black/60 to-transparent transition-all duration-300',
+            isMobile
+              ? 'pt-14 pr-[max(12px,env(safe-area-inset-right))] pb-[calc(env(safe-area-inset-bottom)+8px)] pl-[max(12px,env(safe-area-inset-left))]'
+              : 'px-5 pt-16 pb-4',
             showControls ? 'opacity-100' : 'pointer-events-none translate-y-3 opacity-0',
           )}
         >
-          <SeekBar time={time} duration={duration} buffered={bufferedEnd} onSeek={seekTo} />
+          {isMobile ? (
+            <div className="flex items-center gap-2.5">
+              <span className="font-mono text-[11.5px] text-bone/85 tabular-nums">{formatTime(time)}</span>
+              <div className="min-w-0 flex-1">
+                <SeekBar time={time} duration={duration} buffered={bufferedEnd} onSeek={seekTo} touch />
+              </div>
+              <span className="font-mono text-[11.5px] text-bone/50 tabular-nums">{formatTime(duration)}</span>
+            </div>
+          ) : (
+            <SeekBar time={time} duration={duration} buffered={bufferedEnd} onSeek={seekTo} />
+          )}
           <div className="flex items-center gap-1">
+            {!isMobile && (
+            <>
             <IconButton icon={playing ? Pause : Play} label={playing ? 'Pausar (Espacio)' : 'Reproducir (Espacio)'} tone="onMedia" size={20} onClick={togglePlay} />
             <IconButton icon={SkipBack} label="Episodio anterior (P)" tone="onMedia" onClick={() => goEpisode(-1)} disabled={!hasPrev} />
             <IconButton icon={SkipForward} label="Episodio siguiente (N)" tone="onMedia" onClick={() => goEpisode(1)} disabled={!hasNext} />
@@ -710,12 +795,17 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
             <span className="ml-2 font-mono text-[12.5px] text-bone/85 tabular-nums">
               {formatTime(time)} <span className="text-bone/40">/ {formatTime(duration)}</span>
             </span>
+            </>
+            )}
 
             <button
               onClick={skipIntro}
               disabled={!source || !Number.isFinite(duration) || duration <= 0}
               title={`Saltar intro / OP: +${skipSecs}s (S)`}
-              className="ml-3 flex h-8 items-center gap-1.5 rounded-lg border border-crab/35 bg-crab/10 px-2.5 text-[12px] font-semibold text-glow transition-colors hover:border-crab/70 hover:bg-crab hover:text-[#1a0d05] disabled:opacity-35"
+              className={cn(
+                'flex items-center gap-1.5 rounded-lg border border-crab/35 bg-crab/10 px-2.5 text-[12px] font-semibold text-glow transition-colors hover:border-crab/70 hover:bg-crab hover:text-[#1a0d05] disabled:opacity-35',
+                isMobile ? 'h-10' : 'ml-3 h-8',
+              )}
             >
               <FastForward size={14} fill="currentColor" />
               <span className="font-mono">+{skipSecs}s</span> Intro
@@ -730,6 +820,7 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
                 title="Velocidad"
                 open={menu === 'speed'}
                 onClick={() => setMenu(menu === 'speed' ? null : 'speed')}
+                compact={isMobile}
               />
               <MenuButton
                 icon={Captions}
@@ -738,6 +829,7 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
                 open={menu === 'subs'}
                 disabled={!subs.length}
                 onClick={() => setMenu(menu === 'subs' ? null : 'subs')}
+                compact={isMobile}
               />
               <MenuButton
                 icon={Server}
@@ -746,6 +838,7 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
                 open={menu === 'server'}
                 disabled={!sources.length}
                 onClick={() => setMenu(menu === 'server' ? null : 'server')}
+                compact={isMobile}
               />
 
               {menu === 'speed' && (
@@ -785,15 +878,22 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
               )}
             </div>
 
-            <IconButton icon={ListVideo} label="Episodios" tone="onMedia" active={drawer} onClick={() => setDrawer(!drawer)} />
-            <IconButton icon={isFullscreen ? Minimize : Maximize} label="Pantalla completa (F)" tone="onMedia" onClick={toggleFullscreen} />
+            <IconButton icon={ListVideo} label="Episodios" tone="onMedia" active={drawer} onClick={() => setDrawer(!drawer)} className={isMobile ? 'size-10' : undefined} />
+            <IconButton icon={isFullscreen ? Minimize : Maximize} label="Pantalla completa (F)" tone="onMedia" onClick={toggleFullscreen} className={isMobile ? 'size-10' : undefined} />
           </div>
         </div>
       </div>
 
       {/* Episode drawer */}
       {drawer && (
-        <aside className="flex w-[340px] shrink-0 animate-slide-in-right flex-col border-l border-white/10 bg-panel/95 backdrop-blur-xl">
+        <aside
+          className={cn(
+            'flex animate-slide-in-right flex-col border-l border-white/10 bg-panel/95 backdrop-blur-xl',
+            isMobile
+              ? 'absolute inset-y-0 right-0 z-10 w-[86%] max-w-[360px] pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] shadow-float'
+              : 'w-[340px] shrink-0',
+          )}
+        >
           <div className="flex items-center justify-between border-b border-line px-4 py-3.5">
             <div className="flex flex-col">
               <span className="font-display text-[15px] font-semibold">Episodios</span>
@@ -866,7 +966,20 @@ function EpisodeList({
   );
 }
 
-function SeekBar({ time, duration, buffered, onSeek }: { time: number; duration: number; buffered: number; onSeek: (t: number) => void }) {
+function SeekBar({
+  time,
+  duration,
+  buffered,
+  onSeek,
+  touch,
+}: {
+  time: number;
+  duration: number;
+  buffered: number;
+  onSeek: (t: number) => void;
+  /** Mobile: taller hit area and an always-visible thumb. */
+  touch?: boolean;
+}) {
   const ref = useRef<HTMLDivElement>(null);
   const [hover, setHover] = useState<number | null>(null);
   const [drag, setDrag] = useState<number | null>(null);
@@ -880,7 +993,7 @@ function SeekBar({ time, duration, buffered, onSeek }: { time: number; duration:
   return (
     <div
       ref={ref}
-      className="group/seek relative flex h-4 cursor-pointer items-center"
+      className={cn('group/seek relative flex cursor-pointer items-center', touch ? 'h-9 touch-none' : 'h-4')}
       onPointerDown={(e) => {
         if (!valid) return;
         e.currentTarget.setPointerCapture(e.pointerId);
@@ -903,7 +1016,10 @@ function SeekBar({ time, duration, buffered, onSeek }: { time: number; duration:
         <div className="absolute inset-y-0 left-0 bg-gradient-to-r from-crab to-glow" style={{ width: `${shown * 100}%` }} />
       </div>
       <div
-        className="absolute size-3.5 -translate-x-1/2 scale-0 rounded-full border-[3px] border-crab bg-bone shadow-[0_0_0_4px_rgb(255_106_26/0.25)] transition-transform group-hover/seek:scale-100"
+        className={cn(
+          'absolute size-3.5 -translate-x-1/2 rounded-full border-[3px] border-crab bg-bone shadow-[0_0_0_4px_rgb(255_106_26/0.25)] transition-transform group-hover/seek:scale-100',
+          touch ? 'scale-100' : 'scale-0',
+        )}
         style={{ left: `${shown * 100}%` }}
       />
       {hover !== null && valid && (
@@ -925,6 +1041,7 @@ function MenuButton({
   open,
   disabled,
   onClick,
+  compact,
 }: {
   icon: typeof Gauge;
   label: string;
@@ -932,6 +1049,8 @@ function MenuButton({
   open: boolean;
   disabled?: boolean;
   onClick: () => void;
+  /** Mobile: icon only, larger hit area. */
+  compact?: boolean;
 }) {
   return (
     <button
@@ -940,12 +1059,13 @@ function MenuButton({
       disabled={disabled}
       onClick={onClick}
       className={cn(
-        'flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-[12px] font-semibold transition-colors disabled:opacity-35',
+        'flex items-center gap-1.5 rounded-lg text-[12px] font-semibold transition-colors disabled:opacity-35',
+        compact ? 'h-10 w-10 justify-center' : 'h-9 px-2.5',
         open ? 'bg-white/15 text-glow' : 'text-bone/85 hover:bg-white/10 hover:text-white',
       )}
     >
-      <Icon size={17} />
-      <span className="font-mono">{label}</span>
+      <Icon size={compact ? 19 : 17} />
+      {!compact && <span className="font-mono">{label}</span>}
     </button>
   );
 }
@@ -955,7 +1075,7 @@ function Menu({ title, children, wide }: { title: string; children: ReactNode; w
     <div
       className={cn(
         'k-scroll absolute right-0 bottom-12 max-h-[50vh] animate-fade-up overflow-y-auto rounded-xl border border-white/10 bg-panel/95 p-1.5 shadow-float backdrop-blur-xl',
-        wide ? 'w-[280px]' : 'w-[220px]',
+        wide ? 'w-[280px] max-w-[calc(100vw-24px)]' : 'w-[220px]',
       )}
     >
       <div className="px-3 pt-1.5 pb-2 text-[11px] font-semibold text-muted">{title}</div>

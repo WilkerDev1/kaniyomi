@@ -4,12 +4,25 @@
 //! injected as an `initialization_script` and maps `window.kaniyomi.*` onto them, so the React
 //! frontend runs unchanged.
 
+#[cfg(any(target_os = "android", test))]
+pub mod android;
 pub mod db;
+// Desktop: persistent bun/node child process. Android: no child processes — a lightweight stub
+// with the same API (native extensions run in the WebView runtime + the Rust `/fetch` proxy).
+#[cfg(not(target_os = "android"))]
 pub mod ext_host;
+#[cfg(target_os = "android")]
+#[path = "ext_host_android.rs"]
+pub mod ext_host;
+// Desktop test builds exercise the Android stub too.
+#[cfg(all(test, not(target_os = "android")))]
+#[path = "ext_host_android.rs"]
+mod ext_host_android;
 pub mod models;
 pub mod proxy;
 pub mod repo_parsers;
 pub mod suwayomi;
+pub mod updater;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -68,12 +81,35 @@ pub fn expand_user_dir(raw: &str, default: &Path) -> PathBuf {
     PathBuf::from(raw)
 }
 
-fn node_platform() -> &'static str {
-    match std::env::consts::OS {
-        "windows" => "win32",
-        "macos" => "darwin",
-        other => other,
-    }
+/// Opens an `http(s)` / `mailto` URL with the system handler.
+#[cfg(desktop)]
+fn system_open_url(url: &str) -> CmdResult<()> {
+    open::that_detached(url).map_err(|e| format!("Cannot open URL: {e}"))
+}
+
+#[cfg(target_os = "android")]
+fn system_open_url(url: &str) -> CmdResult<()> {
+    android::open_url(url)
+}
+
+#[cfg(target_os = "ios")]
+fn system_open_url(url: &str) -> CmdResult<()> {
+    Err(format!("Opening external URLs is not supported on iOS yet ({url})"))
+}
+
+/// Reveals a folder in the system file manager (desktop only).
+#[cfg(desktop)]
+fn system_open_folder(dir: &Path) -> CmdResult<()> {
+    open::that_detached(dir).map_err(|e| format!("Cannot open {}: {e}", dir.display()))
+}
+
+#[cfg(mobile)]
+fn system_open_folder(dir: &Path) -> CmdResult<()> {
+    Err(format!(
+        "En Android no hay un explorador de archivos para esta carpeta: las extensiones viven en el \
+         almacenamiento privado de la app ({}). Instálalas desde «Extensiones» o compártelas como archivo.",
+        dir.display()
+    ))
 }
 
 // ============================================================================ App & environment
@@ -84,7 +120,8 @@ async fn get_app_info(app: tauri::AppHandle, state: tauri::State<'_, AppState>) 
     Ok(json!({
         "name": app.package_info().name.clone(),
         "version": app.package_info().version.to_string(),
-        "platform": node_platform(),
+        "platform": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
         "proxyBaseUrl": state.proxy_base_url,
         "userExtensionsDir": state.user_dir(&settings).to_string_lossy(),
     }))
@@ -118,14 +155,14 @@ async fn open_external_url(url: String) -> CmdResult<()> {
     if !matches!(parsed.scheme(), "http" | "https" | "mailto") {
         return Err(format!("Refusing to open URL with scheme \"{}\"", parsed.scheme()));
     }
-    open::that_detached(parsed.as_str()).map_err(|e| format!("Cannot open URL: {e}"))
+    system_open_url(parsed.as_str())
 }
 
 #[tauri::command]
 async fn open_extensions_folder(state: tauri::State<'_, AppState>) -> CmdResult<()> {
     let dir = state.user_dir(&state.settings()?);
     std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
-    open::that_detached(&dir).map_err(|e| format!("Cannot open {}: {e}", dir.display()))
+    system_open_folder(&dir)
 }
 
 // ============================================================================ Extensions
@@ -743,6 +780,22 @@ async fn ping_extensions(state: tauri::State<'_, AppState>) -> CmdResult<Vec<Val
     Ok(results)
 }
 
+// ============================================================================ Auto-updater
+
+#[tauri::command]
+async fn check_for_updates(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> CmdResult<updater::UpdateInfo> {
+    let current = app.package_info().version.to_string();
+    Ok(updater::check_for_updates(&state.http, &current).await)
+}
+
+#[tauri::command]
+async fn download_and_install_update(
+    app: tauri::AppHandle,
+    input: updater::UpdateInstallInput,
+) -> CmdResult<updater::UpdateInstallResult> {
+    updater::download_and_install(app, updater::build_client(), input).await
+}
+
 // ============================================================================ bootstrap
 
 struct StderrLogger;
@@ -790,6 +843,21 @@ fn resolve_root(app: &tauri::App) -> PathBuf {
     if let Ok(res) = app.path().resource_dir() {
         if has_runtime(&res) {
             return res;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            // Portable layout: binary and runtime/ side-by-side.
+            if has_runtime(exe_dir) {
+                return exe_dir.to_path_buf();
+            }
+            // Standard user/system prefix layout: ~/.local/bin/kaniyomi -> ~/.local/share/kaniyomi
+            if let Some(prefix) = exe_dir.parent() {
+                let share = prefix.join("share").join("kaniyomi");
+                if has_runtime(&share) {
+                    return share;
+                }
+            }
         }
     }
     if let Some(dev) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
@@ -888,6 +956,7 @@ fn shutdown(app: &tauri::AppHandle) {
 pub fn run() {
     init_logging();
     let app = tauri::Builder::default()
+        .plugin(kaniyomi_android_installer::init())
         .setup(setup)
         .invoke_handler(tauri::generate_handler![
             get_app_info,
@@ -923,6 +992,8 @@ pub fn run() {
             test_suwayomi_connection,
             install_suwayomi_extension,
             ping_extensions,
+            check_for_updates,
+            download_and_install_update,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Kaniyomi");

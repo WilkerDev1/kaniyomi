@@ -4,6 +4,8 @@ import { NavRail } from '@/components/NavRail';
 import { TopBar } from '@/components/TopBar';
 import { Toasts } from '@/components/Toasts';
 import { PreviewBanner } from '@/components/PreviewBanner';
+import { MobileNavBar } from '@/components/MobileNavBar';
+import { UpdateModal } from '@/components/UpdateModal';
 import { Spinner } from '@/components/ui';
 import { cn } from '@/lib/cn';
 import { LibraryView } from '@/views/LibraryView';
@@ -14,6 +16,7 @@ import { ExtensionStudioView } from '@/views/ExtensionStudioView';
 import { HistoryView } from '@/views/HistoryView';
 import { SettingsView } from '@/views/SettingsView';
 import { SocialView } from '@/views/SocialView';
+import { MoreMobileView } from '@/views/MoreMobileView';
 
 const MangaReader = lazy(() => import('@/player/MangaReader'));
 const AnimePlayer = lazy(() => import('@/player/AnimePlayer'));
@@ -26,10 +29,11 @@ const VIEWS: Record<ViewKey, ComponentType<{ active: boolean }>> = {
   history: HistoryView,
   social: SocialView,
   settings: SettingsView,
+  more: MoreMobileView,
 };
 
 function Shell() {
-  const { view, detail, reader, player, isDesktop } = useApp();
+  const { view, detail, reader, player, isDesktop, isMobile } = useApp();
   // Keep visited views mounted so Explorar / Taller keep their state between hops.
   const [visited, setVisited] = useState<Set<ViewKey>>(() => new Set([view]));
   useEffect(() => {
@@ -37,11 +41,17 @@ function Shell() {
   }, [view]);
 
   return (
-    <div className="flex h-full overflow-hidden bg-canvas text-bone">
-      <NavRail />
-      <div className="relative flex min-w-0 flex-1 flex-col">
+    <div className={cn('flex h-full overflow-hidden bg-canvas text-bone', isMobile && 'flex-col')}>
+      {!isMobile && <NavRail />}
+      <div
+        className={cn(
+          'relative flex min-w-0 flex-1 flex-col',
+          isMobile && 'min-h-0 pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)]',
+        )}
+      >
         {!isDesktop && <PreviewBanner />}
-        <TopBar />
+        {/* Mobile: «Más» and the detail screen carry their own headers (Mihon-style). */}
+        {!(isMobile && (view === 'more' || detail)) && <TopBar />}
         <main className="relative min-h-0 flex-1">
           {[...visited].map((key) => {
             const View = VIEWS[key];
@@ -63,6 +73,7 @@ function Shell() {
           )}
         </main>
       </div>
+      {isMobile && !detail && <MobileNavBar />}
 
       <Suspense
         fallback={
@@ -74,6 +85,7 @@ function Shell() {
         {reader && <MangaReader key={reader.nonce} session={reader} />}
         {player && <AnimePlayer key={player.nonce} session={player} />}
       </Suspense>
+      <UpdateModal />
       <Toasts />
     </div>
   );

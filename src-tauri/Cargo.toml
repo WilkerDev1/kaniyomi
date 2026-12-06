@@ -1,6 +1,6 @@
 [package]
 name = "kaniyomi"
-version = "0.1.0"
+version = "0.2.0"
 description = "Kaniyomi — Desktop Manga Reader & Anime Player (Linux & Windows) with Mihon/Aniyomi-compatible extensions"
 authors = ["WilkerDev1"]
 license = "Apache-2.0"
@@ -21,6 +21,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
+kaniyomi-android-installer = { path = "android-plugin" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Self-contained SQLite (compiled from source) — no system libsqlite3 needed on Linux or Windows.
@@ -36,11 +37,28 @@ url = "2"
 regex = "1"
 base64 = "0.22"
 flate2 = "1"
-open = "5"
 log = "0.4"
+# Charset-aware decoding of `/fetch` text bodies (Shift_JIS, ISO-8859-1, …) — already pulled by reqwest.
+encoding_rs = "0.8"
+# Auto-updater: SHA-256 integrity + optional Ed25519 signature verification.
+sha2 = "0.10"
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+
+# Desktop-only (Linux / Windows / macOS): opening URLs & folders, portable `.tar.gz` updates.
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+open = "5"
+tar = { version = "0.4", default-features = false }
+
+# Android: JNI bridge for ACTION_VIEW intents (open URLs, launch the APK package installer).
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-context = "0.1"
 
 [dev-dependencies]
 tempfile = "3"
+# Lets desktop `cargo test` type-check the Android JNI bridge (src/android.rs) as well.
+jni = "0.21"
+ndk-context = "0.1"
 
 [features]
 # Tauri uses this feature to enable the custom protocol in production builds.

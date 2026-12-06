@@ -51,6 +51,8 @@ export interface Preferences {
   /* Explorar y extensiones */
   hideNsfwSources: boolean;
   pingInterval: PingInterval;
+  /* Actualizaciones */
+  autoCheckUpdates: boolean;
 }
 
 export const DEFAULT_PREFERENCES: Preferences = {
@@ -74,6 +76,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   playerSkipSeconds: 85,
   hideNsfwSources: true,
   pingInterval: 60,
+  autoCheckUpdates: true,
 };
 
 export const READER_BACKGROUNDS: Array<{ value: string; label: string }> = [

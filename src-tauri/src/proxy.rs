@@ -11,6 +11,8 @@
 //!                                               playlists (.m3u8 or #EXTM3U bodies) are rewritten
 //!                                               so every segment / variant / URI="…" loops back
 //!                                               through /stream with the very same headers.
+//! POST /fetch   (JSON, + OPTIONS preflight)   → CORS-free HTTP client for WebView-hosted
+//!                                               extensions (Android) — see [`fetch`] below.
 //! ```
 //!
 //! `headers` is `base64url(JSON.stringify(Record<string,string>))`; standard base64, with or
@@ -22,7 +24,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::{RawQuery, State};
+use axum::extract::{DefaultBodyLimit, RawQuery, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
@@ -31,6 +33,7 @@ use base64::Engine;
 use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
 use regex::Regex;
+use serde::Deserialize;
 use std::sync::OnceLock;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -291,6 +294,7 @@ fn guess_media_type(u: &str) -> Option<&'static str> {
 
 struct ProxyState {
     client: reqwest::Client,
+    client_no_redirect: reqwest::Client,
     base_url: String,
 }
 
@@ -323,6 +327,15 @@ pub fn build_client() -> reqwest::Client {
         .expect("reqwest client")
 }
 
+fn build_no_redirect_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .pool_idle_timeout(Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("reqwest no-redirect client")
+}
+
 /// Binds `127.0.0.1:<preferred>` (default 47821) and falls back to an ephemeral port.
 /// Must be called from within a Tokio runtime.
 pub async fn start(preferred_port: u16) -> std::io::Result<ProxyHandle> {
@@ -338,6 +351,7 @@ pub async fn start(preferred_port: u16) -> std::io::Result<ProxyHandle> {
     let base_url = format!("http://127.0.0.1:{port}");
     let state = Arc::new(ProxyState {
         client: build_client(),
+        client_no_redirect: build_no_redirect_client(),
         base_url: base_url.clone(),
     });
     let app = router(state);
@@ -363,6 +377,10 @@ fn router(state: Arc<ProxyState>) -> Router {
         .route("/health", get(health).options(preflight))
         .route("/image", any(image))
         .route("/stream", any(stream))
+        .route(
+            "/fetch",
+            any(fetch).layer(DefaultBodyLimit::max(MAX_FETCH_REQUEST_BYTES)),
+        )
         .fallback(|| async { json_error(StatusCode::NOT_FOUND, "Unknown route") })
         .with_state(state)
 }
@@ -757,6 +775,397 @@ async fn stream(
     res
 }
 
+// ----------------------------------------------------------------------------- /fetch
+//
+// `POST /fetch` lets code running inside the WebView (the Android extension runtime, portable
+// extensions) perform arbitrary HTTP requests without CORS, with exact headers:
+//
+// ```text
+// request  { url, method?: "GET"|"POST"|"HEAD"|"PUT"|"PATCH"|"DELETE", headers?: {…},
+//            body?: string, bodyEncoding?: "utf8"|"base64", timeoutMs?: number }
+// response { ok, status, statusText, url, headers: {…}, body, bodyEncoding: "utf8"|"base64" }
+// ```
+//
+// * Redirects are followed (max 10); `url` is the final URL.
+// * Caller headers (`User-Agent`, `Referer`, `Cookie`, `Content-Type`, …) are sent verbatim;
+//   hop-by-hop / framing headers (`host`, `content-length`, `connection`, …) are dropped.
+// * Text bodies are returned as UTF-8 (decoded from the response charset when it is not UTF-8),
+//   binary bodies (images, archives, protobuf, non-UTF-8 data) as base64. Bodies above 16 MiB
+//   are refused rather than buffered.
+// * Multiple values of a response header are joined with `", "` (`set-cookie` with `"\n"`).
+// * An upstream HTTP error (404, 500, …) is still a successful proxy round-trip: HTTP 200 with
+//   `ok: false` and the real `status`. Transport failures answer 502 (504 on timeout) with
+//   `status: 0` and an `error` string.
+// * Browsers attach `Origin` to every cross-origin POST: only the app's own origins
+//   (`tauri://localhost`, `http(s)://tauri.localhost`, loopback hosts — the Vite dev server)
+//   plus `KANIYOMI_FETCH_ALLOWED_ORIGINS` (comma separated) are accepted, so a random website
+//   open in the user's browser cannot use the local proxy to read intranet pages. Requests
+//   without `Origin` (native clients, the Node extension host) are allowed.
+
+/// Upper bound for an upstream body buffered by `/fetch`.
+pub const MAX_FETCH_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Upper bound for the JSON request (a 16 MiB body in base64 plus the envelope).
+const MAX_FETCH_REQUEST_BYTES: usize = 24 * 1024 * 1024;
+const DEFAULT_FETCH_TIMEOUT_MS: u64 = 30_000;
+const MIN_FETCH_TIMEOUT_MS: u64 = 1_000;
+const MAX_FETCH_TIMEOUT_MS: u64 = 120_000;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FetchRequest {
+    url: String,
+    #[serde(default)]
+    method: Option<String>,
+    #[serde(default)]
+    headers: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    body_encoding: Option<String>,
+    #[serde(default)]
+    timeout_ms: Option<f64>,
+    #[serde(default)]
+    redirect: Option<String>,
+}
+
+/// `true` for origins of the app itself (Tauri on Linux/macOS/Windows/Android, Vite dev server)
+/// and for anything listed in `KANIYOMI_FETCH_ALLOWED_ORIGINS`.
+pub fn origin_is_trusted(origin: &str) -> bool {
+    let origin = origin.trim().trim_end_matches('/');
+    if origin.is_empty() {
+        return false;
+    }
+    if let Ok(extra) = std::env::var("KANIYOMI_FETCH_ALLOWED_ORIGINS") {
+        if extra
+            .split(',')
+            .map(|o| o.trim().trim_end_matches('/'))
+            .any(|o| !o.is_empty() && o.eq_ignore_ascii_case(origin))
+        {
+            return true;
+        }
+    }
+    let Ok(u) = Url::parse(origin) else {
+        return false;
+    };
+    let local_host = match u.host() {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost") || d.eq_ignore_ascii_case("tauri.localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    match u.scheme() {
+        "http" | "https" => local_host,
+        "tauri" => u.host_str() == Some("localhost"),
+        _ => false,
+    }
+}
+
+fn apply_fetch_cors(h: &mut HeaderMap) {
+    apply_cors(h);
+    h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("POST, OPTIONS"));
+    h.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("Content-Type, Accept, Origin, Authorization"),
+    );
+}
+
+fn fetch_json(status: StatusCode, body: serde_json::Value) -> Response {
+    let mut res = json_response(status, body);
+    apply_fetch_cors(res.headers_mut());
+    res
+}
+
+/// Transport-level failure (no upstream response at all).
+fn fetch_failure(status: StatusCode, url: &str, msg: &str) -> Response {
+    fetch_json(
+        status,
+        serde_json::json!({
+            "ok": false,
+            "status": 0,
+            "statusText": "",
+            "url": url,
+            "headers": {},
+            "body": "",
+            "bodyEncoding": "utf8",
+            "error": msg,
+        }),
+    )
+}
+
+fn fetch_preflight() -> Response {
+    let mut res = StatusCode::NO_CONTENT.into_response();
+    apply_fetch_cors(res.headers_mut());
+    res.headers_mut()
+        .insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("86400"));
+    res
+}
+
+fn mime_of(content_type: &str) -> String {
+    content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn charset_of(content_type: &str) -> Option<String> {
+    content_type.split(';').skip(1).find_map(|p| {
+        let (k, v) = p.split_once('=')?;
+        k.trim()
+            .eq_ignore_ascii_case("charset")
+            .then(|| v.trim().trim_matches('"').to_string())
+    })
+}
+
+fn is_binary_mime(mime: &str) -> bool {
+    ["image/", "video/", "audio/", "font/"]
+        .iter()
+        .any(|p| mime.starts_with(p))
+        || matches!(
+            mime,
+            "application/octet-stream"
+                | "binary/octet-stream"
+                | "application/pdf"
+                | "application/zip"
+                | "application/gzip"
+                | "application/x-gzip"
+                | "application/x-tar"
+                | "application/x-7z-compressed"
+                | "application/x-rar-compressed"
+                | "application/wasm"
+                | "application/protobuf"
+                | "application/x-protobuf"
+                | "application/vnd.android.package-archive"
+                | "application/vnd.google.protobuf"
+        )
+}
+
+/// Chooses how `/fetch` returns a body: UTF-8 text when it is text, base64 otherwise.
+pub fn encode_fetch_body(bytes: &[u8], content_type: &str) -> (String, &'static str) {
+    let b64 = || base64::engine::general_purpose::STANDARD.encode(bytes);
+    if is_binary_mime(&mime_of(content_type)) {
+        return (b64(), "base64");
+    }
+    if let Some(label) = charset_of(content_type) {
+        if let Some(enc) = encoding_rs::Encoding::for_label(label.as_bytes()) {
+            if enc != encoding_rs::UTF_8 {
+                let (text, _, had_errors) = enc.decode(bytes);
+                if !had_errors {
+                    return (text.into_owned(), "utf8");
+                }
+            }
+        }
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => (text.to_string(), "utf8"),
+        Err(_) => (b64(), "base64"),
+    }
+}
+
+fn fetch_request_headers(raw: Option<serde_json::Map<String, serde_json::Value>>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in raw.unwrap_or_default() {
+        let value = match v {
+            serde_json::Value::Null => continue,
+            serde_json::Value::String(s) => s,
+            other => other.to_string(),
+        };
+        if HeaderName::from_bytes(k.as_bytes()).is_err() || HeaderValue::from_bytes(value.as_bytes()).is_err() {
+            continue;
+        }
+        out.insert(k, value);
+    }
+    out
+}
+
+fn response_headers_json(h: &reqwest::header::HeaderMap) -> serde_json::Map<String, serde_json::Value> {
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    for (name, value) in h.iter() {
+        let v = String::from_utf8_lossy(value.as_bytes()).into_owned();
+        let key = name.as_str().to_ascii_lowercase();
+        let sep = if key == "set-cookie" { "\n" } else { ", " };
+        map.entry(key)
+            .and_modify(|cur| {
+                cur.push_str(sep);
+                cur.push_str(&v);
+            })
+            .or_insert(v);
+    }
+    map.into_iter().map(|(k, v)| (k, serde_json::Value::String(v))).collect()
+}
+
+async fn fetch(
+    State(st): State<Arc<ProxyState>>,
+    method: Method,
+    req_headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let origin_ok = match req_headers.get(header::ORIGIN) {
+        None => true,
+        Some(v) => v.to_str().map(origin_is_trusted).unwrap_or(false),
+    };
+    if !origin_ok {
+        return fetch_failure(StatusCode::FORBIDDEN, "", "Origin not allowed to use the Kaniyomi fetch proxy");
+    }
+    if method == Method::OPTIONS {
+        return fetch_preflight();
+    }
+    if method != Method::POST {
+        return fetch_failure(StatusCode::METHOD_NOT_ALLOWED, "", "Use POST /fetch with a JSON body");
+    }
+    let req: FetchRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return fetch_failure(StatusCode::BAD_REQUEST, "", &format!("Invalid JSON body: {e}")),
+    };
+    let target = req.url.trim().to_string();
+    if !is_http_url(&target) {
+        return fetch_failure(StatusCode::BAD_REQUEST, &target, "\"url\" must be an absolute http(s) URL");
+    }
+    let upstream_method = match req.method.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        None => reqwest::Method::GET,
+        Some(m) => match m.to_ascii_uppercase().as_str() {
+            "GET" => reqwest::Method::GET,
+            "POST" => reqwest::Method::POST,
+            "HEAD" => reqwest::Method::HEAD,
+            "PUT" => reqwest::Method::PUT,
+            "PATCH" => reqwest::Method::PATCH,
+            "DELETE" => reqwest::Method::DELETE,
+            other => {
+                return fetch_failure(StatusCode::BAD_REQUEST, &target, &format!("Unsupported method \"{other}\""))
+            }
+        },
+    };
+    let custom = fetch_request_headers(req.headers);
+    let accept = custom
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("accept"))
+        .map(|(_, v)| v.clone())
+        .unwrap_or_else(|| "*/*".into());
+    let mut headers = upstream_headers(&custom, &accept);
+    if !custom.keys().any(|k| k.eq_ignore_ascii_case("authorization")) {
+        if let Some(auth) = crate::suwayomi::bridge_authorization(&target) {
+            if let Ok(v) = HeaderValue::from_str(&auth) {
+                headers.insert(header::AUTHORIZATION, v);
+            }
+        }
+    }
+    let payload: Option<Vec<u8>> = match req.body {
+        Some(b) if upstream_method != reqwest::Method::GET && upstream_method != reqwest::Method::HEAD => {
+            match req.body_encoding.as_deref().map(str::to_ascii_lowercase).as_deref() {
+                Some("base64") => match base64::engine::general_purpose::STANDARD.decode(b.trim().as_bytes()) {
+                    Ok(bytes) => Some(bytes),
+                    Err(e) => {
+                        return fetch_failure(StatusCode::BAD_REQUEST, &target, &format!("Invalid base64 body: {e}"))
+                    }
+                },
+                _ => Some(b.into_bytes()),
+            }
+        }
+        _ => None,
+    };
+    let timeout_ms = req
+        .timeout_ms
+        .filter(|t| t.is_finite() && *t > 0.0)
+        .map(|t| t as u64)
+        .unwrap_or(DEFAULT_FETCH_TIMEOUT_MS)
+        .clamp(MIN_FETCH_TIMEOUT_MS, MAX_FETCH_TIMEOUT_MS);
+
+    let is_head = upstream_method == reqwest::Method::HEAD;
+    let redirect_mode = req
+        .redirect
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("follow")
+        .to_ascii_lowercase();
+    let http_client = match redirect_mode.as_str() {
+        "follow" => &st.client,
+        "manual" | "error" => &st.client_no_redirect,
+        other => {
+            return fetch_failure(
+                StatusCode::BAD_REQUEST,
+                &target,
+                &format!("Unsupported redirect mode \"{other}\""),
+            )
+        }
+    };
+    let mut builder = http_client.request(upstream_method, &target).headers(headers);
+    if let Some(p) = payload {
+        builder = builder.body(p);
+    }
+    let reject_redirect = redirect_mode == "error";
+    let exchange = async {
+        let upstream = builder.send().await.map_err(|e| (upstream_status(&e), format!("Upstream request failed: {e}")))?;
+        let status = upstream.status();
+        if reject_redirect && status.is_redirection() {
+            return Err((StatusCode::BAD_GATEWAY, format!("Upstream redirected ({status}) with redirect=\"error\"")));
+        }
+        let final_url = upstream.url().to_string();
+        let resp_headers = response_headers_json(upstream.headers());
+        let content_type = upstream
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        if let Some(len) = upstream.content_length() {
+            if len as usize > MAX_FETCH_BODY_BYTES && !is_head {
+                return Err((StatusCode::BAD_GATEWAY, too_large_message()));
+            }
+        }
+        let mut buf = BytesMut::new();
+        if !is_head {
+            let mut stream = upstream.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|e| (upstream_status(&e), format!("Upstream body failed: {e}")))?;
+                if buf.len() + chunk.len() > MAX_FETCH_BODY_BYTES {
+                    return Err((StatusCode::BAD_GATEWAY, too_large_message()));
+                }
+                buf.extend_from_slice(&chunk);
+            }
+        }
+        Ok::<_, (StatusCode, String)>((status, final_url, resp_headers, content_type, buf.freeze()))
+    };
+    let (status, final_url, resp_headers, content_type, bytes) =
+        match tokio::time::timeout(Duration::from_millis(timeout_ms), exchange).await {
+            Ok(Ok(parts)) => parts,
+            Ok(Err((code, msg))) => return fetch_failure(code, &target, &msg),
+            Err(_) => {
+                return fetch_failure(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    &target,
+                    &format!("Upstream request timed out after {timeout_ms} ms"),
+                )
+            }
+        };
+    let (body, encoding) = encode_fetch_body(&bytes, &content_type);
+    fetch_json(
+        StatusCode::OK,
+        serde_json::json!({
+            "ok": status.is_success(),
+            "status": status.as_u16(),
+            "statusText": status.canonical_reason().unwrap_or(""),
+            "url": final_url,
+            "headers": resp_headers,
+            "body": body,
+            "bodyEncoding": encoding,
+        }),
+    )
+}
+
+fn upstream_status(err: &reqwest::Error) -> StatusCode {
+    if err.is_timeout() {
+        StatusCode::GATEWAY_TIMEOUT
+    } else {
+        StatusCode::BAD_GATEWAY
+    }
+}
+
+fn too_large_message() -> String {
+    format!("Upstream response exceeds the {} MiB /fetch limit", MAX_FETCH_BODY_BYTES / (1024 * 1024))
+}
+
 // ----------------------------------------------------------------------------- tests
 
 #[cfg(test)]
@@ -1087,6 +1496,279 @@ mod tests {
         assert_eq!(r.headers()["access-control-allow-origin"], "*");
         let r = c.get(format!("{base}/nope")).send().await.unwrap();
         assert_eq!(r.status(), 404);
+
+        proxy.shutdown();
+    }
+
+    // ------------------------------------------------------------- POST /fetch
+
+    #[test]
+    fn trusted_origins_for_fetch() {
+        for ok in [
+            "tauri://localhost",
+            "http://tauri.localhost",
+            "https://tauri.localhost/",
+            "http://127.0.0.1:5173",
+            "http://localhost:1420",
+            "http://[::1]:8080",
+        ] {
+            assert!(origin_is_trusted(ok), "{ok} should be trusted");
+        }
+        for bad in [
+            "",
+            "null",
+            "https://evil.example",
+            "http://localhost.evil.example",
+            "http://tauri.localhost.evil.example",
+            "file://",
+            "http://192.168.1.10",
+        ] {
+            assert!(!origin_is_trusted(bad), "{bad} must be rejected");
+        }
+    }
+
+    #[test]
+    fn fetch_body_encoding_rules() {
+        assert_eq!(encode_fetch_body(b"{\"a\":1}", "application/json"), ("{\"a\":1}".to_string(), "utf8"));
+        assert_eq!(encode_fetch_body("ñandú".as_bytes(), ""), ("ñandú".to_string(), "utf8"));
+        // ISO-8859-1 HTML is transcoded to UTF-8 using the declared charset.
+        assert_eq!(
+            encode_fetch_body(b"caf\xe9", "text/html; charset=ISO-8859-1"),
+            ("café".to_string(), "utf8")
+        );
+        // Shift_JIS ("日本") → UTF-8.
+        assert_eq!(encode_fetch_body(b"\x93\xfa\x96\x7b", "text/plain; charset=\"shift_jis\""), ("日本".to_string(), "utf8"));
+        // Binary MIME types are always base64, even if the bytes happen to be valid UTF-8.
+        assert_eq!(encode_fetch_body(b"abc", "image/png"), ("YWJj".to_string(), "base64"));
+        // Unknown type + invalid UTF-8 → base64.
+        assert_eq!(encode_fetch_body(&[0xff, 0x00, 0xfe], ""), ("/wD+".to_string(), "base64"));
+    }
+
+    const PNG_BYTES: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR-binary-\xff\xfe";
+
+    async fn fake_api() -> String {
+        async fn echo(method: Method, headers: HeaderMap, body: Bytes) -> Response {
+            let h = |n: &str| headers.get(n).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+            let mut res = axum::Json(serde_json::json!({
+                "method": method.as_str(),
+                "host": h("host"),
+                "ua": h("user-agent"),
+                "referer": h("referer"),
+                "cookie": h("cookie"),
+                "contentType": h("content-type"),
+                "xCustom": h("x-custom"),
+                "acceptEncoding": h("accept-encoding"),
+                "body": String::from_utf8_lossy(&body),
+                "bodyLen": body.len(),
+            }))
+            .into_response();
+            res.headers_mut().append(header::SET_COOKIE, HeaderValue::from_static("a=1; Path=/"));
+            res.headers_mut().append(header::SET_COOKIE, HeaderValue::from_static("b=2; Expires=Wed, 21 Oct 2037 07:28:00 GMT"));
+            res.headers_mut().insert("x-upstream", HeaderValue::from_static("yes"));
+            res
+        }
+        async fn redirect() -> Response {
+            (StatusCode::FOUND, [(header::LOCATION, "/final?x=1")]).into_response()
+        }
+        async fn final_page() -> Response {
+            ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], "<html>destino ✓</html>").into_response()
+        }
+        async fn png() -> Response {
+            ([(header::CONTENT_TYPE, "image/png")], PNG_BYTES.to_vec()).into_response()
+        }
+        async fn latin1() -> Response {
+            ([(header::CONTENT_TYPE, "text/html; charset=iso-8859-1")], b"<p>Se\xf1or</p>".to_vec()).into_response()
+        }
+        async fn missing() -> Response {
+            (StatusCode::NOT_FOUND, [(header::CONTENT_TYPE, "application/json")], "{\"error\":\"nope\"}").into_response()
+        }
+        async fn huge() -> Response {
+            ([(header::CONTENT_TYPE, "application/octet-stream")], vec![7u8; MAX_FETCH_BODY_BYTES + 1]).into_response()
+        }
+        async fn slow() -> Response {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            "late".into_response()
+        }
+        let app = Router::new()
+            .route("/echo", any(echo))
+            .route("/redirect", get(redirect))
+            .route("/final", get(final_page))
+            .route("/img.png", get(png))
+            .route("/latin1", get(latin1))
+            .route("/missing", get(missing))
+            .route("/huge", get(huge))
+            .route("/slow", get(slow));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    async fn post_fetch(c: &reqwest::Client, base: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
+        let r = c.post(format!("{base}/fetch")).json(&body).send().await.unwrap();
+        let status = r.status().as_u16();
+        assert_eq!(r.headers()["access-control-allow-origin"], "*");
+        (status, r.json().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn fetch_endpoint_end_to_end() {
+        let api = fake_api().await;
+        let mut proxy = start(0).await.unwrap();
+        let base = proxy.base_url.clone();
+        let c = reqwest::Client::new();
+
+        // POST with exact headers + body; forbidden hop-by-hop headers are dropped.
+        let (code, v) = post_fetch(
+            &c,
+            &base,
+            serde_json::json!({
+                "url": format!("{api}/echo"),
+                "method": "post",
+                "headers": {
+                    "User-Agent": "KaniExt/2.0",
+                    "Referer": "https://site.example/",
+                    "Cookie": "cf_clearance=abc",
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "X-Custom": 42,
+                    "Host": "evil.example",
+                    "Content-Length": "999",
+                    "Accept-Encoding": "gzip",
+                    "X-Bad": "a\r\nInjected: 1"
+                },
+                "body": "q=one+piece&page=1"
+            }),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["status"], 200);
+        assert_eq!(v["statusText"], "OK");
+        assert_eq!(v["bodyEncoding"], "utf8");
+        assert_eq!(v["url"], format!("{api}/echo"));
+        assert_eq!(v["headers"]["x-upstream"], "yes");
+        assert_eq!(
+            v["headers"]["set-cookie"],
+            "a=1; Path=/\nb=2; Expires=Wed, 21 Oct 2037 07:28:00 GMT"
+        );
+        let echoed: serde_json::Value = serde_json::from_str(v["body"].as_str().unwrap()).unwrap();
+        assert_eq!(echoed["method"], "POST");
+        assert_eq!(echoed["ua"], "KaniExt/2.0");
+        assert_eq!(echoed["referer"], "https://site.example/");
+        assert_eq!(echoed["cookie"], "cf_clearance=abc");
+        assert_eq!(echoed["contentType"], "application/x-www-form-urlencoded");
+        assert_eq!(echoed["xCustom"], "42");
+        assert_eq!(echoed["host"], api.trim_start_matches("http://"));
+        assert_eq!(echoed["acceptEncoding"], "");
+        assert_eq!(echoed["body"], "q=one+piece&page=1");
+        assert_eq!(echoed["bodyLen"], 18);
+
+        // Defaults: GET, the desktop UA, base64 request bodies for binary uploads.
+        let (_, v) = post_fetch(&c, &base, serde_json::json!({ "url": format!("{api}/echo") })).await;
+        let echoed: serde_json::Value = serde_json::from_str(v["body"].as_str().unwrap()).unwrap();
+        assert_eq!(echoed["method"], "GET");
+        assert_eq!(echoed["ua"], DEFAULT_UA);
+        let (_, v) = post_fetch(
+            &c,
+            &base,
+            serde_json::json!({ "url": format!("{api}/echo"), "method": "PUT", "body": "AAEC/w==", "bodyEncoding": "base64" }),
+        )
+        .await;
+        let echoed: serde_json::Value = serde_json::from_str(v["body"].as_str().unwrap()).unwrap();
+        assert_eq!(echoed["method"], "PUT");
+        assert_eq!(echoed["bodyLen"], 4);
+
+        // Redirects are followed by default, and redirect="manual" returns the 3xx + Location header.
+        let (_, v) = post_fetch(&c, &base, serde_json::json!({ "url": format!("{api}/redirect") })).await;
+        assert_eq!(v["status"], 200);
+        assert_eq!(v["url"], format!("{api}/final?x=1"));
+        assert_eq!(v["body"], "<html>destino ✓</html>");
+        assert!(v["headers"]["content-type"].as_str().unwrap().starts_with("text/html"));
+        let (code, v) = post_fetch(
+            &c,
+            &base,
+            serde_json::json!({ "url": format!("{api}/redirect"), "redirect": "manual" }),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["status"], 302);
+        assert_eq!(v["headers"]["location"], "/final?x=1");
+
+        // Binary → base64 (byte-exact); charset-declared text → transcoded UTF-8.
+        let (_, v) = post_fetch(&c, &base, serde_json::json!({ "url": format!("{api}/img.png") })).await;
+        assert_eq!(v["bodyEncoding"], "base64");
+        let decoded = base64::engine::general_purpose::STANDARD.decode(v["body"].as_str().unwrap()).unwrap();
+        assert_eq!(decoded, PNG_BYTES);
+        let (_, v) = post_fetch(&c, &base, serde_json::json!({ "url": format!("{api}/latin1") })).await;
+        assert_eq!(v["body"], "<p>Señor</p>");
+        assert_eq!(v["bodyEncoding"], "utf8");
+
+        // HEAD carries headers only.
+        let (_, v) = post_fetch(&c, &base, serde_json::json!({ "url": format!("{api}/img.png"), "method": "HEAD" })).await;
+        assert_eq!(v["status"], 200);
+        assert_eq!(v["body"], "");
+        assert_eq!(v["headers"]["content-type"], "image/png");
+
+        // Upstream HTTP errors are a successful round-trip with ok=false.
+        let (code, v) = post_fetch(&c, &base, serde_json::json!({ "url": format!("{api}/missing") })).await;
+        assert_eq!(code, 200);
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["status"], 404);
+        assert_eq!(v["statusText"], "Not Found");
+        assert_eq!(v["body"], "{\"error\":\"nope\"}");
+
+        // > 16 MiB is refused, timeouts answer 504, dead hosts 502.
+        let (code, v) = post_fetch(&c, &base, serde_json::json!({ "url": format!("{api}/huge") })).await;
+        assert_eq!(code, 502);
+        assert_eq!(v["status"], 0);
+        assert!(v["error"].as_str().unwrap().contains("16 MiB"));
+        let (code, v) = post_fetch(&c, &base, serde_json::json!({ "url": format!("{api}/slow"), "timeoutMs": 1000 })).await;
+        assert_eq!(code, 504);
+        assert!(v["error"].as_str().unwrap().contains("timed out"));
+        let dead = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+        let (code, v) = post_fetch(&c, &base, serde_json::json!({ "url": format!("http://{dead}/x") })).await;
+        assert_eq!(code, 502);
+        assert_eq!(v["ok"], false);
+
+        // Validation.
+        let (code, _) = post_fetch(&c, &base, serde_json::json!({ "url": "file:///etc/passwd" })).await;
+        assert_eq!(code, 400);
+        let (code, _) = post_fetch(&c, &base, serde_json::json!({ "url": format!("{api}/echo"), "method": "TRACE" })).await;
+        assert_eq!(code, 400);
+        let (code, _) = post_fetch(&c, &base, serde_json::json!({ "nope": true })).await;
+        assert_eq!(code, 400);
+        let r = c.post(format!("{base}/fetch")).body("not json").send().await.unwrap();
+        assert_eq!(r.status(), 400);
+        let r = c.get(format!("{base}/fetch")).send().await.unwrap();
+        assert_eq!(r.status(), 405);
+
+        // CORS preflight advertises POST + Content-Type.
+        let r = c
+            .request(reqwest::Method::OPTIONS, format!("{base}/fetch"))
+            .header("Origin", "http://tauri.localhost")
+            .header("Access-Control-Request-Method", "POST")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 204);
+        assert_eq!(r.headers()["access-control-allow-origin"], "*");
+        assert!(r.headers()["access-control-allow-methods"].to_str().unwrap().contains("POST"));
+        assert!(r.headers()["access-control-allow-headers"].to_str().unwrap().contains("Content-Type"));
+
+        // Origins: the app's own WebView origin is accepted, foreign websites are not.
+        let body = serde_json::json!({ "url": format!("{api}/echo") });
+        let r = c.post(format!("{base}/fetch")).header("Origin", "http://tauri.localhost").json(&body).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        let r = c.post(format!("{base}/fetch")).header("Origin", "https://evil.example").json(&body).send().await.unwrap();
+        assert_eq!(r.status(), 403);
+        let r = c
+            .request(reqwest::Method::OPTIONS, format!("{base}/fetch"))
+            .header("Origin", "https://evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403);
 
         proxy.shutdown();
     }

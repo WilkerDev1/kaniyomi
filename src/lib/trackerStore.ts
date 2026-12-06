@@ -159,7 +159,7 @@ export function trackerErrorMessage(err: unknown, provider?: TrackerProviderId):
     return `${PROVIDER_LABEL[err.provider]}: sesión caducada o token inválido. Vuelve a conectar la cuenta en Ajustes.`;
   }
   if ((provider === 'mal' || (err instanceof TrackerError && err.provider === 'mal')) && /fetch|network|cors/i.test(msg)) {
-    return 'MyAnimeList bloquea CORS desde el navegador. Configura un proxy MAL en Ajustes → Trackers (p. ej. http://naski:8787/api/proxy?url=).';
+    return 'MyAnimeList bloquea CORS desde el navegador. Configura un proxy MAL en Ajustes → Trackers (p. ej. https://kaniyomi.ishiroart.com/api/proxy?url=).';
   }
   return msg;
 }

@@ -1,0 +1,212 @@
+name: Build unsigned release artifacts
+
+'on':
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Expected version (for example 0.1.0 or v0.1.0). Defaults to package.json.'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  validate-version:
+    runs-on: ubuntu-22.04
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: version
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        shell: bash
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]
+          cargo_version=$(node - <<'JS'
+          const fs = require("node:fs");
+          const cargo = fs.readFileSync("src-tauri/Cargo.toml", "utf8");
+          const pkg = cargo.split(/^\[package\]\s*$/m)[1]?.split(/^\[/m)[0] ?? "";
+          console.log(pkg.match(/^version\s*=\s*"([^"]+)"/m)?.[1] ?? "");
+          JS
+          )
+          if [[ "$cargo_version" != "$version" ]]; then
+            echo "::error::Cargo.toml version ($cargo_version) must match package.json ($version)."
+            exit 1
+          fi
+          tag="v$version"
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "$tag" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match package.json ($tag)."
+            exit 1
+          fi
+          if [[ -n "$REQUESTED_VERSION" && "${REQUESTED_VERSION#v}" != "$version" ]]; then
+            echo "::error::Dispatch version does not match package.json ($tag)."
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  build-linux:
+    needs: validate-version
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Install Rust and Linux dependencies
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libsoup-3.0-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libfuse2 patchelf
+      - run: npm ci
+      - run: npm run build:ext-host
+      - run: npm run build:renderer
+      - run: npx tauri build --bundles appimage,deb
+      - name: Package portable Linux build
+        shell: bash
+        run: |
+          portable="$RUNNER_TEMP/kaniyomi-portable"
+          mkdir -p "$portable/runtime/dist" "$portable/runtime/bin" release-linux
+          install -m 755 src-tauri/target/release/kaniyomi "$portable/kaniyomi"
+          install -m 644 runtime/dist/ext-host.mjs "$portable/runtime/dist/ext-host.mjs"
+          node_bin=$(command -v node)
+          install -m 755 "$node_bin" "$portable/runtime/bin/node"
+          install -m 644 "$(dirname "$node_bin")/../LICENSE" "$portable/runtime/bin/NODE-LICENSE"
+          cp -a assets extensions packages shared "$portable/"
+          cat > "$portable/run-kaniyomi" <<'LAUNCHER'
+          #!/usr/bin/env sh
+          set -eu
+          root=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+          export KANIYOMI_ROOT="$root" KANIYOMI_JS_RUNTIME="$root/runtime/bin/node"
+          exec "$root/kaniyomi" "$@"
+          LAUNCHER
+          chmod 755 "$portable/run-kaniyomi"
+          tar -czf release-linux/kaniyomi-linux-x86_64.tar.gz -C "$portable" .
+          cp src-tauri/target/release/bundle/appimage/*.AppImage release-linux/
+          cp src-tauri/target/release/bundle/deb/*.deb release-linux/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kaniyomi-linux-unsigned
+          path: release-linux/
+          if-no-files-found: error
+
+  build-windows:
+    needs: validate-version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Install stable Rust (MSVC)
+        run: |
+          rustup update stable-x86_64-pc-windows-msvc --no-self-update
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup default stable-x86_64-pc-windows-msvc
+      - run: npm ci
+      - run: npm run build:ext-host
+      - run: npm run build:renderer
+      - run: npx tauri build --bundles nsis,msi
+      - name: Collect Windows installers
+        run: |
+          New-Item -ItemType Directory -Path release-windows
+          foreach ($bundle in @('nsis/*.exe', 'msi/*.msi')) {
+            Copy-Item "src-tauri/target/release/bundle/$bundle" release-windows/ -ErrorAction Stop
+          }
+          if (!(Get-ChildItem release-windows/*.exe) -or !(Get-ChildItem release-windows/*.msi)) {
+            throw 'Both NSIS and MSI installers are required.'
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kaniyomi-windows-unsigned
+          path: release-windows/
+          if-no-files-found: error
+
+  build-android:
+    needs: validate-version
+    runs-on: ubuntu-latest
+    env:
+      KANIYOMI_NDK_VERSION: '28.2.13676358'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-36 platforms;android-35 build-tools;36.0.0'
+      - name: Install NDK and Rust target
+        run: |
+          sdkmanager "ndk;$KANIYOMI_NDK_VERSION"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/$KANIYOMI_NDK_VERSION" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$KANIYOMI_NDK_VERSION" >> "$GITHUB_ENV"
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add aarch64-linux-android
+      - run: npm ci
+      - run: npm run build:renderer
+      - name: Initialize Tauri Android
+        run: |
+          if [[ ! -f src-tauri/gen/android/gradlew ]]; then
+            npx tauri android init --ci --skip-targets-install
+          fi
+      - run: npx tauri android build --apk --target aarch64 --ci
+      - name: Collect unsigned ARM64 APK
+        shell: bash
+        run: |
+          mapfile -d '' apks < <(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*-release-unsigned.apk' -print0)
+          if [[ ${#apks[@]} -ne 1 ]]; then
+            echo "::error::Expected exactly one unsigned release APK."
+            exit 1
+          fi
+          entries=$(unzip -Z1 "${apks[0]}")
+          grep -Eq '^lib/arm64-v8a/[^/]+\.so$' <<< "$entries"
+          if "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "${apks[0]}"; then
+            echo "::error::Expected an unsigned release APK."
+            exit 1
+          fi
+          mkdir -p release-android
+          cp "${apks[0]}" release-android/kaniyomi-android-arm64-unsigned.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kaniyomi-android-unsigned
+          path: release-android/
+          if-no-files-found: error
+
+  signing-summary:
+    needs: [validate-version, build-linux, build-windows, build-android]
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Show laptop signing command
+        env:
+          RELEASE_TAG: ${{ needs.validate-version.outputs.tag }}
+        run: |
+          {
+            echo '### Sign and publish from your laptop'
+            echo
+            echo 'The release tag must exist on GitHub and point to the commit built by this run.'
+            echo
+            echo '```sh'
+            echo "./scripts/sign-and-publish-release.sh $RELEASE_TAG --run-id $GITHUB_RUN_ID"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

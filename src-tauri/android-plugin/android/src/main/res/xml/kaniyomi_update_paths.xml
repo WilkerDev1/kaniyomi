@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- <cacheDir>/updates/ — preferred location for downloaded update APKs. -->
+    <cache-path name="updates" path="updates/" />
+    <!-- <filesDir>/updates/ — fallback when the APK must survive cache trimming. -->
+    <files-path name="updates_files" path="updates/" />
+</paths>

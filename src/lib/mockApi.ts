@@ -14,7 +14,10 @@ import type {
   MediaPage,
   MediaType,
   ProgressEntry,
+  UpdateInfo,
+  UpdateProgressEvent,
 } from '@shared/types';
+import { DEFAULT_SUWAYOMI_URL } from './socialClient';
 
 const wait = (ms = 280 + Math.random() * 320) => new Promise((r) => setTimeout(r, ms));
 
@@ -124,6 +127,7 @@ function chaptersFor(sourceId: string, mediaUrl: string): ChapterOrEpisode[] {
 
 const SAMPLE_CODE = `import { KaniyomiMangaSource } from '@sdk/base';
 import type { ChapterOrEpisode, MangaPageImage, MediaItem, MediaPage } from '@shared/types';
+import { DEFAULT_SUWAYOMI_URL } from './socialClient';
 
 /**
  * Tinta Roja — ejemplo de fuente nativa (equivale a un ParsedHttpSource de Mihon).
@@ -211,7 +215,7 @@ export function createMockApi(): KaniyomiApi {
     readerDirection: 'rtl',
     playerAutoNext: true,
     suwayomiEnabled: false,
-    suwayomiUrl: 'http://127.0.0.1:4567',
+    suwayomiUrl: DEFAULT_SUWAYOMI_URL,
     suwayomiToken: '',
     userExtensionsDir: '~/.config/kaniyomi/extensions',
     proxyPort: 0,
@@ -389,6 +393,61 @@ export function createMockApi(): KaniyomiApi {
         message: 'Activa · 42 ms',
         checkedAt: now,
       }));
+    },
+
+    // Built-in updater (preview): pretends a signed v0.2.0 exists so the dialog can be designed.
+    async checkForUpdates(): Promise<UpdateInfo> {
+      await wait(700);
+      const narrow = typeof window !== 'undefined' && window.matchMedia?.('(max-width: 767px)').matches;
+      return {
+        available: true,
+        currentVersion: '0.1.0',
+        latestVersion: '0.2.0',
+        releaseName: 'Kaniyomi v0.2.0 — Marea alta',
+        publishedAt: new Date(Date.now() - 2 * 86_400_000).toISOString(),
+        htmlUrl: 'https://github.com/WilkerDev1/kaniyomi/releases/tag/v0.2.0',
+        platform: narrow ? 'android' : 'linux',
+        assetName: narrow ? 'kaniyomi-0.2.0-arm64-v8a.apk' : 'kaniyomi_0.2.0_amd64.AppImage',
+        assetUrl: 'https://github.com/WilkerDev1/kaniyomi/releases/download/v0.2.0/kaniyomi-preview.bin',
+        sizeBytes: narrow ? 38_412_288 : 92_274_688,
+        sha256: '9f2c4e7a1b3d5f60718293a4b5c6d7e8f9012a3b4c5d6e7f8091a2b3c4d5e6f7',
+        signed: true,
+        signature: 'preview-signature',
+        releaseNotes: [
+          '## Novedades',
+          '- **Interfaz móvil** al estilo Mihon / Aniyomi con barra de navegación inferior.',
+          '- Actualizador integrado con verificación de firma y `SHA-256`.',
+          '- Selector de fuentes deslizable en Explorar.',
+          '',
+          '## Correcciones',
+          '- El lector recuerda el ajuste de imagen por obra.',
+          '- Los subtítulos ASS ya no se desincronizan al cambiar de servidor.',
+          '',
+          '### Notas',
+          'Vista previa web: esta versión es ficticia y sirve para probar el diálogo.',
+        ].join('\n'),
+      };
+    },
+    async downloadAndInstallUpdate(input) {
+      const total = 38_412_288;
+      const emit = (detail: UpdateProgressEvent) =>
+        window.dispatchEvent(new CustomEvent<UpdateProgressEvent>('kaniyomi:update-progress', { detail }));
+      for (let i = 0; i <= 20; i++) {
+        const downloaded = Math.round((total * i) / 20);
+        emit({ stage: 'downloading', downloaded, total, percent: Math.round((downloaded / total) * 100) });
+        await wait(110);
+      }
+      emit({ stage: 'verifying', downloaded: total, total, percent: 100, message: 'Comprobando SHA-256 y firma…' });
+      await wait(900);
+      emit({ stage: 'installing', downloaded: total, total, percent: 100 });
+      await wait(700);
+      emit({ stage: 'ready', downloaded: total, total, percent: 100 });
+      return {
+        ok: true,
+        action: 'downloaded-only' as const,
+        filePath: `~/Descargas/${input.assetName ?? 'kaniyomi-update.bin'}`,
+        message: 'Vista previa web: la descarga es simulada, no se instaló nada.',
+      };
     },
   };
   return api;

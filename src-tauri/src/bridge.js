@@ -116,6 +116,10 @@
     testSuwayomiConnection: function (url, token) { return invoke('test_suwayomi_connection', { url: url, token: token || null }); },
     installSuwayomiExtension: function (pkgName) { return invoke('install_suwayomi_extension', { pkgName: pkgName }); },
     pingExtensions: function () { return invoke('ping_extensions'); },
+
+    // Built-in Mihon/Aniyomi-style auto-updater (progress: 'kaniyomi:update-progress' DOM events)
+    checkForUpdates: function () { return invoke('check_for_updates'); },
+    downloadAndInstallUpdate: function (input) { return invoke('download_and_install_update', { input: input || {} }); },
   };
 
   Object.defineProperty(window, 'kaniyomi', {
@@ -126,7 +130,7 @@
   });
 
   // Backend events → DOM events (best effort; requires the core event plugin, enabled by default).
-  var EVENTS = ['kaniyomi:extensions-changed', 'kaniyomi:ext-host-ready'];
+  var EVENTS = ['kaniyomi:extensions-changed', 'kaniyomi:ext-host-ready', 'kaniyomi:update-progress'];
   function subscribe() {
     var i = internals();
     if (!i || typeof i.transformCallback !== 'function') return false;

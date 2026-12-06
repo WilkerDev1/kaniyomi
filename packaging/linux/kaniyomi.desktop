@@ -1,0 +1,18 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Kaniyomi
+GenericName=Manga Reader & Anime Player
+GenericName[es]=Lector de manga y reproductor de anime
+Comment=Read manga and watch anime with Mihon/Aniyomi-compatible extensions
+Comment[es]=Lee manga y mira anime con extensiones compatibles con Mihon/Aniyomi
+Exec=kaniyomi %U
+TryExec=kaniyomi
+Icon=kaniyomi
+Terminal=false
+StartupNotify=true
+StartupWMClass=kaniyomi
+Categories=AudioVideo;Graphics;
+Keywords=manga;anime;comic;manhwa;reader;player;mihon;aniyomi;tachiyomi;
+Keywords[es]=manga;anime;cómic;manhwa;lector;reproductor;mihon;aniyomi;tachiyomi;
+X-AppStream-Id=com.ishiroart.kaniyomi

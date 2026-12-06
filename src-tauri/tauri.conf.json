@@ -58,6 +58,9 @@
         "section": "video"
       }
     },
+    "android": {
+      "minSdkVersion": 26
+    },
     "windows": {
       "webviewInstallMode": {
         "type": "downloadBootstrapper"

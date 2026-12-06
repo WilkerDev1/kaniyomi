@@ -26,7 +26,7 @@ import {
 type SortKey = 'recent' | 'added' | 'title';
 
 export function LibraryView({ active }: { active: boolean }) {
-  const { mode, setMode, dataVersion, openDetail, navigate, extensionById } = useApp();
+  const { mode, setMode, dataVersion, openDetail, navigate, extensionById, isMobile } = useApp();
   const [query, setQuery] = useState('');
   const [sort, setSort] = useState<SortKey>(() => getPreferences().librarySort);
   const showNsfw = usePreference('showNsfw');
@@ -93,7 +93,14 @@ export function LibraryView({ active }: { active: boolean }) {
 
   return (
     <div className="k-scroll h-full overflow-y-auto">
-      <div className="mx-auto flex max-w-[1500px] flex-col px-8 pt-8 pb-16">
+      <div className={cn('mx-auto flex max-w-[1500px] flex-col', isMobile ? 'px-4 pt-3 pb-8' : 'px-8 pt-8 pb-16')}>
+        {isMobile ? (
+          <p className="pb-3 font-mono text-[11px] text-faint">
+            {library.loading && !library.data
+              ? 'Cargando tu colección…'
+              : `${counts.all} ${counts.all === 1 ? 'obra' : 'obras'} · ${counts.manga} manga · ${counts.anime} anime`}
+          </p>
+        ) : (
         <PageHeader
           title="Biblioteca"
           kanji="書庫"
@@ -108,27 +115,56 @@ export function LibraryView({ active }: { active: boolean }) {
             </Button>
           }
         />
+        )}
 
         {/* Continue row */}
         {(history.loading && !history.data) || resume.length > 0 ? (
-          <section className="mb-10 flex flex-col gap-4">
-            <div className="flex items-baseline justify-between">
-              <h2 className="font-display text-lg font-semibold text-bone">
-                {mode === 'anime' ? 'Continuar viendo' : mode === 'manga' ? 'Continuar leyendo' : 'Continuar leyendo / viendo'}
+          <section className={cn('flex flex-col', isMobile ? 'mb-5 gap-3' : 'mb-10 gap-4')}>
+            <div className="flex items-baseline justify-between gap-3">
+              <h2 className={cn('font-display font-semibold text-bone', isMobile ? 'text-[15px]' : 'text-lg')}>
+                {mode === 'anime' ? 'Continuar viendo' : mode === 'manga' ? 'Continuar leyendo' : isMobile ? 'Continuar' : 'Continuar leyendo / viendo'}
               </h2>
-              <button onClick={() => navigate('history')} className="flex items-center gap-1 text-[13px] text-muted hover:text-glow">
-                Historial completo <ArrowRight size={13} />
+              <button onClick={() => navigate('history')} className="flex shrink-0 items-center gap-1 text-[13px] text-muted hover:text-glow">
+                {isMobile ? 'Historial' : 'Historial completo'} <ArrowRight size={13} />
               </button>
             </div>
-            <div className="k-noscroll -mx-8 flex gap-4 overflow-x-auto px-8 pb-2">
+            <div className={cn('k-noscroll flex overflow-x-auto pb-2', isMobile ? '-mx-4 snap-x snap-mandatory gap-3 scroll-px-4 px-4' : '-mx-8 gap-4 px-8')}>
               {history.loading && !history.data
-                ? Array.from({ length: 4 }).map((_, i) => <Skeleton key={i} className="h-[132px] w-[340px] shrink-0 rounded-2xl" />)
+                ? Array.from({ length: 4 }).map((_, i) => (
+                    <Skeleton key={i} className={cn('h-[132px] shrink-0 rounded-2xl', isMobile ? 'w-[min(340px,84vw)]' : 'w-[340px]')} />
+                  ))
                 : resume.map((h, i) => <ResumeCard key={h.mediaId} entry={h} index={i} sourceName={extensionById(h.sourceId)?.name} />)}
             </div>
           </section>
         ) : null}
 
         {/* Filters */}
+        {isMobile ? (
+          <div className="sticky top-0 z-10 -mx-4 mb-4 flex items-center gap-2 border-b border-line/60 bg-canvas/95 px-4 py-2.5">
+            <TextInput
+              icon={Search}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Filtrar biblioteca…"
+              className="h-10 min-w-0 flex-1 rounded-xl"
+            />
+            {categories.length > 1 && (
+              <SelectInput value={category} onChange={(e) => setCategory(e.target.value)} className="h-10 w-[38%] max-w-[140px] min-w-0 rounded-xl text-[13px]" aria-label="Categoría">
+                <option value="__all">Todas</option>
+                {categories.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </SelectInput>
+            )}
+            <SelectInput value={sort} onChange={(e) => setSort(e.target.value as SortKey)} className="h-10 w-[30%] max-w-[120px] min-w-0 rounded-xl text-[13px]" aria-label="Orden">
+              <option value="recent">Reciente</option>
+              <option value="added">Añadidos</option>
+              <option value="title">A–Z</option>
+            </SelectInput>
+          </div>
+        ) : (
         <div className="sticky top-0 z-10 -mx-8 mb-6 flex flex-wrap items-center gap-3 border-b border-line/60 bg-canvas/90 px-8 py-3 backdrop-blur-xl">
           <Segmented<ModeFilter>
             value={mode}
@@ -163,6 +199,7 @@ export function LibraryView({ active }: { active: boolean }) {
             <option value="title">Título (A–Z)</option>
           </SelectInput>
         </div>
+        )}
 
         {library.error ? (
           <ErrorState message={library.error} onRetry={library.reload} />
@@ -227,7 +264,7 @@ export function LibraryView({ active }: { active: boolean }) {
 }
 
 function ResumeCard({ entry, index, sourceName }: { entry: ProgressEntry; index: number; sourceName?: string }) {
-  const { resumeProgress } = useApp();
+  const { resumeProgress, isMobile } = useApp();
   const [busy, setBusy] = useState(false);
   const ratio = entry.total > 0 ? entry.position / entry.total : 0;
   const detail =
@@ -244,7 +281,10 @@ function ResumeCard({ entry, index, sourceName }: { entry: ProgressEntry; index:
         await resumeProgress(entry);
         setBusy(false);
       }}
-      className="group relative flex h-[132px] w-[340px] shrink-0 animate-fade-up overflow-hidden rounded-2xl border border-line bg-panel text-left transition-all duration-300 hover:-translate-y-1 hover:border-crab/40 hover:shadow-poster"
+      className={cn(
+        'group relative flex h-[132px] shrink-0 animate-fade-up overflow-hidden rounded-2xl border border-line bg-panel text-left transition-all duration-300',
+        isMobile ? 'w-[min(340px,84vw)] snap-start active:border-crab/40' : 'w-[340px] hover:-translate-y-1 hover:border-crab/40 hover:shadow-poster',
+      )}
       style={{ animationDelay: `${index * 40}ms` }}
     >
       <Cover url={entry.thumbnailUrl} headers={entry.headers} sourceId={entry.sourceId} title={entry.mediaTitle} className="h-full w-[88px] shrink-0" />
@@ -271,7 +311,7 @@ function ResumeCard({ entry, index, sourceName }: { entry: ProgressEntry; index:
       <span
         className={cn(
           'absolute top-3 right-3 flex size-8 items-center justify-center rounded-full bg-crab text-[#1a0d05] shadow-lg transition-all duration-200',
-          busy ? 'scale-100 opacity-100' : 'scale-75 opacity-0 group-hover:scale-100 group-hover:opacity-100',
+          busy || isMobile ? 'scale-100 opacity-100' : 'scale-75 opacity-0 group-hover:scale-100 group-hover:opacity-100',
         )}
       >
         {busy ? <Spinner size={15} className="text-[#1a0d05]" /> : <Play size={14} fill="currentColor" />}

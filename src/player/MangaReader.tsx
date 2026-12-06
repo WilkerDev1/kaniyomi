@@ -62,7 +62,7 @@ function fitStyle(fit: ReaderFit, zoom: number, mode: ReaderMode, spreadCount = 
 }
 
 export default function MangaReader({ session }: { session: PlaybackSession }) {
-  const { closePlayback, settings, imageUrl, toast } = useApp();
+  const { closePlayback, settings, imageUrl, toast, isMobile } = useApp();
   const { media, items } = session;
   const [prefs, setPrefs] = usePreferences();
   const fit = prefs.readerFit;
@@ -382,6 +382,19 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
   const onStageClick = (e: ReactMouseEvent<HTMLDivElement>) => {
     if ((e.target as HTMLElement).closest('button, input, select, a')) return;
     if (mode === 'vertical') {
+      // Mobile: Mihon-style webtoon zones — top / bottom quarter scroll, center toggles the HUD.
+      if (isMobile) {
+        const r = e.currentTarget.getBoundingClientRect();
+        const y = (e.clientY - r.top) / r.height;
+        if (y < 0.25) {
+          e.currentTarget.scrollBy({ top: -r.height * 0.8, behavior: 'smooth' });
+          return;
+        }
+        if (y > 0.75) {
+          e.currentTarget.scrollBy({ top: r.height * 0.8, behavior: 'smooth' });
+          return;
+        }
+      }
       setHud((h) => !h);
       return;
     }
@@ -397,6 +410,59 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
   const fill = total > 1 ? (displayPage / (total - 1)) * 100 : 100;
   const hasPrevChapter = chapterIdx > 0;
   const hasNextChapter = chapterIdx < items.length - 1;
+
+  const hudControls = (
+    <>
+    <Segmented<ReaderMode>
+      tone="onMedia"
+      size="sm"
+      value={mode}
+      onChange={setMode}
+      options={[
+        { value: 'vertical', label: 'Cascada', icon: Rows3, title: 'Webtoon / scroll continuo' },
+        { value: 'single', label: 'Página única', icon: Square },
+        { value: 'double', label: 'Doble página', icon: Columns2 },
+      ]}
+    />
+
+    <button
+      onClick={() => setDir(dir === 'rtl' ? 'ltr' : 'rtl')}
+      disabled={mode === 'vertical'}
+      title={mode === 'vertical' ? 'La dirección aplica a los modos paginados' : 'Cambiar dirección de lectura'}
+      className="flex h-8 items-center gap-1.5 rounded-lg border border-white/10 bg-black/40 px-2.5 font-mono text-[11px] font-semibold text-bone/90 backdrop-blur-md transition-colors hover:border-crab/50 hover:text-glow disabled:opacity-35"
+    >
+      <ArrowLeftRight size={13} />
+      {dir === 'rtl' ? 'RTL 右→左' : 'LTR 左→右'}
+    </button>
+
+    {(() => {
+      const meta = FIT_META[fit];
+      const FitIcon = meta.icon;
+      return (
+        <button
+          onClick={() => setPrefs({ readerFit: meta.next })}
+          title={`Ajuste de imagen: ${meta.label} (clic para cambiar)`}
+          className="flex h-8 items-center gap-1.5 rounded-lg border border-white/10 bg-black/60 px-2.5 text-[11.5px] font-semibold text-bone/90 transition-colors hover:border-crab/50 hover:text-glow"
+        >
+          <FitIcon size={13} />
+          {meta.label}
+        </button>
+      );
+    })()}
+
+    <div className="flex h-8 items-center gap-0.5 rounded-lg border border-white/10 bg-black/40 px-1 backdrop-blur-md">
+      <IconButton icon={Minus} label="Alejar (-)" tone="onMedia" size={14} className={isMobile ? 'size-8' : 'size-6.5'} onClick={() => setZoom(zoom - 10)} disabled={zoom <= ZOOM_MIN} />
+      <button
+        onClick={() => setZoom(100)}
+        title="Restablecer zoom"
+        className="w-12 text-center font-mono text-[11.5px] text-bone/90 hover:text-glow"
+      >
+        {zoom}%
+      </button>
+      <IconButton icon={Plus} label="Acercar (+)" tone="onMedia" size={14} className={isMobile ? 'size-8' : 'size-6.5'} onClick={() => setZoom(zoom + 10)} disabled={zoom >= ZOOM_MAX} />
+    </div>
+    </>
+  );
 
   return (
     <div
@@ -497,8 +563,17 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
           hud ? 'translate-y-0 opacity-100' : '-translate-y-4 opacity-0',
         )}
       >
-        <div className={cn('flex items-center gap-3 bg-gradient-to-b from-black/90 via-black/65 to-transparent px-4 pt-3 pb-8', hud ? 'pointer-events-auto' : 'pointer-events-none')}>
-          <IconButton icon={X} label="Cerrar lector (Esc)" tone="onMedia" onClick={close} />
+        <div
+          className={cn(
+            'flex bg-gradient-to-b to-transparent',
+            isMobile ? 'from-black/95 via-black/85' : 'from-black/90 via-black/65',
+            isMobile
+              ? 'flex-wrap items-center gap-x-1 gap-y-2 pt-[calc(env(safe-area-inset-top)+6px)] pr-[max(8px,env(safe-area-inset-right))] pb-6 pl-[max(4px,env(safe-area-inset-left))]'
+              : 'items-center gap-3 px-4 pt-3 pb-8',
+            hud ? 'pointer-events-auto' : 'pointer-events-none',
+          )}
+        >
+          <IconButton icon={X} label="Cerrar lector (Esc)" tone="onMedia" onClick={close} className={isMobile ? 'size-11 rounded-full!' : undefined} size={isMobile ? 21 : 17} />
           <div className="flex min-w-0 flex-1 flex-col">
             <span className="truncate font-display text-[15px] font-semibold">{media.title}</span>
             <select
@@ -507,7 +582,7 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
                 startRef.current = 0;
                 setChapterIdx(Number(e.target.value));
               }}
-              className="max-w-[380px] truncate bg-transparent text-[12.5px] text-muted hover:text-bone focus:outline-none"
+              className={cn('truncate bg-transparent text-muted hover:text-bone focus:outline-none', isMobile ? 'max-w-full py-1 text-[13px]' : 'max-w-[380px] text-[12.5px]')}
             >
               {items.map((c, i) => (
                 <option key={c.id || c.url} value={i} className="bg-panel text-bone">
@@ -517,61 +592,18 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
             </select>
           </div>
 
-          <Segmented<ReaderMode>
-            tone="onMedia"
-            size="sm"
-            value={mode}
-            onChange={setMode}
-            options={[
-              { value: 'vertical', label: 'Cascada', icon: Rows3, title: 'Webtoon / scroll continuo' },
-              { value: 'single', label: 'Página única', icon: Square },
-              { value: 'double', label: 'Doble página', icon: Columns2 },
-            ]}
-          />
-
-          <button
-            onClick={() => setDir(dir === 'rtl' ? 'ltr' : 'rtl')}
-            disabled={mode === 'vertical'}
-            title={mode === 'vertical' ? 'La dirección aplica a los modos paginados' : 'Cambiar dirección de lectura'}
-            className="flex h-8 items-center gap-1.5 rounded-lg border border-white/10 bg-black/40 px-2.5 font-mono text-[11px] font-semibold text-bone/90 backdrop-blur-md transition-colors hover:border-crab/50 hover:text-glow disabled:opacity-35"
-          >
-            <ArrowLeftRight size={13} />
-            {dir === 'rtl' ? 'RTL 右→左' : 'LTR 左→右'}
-          </button>
-
-          {(() => {
-            const meta = FIT_META[fit];
-            const FitIcon = meta.icon;
-            return (
-              <button
-                onClick={() => setPrefs({ readerFit: meta.next })}
-                title={`Ajuste de imagen: ${meta.label} (clic para cambiar)`}
-                className="flex h-8 items-center gap-1.5 rounded-lg border border-white/10 bg-black/60 px-2.5 text-[11.5px] font-semibold text-bone/90 transition-colors hover:border-crab/50 hover:text-glow"
-              >
-                <FitIcon size={13} />
-                {meta.label}
-              </button>
-            );
-          })()}
-
-          <div className="flex h-8 items-center gap-0.5 rounded-lg border border-white/10 bg-black/40 px-1 backdrop-blur-md">
-            <IconButton icon={Minus} label="Alejar (-)" tone="onMedia" size={14} className="size-6.5" onClick={() => setZoom(zoom - 10)} disabled={zoom <= ZOOM_MIN} />
-            <button
-              onClick={() => setZoom(100)}
-              title="Restablecer zoom"
-              className="w-12 text-center font-mono text-[11.5px] text-bone/90 hover:text-glow"
-            >
-              {zoom}%
-            </button>
-            <IconButton icon={Plus} label="Acercar (+)" tone="onMedia" size={14} className="size-6.5" onClick={() => setZoom(zoom + 10)} disabled={zoom >= ZOOM_MAX} />
-          </div>
+          {!isMobile && hudControls}
 
           <IconButton
             icon={isFullscreen ? Minimize : Maximize}
             label="Pantalla completa (F)"
             tone="onMedia"
             onClick={toggleFullscreen}
+            className={isMobile ? 'size-11 rounded-full!' : undefined}
           />
+          {isMobile && (
+            <div className="k-noscroll flex basis-full items-center gap-2 overflow-x-auto px-2 [&>*]:shrink-0 [&_button]:whitespace-nowrap">{hudControls}</div>
+          )}
         </div>
       </div>
 
@@ -582,8 +614,25 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
           hud ? 'translate-y-0 opacity-100' : 'translate-y-4 opacity-0',
         )}
       >
-        <div className={cn('flex flex-col gap-2 bg-gradient-to-t from-black/90 via-black/65 to-transparent px-5 pt-10 pb-4', hud ? 'pointer-events-auto' : 'pointer-events-none')}>
-          <div className={cn('flex items-center gap-4', dir === 'rtl' && mode !== 'vertical' && 'flex-row-reverse')}>
+        <div
+          className={cn(
+            'flex flex-col gap-2 bg-gradient-to-t from-black/90 via-black/65 to-transparent',
+            isMobile ? 'px-2 pt-10 pb-[calc(env(safe-area-inset-bottom)+10px)]' : 'px-5 pt-10 pb-4',
+            hud ? 'pointer-events-auto' : 'pointer-events-none',
+          )}
+        >
+          <div className={cn('flex items-center', isMobile ? 'gap-1' : 'gap-4', dir === 'rtl' && mode !== 'vertical' && 'flex-row-reverse')}>
+            {isMobile ? (
+              <IconButton
+                icon={dir === 'rtl' && mode !== 'vertical' ? ChevronRight : ChevronLeft}
+                label="Capítulo anterior"
+                tone="onMedia"
+                size={22}
+                className="size-11 rounded-full! bg-black/40"
+                disabled={!hasPrevChapter}
+                onClick={() => goChapter(-1)}
+              />
+            ) : (
             <Button
               size="sm"
               variant="ghost"
@@ -594,8 +643,9 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
             >
               Anterior
             </Button>
-            <div className="flex flex-1 items-center gap-3">
-              <span className="w-10 text-right font-mono text-xs text-bone/80">{total ? displayPage + 1 : 0}</span>
+            )}
+            <div className={cn('flex flex-1 items-center', isMobile ? 'gap-2 rounded-full bg-black/40 px-3 py-2.5' : 'gap-3')}>
+              <span className={cn('text-right font-mono text-xs text-bone/80', isMobile ? 'w-7' : 'w-10')}>{total ? displayPage + 1 : 0}</span>
               <input
                 type="range"
                 min={0}
@@ -607,8 +657,19 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
                 style={{ '--fill': `${fill}%` } as CSSProperties}
                 aria-label="Página"
               />
-              <span className="w-10 font-mono text-xs text-muted">{total}</span>
+              <span className={cn('font-mono text-xs text-muted', isMobile ? 'w-7' : 'w-10')}>{total}</span>
             </div>
+            {isMobile ? (
+              <IconButton
+                icon={dir === 'rtl' && mode !== 'vertical' ? ChevronLeft : ChevronRight}
+                label="Capítulo siguiente"
+                tone="onMedia"
+                size={22}
+                className="size-11 rounded-full! bg-black/40"
+                disabled={!hasNextChapter}
+                onClick={() => goChapter(1)}
+              />
+            ) : (
             <Button
               size="sm"
               variant="ghost"
@@ -619,13 +680,14 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
             >
               Siguiente
             </Button>
+            )}
           </div>
-          <div className="flex items-center justify-between text-[11px] text-faint">
+          <div className={cn('flex items-center text-[11px] text-faint', isMobile ? 'justify-center' : 'justify-between')}>
             <span className="flex items-center gap-1.5">
               <BookOpenText size={12} />
               Cap. {chapter ? formatNumber(chapter.number) : '?'} · {chapterIdx + 1} de {items.length}
             </span>
-            <span className="flex items-center gap-2">
+            <span className={cn('flex items-center gap-2', isMobile && 'hidden')}>
               <Kbd>←</Kbd>
               <Kbd>→</Kbd> páginas · <Kbd>H</Kbd> HUD · <Kbd>F</Kbd> pantalla completa · <Kbd>Esc</Kbd> salir
             </span>

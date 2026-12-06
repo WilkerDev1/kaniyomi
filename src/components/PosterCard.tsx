@@ -2,6 +2,7 @@ import type { ReactNode } from 'react';
 import { BookmarkCheck } from 'lucide-react';
 import type { MediaType } from '@shared/types';
 import { cn } from '@/lib/cn';
+import { useApp } from '@/context/AppContext';
 import { GRID_MIN_WIDTH, usePreferences } from '@/lib/preferences';
 import { Cover } from './Cover';
 import { ProgressBar, Skeleton, TypePill } from './ui';
@@ -36,7 +37,9 @@ export function PosterCard({
   onClick,
 }: PosterCardProps) {
   const [prefs] = usePreferences();
-  const compact = prefs.gridDensity === 'compact';
+  const { isMobile } = useApp();
+  // Mobile always uses a fixed 3-column grid → compact card typography.
+  const compact = isMobile || prefs.gridDensity === 'compact';
   const badges = prefs.showCoverBadges;
   const unread = prefs.showUnreadCount && typeof unreadCount === 'number' && unreadCount > 0 ? unreadCount : 0;
   // NOTE: no backdrop-blur on repeated cards — keeps WebKitGTK scrolling at 60 FPS.
@@ -62,7 +65,7 @@ export function PosterCard({
         />
         <div className="pointer-events-none absolute inset-x-0 top-0 h-16 bg-gradient-to-b from-black/55 to-transparent" />
         <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/75 via-black/25 to-transparent opacity-80 transition-opacity group-hover:opacity-100" />
-        {badges && <TypePill type={type} onMedia className="absolute top-2 left-2" />}
+        {badges && !isMobile && <TypePill type={type} onMedia className="absolute top-2 left-2" />}
         {unread > 0 ? (
           <span
             title={`${unread} sin ${type === 'manga' ? 'leer' : 'ver'}`}
@@ -88,12 +91,12 @@ export function PosterCard({
         <span
           className={cn(
             'line-clamp-2 font-semibold leading-snug text-bone transition-colors group-hover:text-glow',
-            compact ? 'text-[12.5px]' : prefs.gridDensity === 'wide' ? 'text-[14.5px]' : 'text-[13.5px]',
+            isMobile ? 'text-[12px]' : compact ? 'text-[12.5px]' : prefs.gridDensity === 'wide' ? 'text-[14.5px]' : 'text-[13.5px]',
           )}
         >
           {title}
         </span>
-        {subtitle && <span className={cn('truncate text-muted', compact ? 'text-[11px]' : 'text-xs')}>{subtitle}</span>}
+        {subtitle && <span className={cn('truncate text-muted', isMobile ? 'text-[10.5px]' : compact ? 'text-[11px]' : 'text-xs')}>{subtitle}</span>}
       </div>
     </button>
   );
@@ -112,7 +115,11 @@ export function PosterSkeleton() {
 /** Responsive poster grid; column width follows Ajustes → Apariencia → Densidad. */
 export function PosterGrid({ children, className }: { children: ReactNode; className?: string }) {
   const [prefs] = usePreferences();
+  const { isMobile } = useApp();
   const min = GRID_MIN_WIDTH[prefs.gridDensity];
+  if (isMobile) {
+    return <div className={cn('grid grid-cols-3 gap-x-2.5 gap-y-4', className)}>{children}</div>;
+  }
   return (
     <div
       className={cn(

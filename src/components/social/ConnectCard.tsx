@@ -21,7 +21,7 @@ const labelCls = 'text-[12px] font-semibold uppercase tracking-[0.08em] text-mut
 
 /** Login / register card for Kaniyomi Sync (production by default, LAN optional). */
 export function ConnectCard({ variant = 'page' }: { variant?: 'page' | 'settings' }) {
-  const { toast } = useApp();
+  const { toast, isMobile } = useApp();
   const { serverUrl } = useSocial();
   const [mode, setMode] = useState<'login' | 'register'>('login');
   const [url, setUrl] = useState(serverUrl);
@@ -69,7 +69,7 @@ export function ConnectCard({ variant = 'page' }: { variant?: 'page' | 'settings
 
   const form = (
     <form
-      className="relative flex flex-col gap-4 px-6 py-5"
+      className={cn('relative flex flex-col gap-4', isMobile ? 'px-4 py-4' : 'px-6 py-5')}
       onSubmit={(e) => {
         e.preventDefault();
         if (canSubmit) void submit();
@@ -78,7 +78,7 @@ export function ConnectCard({ variant = 'page' }: { variant?: 'page' | 'settings
       <label className="flex flex-col gap-1.5">
         <span className={labelCls}>Servidor</span>
         <div className="flex gap-2">
-          <TextInput icon={Server} mono value={url} onChange={(e) => setUrl(e.target.value)} placeholder={DEFAULT_SYNC_SERVER_URL} className="flex-1" />
+          <TextInput icon={Server} mono value={url} onChange={(e) => setUrl(e.target.value)} placeholder={DEFAULT_SYNC_SERVER_URL} className="min-w-0 flex-1" />
           <Button type="button" onClick={() => probe()} loading={health.state === 'checking'}>
             Probar
           </Button>
@@ -111,7 +111,7 @@ export function ConnectCard({ variant = 'page' }: { variant?: 'page' | 'settings
         className="self-start"
         options={[
           { value: 'login', label: 'Iniciar sesión', icon: LogIn },
-          { value: 'register', label: 'Registrarse con invitación', icon: KeyRound },
+          { value: 'register', label: isMobile ? 'Con invitación' : 'Registrarse con invitación', icon: KeyRound },
         ]}
       />
 
@@ -156,22 +156,24 @@ export function ConnectCard({ variant = 'page' }: { variant?: 'page' | 'settings
   );
 
   const header = (
-    <div className="relative flex items-center gap-4 border-b border-line px-6 py-5">
-      <div className="relative flex size-12 items-center justify-center rounded-xl border border-crab/25 bg-gradient-to-br from-[#2a1a10] to-[#160f0b]">
+    <div className={cn('relative flex items-center border-b border-line', isMobile ? 'gap-3 px-4 py-4' : 'gap-4 px-6 py-5')}>
+      <div className="relative flex size-12 shrink-0 items-center justify-center rounded-xl border border-crab/25 bg-gradient-to-br from-[#2a1a10] to-[#160f0b]">
         <CrabMark className="relative size-8" />
       </div>
       <div className="flex min-w-0 flex-1 flex-col">
-        <h2 className="font-display text-[19px] font-semibold text-bone">Conectar con Kaniyomi Sync</h2>
+        <h2 className={cn('font-display font-semibold text-bone', isMobile ? 'text-[17px] leading-tight' : 'text-[19px]')}>Conectar con Kaniyomi Sync</h2>
         <span className="truncate font-mono text-[12px] text-faint">{host}</span>
       </div>
-      <Button
-        size="sm"
-        variant="ghost"
-        icon={ExternalLink}
-        onClick={() => api().openExternalUrl(DEFAULT_SYNC_SERVER_URL).catch(() => window.open(DEFAULT_SYNC_SERVER_URL, '_blank', 'noopener'))}
-      >
-        kaniyomi.ishiroart.com
-      </Button>
+      {!isMobile && (
+        <Button
+          size="sm"
+          variant="ghost"
+          icon={ExternalLink}
+          onClick={() => api().openExternalUrl(DEFAULT_SYNC_SERVER_URL).catch(() => window.open(DEFAULT_SYNC_SERVER_URL, '_blank', 'noopener'))}
+        >
+          kaniyomi.ishiroart.com
+        </Button>
+      )}
     </div>
   );
 

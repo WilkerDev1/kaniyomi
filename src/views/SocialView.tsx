@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Inbox, LogOut, Rss, Settings2, UserPlus, UsersRound, WifiOff } from 'lucide-react';
 import type { UserProfile } from '@shared/social-types';
+import { cn } from '@/lib/cn';
 import { useApp } from '@/context/AppContext';
 import { errorMessage } from '@/lib/api';
 import { useStoredState } from '@/lib/hooks';
@@ -21,7 +22,7 @@ const TABS: SocialTab[] = ['friends', 'shared', 'groups', 'activity'];
  * El perfil propio se edita en Ajustes → Mi Perfil.
  */
 export function SocialView({ active }: { active: boolean }) {
-  const { navigate } = useApp();
+  const { navigate, isMobile, openSettings } = useApp();
   const { session } = useSocial();
   const [storedTab, setTab] = useStoredState<SocialTab>('social.tab', 'friends');
   const tab: SocialTab = TABS.includes(storedTab) ? storedTab : 'friends';
@@ -45,12 +46,13 @@ export function SocialView({ active }: { active: boolean }) {
 
   return (
     <div className="k-scroll h-full overflow-y-auto">
-      <div className="mx-auto flex max-w-[1240px] flex-col px-8 pt-8 pb-16">
+      <div className={cn('mx-auto flex max-w-[1240px] flex-col', isMobile ? 'px-4 pt-4 pb-8 [&_[role=tablist]]:max-w-full [&_[role=tablist]]:overflow-x-auto [&_[role=tablist]]:[scrollbar-width:none]' : 'px-8 pt-8 pb-16')}>
         <PageHeader
+          compact={isMobile}
           title="Comunidad"
           kanji="仲間"
           subtitle="Perfiles, favoritos, estadísticas y todo lo que compartes con tus amigos y clubes."
-          actions={session ? <SessionChip user={session.user} serverUrl={session.serverUrl} onEdit={() => navigate('settings')} /> : undefined}
+          actions={session ? <SessionChip user={session.user} serverUrl={session.serverUrl} onEdit={() => (isMobile ? openSettings('profile') : navigate('settings'))} /> : undefined}
         >
           {session && (
             <Segmented<SocialTab>
