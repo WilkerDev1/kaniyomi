@@ -5,6 +5,7 @@
   "author": "WilkerDev1",
   "license": "Apache-2.0",
   "scripts": {
+    "tauri": "tauri",
     "dev": "tauri dev",
     "dev:web": "vite --port 5173",
     "build:renderer": "vite build",
