@@ -350,6 +350,41 @@ impl SuwayomiClient {
                 .collect(),
         ))
     }
+
+    pub async fn install_extension(&self, base: &str, pkg_name: &str) -> Result<Value, String> {
+        // Ensure Suwayomi's catalog is fetched first if needed, then install the APK package.
+        let q = "mutation KaniyomiInstall($pkg: String!) { updateExtension(input: { id: $pkg, patch: { install: true } }) { extension { pkgName name isInstalled } } }";
+        let first = self
+            .gql(base, q, json!({ "pkg": pkg_name }), Duration::from_secs(60))
+            .await;
+        let data = match first {
+            Ok(d) => d,
+            Err(_) => {
+                let _ = self
+                    .gql(
+                        base,
+                        "mutation KaniyomiFetchExts { fetchExtensions(input: {}) { extensions { pkgName } } }",
+                        json!({}),
+                        Duration::from_secs(60),
+                    )
+                    .await;
+                self.gql(base, q, json!({ "pkg": pkg_name }), Duration::from_secs(60))
+                    .await?
+            }
+        };
+        // Clear cached sources so the newly installed extension shows up immediately.
+        if let Ok(mut guard) = self.source_cache.lock() {
+            *guard = None;
+        }
+        let ext = &data["updateExtension"]["extension"];
+        let installed = ext["isInstalled"].as_bool().unwrap_or(false);
+        let name = ext["name"].as_str().unwrap_or(pkg_name).to_string();
+        if installed {
+            Ok(json!({ "ok": true, "name": name }))
+        } else {
+            Ok(json!({ "ok": false, "name": name, "error": "Suwayomi no confirmó la instalación de la extensión." }))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -359,7 +394,7 @@ mod tests {
 
     #[test]
     fn normalizes_urls() {
-        assert_eq!(normalize_base_url(""), "http://127.0.0.1:4567");
+        assert_eq!(normalize_base_url(""), DEFAULT_SUWAYOMI_URL);
         assert_eq!(normalize_base_url("http://h:1/api/graphql/"), "http://h:1");
         assert_eq!(normalize_base_url(" http://h:1/// "), "http://h:1");
         assert!(is_suwayomi_source_id("suwayomi:123"));

@@ -488,6 +488,25 @@ async fn test_suwayomi_connection(state: tauri::State<'_, AppState>, url: Option
     Ok(state.suwayomi.test_connection(&url).await)
 }
 
+#[tauri::command]
+async fn install_suwayomi_extension(state: tauri::State<'_, AppState>, pkg_name: String) -> CmdResult<Value> {
+    let settings = state.settings()?;
+    if !settings.suwayomi_enabled {
+        return Ok(json!({
+            "ok": false,
+            "error": "Activa primero el Puente Suwayomi en la pestaña «Puente Suwayomi»."
+        }));
+    }
+    match state
+        .suwayomi
+        .install_extension(&settings.suwayomi_url, pkg_name.trim())
+        .await
+    {
+        Ok(v) => Ok(v),
+        Err(e) => Ok(json!({ "ok": false, "error": e })),
+    }
+}
+
 // ============================================================================ bootstrap
 
 struct StderrLogger;
@@ -664,6 +683,7 @@ pub fn run() {
             remove_external_repo,
             fetch_external_repo_catalog,
             test_suwayomi_connection,
+            install_suwayomi_extension,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Kaniyomi");

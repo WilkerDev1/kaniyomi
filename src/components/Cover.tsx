@@ -15,7 +15,7 @@ interface CoverProps {
 }
 
 /** Proxied cover image with a crafted typographic fallback. */
-export function Cover({ url, headers, sourceId, title, className, imgClassName, eager }: CoverProps) {
+export function Cover({ url, headers, sourceId, title, className, imgClassName }: CoverProps) {
   const { imageUrl, isDesktop, appInfo } = useApp();
   // On desktop, wait until proxyBaseUrl is known before firing the first <img> request
   // so covers never fail on render 1 with an unproxied direct URL.
@@ -36,12 +36,12 @@ export function Cover({ url, headers, sourceId, title, className, imgClassName, 
 
   return (
     <div className={cn('relative overflow-hidden bg-card', className)}>
-      {(!src || !loaded) && <CoverFallback title={title} pulsing={Boolean(src) && !loaded} />}
+      {(!src || !loaded) && <CoverFallback title={title} loading={Boolean(src) && !loaded} />}
       {src && (
         <img
           src={src}
           alt=""
-          loading={eager ? 'eager' : 'lazy'}
+          loading="eager"
           decoding="async"
           draggable={false}
           ref={(el) => {
@@ -50,8 +50,7 @@ export function Cover({ url, headers, sourceId, title, className, imgClassName, 
           onLoad={() => setLoaded(true)}
           onError={() => setFailed(true)}
           className={cn(
-            'absolute inset-0 h-full w-full object-cover transition-opacity duration-500',
-            loaded ? 'opacity-100' : 'opacity-0',
+            'absolute inset-0 h-full w-full object-cover',
             imgClassName,
           )}
         />
@@ -60,21 +59,19 @@ export function Cover({ url, headers, sourceId, title, className, imgClassName, 
   );
 }
 
-export function CoverFallback({ title, pulsing }: { title: string; pulsing?: boolean }) {
+export function CoverFallback({ title, loading }: { title: string; loading?: boolean }) {
   const hue = hashHue(title || 'kaniyomi');
   const initial = (title || '?').trim().charAt(0).toUpperCase();
   return (
     <div
-      className={cn('absolute inset-0 flex flex-col justify-between p-3', pulsing && 'k-skeleton')}
-      style={
-        pulsing
-          ? undefined
-          : {
-              background: `linear-gradient(155deg, hsl(${hue} 28% 17%) 0%, #171412 62%, hsl(${(hue + 30) % 360} 30% 9%) 100%)`,
-            }
-      }
+      className="absolute inset-0 flex flex-col justify-between p-3"
+      style={{
+        background: loading
+          ? '#1b1613'
+          : `linear-gradient(155deg, hsl(${hue} 28% 17%) 0%, #171412 62%, hsl(${(hue + 30) % 360} 30% 9%) 100%)`,
+      }}
     >
-      {!pulsing && (
+      {!loading && (
         <>
           <CrabMark className="size-6 self-end opacity-35 grayscale-[30%]" />
           <span className="font-display text-5xl font-bold leading-none text-bone/[0.14]">{initial}</span>

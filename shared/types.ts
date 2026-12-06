@@ -224,8 +224,9 @@ export interface KaniyomiApi {
   removeExternalRepo(repoId: string): Promise<void>;
   fetchExternalRepoCatalog(repoId: string): Promise<ExternalRepoExtension[]>;
 
-  // Optional Suwayomi Bridge check
+  // Optional Suwayomi Bridge check & 1-click extension install
   testSuwayomiConnection(url: string): Promise<{ ok: boolean; version?: string; sourceCount?: number; error?: string }>;
+  installSuwayomiExtension(pkgName: string): Promise<{ ok: boolean; name?: string; error?: string }>;
 }
 
 declare global {

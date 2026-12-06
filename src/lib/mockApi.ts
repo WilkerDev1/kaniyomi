@@ -369,6 +369,10 @@ export function createMockApi(): KaniyomiApi {
       await wait(600);
       return { ok: false, error: 'Vista previa web: el puente Suwayomi solo funciona dentro de la app de escritorio.' };
     },
+    async installSuwayomiExtension() {
+      await wait(400);
+      return { ok: false, error: 'Vista previa web: requiere la app de escritorio conectada a Suwayomi.' };
+    },
   };
   return api;
 }

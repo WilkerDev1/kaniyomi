@@ -111,8 +111,9 @@
     removeExternalRepo: function (repoId) { return invoke('remove_external_repo', { repoId: repoId }); },
     fetchExternalRepoCatalog: function (repoId) { return invoke('fetch_external_repo_catalog', { repoId: repoId }); },
 
-    // Optional Suwayomi Bridge check
+    // Optional Suwayomi Bridge check & 1-click extension install
     testSuwayomiConnection: function (url) { return invoke('test_suwayomi_connection', { url: url }); },
+    installSuwayomiExtension: function (pkgName) { return invoke('install_suwayomi_extension', { pkgName: pkgName }); },
   };
 
   Object.defineProperty(window, 'kaniyomi', {

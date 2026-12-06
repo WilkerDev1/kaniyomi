@@ -30,13 +30,11 @@ export function PosterCard({
   inLibrary,
   progress,
   onClick,
-  index = 0,
 }: PosterCardProps) {
   return (
     <button
       onClick={onClick}
-      className="group flex w-full animate-fade-up flex-col gap-2.5 text-left focus:outline-none"
-      style={{ animationDelay: `${Math.min(index, 18) * 22}ms` }}
+      className="group flex w-full flex-col gap-2.5 text-left focus:outline-none"
     >
       <div
         className={cn(

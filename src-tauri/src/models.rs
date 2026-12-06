@@ -20,7 +20,7 @@ pub struct AppSettings {
 }
 
 pub const DEFAULT_PROXY_PORT: u16 = 47821;
-pub const DEFAULT_SUWAYOMI_URL: &str = "http://127.0.0.1:4567";
+pub const DEFAULT_SUWAYOMI_URL: &str = "http://naski:4567";
 
 impl AppSettings {
     pub fn defaults(user_extensions_dir: String) -> Self {
@@ -29,7 +29,7 @@ impl AppSettings {
             reader_mode: "vertical".into(),
             reader_direction: "ltr".into(),
             player_auto_next: true,
-            suwayomi_enabled: false,
+            suwayomi_enabled: true,
             suwayomi_url: DEFAULT_SUWAYOMI_URL.into(),
             user_extensions_dir,
             proxy_port: DEFAULT_PROXY_PORT,

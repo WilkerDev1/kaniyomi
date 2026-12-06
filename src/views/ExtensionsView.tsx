@@ -550,14 +550,54 @@ function RepoCatalog({ repo }: { repo: ExternalRepoConfig }) {
 }
 
 function CatalogRow({ ext, expanded, onToggle }: { ext: ExternalRepoExtension; expanded: boolean; onToggle: () => void }) {
-  const { imageUrl } = useApp();
+  const { imageUrl, settings, refreshExtensions, toast } = useApp();
   const [iconFailed, setIconFailed] = useState(false);
+  const [installing, setInstalling] = useState(false);
+  const [installed, setInstalled] = useState(false);
+
+  const onInstallSuwayomi = async () => {
+    setInstalling(true);
+    toast(`Instalando ${ext.name} en Suwayomi…`, 'info');
+    try {
+      const res = await api().installSuwayomiExtension(ext.pkg);
+      if (res.ok) {
+        setInstalled(true);
+        await refreshExtensions(true);
+        toast(`¡${res.name || ext.name} instalada! Ya aparece en Explorar.`, 'success');
+      } else {
+        toast(res.error || 'No se pudo instalar la extensión en Suwayomi.', 'error');
+      }
+    } catch (err) {
+      toast(`Error al instalar: ${errorMessage(err)}`, 'error');
+    } finally {
+      setInstalling(false);
+    }
+  };
+
+  const onDownloadApk = async () => {
+    if (!ext.apkUrl) {
+      toast('Este repositorio no incluye enlace directo al APK.', 'error');
+      return;
+    }
+    toast(
+      ext.type === 'anime'
+        ? `Abriendo descarga de ${ext.apk} (APK para Kaniyomi Android)…`
+        : `Abriendo descarga de ${ext.apk}…`,
+      'info',
+    );
+    try {
+      await api().openExternalUrl(ext.apkUrl);
+    } catch (err) {
+      toast(`No se pudo abrir la descarga: ${errorMessage(err)}`, 'error');
+    }
+  };
+
   return (
     <li className="[content-visibility:auto] [contain-intrinsic-size:auto_58px]">
-      <div className="grid grid-cols-[minmax(0,2.2fr)_minmax(0,2fr)_80px_90px_150px] items-center gap-4 px-5 py-2.5 transition-colors hover:bg-white/[0.02]">
+      <div className="grid grid-cols-[minmax(0,2.1fr)_minmax(0,1.9fr)_72px_84px_185px] items-center gap-4 px-5 py-2.5 transition-colors hover:bg-white/[0.02]">
         <button onClick={onToggle} className="flex min-w-0 items-center gap-3 text-left">
           {ext.iconUrl && !iconFailed ? (
-            <img src={imageUrl(ext.iconUrl)} alt="" loading="lazy" onError={() => setIconFailed(true)} className="size-8 shrink-0 rounded-lg border border-line bg-card object-cover" />
+            <img src={imageUrl(ext.iconUrl)} alt="" loading="eager" onError={() => setIconFailed(true)} className="size-8 shrink-0 rounded-lg border border-line bg-card object-cover" />
           ) : (
             <span className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-line bg-card font-display text-[11px] font-bold text-muted">
               {ext.name.slice(0, 2).toUpperCase()}
@@ -580,8 +620,20 @@ function CatalogRow({ ext, expanded, onToggle }: { ext: ExternalRepoExtension; e
           <LangBadge lang={ext.lang} />
         </span>
         <span className="font-mono text-[11.5px] text-muted">v{ext.version}</span>
-        <span className="flex justify-end gap-1">
-          <Button size="xs" variant="outline" icon={Download} onClick={() => api().openExternalUrl(ext.apkUrl)} title={ext.apk}>
+        <span className="flex justify-end gap-1.5">
+          {ext.type === 'manga' && (
+            <Button
+              size="xs"
+              variant={installed ? 'secondary' : 'primary'}
+              loading={installing}
+              disabled={installed}
+              onClick={onInstallSuwayomi}
+              title={settings?.suwayomiEnabled ? 'Instalar directamente en Suwayomi (naski)' : 'Requiere activar el Puente Suwayomi'}
+            >
+              {installed ? 'Instalada' : 'Instalar'}
+            </Button>
+          )}
+          <Button size="xs" variant="outline" icon={Download} onClick={onDownloadApk} title={ext.apk}>
             APK
           </Button>
         </span>
@@ -608,10 +660,10 @@ function CatalogRow({ ext, expanded, onToggle }: { ext: ExternalRepoExtension; e
 
 function SuwayomiTab() {
   const { settings, updateSettings, refreshExtensions, toast } = useApp();
-  const [url, setUrl] = useState(settings?.suwayomiUrl || 'http://127.0.0.1:4567');
+  const [url, setUrl] = useState(settings?.suwayomiUrl || 'http://naski:4567');
   const [testing, setTesting] = useState(false);
   const [result, setResult] = useState<Awaited<ReturnType<ReturnType<typeof api>['testSuwayomiConnection']>> | null>(null);
-  const enabled = settings?.suwayomiEnabled ?? false;
+  const enabled = settings?.suwayomiEnabled ?? true;
   const dirty = url.trim() !== (settings?.suwayomiUrl ?? '');
 
   const test = async () => {
