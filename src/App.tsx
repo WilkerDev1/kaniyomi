@@ -49,7 +49,7 @@ function Shell() {
             return (
               <section
                 key={key}
-                className={cn('absolute inset-0', key === view ? 'visible' : 'invisible')}
+                className={cn('absolute inset-0 bg-canvas', key === view ? 'block' : 'hidden')}
                 aria-hidden={!active}
               >
                 <View active={active} />
