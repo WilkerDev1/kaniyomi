@@ -206,3 +206,18 @@ video::cue {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Ajustes → Apariencia → Animaciones reducidas */
+.k-reduced-motion *,
+.k-reduced-motion *::before,
+.k-reduced-motion *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
+
+/* Ajustes → Reproductor → Tamaño de subtítulos */
+.k-subs-small video::cue { font-size: 1.05rem; }
+.k-subs-normal video::cue { font-size: 1.35rem; }
+.k-subs-large video::cue { font-size: 1.85rem; }

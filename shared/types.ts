@@ -93,6 +93,8 @@ export interface LibraryEntry {
   addedAt: number;
   lastUpdatedAt: number;
   unreadCount?: number;
+  /** Request headers the source attached to the saved item (absent for synced/shared entries). */
+  headers?: Record<string, string>;
 }
 
 export interface ProgressEntry {
@@ -111,6 +113,8 @@ export interface ProgressEntry {
   total: number;
   completed: boolean;
   updatedAt: number;
+  /** Request headers of the media item, so its cover loads like it did in the source. */
+  headers?: Record<string, string>;
 }
 
 export interface ExternalRepoConfig {
@@ -151,6 +155,8 @@ export interface AppSettings {
   playerAutoNext: boolean;
   suwayomiEnabled: boolean;
   suwayomiUrl: string;
+  /** Session token sent to `suwayomiUrl` when it is a sync server's authenticated bridge; '' otherwise. */
+  suwayomiToken: string;
   userExtensionsDir: string;
   proxyPort: number;
 }
@@ -202,6 +208,7 @@ export interface KaniyomiApi {
   toggleExtension(id: string, enabled: boolean): Promise<ExtensionMeta[]>;
   getExtensionSourceCode(id: string): Promise<{ filePath: string; code: string }>;
   scaffoldExtension(input: ScaffoldExtensionInput): Promise<{ filePath: string; extension: ExtensionMeta }>;
+  installSharedExtension(input: { fileName: string; code: string }): Promise<{ filePath: string; extension?: ExtensionMeta }>;
 
   // Source operations (unified Manga & Anime)
   getPopular(sourceId: string, page?: number): Promise<MediaPage>;
@@ -236,7 +243,7 @@ export interface KaniyomiApi {
   fetchExternalRepoCatalog(repoId: string): Promise<ExternalRepoExtension[]>;
 
   // Optional Suwayomi Bridge check & 1-click extension install + live health ping
-  testSuwayomiConnection(url: string): Promise<{ ok: boolean; version?: string; sourceCount?: number; error?: string }>;
+  testSuwayomiConnection(url: string, token?: string): Promise<{ ok: boolean; version?: string; sourceCount?: number; error?: string }>;
   installSuwayomiExtension(pkgName: string): Promise<{ ok: boolean; name?: string; error?: string }>;
   pingExtensions(): Promise<ExtensionHealth[]>;
 }

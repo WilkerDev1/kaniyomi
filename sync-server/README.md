@@ -142,7 +142,9 @@ Todas las rutas `sync`/`backup` operan **solo sobre los datos del usuario autent
 | POST | `/api/auth/register` | `{ username, displayName, password, inviteCode }` → `{ token, user }` (1.ª cuenta: admin, sin código) |
 | POST | `/api/auth/login` | `{ username, password }` → `{ token, user }` |
 | GET | `/api/auth/me` | → `UserProfile` (con `stats` reales y `currentlyActive`) |
-| PATCH | `/api/profile` | `{ displayName?, bio?, avatarUrl?, shareActivity? }` → `UserProfile` |
+| PATCH | `/api/profile` | `{ displayName?, bio?, avatarUrl?, bannerColor?, shareActivity?, shareFavorites?, shareStats?, shareExtensions? }` → `UserProfile` |
+| POST | `/api/auth/change-password` | `{ currentPassword, newPassword }` (≥ 6) → `{ ok: true }` (403 si la actual no coincide; las sesiones siguen válidas) |
+| GET | `/api/users/:username/profile` | → `PublicProfileBundle` `{ profile, favorites, sharedExtensions, recentActivity }` (solo amigos, miembros de un grupo común, uno mismo o admin; si no, 403) |
 | GET | `/api/admin/invite-code` | (solo admin) → `{ inviteCode }` |
 | GET | `/api/friends` | → `FriendRecord[]` (aceptadas y pendientes, `direction: incoming\|outgoing`) |
 | POST | `/api/friends/request` | `{ query }` (`@usuario` o código de amigo) → `FriendRecord` |
@@ -151,10 +153,14 @@ Todas las rutas `sync`/`backup` operan **solo sobre los datos del usuario autent
 | GET | `/api/activity` | → `ActivityEvent[]` (tuyos + amigos con `shareActivity`, 50 más recientes) |
 | GET / POST | `/api/groups` | → `SocialGroup[]` / `{ name, description }` → `SocialGroup` |
 | POST | `/api/groups/join` | `{ inviteCode }` → `SocialGroup` |
-| GET | `/api/groups/:id` | → `{ group, members, recommendations, messages, watchParty \| null }` (solo miembros) |
+| GET | `/api/groups/:id` | → `{ group, members, recommendations, messages, watchParty \| null, sharedExtensions }` (solo miembros) |
 | POST | `/api/groups/:id/recommendations` | `{ mediaType, sourceId, mediaUrl, title, thumbnailUrl?, comment, rating? }` → `GroupRecommendation` |
 | POST | `/api/groups/:id/messages` | `{ body }` → `GroupMessage` |
 | POST | `/api/groups/:id/watch-party` | `{ sourceId, mediaUrl, mediaTitle, episodeUrl, episodeName, positionSecs, isPlaying }` → `WatchPartyState` |
+| GET / POST | `/api/shared/extensions` | → `SharedExtension[]` (tuyas, de amigos con `shareExtensions`, y de tus grupos) / `{ extId, name, type, lang, version, baseUrl, description?, kind, code?, pkgName?, repoUrl?, groupId? }` → `SharedExtension` |
+| DELETE | `/api/shared/extensions/:id` | → `{ ok: true }` (dueño o admin) |
+| GET / POST | `/api/shared/media` | → `{ incoming, outgoing }` / `{ toUsername, mediaType, sourceId, mediaUrl, title, thumbnailUrl?, note?, rating? }` → `DirectMediaShare` (solo a amigos o miembros de un grupo común) |
+| DELETE | `/api/shared/media/:id` | → `{ ok: true }` (emisor o destinatario) |
 
 Detalles:
 
@@ -163,6 +169,16 @@ Detalles:
   (progreso `completed`), `animeMinutesWatched` (posición o duración de cada episodio),
   `favoritesCount` (entradas en una categoría *Favoritos/Favorites*).
 - `currentlyActive` = el progreso más reciente; los demás solo lo ven si `shareActivity` es `true`.
+- Privacidad (afecta a todos menos a uno mismo): `shareStats: false` pone las `stats` a 0 (también en
+  amigos y miembros de grupo), `shareFavorites`/`shareExtensions`/`shareActivity: false` vacían
+  `favorites`/`sharedExtensions`/`recentActivity` del perfil público.
+- `favorites` del perfil = entradas en *Favoritos/Favorites*; si aún no hay ninguna, las 12 entradas
+  de la biblioteca actualizadas más recientemente.
+- Extensiones compartidas: `kind` = `native-code` (requiere `code`, máx. 512 KB), `suwayomi-pkg`
+  (requiere `pkgName`) o `repo-url` (requiere `repoUrl` http(s)). Con `groupId` solo la ven los miembros.
+- Compartir manga/anime genera actividad `shared_media` sin la nota privada (solo `@destinatario`).
+- Migración automática: al arrancar, las bases de datos antiguas reciben las columnas nuevas de
+  `users` (`ALTER TABLE … ADD COLUMN`) y las tablas `shared_extensions`/`direct_media_shares`, sin perder datos.
 - El **feed** se alimenta solo: al hacer push se registran títulos añadidos, capítulos/episodios
   empezados y completados (solo cambios de las últimas 72 h y máx. 10 por tipo y push, para que la
   primera sincronización de una biblioteca antigua no inunde el feed); además recomendaciones y
@@ -284,6 +300,7 @@ El índice se genera en cada petición, así que no hace falta reiniciar nada. T
 | `KANIYOMI_MIRROR_REQUIRE_AUTH` | `false` | Exigir token también en `/mirror/*` |
 | `KANIYOMI_MIRROR_EXTRA` | — | Repos extra `nombre\|url;…` |
 | `KANIYOMI_CUSTOM_EXTENSIONS_DIR` | `/data/custom-extensions` | Carpeta de extensiones propias |
+| `KANIYOMI_SUWAYOMI_URL` | `http://suwayomi:4567` (compose) | Puente autenticado `https://<servidor>/suwayomi` → Suwayomi (solo `/api/graphql` y `/api/v1/*`, exige sesión Kaniyomi). Vacío = desactivado |
 | `KANIYOMI_MAX_BODY_MB` | `32` | Tamaño máximo de push/import |
 | `KANIYOMI_WORKER_THREADS` | `2` | Hilos de Tokio |
 | `KANIYOMI_DATA_DIR` | `/data` | Carpeta de datos (dentro del contenedor) |

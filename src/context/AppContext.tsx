@@ -21,6 +21,8 @@ import { api, errorMessage, hasDesktopBridge, onProgressSaved } from '@/lib/api'
 import { handleProgressSaved, PROVIDER_LABEL, trackerErrorMessage } from '@/lib/trackerStore';
 import { buildProxyImageUrl, buildProxyStreamUrl } from '@/lib/proxy';
 import { sortItemsAsc } from '@/lib/format';
+import { getPreferences, usePreference } from '@/lib/preferences';
+import { suwayomiTokenFor, useSocial } from '@/lib/socialClient';
 
 export type ViewKey = 'library' | 'browse' | 'extensions' | 'studio' | 'history' | 'social' | 'settings';
 export type ModeFilter = 'all' | 'manga' | 'anime';
@@ -115,7 +117,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [pingingHealth, setPingingHealth] = useState(false);
   const pingInFlight = useRef(false);
   const [view, setView] = useState<ViewKey>('library');
-  const [mode, setMode] = useState<ModeFilter>('all');
+  const [mode, setMode] = useState<ModeFilter>(() => getPreferences().libraryStartMode);
+  const pingInterval = usePreference('pingInterval');
+  const reducedMotion = usePreference('reducedMotion');
   const [detail, setDetail] = useState<DetailTarget | null>(null);
   const [reader, setReader] = useState<PlaybackSession | null>(null);
   const [player, setPlayer] = useState<PlaybackSession | null>(null);
@@ -169,11 +173,21 @@ export function AppProvider({ children }: { children: ReactNode }) {
     api().getAppInfo().then(setAppInfo).catch((e) => toast(`No se pudo leer la info de la app: ${errorMessage(e)}`, 'error'));
     api().getSettings().then(setSettings).catch((e) => toast(`No se pudieron cargar los ajustes: ${errorMessage(e)}`, 'error'));
     void refreshExtensions().then(() => pingAllExtensions());
-    const timer = window.setInterval(() => {
-      void pingAllExtensions();
-    }, 60_000);
-    return () => window.clearInterval(timer);
   }, [refreshExtensions, pingAllExtensions, toast]);
+
+  // Automatic extension health ping (Ajustes → Explorar y Extensiones). 0 = solo manual.
+  useEffect(() => {
+    if (!pingInterval) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') void pingAllExtensions();
+    }, pingInterval * 1000);
+    return () => window.clearInterval(timer);
+  }, [pingInterval, pingAllExtensions]);
+
+  // Reduced motion (Ajustes → Apariencia) toggles a root class consumed by index.css.
+  useEffect(() => {
+    document.documentElement.classList.toggle('k-reduced-motion', reducedMotion);
+  }, [reducedMotion]);
 
   // Tracker auto-sync: every completed chapter/episode is pushed to bound AniList / MAL entries.
   useEffect(
@@ -207,6 +221,30 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [toast],
   );
 
+  // The Suwayomi bridge of a sync server (`<server>/suwayomi`) only answers to a logged-in
+  // account, so the backend needs the session token — and must lose it on logout or when the
+  // URL stops being that server's bridge.
+  const social = useSocial();
+  const suwayomiUrl = settings?.suwayomiUrl;
+  const storedSuwayomiToken = settings?.suwayomiToken;
+  useEffect(() => {
+    if (suwayomiUrl === undefined) return;
+    const wanted = suwayomiTokenFor(suwayomiUrl, social.session);
+    if ((storedSuwayomiToken ?? '') === wanted) return;
+    let cancelled = false;
+    api()
+      .updateSettings({ suwayomiToken: wanted })
+      .then((next) => {
+        if (cancelled) return;
+        setSettings(next);
+        void refreshExtensions(true);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [suwayomiUrl, storedSuwayomiToken, social.session, refreshExtensions]);
+
   const extMap = useMemo(() => new Map(extensions.map((e) => [e.id, e])), [extensions]);
   const extensionById = useCallback((id: string) => extMap.get(id), [extMap]);
 
@@ -214,7 +252,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const imageUrl = useCallback(
     (url: string | undefined, headers?: Record<string, string>, sourceId?: string) => {
       if (!url) return '';
-      let h = headers;
+      // Saved entries that reach us without headers (sync server, shares, old rows) may carry
+      // `undefined` or an empty object: both fall back to a Referer derived from the source.
+      let h = headers && Object.keys(headers).length > 0 ? headers : undefined;
       if (!h && sourceId) {
         const ext = extMap.get(sourceId);
         if (ext?.baseUrl) h = { Referer: `${ext.baseUrl.replace(/\/+$/, '')}/` };
@@ -261,6 +301,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         url: entry.mediaUrl,
         title: entry.mediaTitle,
         thumbnailUrl: entry.thumbnailUrl,
+        headers: entry.headers,
       };
       try {
         const items = sortItemsAsc(await api().getChaptersOrEpisodes(entry.sourceId, entry.mediaUrl));

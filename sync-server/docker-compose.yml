@@ -33,6 +33,9 @@ services:
       KANIYOMI_MIRROR_CACHE_ASSETS: ${KANIYOMI_MIRROR_CACHE_ASSETS:-true}
       KANIYOMI_MIRROR_REQUIRE_AUTH: ${KANIYOMI_MIRROR_REQUIRE_AUTH:-false}
       KANIYOMI_MIRROR_EXTRA: ${KANIYOMI_MIRROR_EXTRA:-}
+      # Authenticated bridge: https://<server>/suwayomi → the suwayomi service below.
+      # Only Kaniyomi accounts can use it. Empty value disables it.
+      KANIYOMI_SUWAYOMI_URL: ${KANIYOMI_SUWAYOMI_URL-http://suwayomi:4567}
       KANIYOMI_MAX_BODY_MB: ${KANIYOMI_MAX_BODY_MB:-32}
       KANIYOMI_WORKER_THREADS: ${KANIYOMI_WORKER_THREADS:-2}
       RUST_LOG: ${RUST_LOG:-info}

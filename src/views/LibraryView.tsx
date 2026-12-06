@@ -6,6 +6,7 @@ import { api } from '@/lib/api';
 import { useAsync } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
 import { formatNumber, formatRelative, itemShort } from '@/lib/format';
+import { getPreferences, usePreference } from '@/lib/preferences';
 import { Cover } from '@/components/Cover';
 import { PosterCard, PosterGrid, PosterSkeleton } from '@/components/PosterCard';
 import {
@@ -27,14 +28,19 @@ type SortKey = 'recent' | 'added' | 'title';
 export function LibraryView({ active }: { active: boolean }) {
   const { mode, setMode, dataVersion, openDetail, navigate, extensionById } = useApp();
   const [query, setQuery] = useState('');
-  const [sort, setSort] = useState<SortKey>('recent');
+  const [sort, setSort] = useState<SortKey>(() => getPreferences().librarySort);
+  const showNsfw = usePreference('showNsfw');
   const [category, setCategory] = useState<string>('__all');
 
   // `active` is part of the loader deps → data refreshes every time the view becomes visible.
   const library = useAsync(() => api().getLibrary(), [dataVersion], active);
   const history = useAsync(() => api().getHistory(10), [dataVersion], active);
 
-  const entries = library.data ?? [];
+  // Global +18 filter (Ajustes → Biblioteca): hide titles from NSFW sources unless enabled.
+  const entries = useMemo(
+    () => (library.data ?? []).filter((e) => showNsfw || !extensionById(e.sourceId)?.nsfw),
+    [library.data, showNsfw, extensionById],
+  );
   const categories = useMemo(() => [...new Set(entries.map((e) => e.category).filter(Boolean))], [entries]);
 
   const counts = useMemo(
@@ -82,7 +88,7 @@ export function LibraryView({ active }: { active: boolean }) {
     openDetail({
       sourceId: e.sourceId,
       url: e.url,
-      seed: { id: e.mediaId, title: e.title, thumbnailUrl: e.thumbnailUrl, author: e.author, type: e.type, status: e.status },
+      seed: { id: e.mediaId, title: e.title, thumbnailUrl: e.thumbnailUrl, headers: e.headers, author: e.author, type: e.type, status: e.status },
     });
 
   return (
@@ -201,12 +207,14 @@ export function LibraryView({ active }: { active: boolean }) {
                   title={e.title}
                   type={e.type}
                   thumbnailUrl={e.thumbnailUrl}
+                  headers={e.headers}
                   sourceId={e.sourceId}
                   sourceLabel={extensionById(e.sourceId)?.name ?? e.sourceId}
                   subtitle={
                     p ? `${itemShort(p.type)} ${formatNumber(p.itemNumber)} · ${formatRelative(p.updatedAt)}` : e.author || 'Sin empezar'
                   }
                   progress={p && p.total > 0 ? (p.completed ? 1 : p.position / p.total) : undefined}
+                  unreadCount={e.unreadCount}
                   onClick={() => openEntry(e)}
                 />
               );
@@ -239,7 +247,7 @@ function ResumeCard({ entry, index, sourceName }: { entry: ProgressEntry; index:
       className="group relative flex h-[132px] w-[340px] shrink-0 animate-fade-up overflow-hidden rounded-2xl border border-line bg-panel text-left transition-all duration-300 hover:-translate-y-1 hover:border-crab/40 hover:shadow-poster"
       style={{ animationDelay: `${index * 40}ms` }}
     >
-      <Cover url={entry.thumbnailUrl} sourceId={entry.sourceId} title={entry.mediaTitle} className="h-full w-[88px] shrink-0" />
+      <Cover url={entry.thumbnailUrl} headers={entry.headers} sourceId={entry.sourceId} title={entry.mediaTitle} className="h-full w-[88px] shrink-0" />
       <div className="pointer-events-none absolute inset-0 bg-gradient-to-r from-transparent via-transparent to-crab/[0.06] opacity-0 transition-opacity group-hover:opacity-100" />
       <div className="relative flex min-w-0 flex-1 flex-col justify-between p-3.5">
         <div className="flex flex-col gap-1">

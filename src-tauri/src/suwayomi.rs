@@ -25,6 +25,28 @@ pub fn normalize_base_url(url: &str) -> String {
     u.trim_end_matches('/').to_string()
 }
 
+/// `(normalized base URL, bearer token)` of the Suwayomi bridge currently configured, if it
+/// needs a login. One slot is enough: the app talks to a single Suwayomi at a time.
+static BRIDGE_AUTH: std::sync::RwLock<Option<(String, String)>> = std::sync::RwLock::new(None);
+
+/// Registers (or, with an empty token, clears) the bearer token for the Suwayomi at `base`.
+/// Called at startup and whenever the Suwayomi settings change.
+pub fn set_bridge_auth(base: &str, token: &str) {
+    let token = token.trim();
+    let next = (!token.is_empty()).then(|| (normalize_base_url(base), token.to_string()));
+    *BRIDGE_AUTH.write().unwrap_or_else(|p| p.into_inner()) = next;
+}
+
+/// `Authorization` value for `url`, only when it points inside the configured bridge — the
+/// token is never sent to any other host or path. Used for GraphQL calls and by the image
+/// proxy for covers and pages.
+pub fn bridge_authorization(url: &str) -> Option<String> {
+    let guard = BRIDGE_AUTH.read().unwrap_or_else(|p| p.into_inner());
+    let (base, token) = guard.as_ref()?;
+    let inside = url.strip_prefix(base.as_str()).is_some_and(|rest| rest.starts_with('/'));
+    inside.then(|| format!("Bearer {token}"))
+}
+
 pub fn is_suwayomi_source_id(id: &str) -> bool {
     id.starts_with(SUWAYOMI_PREFIX)
 }
@@ -75,13 +97,34 @@ impl SuwayomiClient {
     }
 
     pub async fn gql(&self, base: &str, query: &str, variables: Value, timeout: Duration) -> Result<Value, String> {
+        self.gql_as(base, query, variables, timeout, None).await
+    }
+
+    /// `token`: explicit bearer for a URL that is not saved yet ("test connection");
+    /// otherwise the configured bridge token is used when `base` is the bridge.
+    async fn gql_as(
+        &self,
+        base: &str,
+        query: &str,
+        variables: Value,
+        timeout: Duration,
+        token: Option<&str>,
+    ) -> Result<Value, String> {
         let base = normalize_base_url(base);
         let endpoint = format!("{base}/api/graphql");
-        let res = self
+        let authorization = match token.map(str::trim).filter(|t| !t.is_empty()) {
+            Some(t) => Some(format!("Bearer {t}")),
+            None => bridge_authorization(&endpoint),
+        };
+        let mut req = self
             .client
             .post(&endpoint)
             .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
+            .header("Accept", "application/json");
+        if let Some(a) = authorization {
+            req = req.header("Authorization", a);
+        }
+        let res = req
             .json(&json!({ "query": query, "variables": variables }))
             .timeout(timeout)
             .send()
@@ -95,6 +138,11 @@ impl SuwayomiClient {
                     format!("Suwayomi request failed: {e}")
                 }
             })?;
+        if res.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(format!(
+                "El puente Suwayomi de {base} exige una sesión de Kaniyomi: inicia sesión en Comunidad con una cuenta de ese servidor"
+            ));
+        }
         if !res.status().is_success() {
             return Err(format!("Suwayomi responded HTTP {}", res.status()));
         }
@@ -110,8 +158,12 @@ impl SuwayomiClient {
     }
 
     pub async fn test_connection(&self, base: &str) -> SuwayomiStatus {
+        self.test_connection_as(base, None).await
+    }
+
+    pub async fn test_connection_as(&self, base: &str, token: Option<&str>) -> SuwayomiStatus {
         let q = "query KaniyomiPing { aboutServer { name version buildType } sources { totalCount } }";
-        match self.gql(base, q, json!({}), Duration::from_secs(8)).await {
+        match self.gql_as(base, q, json!({}), Duration::from_secs(8), token).await {
             Ok(data) => {
                 let about = &data["aboutServer"];
                 let name = about["name"].as_str().unwrap_or("Suwayomi-Server");
@@ -137,7 +189,14 @@ impl SuwayomiClient {
 
     fn absolute(base: &str, u: Option<&str>) -> Option<String> {
         let u = u.filter(|s| !s.is_empty())?;
-        let b = format!("{}/", normalize_base_url(base));
+        let norm = normalize_base_url(base);
+        // Suwayomi answers root-relative paths (`/api/v1/…`). They are relative to the Suwayomi
+        // base, which may itself live under a path (`https://server/suwayomi`), so a plain
+        // `Url::join` would drop that prefix.
+        if u.starts_with('/') && !u.starts_with("//") {
+            return Some(format!("{norm}{u}"));
+        }
+        let b = format!("{norm}/");
         Some(
             url::Url::parse(&b)
                 .and_then(|bu| bu.join(u))
@@ -399,6 +458,68 @@ mod tests {
         assert_eq!(normalize_base_url(" http://h:1/// "), "http://h:1");
         assert!(is_suwayomi_source_id("suwayomi:123"));
         assert!(!is_suwayomi_source_id("mangadex-en"));
+    }
+
+    #[test]
+    fn root_relative_paths_keep_the_bridge_prefix() {
+        let base = "https://sync.example/suwayomi/";
+        assert_eq!(
+            SuwayomiClient::absolute(base, Some("/api/v1/manga/7/thumbnail")).as_deref(),
+            Some("https://sync.example/suwayomi/api/v1/manga/7/thumbnail")
+        );
+        assert_eq!(
+            SuwayomiClient::absolute("http://h:4567", Some("/api/v1/manga/7/thumbnail")).as_deref(),
+            Some("http://h:4567/api/v1/manga/7/thumbnail")
+        );
+        assert_eq!(
+            SuwayomiClient::absolute(base, Some("https://cdn.example/a.jpg")).as_deref(),
+            Some("https://cdn.example/a.jpg")
+        );
+        assert_eq!(SuwayomiClient::absolute(base, Some("")), None);
+    }
+
+    /// One test owns the global bridge slot, so parallel tests cannot race on it.
+    #[tokio::test]
+    async fn bridge_token_is_sent_only_inside_the_bridge() {
+        async fn gql(headers: axum::http::HeaderMap, Json(_): Json<Value>) -> (axum::http::StatusCode, Json<Value>) {
+            match headers.get("authorization").and_then(|v| v.to_str().ok()) {
+                Some("Bearer s3cret") => (
+                    axum::http::StatusCode::OK,
+                    Json(json!({ "data": { "aboutServer": { "name": "Suwayomi-Server", "version": "v9" }, "sources": { "totalCount": 3 } } })),
+                ),
+                _ => (axum::http::StatusCode::UNAUTHORIZED, Json(json!({ "ok": false }))),
+            }
+        }
+        let app = Router::new().route("/suwayomi/api/graphql", post(gql));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let base = format!("{origin}/suwayomi");
+        let client = SuwayomiClient::new();
+
+        // No token configured: the bridge refuses and the error tells the user to log in.
+        let st = client.test_connection(&base).await;
+        assert!(!st.ok);
+        assert!(st.error.unwrap().contains("inicia sesión"));
+        // Explicit token for a URL that is not saved yet ("Probar conexión").
+        assert!(client.test_connection_as(&base, Some("s3cret")).await.ok);
+
+        set_bridge_auth(&format!("{base}/"), " s3cret ");
+        let st = client.test_connection(&base).await;
+        assert!(st.ok, "{:?}", st.error);
+        assert_eq!(st.source_count, Some(3));
+        assert_eq!(bridge_authorization(&format!("{base}/api/v1/manga/7/thumbnail")).as_deref(), Some("Bearer s3cret"));
+        // Never outside the bridge: sibling paths, look-alike prefixes, other hosts.
+        for other in [
+            format!("{origin}/api/sync/snapshot"),
+            format!("{base}-evil/api/graphql"),
+            base.clone(),
+            "https://uploads.mangadex.org/covers/a.jpg".to_string(),
+        ] {
+            assert_eq!(bridge_authorization(&other), None, "{other}");
+        }
+        set_bridge_auth(&base, "");
+        assert_eq!(bridge_authorization(&format!("{base}/api/graphql")), None);
     }
 
     #[tokio::test]

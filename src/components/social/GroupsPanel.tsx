@@ -1,40 +1,44 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   Crown,
   KeyRound,
-  MessagesSquare,
   Pause,
   Play,
   Plus,
+  Puzzle,
   Radio,
   RefreshCw,
-  Send,
+  Share2,
   Shield,
   Sparkles,
+  Trophy,
   UsersRound,
 } from 'lucide-react';
 import type { MediaItem, ProgressEntry } from '@shared/types';
-import type { GroupRecommendation, SocialGroup, UserProfile, WatchPartyState } from '@shared/social-types';
+import type { GroupMember, GroupRecommendation, SharedExtension, SocialGroup, UserProfile, WatchPartyState } from '@shared/social-types';
 import { useApp } from '@/context/AppContext';
 import { api, errorMessage } from '@/lib/api';
 import { useAsync } from '@/lib/hooks';
 import {
   broadcastWatchParty,
   createGroup,
+  deleteSharedExtension,
   getGroup,
   joinGroup,
   listGroups,
-  sendGroupMessage,
   type GroupDetail,
 } from '@/lib/socialClient';
-import { formatClock, formatRelative, formatTime, sortItemsAsc } from '@/lib/format';
+import { formatCount, formatRelative, formatTime, sortItemsAsc } from '@/lib/format';
 import { cn } from '@/lib/cn';
 import { Cover } from '@/components/Cover';
-import { Button, EmptyState, ErrorState, IconButton, Modal, Pill, Skeleton, Spinner, TextInput, TypePill } from '@/components/ui';
-import { Avatar, CopyChip, RatingStars } from './SocialBits';
+import { Button, EmptyState, ErrorState, IconButton, Modal, Pill, Segmented, Skeleton, Spinner, TextInput, TypePill } from '@/components/ui';
+import { Avatar, CopyChip, RatingStars, SectionTitle } from './SocialBits';
+import { SharedExtensionCard, ShareExtensionModal, useInstallSharedExtension } from './ExtensionShare';
+import { FriendProfileModal } from './FriendProfileModal';
 
-const POLL_MS = 4000;
+/** No chat any more → a calm refresh is enough for watch party / ranking. */
+const POLL_MS = 15_000;
 const PARTY_STALE_MS = 6 * 3600_000;
 
 export function GroupsPanel({ active, me }: { active: boolean; me: UserProfile }) {
@@ -163,7 +167,7 @@ function GroupList({
         <EmptyState
           kanji="会"
           title="Sin clubes todavía"
-          description="Crea un club para tu grupo de amigos: recomendaciones, chat rápido y watch parties."
+          description="Crea un club para tu grupo de amigos: ranking, recomendaciones, extensiones compartidas y watch parties."
           action={
             <Button variant="primary" icon={Plus} onClick={() => setCreateOpen(true)}>
               Crear mi primer club
@@ -235,15 +239,23 @@ function GroupList({
 
 /* ───────────────────────── detail ───────────────────────── */
 
+type RankMetric = 'chapters' | 'episodes' | 'hours';
+
+const METRIC: Record<RankMetric, { label: string; value: (u: UserProfile) => number; fmt: (n: number) => string }> = {
+  chapters: { label: 'Capítulos', value: (u) => u.stats?.chaptersCompleted ?? 0, fmt: (n) => formatCount(n) },
+  episodes: { label: 'Episodios', value: (u) => u.stats?.episodesCompleted ?? 0, fmt: (n) => formatCount(n) },
+  hours: { label: 'Horas de anime', value: (u) => Math.round(((u.stats?.animeMinutesWatched ?? 0) / 60) * 10) / 10, fmt: (n) => `${n} h` },
+};
+
 function GroupDetailView({ groupId, active, me, onBack }: { groupId: string; active: boolean; me: UserProfile; onBack: () => void }) {
   const { toast, openDetail, openPlayback, player } = useApp();
   const [detail, setDetail] = useState<GroupDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [draft, setDraft] = useState('');
-  const [sending, setSending] = useState(false);
   const [partyBusy, setPartyBusy] = useState(false);
-  const chatRef = useRef<HTMLDivElement>(null);
-  const stickToBottom = useRef(true);
+  const [metric, setMetric] = useState<RankMetric>('chapters');
+  const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [shareOpen, setShareOpen] = useState(false);
+  const { install, installing, isInstalled } = useInstallSharedExtension();
 
   const load = useCallback(async () => {
     try {
@@ -255,7 +267,7 @@ function GroupDetailView({ groupId, active, me, onBack }: { groupId: string; act
     }
   }, [groupId]);
 
-  // Initial load + auto-poll while visible.
+  // Initial load + calm auto-refresh while visible (watch party / ranking).
   useEffect(() => {
     void load();
   }, [load]);
@@ -267,27 +279,10 @@ function GroupDetailView({ groupId, active, me, onBack }: { groupId: string; act
     return () => window.clearInterval(t);
   }, [active, load]);
 
-  const messages = useMemo(() => [...(detail?.messages ?? [])].sort((a, b) => a.createdAt - b.createdAt), [detail?.messages]);
-  useEffect(() => {
-    const el = chatRef.current;
-    if (el && stickToBottom.current) el.scrollTop = el.scrollHeight;
-  }, [messages.length]);
-
-  const send = async () => {
-    const body = draft.trim();
-    if (!body) return;
-    setSending(true);
-    try {
-      const msg = await sendGroupMessage(groupId, body);
-      setDetail((d) => (d ? { ...d, messages: [...d.messages.filter((m) => m.id !== msg.id), msg] } : d));
-      setDraft('');
-      stickToBottom.current = true;
-    } catch (e) {
-      toast(errorMessage(e), 'error');
-    } finally {
-      setSending(false);
-    }
-  };
+  const ranking = useMemo(() => {
+    const m = METRIC[metric];
+    return [...(detail?.members ?? [])].sort((a, b) => m.value(b.user) - m.value(a.user));
+  }, [detail?.members, metric]);
 
   /* ── watch party ── */
   const party = detail?.watchParty && Date.now() - detail.watchParty.updatedAt < PARTY_STALE_MS ? detail.watchParty : null;
@@ -299,43 +294,41 @@ function GroupDetailView({ groupId, active, me, onBack }: { groupId: string; act
       let next: WatchPartyState;
       if (stop && party) {
         next = { ...party, isPlaying: false, updatedAt: Date.now() };
+      } else if (player) {
+        const ep = player.items[player.index];
+        const saved = (await api().getProgressForMedia(player.media.id)).find((p) => p.itemUrl === ep.url);
+        next = {
+          groupId,
+          hostUserId: me.id,
+          hostDisplayName: me.displayName,
+          sourceId: player.media.sourceId,
+          mediaUrl: player.media.url,
+          mediaTitle: player.media.title,
+          episodeUrl: ep.url,
+          episodeName: ep.name,
+          positionSecs: saved?.position ?? 0,
+          isPlaying: true,
+          updatedAt: Date.now(),
+        };
       } else {
-        if (player) {
-          const ep = player.items[player.index];
-          const saved = (await api().getProgressForMedia(player.media.id)).find((p) => p.itemUrl === ep.url);
-          next = {
-            groupId,
-            hostUserId: me.id,
-            hostDisplayName: me.displayName,
-            sourceId: player.media.sourceId,
-            mediaUrl: player.media.url,
-            mediaTitle: player.media.title,
-            episodeUrl: ep.url,
-            episodeName: ep.name,
-            positionSecs: saved?.position ?? 0,
-            isPlaying: true,
-            updatedAt: Date.now(),
-          };
-        } else {
-          const entry: ProgressEntry | undefined = (await api().getHistory(50)).find((h) => h.type === 'anime');
-          if (!entry) {
-            toast('No hay ningún episodio reciente. Empieza a ver un anime y vuelve a intentarlo.', 'error');
-            return;
-          }
-          next = {
-            groupId,
-            hostUserId: me.id,
-            hostDisplayName: me.displayName,
-            sourceId: entry.sourceId,
-            mediaUrl: entry.mediaUrl,
-            mediaTitle: entry.mediaTitle,
-            episodeUrl: entry.itemUrl,
-            episodeName: entry.itemName,
-            positionSecs: entry.completed ? 0 : entry.position,
-            isPlaying: true,
-            updatedAt: Date.now(),
-          };
+        const entry: ProgressEntry | undefined = (await api().getHistory(50)).find((h) => h.type === 'anime');
+        if (!entry) {
+          toast('No hay ningún episodio reciente. Empieza a ver un anime y vuelve a intentarlo.', 'error');
+          return;
         }
+        next = {
+          groupId,
+          hostUserId: me.id,
+          hostDisplayName: me.displayName,
+          sourceId: entry.sourceId,
+          mediaUrl: entry.mediaUrl,
+          mediaTitle: entry.mediaTitle,
+          episodeUrl: entry.itemUrl,
+          episodeName: entry.itemName,
+          positionSecs: entry.completed ? 0 : entry.position,
+          isPlaying: true,
+          updatedAt: Date.now(),
+        };
       }
       const saved = await broadcastWatchParty(groupId, next);
       setDetail((d) => (d ? { ...d, watchParty: saved ?? next } : d));
@@ -373,19 +366,38 @@ function GroupDetailView({ groupId, active, me, onBack }: { groupId: string; act
     }
   };
 
+  const removeExt = async (ext: SharedExtension) => {
+    try {
+      await deleteSharedExtension(ext.id);
+      setDetail((d) => (d ? { ...d, sharedExtensions: (d.sharedExtensions ?? []).filter((e) => e.id !== ext.id) } : d));
+      toast(`«${ext.name}» retirada del club`);
+    } catch (e) {
+      toast(errorMessage(e), 'error');
+    }
+  };
+
   if (!detail) {
     return (
       <div className="flex flex-col gap-4">
         <Button variant="ghost" size="sm" icon={ArrowLeft} onClick={onBack} className="self-start">
           Clubes
         </Button>
-        {error ? <ErrorState message={error} onRetry={load} /> : <div className="flex justify-center py-16"><Spinner size={26} /></div>}
+        {error ? (
+          <ErrorState message={error} onRetry={load} />
+        ) : (
+          <div className="flex justify-center py-16">
+            <Spinner size={26} />
+          </div>
+        )}
       </div>
     );
   }
 
-  const { group, members, recommendations } = detail;
+  const { group, recommendations } = detail;
   const recs = [...recommendations].sort((a, b) => b.createdAt - a.createdAt);
+  const clubExts = [...(detail.sharedExtensions ?? [])].sort((a, b) => b.createdAt - a.createdAt);
+  const m = METRIC[metric];
+  const top = Math.max(1, ...ranking.map((r) => m.value(r.user)));
 
   return (
     <div className="flex flex-col gap-5">
@@ -400,6 +412,9 @@ function GroupDetailView({ groupId, active, me, onBack }: { groupId: string; act
               <Pill tone={group.myRole === 'owner' ? 'amber' : 'neutral'}>{roleLabel(group.myRole)}</Pill>
             </div>
             <p className="text-[13px] text-muted">{group.description || 'Sin descripción.'}</p>
+            <span className="flex items-center gap-1.5 text-[11.5px] text-faint">
+              <UsersRound size={12} /> {detail.members.length} miembros · {recs.length} recomendaciones · {clubExts.length} extensiones
+            </span>
           </div>
           <div className="flex items-center gap-2">
             <CopyChip label="Invitación" value={group.inviteCode} />
@@ -415,27 +430,19 @@ function GroupDetailView({ groupId, active, me, onBack }: { groupId: string; act
           party?.isPlaying ? 'border-crab/40 bg-gradient-to-r from-crab/[0.14] via-crab/[0.05] to-transparent' : 'border-line bg-panel',
         )}
       >
-        <span
-          className={cn(
-            'relative flex size-10 items-center justify-center rounded-full',
-            party?.isPlaying ? 'bg-crab text-[#1a0d05]' : 'bg-card text-faint',
-          )}
-        >
+        <span className={cn('relative flex size-10 items-center justify-center rounded-full', party?.isPlaying ? 'bg-crab text-[#1a0d05]' : 'bg-card text-faint')}>
           {party?.isPlaying && <span className="absolute inset-0 animate-ping rounded-full bg-crab/40" />}
           <Radio size={18} className="relative" />
         </span>
         <div className="flex min-w-0 flex-1 flex-col">
           {party ? (
             <>
-              <span className="text-[11px] font-semibold uppercase tracking-[0.14em] text-glow">
-                Watch Party · {party.isPlaying ? 'en directo' : 'en pausa'}
-              </span>
+              <span className="text-[11px] font-semibold uppercase tracking-[0.14em] text-glow">Watch Party · {party.isPlaying ? 'en directo' : 'en pausa'}</span>
               <span className="truncate font-display text-[15px] font-semibold text-bone">
                 {party.mediaTitle} <span className="text-muted">· {party.episodeName}</span>
               </span>
               <span className="text-xs text-faint">
-                {iAmHost ? 'Tú eres el anfitrión' : `Anfitrión: ${party.hostDisplayName}`} · {formatTime(party.positionSecs)} ·{' '}
-                {formatRelative(party.updatedAt)}
+                {iAmHost ? 'Tú eres el anfitrión' : `Anfitrión: ${party.hostDisplayName}`} · {formatTime(party.positionSecs)} · {formatRelative(party.updatedAt)}
               </span>
             </>
           ) : (
@@ -456,116 +463,162 @@ function GroupDetailView({ groupId, active, me, onBack }: { groupId: string; act
           </Button>
         )}
         <Button variant={party?.isPlaying && !iAmHost ? 'secondary' : 'outline'} icon={Radio} loading={partyBusy} onClick={() => broadcast(false)}>
-          {iAmHost ? 'Actualizar episodio' : 'Transmitir mi episodio'}
+          {iAmHost ? 'Actualizar episodio' : 'Iniciar watch party'}
         </Button>
       </div>
 
-      <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_380px]">
-        {/* Recommendations */}
-        <section className="flex min-w-0 flex-col gap-3">
-          <div className="flex items-center gap-2">
-            <Sparkles size={17} className="text-crab" />
-            <h3 className="font-display text-[17px] font-semibold text-bone">Recomendaciones del club</h3>
-            <span className="font-mono text-xs text-faint">{recs.length}</span>
-          </div>
-          {recs.length === 0 ? (
-            <EmptyState
-              compact
-              kanji="推"
-              title="Sin recomendaciones"
-              description="Abre la ficha de cualquier manga o anime y pulsa «Recomendar a un grupo»."
-            />
-          ) : (
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 2xl:grid-cols-3">
-              {recs.map((r) => (
-                <RecommendationCard key={r.id} rec={r} onOpen={() => openDetail({ sourceId: r.sourceId, url: r.mediaUrl, seed: { title: r.title, thumbnailUrl: r.thumbnailUrl, type: r.mediaType } })} />
-              ))}
-            </div>
-          )}
-        </section>
-
-        <div className="flex flex-col gap-5">
-          {/* Chat */}
-          <section className="flex h-[440px] flex-col overflow-hidden rounded-2xl border border-line bg-panel">
-            <div className="flex items-center gap-2 border-b border-line px-4 py-3">
-              <MessagesSquare size={16} className="text-crab" />
-              <h3 className="font-display text-[14.5px] font-semibold text-bone">Chat rápido del club</h3>
-              <span className="ml-auto flex items-center gap-1.5 text-[10.5px] text-faint">
-                <span className={cn('size-1.5 rounded-full', error ? 'bg-danger' : 'bg-jade')} />
-                {error ? 'reconectando…' : 'en vivo'}
-              </span>
-            </div>
-            <div
-              ref={chatRef}
-              onScroll={(e) => {
-                const el = e.currentTarget;
-                stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
-              }}
-              className="k-scroll flex flex-1 flex-col gap-2.5 overflow-y-auto px-4 py-3"
-            >
-              {messages.length === 0 ? (
-                <p className="m-auto text-center text-[13px] text-faint">Rompe el hielo: ¿qué estáis leyendo?</p>
-              ) : (
-                messages.map((m, i) => {
-                  const mine = m.userId === me.id;
-                  const grouped = i > 0 && messages[i - 1].userId === m.userId && m.createdAt - messages[i - 1].createdAt < 5 * 60_000;
-                  return (
-                    <div key={m.id} className={cn('flex gap-2', mine && 'flex-row-reverse', grouped && '-mt-1.5')}>
-                      {!mine && (grouped ? <span className="w-7 shrink-0" /> : <Avatar url={m.avatarUrl} name={m.displayName} size={28} />)}
-                      <div className={cn('flex max-w-[78%] flex-col', mine ? 'items-end' : 'items-start')}>
-                        {!grouped && !mine && <span className="mb-0.5 text-[11px] font-semibold text-muted">{m.displayName}</span>}
-                        <span
-                          className={cn(
-                            'rounded-2xl px-3 py-1.5 text-[13.5px] leading-snug break-words whitespace-pre-wrap',
-                            mine ? 'rounded-br-md bg-crab/90 text-[#1a0d05]' : 'rounded-bl-md bg-card text-bone',
-                          )}
-                          title={formatClock(m.createdAt)}
-                        >
-                          {m.body}
-                        </span>
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-            <form
-              className="flex gap-2 border-t border-line p-3"
-              onSubmit={(e) => {
-                e.preventDefault();
-                void send();
-              }}
-            >
-              <TextInput value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="Escribe un mensaje…" maxLength={1000} className="flex-1" />
-              <Button type="submit" variant="primary" icon={Send} loading={sending} disabled={!draft.trim()} aria-label="Enviar" />
-            </form>
+      <div className="grid gap-6 xl:grid-cols-[minmax(0,1fr)_380px]">
+        <div className="flex min-w-0 flex-col gap-6">
+          {/* Recommendations */}
+          <section className="flex flex-col gap-3">
+            <SectionTitle icon={Sparkles} title="Recomendaciones del club" count={recs.length} />
+            {recs.length === 0 ? (
+              <EmptyState compact kanji="推" title="Sin recomendaciones" description="Abre la ficha de cualquier manga o anime y pulsa «Compartir» → «A un grupo»." />
+            ) : (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 2xl:grid-cols-3">
+                {recs.map((r) => (
+                  <RecommendationCard
+                    key={r.id}
+                    rec={r}
+                    onOpen={() => openDetail({ sourceId: r.sourceId, url: r.mediaUrl, seed: { title: r.title, thumbnailUrl: r.thumbnailUrl, type: r.mediaType } })}
+                  />
+                ))}
+              </div>
+            )}
           </section>
 
-          {/* Members */}
-          <section className="flex flex-col gap-2 rounded-2xl border border-line bg-panel p-4">
-            <h3 className="flex items-center gap-2 font-display text-[14.5px] font-semibold text-bone">
-              <UsersRound size={16} className="text-crab" /> Miembros <span className="font-mono text-xs text-faint">{members.length}</span>
-            </h3>
-            <ul className="flex flex-col gap-1">
-              {members.map((m) => (
-                <li key={m.user.id} className="flex items-center gap-2.5 rounded-lg px-1.5 py-1.5">
-                  <Avatar url={m.user.avatarUrl} name={m.user.displayName} size={30} />
-                  <div className="flex min-w-0 flex-1 flex-col">
-                    <span className="truncate text-[13px] font-medium text-bone">
-                      {m.user.displayName} {m.user.id === me.id && <span className="text-faint">(tú)</span>}
-                    </span>
-                    <span className="truncate text-[11px] text-faint">
-                      {m.user.shareActivity && m.user.currentlyActive ? `${m.user.currentlyActive.title} · ${m.user.currentlyActive.itemName}` : `@${m.user.username}`}
-                    </span>
-                  </div>
-                  {m.role === 'owner' ? <Crown size={13} className="text-amber" /> : m.role === 'mod' ? <Shield size={13} className="text-jade" /> : null}
-                </li>
-              ))}
-            </ul>
+          {/* Club extensions */}
+          <section className="flex flex-col gap-3">
+            <SectionTitle
+              icon={Puzzle}
+              title="Extensiones del club"
+              count={clubExts.length}
+              action={
+                <Button size="sm" variant="outline" icon={Share2} onClick={() => setShareOpen(true)}>
+                  Compartir en el club
+                </Button>
+              }
+            />
+            {clubExts.length === 0 ? (
+              <EmptyState
+                compact
+                kanji="拡"
+                title="Sin extensiones fijadas"
+                description="Fija aquí tus extensiones Kaniyomi, paquetes Keiyoushi o repos para que todo el club las instale con un clic."
+              />
+            ) : (
+              <div className="grid gap-3 md:grid-cols-2 2xl:grid-cols-3">
+                {clubExts.map((ext) => (
+                  <SharedExtensionCard
+                    key={ext.id}
+                    ext={ext}
+                    mine={ext.userId === me.id}
+                    installing={installing === ext.id}
+                    installed={isInstalled(ext)}
+                    onInstall={() => install(ext)}
+                    onDelete={() => removeExt(ext)}
+                    onOpenProfile={() => {
+                      const member = detail.members.find((x) => x.user.id === ext.userId);
+                      setProfile(member?.user ?? ({ username: ext.username, displayName: ext.displayName } as UserProfile));
+                    }}
+                  />
+                ))}
+              </div>
+            )}
           </section>
         </div>
+
+        {/* Ranking */}
+        <section className="flex h-fit flex-col gap-3 rounded-2xl border border-line bg-panel p-4">
+          <SectionTitle icon={Trophy} title="Ranking del club" count={ranking.length} />
+          <Segmented<RankMetric>
+            size="sm"
+            value={metric}
+            onChange={setMetric}
+            className="self-start"
+            options={[
+              { value: 'chapters', label: 'Capítulos' },
+              { value: 'episodes', label: 'Episodios' },
+              { value: 'hours', label: 'Horas' },
+            ]}
+          />
+          <ol className="flex flex-col gap-1">
+            {ranking.map((row, i) => (
+              <RankRow
+                key={row.user.id}
+                row={row}
+                rank={i + 1}
+                value={m.value(row.user)}
+                max={top}
+                fmt={m.fmt}
+                isMe={row.user.id === me.id}
+                onOpen={() => setProfile(row.user)}
+              />
+            ))}
+          </ol>
+          <p className="text-[11px] text-faint">{m.label} según lo sincronizado con el servidor. Pulsa un miembro para ver su perfil.</p>
+        </section>
       </div>
+
+      <ShareExtensionModal
+        open={shareOpen}
+        onClose={() => setShareOpen(false)}
+        groups={[group]}
+        defaultGroupId={group.id}
+        onShared={(ext) => setDetail((d) => (d ? { ...d, sharedExtensions: [ext, ...(d.sharedExtensions ?? []).filter((e) => e.id !== ext.id)] } : d))}
+      />
+      <FriendProfileModal username={profile?.username ?? null} seed={profile?.id ? profile : undefined} onClose={() => setProfile(null)} />
     </div>
+  );
+}
+
+const MEDAL = ['#f0b44c', '#c9c2bb', '#c98a5a'];
+
+function RankRow({
+  row,
+  rank,
+  value,
+  max,
+  fmt,
+  isMe,
+  onOpen,
+}: {
+  row: GroupMember;
+  rank: number;
+  value: number;
+  max: number;
+  fmt: (n: number) => string;
+  isMe: boolean;
+  onOpen: () => void;
+}) {
+  const hidden = row.user.shareStats === false && !isMe;
+  return (
+    <li>
+      <button
+        type="button"
+        onClick={onOpen}
+        className={cn('flex w-full items-center gap-2.5 rounded-xl px-2 py-2 text-left transition-colors hover:bg-white/[0.04]', isMe && 'bg-crab/[0.06]')}
+      >
+        <span
+          className="flex size-6 shrink-0 items-center justify-center rounded-full font-mono text-[11px] font-bold"
+          style={rank <= 3 ? { background: `${MEDAL[rank - 1]}22`, color: MEDAL[rank - 1] } : { color: 'var(--color-faint)' }}
+        >
+          {rank}
+        </span>
+        <Avatar url={row.user.avatarUrl} name={row.user.displayName} size={30} />
+        <div className="flex min-w-0 flex-1 flex-col gap-1">
+          <span className="flex items-center gap-1.5 text-[13px] font-medium text-bone">
+            <span className="truncate">{row.user.displayName}</span>
+            {isMe && <span className="text-faint">(tú)</span>}
+            {row.role === 'owner' ? <Crown size={12} className="shrink-0 text-amber" /> : row.role === 'mod' ? <Shield size={12} className="shrink-0 text-jade" /> : null}
+          </span>
+          <div className="h-1.5 overflow-hidden rounded-full bg-white/[0.06]">
+            <div className="h-full rounded-full bg-gradient-to-r from-crab to-glow" style={{ width: hidden ? '0%' : `${(value / max) * 100}%` }} />
+          </div>
+        </div>
+        <span className="w-14 shrink-0 text-right font-mono text-[11.5px] text-bone/85 tabular-nums">{hidden ? '—' : fmt(value)}</span>
+      </button>
+    </li>
   );
 }
 
@@ -577,14 +630,9 @@ function RecommendationCard({ rec, onOpen }: { rec: GroupRecommendation; onOpen:
   return (
     <button
       onClick={onOpen}
-      className="group flex gap-3 rounded-2xl border border-line bg-panel p-3 text-left transition-all hover:-translate-y-0.5 hover:border-crab/40 hover:bg-card"
+      className="group flex gap-3 rounded-2xl border border-line bg-panel p-3 text-left transition-[transform,border-color,background-color] hover:-translate-y-0.5 hover:border-crab/40 hover:bg-card"
     >
-      <Cover
-        url={rec.thumbnailUrl}
-        sourceId={rec.sourceId}
-        title={rec.title}
-        className="aspect-[2/3] w-[74px] shrink-0 rounded-lg shadow-poster transition-transform group-hover:scale-[1.02]"
-      />
+      <Cover url={rec.thumbnailUrl} sourceId={rec.sourceId} title={rec.title} className="aspect-[2/3] w-[74px] shrink-0 rounded-lg border border-line" />
       <div className="flex min-w-0 flex-1 flex-col gap-1.5">
         <TypePill type={rec.mediaType} className="self-start" />
         <span className="line-clamp-2 font-display text-[14px] font-semibold leading-snug text-bone group-hover:text-glow">{rec.title}</span>

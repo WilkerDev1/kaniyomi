@@ -11,8 +11,8 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde_json::{Map, Value};
 
 use crate::models::{
-    now_ms, validate_media_type, AppSettings, ExternalRepoConfig, LibraryEntry, MediaItemInput,
-    ProgressEntry, ProgressInput,
+    headers_from_value, now_ms, validate_media_type, AppSettings, ExternalRepoConfig, LibraryEntry,
+    MediaItemInput, ProgressEntry, ProgressInput, SourceHeaders, DEFAULT_SUWAYOMI_URL, LAN_SUWAYOMI_URL,
 };
 
 pub struct DefaultRepo {
@@ -40,7 +40,8 @@ pub const DEFAULT_REPOS: [DefaultRepo; 2] = [
     },
 ];
 
-const SCHEMA_VERSION: i64 = 1;
+/// 2 — `progress.headers` (per-title request headers, see [`SourceHeaders`]).
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS library (
@@ -73,6 +74,7 @@ CREATE TABLE IF NOT EXISTS progress (
   total         REAL NOT NULL DEFAULT 0,
   completed     INTEGER NOT NULL DEFAULT 0,
   updated_at    INTEGER NOT NULL,
+  headers       TEXT,
   PRIMARY KEY (media_id, item_url)
 );
 CREATE INDEX IF NOT EXISTS idx_progress_updated ON progress(updated_at DESC);
@@ -100,7 +102,21 @@ CREATE TABLE IF NOT EXISTS extension_state (
 );
 "#;
 
+/// The library row of the same title, used as a header fallback for progress rows saved
+/// before `progress.headers` existed.
+const LIBRARY_DATA_OF_P: &str = "(SELECT l.data FROM library l WHERE l.media_id = p.media_id) AS library_data";
+
 type DbResult<T> = Result<T, String>;
+
+/// Headers stored as a bare JSON object (`progress.headers`).
+fn headers_from_json(text: Option<String>) -> Option<SourceHeaders> {
+    headers_from_value(&serde_json::from_str::<Value>(&text?).ok()?)
+}
+
+/// Headers of a serialized `MediaItem` (`library.data`).
+fn media_headers_from_json(text: Option<String>) -> Option<SourceHeaders> {
+    headers_from_value(serde_json::from_str::<Value>(&text?).ok()?.get("headers")?)
+}
 
 fn sql_err(e: rusqlite::Error) -> String {
     format!("Database error: {e}")
@@ -167,6 +183,16 @@ impl Database {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(sql_err)?;
+        // v1 → v2: databases created before `progress.headers` keep their rows; the column is
+        // simply added (checked by name so a half-applied upgrade can never fail twice).
+        let has_progress_headers = conn
+            .prepare("SELECT 1 FROM pragma_table_info('progress') WHERE name = 'headers'")
+            .and_then(|mut s| s.exists([]))
+            .map_err(sql_err)?;
+        if !has_progress_headers {
+            conn.execute("ALTER TABLE progress ADD COLUMN headers TEXT", [])
+                .map_err(sql_err)?;
+        }
         if version < 1 {
             let now = now_ms();
             for repo in DEFAULT_REPOS.iter() {
@@ -177,6 +203,19 @@ impl Database {
                 )
                 .map_err(sql_err)?;
             }
+        }
+        // v2 → v3: the Suwayomi default moved from the LAN address to the authenticated bridge
+        // on the sync server. Only a stored value equal to the old default is rewritten, once;
+        // a user who switches back to the LAN address afterwards keeps it.
+        if version < 3 {
+            conn.execute(
+                "UPDATE settings SET value = ?1 WHERE key = 'suwayomiUrl' AND value = ?2",
+                params![
+                    Value::String(DEFAULT_SUWAYOMI_URL.into()).to_string(),
+                    Value::String(LAN_SUWAYOMI_URL.into()).to_string()
+                ],
+            )
+            .map_err(sql_err)?;
         }
         if version != SCHEMA_VERSION {
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)
@@ -278,6 +317,7 @@ impl Database {
             added_at: r.get("added_at")?,
             last_updated_at: r.get("last_updated_at")?,
             unread_count: r.get::<_, Option<i64>>("unread_count").unwrap_or(None),
+            headers: media_headers_from_json(r.get::<_, Option<String>>("data").unwrap_or(None)),
         })
     }
 
@@ -371,6 +411,10 @@ impl Database {
             total: r.get("total")?,
             completed: r.get::<_, i64>("completed")? == 1,
             updated_at: r.get("updated_at")?,
+            // Own headers first; older rows fall back to the saved library item of the title.
+            headers: headers_from_json(r.get::<_, Option<String>>("headers").unwrap_or(None)).or_else(|| {
+                media_headers_from_json(r.get::<_, Option<String>>("library_data").unwrap_or(None))
+            }),
         })
     }
 
@@ -379,12 +423,14 @@ impl Database {
         let limit = limit.unwrap_or(50).clamp(1, 1000);
         self.with(|c| {
             let mut stmt = c.prepare(
-                "SELECT * FROM (
-                   SELECT p.*, ROW_NUMBER() OVER (PARTITION BY p.media_id ORDER BY p.updated_at DESC, p.rowid DESC) AS rn
-                     FROM progress p
-                 ) WHERE rn = 1
-                 ORDER BY updated_at DESC
-                 LIMIT ?1",
+                &format!(
+                    "SELECT p.*, {LIBRARY_DATA_OF_P} FROM (
+                       SELECT q.*, ROW_NUMBER() OVER (PARTITION BY q.media_id ORDER BY q.updated_at DESC, q.rowid DESC) AS rn
+                         FROM progress q
+                     ) p WHERE p.rn = 1
+                     ORDER BY p.updated_at DESC
+                     LIMIT ?1"
+                ),
             )?;
             let rows = stmt.query_map(params![limit], Self::row_to_progress)?;
             rows.collect()
@@ -393,9 +439,10 @@ impl Database {
 
     pub fn get_progress_for_media(&self, media_id: &str) -> DbResult<Vec<ProgressEntry>> {
         self.with(|c| {
-            let mut stmt = c.prepare(
-                "SELECT * FROM progress WHERE media_id = ?1 ORDER BY item_number ASC, updated_at DESC",
-            )?;
+            let mut stmt = c.prepare(&format!(
+                "SELECT p.*, {LIBRARY_DATA_OF_P} FROM progress p
+                  WHERE p.media_id = ?1 ORDER BY p.item_number ASC, p.updated_at DESC"
+            ))?;
             let rows = stmt.query_map(params![media_id], Self::row_to_progress)?;
             rows.collect()
         })
@@ -422,19 +469,22 @@ impl Database {
             total: finite(entry.total),
             completed: entry.completed,
             updated_at: now,
+            headers: entry.headers,
         };
+        let headers_json = out.headers.as_ref().and_then(|h| serde_json::to_string(h).ok());
         self.with(|c| {
             let tx = c.unchecked_transaction()?;
             tx.execute(
                 "INSERT INTO progress (media_id, item_url, source_id, type, media_title, media_url, thumbnail_url,
-                                       item_name, item_number, position, total, completed, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                                       item_name, item_number, position, total, completed, updated_at, headers)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                  ON CONFLICT(media_id, item_url) DO UPDATE SET
                    source_id = excluded.source_id, type = excluded.type, media_title = excluded.media_title,
                    media_url = excluded.media_url, thumbnail_url = excluded.thumbnail_url,
                    item_name = excluded.item_name, item_number = excluded.item_number,
                    position = excluded.position, total = excluded.total,
-                   completed = excluded.completed, updated_at = excluded.updated_at",
+                   completed = excluded.completed, updated_at = excluded.updated_at,
+                   headers = COALESCE(excluded.headers, progress.headers)",
                 params![
                     out.media_id,
                     out.item_url,
@@ -448,7 +498,8 @@ impl Database {
                     out.position,
                     out.total,
                     out.completed as i64,
-                    out.updated_at
+                    out.updated_at,
+                    headers_json
                 ],
             )?;
             // Keep library ordering fresh when the user reads/watches something they follow.
@@ -595,6 +646,29 @@ mod tests {
     }
 
     #[test]
+    fn moves_the_old_lan_suwayomi_default_to_the_bridge_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kaniyomi.db");
+        let defaults = AppSettings::defaults("x".into());
+        // A v2 install that had the old LAN default stored explicitly.
+        {
+            let db = Database::open(&path, defaults.clone()).unwrap();
+            db.update_settings(&json!({ "suwayomiUrl": LAN_SUWAYOMI_URL })).unwrap();
+            db.with(|c| c.pragma_update(None, "user_version", 2)).unwrap();
+        }
+        let db = Database::open(&path, defaults.clone()).unwrap();
+        let s = db.get_settings().unwrap();
+        assert_eq!(s.suwayomi_url, DEFAULT_SUWAYOMI_URL);
+        assert_eq!(s.suwayomi_token, "");
+        // Going back to the LAN address afterwards is respected across restarts.
+        db.update_settings(&json!({ "suwayomiUrl": LAN_SUWAYOMI_URL, "suwayomiToken": "abc" })).unwrap();
+        drop(db);
+        let s = Database::open(&path, defaults).unwrap().get_settings().unwrap();
+        assert_eq!(s.suwayomi_url, LAN_SUWAYOMI_URL);
+        assert_eq!(s.suwayomi_token, "abc");
+    }
+
+    #[test]
     fn seeds_default_repos() {
         let db = db();
         let repos = db.list_external_repos().unwrap();
@@ -664,6 +738,7 @@ mod tests {
                 position: 3.0,
                 total: 10.0,
                 completed: i == 0,
+                headers: None,
             })
             .unwrap();
         }
@@ -680,6 +755,122 @@ mod tests {
         assert!(v.get("thumbnailUrl").is_none());
         db.remove_from_library("src::/m/1").unwrap();
         assert!(db.get_library().unwrap().is_empty());
+    }
+
+    fn progress_input(media_id: &str, item_url: &str, headers: Option<Value>) -> ProgressInput {
+        let mut v = json!({
+            "mediaId": media_id, "sourceId": "src", "type": "manga", "mediaTitle": "One",
+            "mediaUrl": "/m/1", "itemUrl": item_url, "itemName": "Ch", "itemNumber": 1,
+            "position": 1, "total": 10, "completed": false
+        });
+        if let Some(h) = headers {
+            v["headers"] = h;
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn saved_entries_keep_the_source_headers() {
+        let db = db();
+        let headers = json!({ "Referer": "https://site.example/", "User-Agent": "Kani/1 (ñ)" });
+        let expected: SourceHeaders = serde_json::from_value(headers.clone()).unwrap();
+
+        // Library: headers come back from the persisted MediaItem blob, on add and on list.
+        let item = json!({
+            "id": "src::/m/1", "sourceId": "src", "type": "manga", "url": "/m/1", "title": "One",
+            "thumbnailUrl": "https://cdn.example/1.jpg", "headers": headers
+        });
+        let added = db.add_to_library(&item, None).unwrap();
+        assert_eq!(added.headers.as_ref(), Some(&expected));
+        let lib = db.get_library().unwrap();
+        assert_eq!(lib[0].headers.as_ref(), Some(&expected));
+        assert_eq!(serde_json::to_value(&lib[0]).unwrap()["headers"], headers);
+
+        // Items saved without headers (sync server, shares) serialize without the key, and
+        // junk in the blob is ignored instead of failing the whole library.
+        let bare = json!({ "id": "src::/m/2", "sourceId": "src", "type": "manga", "url": "/m/2", "title": "Two" });
+        assert!(db.add_to_library(&bare, None).unwrap().headers.is_none());
+        let junk = json!({
+            "id": "src::/m/3", "sourceId": "src", "type": "manga", "url": "/m/3", "title": "Three",
+            "headers": { "Referer": "https://ok.example/", "X-Num": 7, "": "x" }
+        });
+        let junk_entry = db.add_to_library(&junk, None).unwrap();
+        assert_eq!(junk_entry.headers.unwrap().into_iter().collect::<Vec<_>>(), vec![(
+            "Referer".to_string(),
+            "https://ok.example/".to_string()
+        )]);
+        db.with(|c| c.execute("UPDATE library SET data = 'not json' WHERE media_id = 'src::/m/2'", []))
+            .unwrap();
+        let lib = db.get_library().unwrap();
+        assert_eq!(lib.len(), 3);
+        let two = lib.iter().find(|e| e.media_id == "src::/m/2").unwrap();
+        assert!(two.headers.is_none());
+        assert!(serde_json::to_value(two).unwrap().get("headers").is_none());
+
+        // Progress: a row saved without headers inherits them from the library item…
+        let saved = db.save_progress(progress_input("src::/m/1", "/c/1", None)).unwrap();
+        assert!(saved.headers.is_none());
+        assert_eq!(db.get_history(None).unwrap()[0].headers.as_ref(), Some(&expected));
+        assert_eq!(db.get_progress_for_media("src::/m/1").unwrap()[0].headers.as_ref(), Some(&expected));
+
+        // …a title that is not in the library keeps the headers it was saved with…
+        let own = json!({ "Referer": "https://other.example/" });
+        let saved = db.save_progress(progress_input("src::/m/9", "/c/1", Some(own.clone()))).unwrap();
+        assert_eq!(serde_json::to_value(&saved).unwrap()["headers"], own);
+        let hist = db.get_history(None).unwrap();
+        let nine = hist.iter().find(|h| h.media_id == "src::/m/9").unwrap();
+        assert_eq!(serde_json::to_value(nine).unwrap()["headers"], own);
+
+        // …a later save without headers (sync pull, backup restore) does not wipe them, and
+        // malformed headers never reject the save.
+        db.save_progress(progress_input("src::/m/9", "/c/1", None)).unwrap();
+        db.save_progress(progress_input("src::/m/9", "/c/1", Some(json!("nope")))).unwrap();
+        let rows = db.get_progress_for_media("src::/m/9").unwrap();
+        assert_eq!(serde_json::to_value(&rows[0]).unwrap()["headers"], own);
+        assert!(serde_json::to_value(&db.get_progress_for_media("src::/m/3").unwrap()).unwrap().as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn upgrades_v1_progress_table_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("k.db");
+        {
+            // A database exactly as schema v1 created it: no `progress.headers` column.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE progress (
+                   media_id TEXT NOT NULL, item_url TEXT NOT NULL, source_id TEXT NOT NULL,
+                   type TEXT NOT NULL CHECK (type IN ('manga','anime')), media_title TEXT NOT NULL,
+                   media_url TEXT NOT NULL, thumbnail_url TEXT, item_name TEXT NOT NULL,
+                   item_number REAL NOT NULL DEFAULT 0, position REAL NOT NULL DEFAULT 0,
+                   total REAL NOT NULL DEFAULT 0, completed INTEGER NOT NULL DEFAULT 0,
+                   updated_at INTEGER NOT NULL, PRIMARY KEY (media_id, item_url));
+                 INSERT INTO progress VALUES ('src::/m/1', '/c/1', 'src', 'manga', 'One', '/m/1',
+                   'https://cdn.example/1.jpg', 'Ch 1', 1, 4, 10, 0, 1700000000000);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        let defaults = AppSettings::defaults("x".into());
+        for _ in 0..2 {
+            // Twice: the upgrade must be idempotent across restarts.
+            let db = Database::open(&path, defaults.clone()).unwrap();
+            let hist = db.get_history(None).unwrap();
+            assert_eq!(hist.len(), 1);
+            assert_eq!(hist[0].thumbnail_url.as_deref(), Some("https://cdn.example/1.jpg"));
+            assert_eq!(hist[0].position, 4.0);
+            assert!(hist[0].headers.is_none());
+            assert_eq!(db.list_external_repos().unwrap().len(), 0, "v1 databases are not re-seeded");
+        }
+        let db = Database::open(&path, defaults).unwrap();
+        let version: i64 = db.with(|c| c.query_row("PRAGMA user_version", [], |r| r.get(0))).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        db.save_progress(progress_input("src::/m/1", "/c/1", Some(json!({ "Referer": "https://site.example/" }))))
+            .unwrap();
+        assert_eq!(
+            db.get_history(None).unwrap()[0].headers.as_ref().and_then(|h| h.get("Referer")).map(String::as_str),
+            Some("https://site.example/")
+        );
     }
 
     #[test]

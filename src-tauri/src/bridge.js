@@ -75,6 +75,7 @@
     toggleExtension: function (id, enabled) { return invoke('toggle_extension', { id: id, enabled: !!enabled }); },
     getExtensionSourceCode: function (id) { return invoke('get_extension_source_code', { id: id }); },
     scaffoldExtension: function (input) { return invoke('scaffold_extension', { input: input }); },
+    installSharedExtension: function (input) { return invoke('install_shared_extension', { input: input }); },
 
     // Source operations (unified Manga & Anime)
     getPopular: function (sourceId, page) { return invoke('get_popular', { sourceId: sourceId, page: page }); },
@@ -112,7 +113,7 @@
     fetchExternalRepoCatalog: function (repoId) { return invoke('fetch_external_repo_catalog', { repoId: repoId }); },
 
     // Optional Suwayomi Bridge check & 1-click extension install + live health ping
-    testSuwayomiConnection: function (url) { return invoke('test_suwayomi_connection', { url: url }); },
+    testSuwayomiConnection: function (url, token) { return invoke('test_suwayomi_connection', { url: url, token: token || null }); },
     installSuwayomiExtension: function (pkgName) { return invoke('install_suwayomi_extension', { pkgName: pkgName }); },
     pingExtensions: function () { return invoke('ping_extensions'); },
   };

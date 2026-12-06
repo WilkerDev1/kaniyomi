@@ -7,6 +7,9 @@ import {
   Columns2,
   Maximize,
   Minimize,
+  MoveHorizontal,
+  MoveVertical,
+  Scan,
   Minus,
   Plus,
   RotateCcw,
@@ -20,6 +23,7 @@ import { api, errorMessage } from '@/lib/api';
 import { isTypingTarget, useStoredState } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
 import { formatNumber } from '@/lib/format';
+import { usePreferences, type ReaderFit } from '@/lib/preferences';
 import { Button, CrabMark, IconButton, Kbd, Segmented, Spinner } from '@/components/ui';
 
 type ReaderMode = AppSettings['readerMode'];
@@ -34,9 +38,36 @@ interface Snapshot {
 const ZOOM_MIN = 60;
 const ZOOM_MAX = 150;
 
+const FIT_META: Record<ReaderFit, { label: string; next: ReaderFit; icon: typeof Scan }> = {
+  width: { label: 'Ajustar ancho', next: 'height', icon: MoveHorizontal },
+  height: { label: 'Ajustar alto', next: 'original', icon: MoveVertical },
+  original: { label: 'Tamaño original', next: 'width', icon: Scan },
+};
+
+/** Inline style for a page image according to the fit mode (live from Ajustes → Lector). */
+function fitStyle(fit: ReaderFit, zoom: number, mode: ReaderMode, spreadCount = 1): CSSProperties {
+  const z = zoom / 100;
+  if (fit === 'original') return { width: 'auto', height: 'auto', maxWidth: 'none', zoom: z };
+  if (mode === 'vertical') {
+    if (fit === 'height') return { height: `calc(${z} * (100vh - 16px))`, width: 'auto', maxWidth: '100%' };
+    return { width: '100%', height: 'auto' };
+  }
+  const vw = spreadCount === 1 ? 100 : 50;
+  if (fit === 'width') return { width: `calc(${z} * (${vw}vw - ${spreadCount === 1 ? 16 : 8}px))`, height: 'auto', maxWidth: 'none' };
+  return {
+    height: `calc(${z} * (100vh - 16px))`,
+    maxWidth: zoom <= 100 ? `calc(${vw}vw - ${spreadCount === 1 ? 16 : 8}px)` : 'none',
+    width: 'auto',
+  };
+}
+
 export default function MangaReader({ session }: { session: PlaybackSession }) {
   const { closePlayback, settings, imageUrl, toast } = useApp();
   const { media, items } = session;
+  const [prefs, setPrefs] = usePreferences();
+  const fit = prefs.readerFit;
+  const readerBg = prefs.readerBackground;
+  const paperBg = readerBg.toLowerCase() === '#f5efe9';
 
   const [chapterIdx, setChapterIdx] = useState(session.index);
   const chapter = items[chapterIdx];
@@ -45,7 +76,7 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
   const [error, setError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const [page, setPage] = useState(0);
-  const [hud, setHud] = useState(true);
+  const [hud, setHud] = useState(() => !prefs.readerHideHudOnOpen);
   const [isFullscreen, setIsFullscreen] = useState(false);
 
   const [mode, setMode] = useStoredState<ReaderMode>(`reader.mode.${media.id}`, settings?.readerMode ?? 'vertical');
@@ -102,6 +133,7 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
           mediaTitle: media.title,
           mediaUrl: media.url,
           thumbnailUrl: media.thumbnailUrl,
+          headers: media.headers,
           itemUrl: ch.url,
           itemName: ch.name,
           itemNumber: ch.number,
@@ -132,10 +164,11 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
     [chapterIdx, persist],
   );
 
-  /* ───── Preload upcoming pages ───── */
+  /* ───── Preload upcoming pages (count from Ajustes → Lector) ───── */
+  const preloadCount = prefs.readerPreload;
   useEffect(() => {
     if (!pages.length) return;
-    for (let i = page + 1; i <= Math.min(pages.length - 1, page + 4); i++) {
+    for (let i = page + 1; i <= Math.min(pages.length - 1, page + preloadCount); i++) {
       const src = srcOf(pages[i]);
       if (!preloaded.current.has(src)) {
         preloaded.current.add(src);
@@ -144,7 +177,7 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
         img.src = src;
       }
     }
-  }, [page, pages, srcOf]);
+  }, [page, pages, srcOf, preloadCount]);
 
   /* ───── Double-page spreads (cover alone, then pairs) ───── */
   const spreads = useMemo(() => {
@@ -372,7 +405,8 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
         const a = document.activeElement;
         if (a instanceof HTMLButtonElement) a.blur();
       }}
-      className="fixed inset-0 z-50 flex animate-fade-in flex-col bg-[#0b0a09] text-bone select-none"
+      className="fixed inset-0 z-50 flex animate-fade-in flex-col text-bone select-none"
+      style={{ background: readerBg }}
     >
       {/* Stage */}
       <div
@@ -388,7 +422,7 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
               <div className="absolute inset-0 animate-pulse rounded-full bg-crab/30 blur-2xl" />
               <CrabMark className="relative size-16 animate-bounce" />
             </div>
-            <span className="text-sm text-muted">Cargando {chapter?.name ?? 'capítulo'}…</span>
+            <span className={cn('text-sm', paperBg ? 'text-[#5b4f47]' : 'text-muted')}>Cargando {chapter?.name ?? 'capítulo'}…</span>
           </div>
         ) : error ? (
           <div className="m-auto flex max-w-md flex-col items-center gap-4 py-32 text-center">
@@ -402,16 +436,25 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
         ) : total === 0 ? (
           <div className="m-auto py-32 text-center text-muted">Este capítulo no tiene páginas.</div>
         ) : mode === 'vertical' ? (
-          <div className="relative mx-auto flex w-full flex-col items-center" style={{ maxWidth: `${(zoom / 100) * 820}px` }}>
+          <div
+            className="relative mx-auto flex w-full flex-col items-center"
+            style={{ maxWidth: fit === 'width' ? `${(zoom / 100) * 820}px` : undefined }}
+          >
             {pages.map((p, i) => (
               <div
                 key={`${p.index}-${i}`}
                 ref={(el) => {
                   pageRefs.current[i] = el;
                 }}
-                className="w-full"
+                className={cn('w-full', fit === 'original' && 'flex justify-center')}
               >
-                <PageImage src={srcOf(p)} index={i} eager={i < 3 || Math.abs(i - page) < 3} className="block w-full" />
+                <PageImage
+                  src={srcOf(p)}
+                  index={i}
+                  eager={i < 3 || Math.abs(i - page) <= preloadCount}
+                  className="mx-auto block"
+                  style={fitStyle(fit, zoom, 'vertical')}
+                />
               </div>
             ))}
             <ChapterEnd
@@ -428,7 +471,7 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
               index={page}
               eager
               className="object-contain"
-              style={{ height: `calc(${zoom / 100} * (100vh - 16px))`, maxWidth: zoom <= 100 ? 'calc(100vw - 16px)' : 'none', width: 'auto' }}
+              style={fitStyle(fit, zoom, 'single')}
             />
           </div>
         ) : (
@@ -440,11 +483,7 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
                 index={i}
                 eager
                 className="object-contain"
-                style={{
-                  height: `calc(${zoom / 100} * (100vh - 16px))`,
-                  maxWidth: zoom <= 100 ? `calc(${(spreads[spreadIdx]?.length ?? 1) === 1 ? 100 : 50}vw - 8px)` : 'none',
-                  width: 'auto',
-                }}
+                style={fitStyle(fit, zoom, 'double', spreads[spreadIdx]?.length ?? 1)}
               />
             ))}
           </div>
@@ -499,6 +538,21 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
             <ArrowLeftRight size={13} />
             {dir === 'rtl' ? 'RTL 右→左' : 'LTR 左→右'}
           </button>
+
+          {(() => {
+            const meta = FIT_META[fit];
+            const FitIcon = meta.icon;
+            return (
+              <button
+                onClick={() => setPrefs({ readerFit: meta.next })}
+                title={`Ajuste de imagen: ${meta.label} (clic para cambiar)`}
+                className="flex h-8 items-center gap-1.5 rounded-lg border border-white/10 bg-black/60 px-2.5 text-[11.5px] font-semibold text-bone/90 transition-colors hover:border-crab/50 hover:text-glow"
+              >
+                <FitIcon size={13} />
+                {meta.label}
+              </button>
+            );
+          })()}
 
           <div className="flex h-8 items-center gap-0.5 rounded-lg border border-white/10 bg-black/40 px-1 backdrop-blur-md">
             <IconButton icon={Minus} label="Alejar (-)" tone="onMedia" size={14} className="size-6.5" onClick={() => setZoom(zoom - 10)} disabled={zoom <= ZOOM_MIN} />

@@ -108,13 +108,13 @@ function HistoryRow({ entry, index }: { entry: ProgressEntry; index: number }) {
           openDetail({
             sourceId: entry.sourceId,
             url: entry.mediaUrl,
-            seed: { id: entry.mediaId, title: entry.mediaTitle, thumbnailUrl: entry.thumbnailUrl, type: entry.type },
+            seed: { id: entry.mediaId, title: entry.mediaTitle, thumbnailUrl: entry.thumbnailUrl, headers: entry.headers, type: entry.type },
           })
         }
         className="shrink-0"
         title="Ver detalle"
       >
-        <Cover url={entry.thumbnailUrl} sourceId={entry.sourceId} title={entry.mediaTitle} className="h-[68px] w-[46px] rounded-lg" />
+        <Cover url={entry.thumbnailUrl} headers={entry.headers} sourceId={entry.sourceId} title={entry.mediaTitle} className="h-[68px] w-[46px] rounded-lg" />
       </button>
       <div className="flex min-w-0 flex-1 flex-col gap-1">
         <div className="flex items-center gap-2">

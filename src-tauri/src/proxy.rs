@@ -536,6 +536,10 @@ async fn image(
             }
         }
     }
+    // Covers and pages served through an authenticated Suwayomi bridge need the session token.
+    if let Some(auth) = crate::suwayomi::bridge_authorization(&q.target) {
+        req_headers.insert("Authorization".into(), auth);
+    }
     let req = st
         .client
         .get(&q.target)
@@ -947,7 +951,12 @@ mod tests {
             }
             ([(header::CONTENT_TYPE, "image/webp")], b"RIFF\x00\x00\x00\x00WEBPVP8 ".to_vec()).into_response()
         }
+        // Anti-bot interstitial: a 200 HTML page served where an image was requested.
+        async fn challenge() -> Response {
+            ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], "<!doctype html><title>Browser verification</title>").into_response()
+        }
         let app = Router::new()
+            .route("/img/challenge.jpg", get(challenge))
             .route("/v/master.m3u8", get(master))
             .route("/v/disguised.txt", get(disguised))
             .route("/v/redirect.m3u8", get(redirect))
@@ -996,6 +1005,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), 502);
+        assert_eq!(r.headers()["cache-control"], "no-store");
+        // An HTML page answered with 200 (anti-bot challenge) must never be passed on as a
+        // cacheable image: the WebView would replay it for the whole `immutable` week.
+        let r = c
+            .get(build_proxy_url(&base, "image", &format!("{cdn}/img/challenge.jpg"), ""))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 502);
+        assert_eq!(r.headers()["cache-control"], "no-store");
+        // The frontend's cache-generation parameter (`&v=N`) is ignored by the proxy.
+        let r = c
+            .get(format!("{}&v=2", build_proxy_url(&base, "image", &format!("{cdn}/img/1.webp"), &enc)))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.headers()["content-type"], "image/webp");
 
         // /stream mp4 full + Range passthrough
         let vurl = build_proxy_url(&base, "stream", &format!("{cdn}/video.mp4"), "");

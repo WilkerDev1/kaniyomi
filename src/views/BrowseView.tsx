@@ -6,6 +6,7 @@ import { api, errorMessage } from '@/lib/api';
 import { useAsync, useStoredState } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
 import { hostOf, langLabel } from '@/lib/format';
+import { usePreference } from '@/lib/preferences';
 import { PosterCard, PosterGrid, PosterSkeleton } from '@/components/PosterCard';
 import { Button, EmptyState, ErrorState, LangBadge, Pill, Segmented, Spinner, TextInput } from '@/components/ui';
 
@@ -54,12 +55,13 @@ export function BrowseView({ active }: { active: boolean }) {
   const sentinelRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
 
+  const hideNsfwSources = usePreference('hideNsfwSources');
   const library = useAsync(() => api().getLibrary(), [dataVersion], active);
   const libraryIds = useMemo(() => new Set((library.data ?? []).map((e) => e.mediaId)), [library.data]);
 
   const sources = useMemo(
-    () => extensions.filter((e) => e.enabled !== false && (mode === 'all' || e.type === mode)),
-    [extensions, mode],
+    () => extensions.filter((e) => e.enabled !== false && (mode === 'all' || e.type === mode) && !(hideNsfwSources && e.nsfw)),
+    [extensions, mode, hideNsfwSources],
   );
 
   const source: ExtensionMeta | undefined = sources.find((s) => s.id === storedSource) ?? sources[0];

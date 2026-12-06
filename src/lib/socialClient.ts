@@ -2,9 +2,10 @@
  * Kaniyomi Sync · Social HTTP client.
  *
  * ES: Cliente para el servidor multiusuario `kaniyomi-sync` (por defecto en
- *     `http://naski:8787`). Guarda la sesión en localStorage, expone los
- *     endpoints de perfil / amigos / grupos / watch party y sincroniza la
- *     biblioteca + progreso + repos externos locales con el servidor.
+ *     `https://kaniyomi.ishiroart.com`; `http://naski:8787` queda como opción
+ *     LAN / Tailscale). Guarda la sesión en localStorage, expone los endpoints
+ *     de perfil / amigos / grupos / extensiones y obras compartidas / watch
+ *     party y sincroniza biblioteca + progreso + repos externos locales.
  * EN: Client for the multi-user `kaniyomi-sync` server. Persists the session,
  *     wraps the social endpoints and syncs local library/progress/repos.
  *
@@ -16,18 +17,29 @@ import type { ExternalRepoConfig, LibraryEntry, MediaItem, MediaType, ProgressEn
 import type {
   ActivityEvent,
   AuthSession,
+  DirectMediaShare,
   FriendRecord,
   GroupMember,
   GroupMessage,
   GroupRecommendation,
+  PublicProfileBundle,
+  SharedExtension,
   SocialGroup,
   UserProfile,
   WatchPartyState,
 } from '@shared/social-types';
 import { rawApi } from './api';
 
-export const DEFAULT_SYNC_SERVER = 'http://naski:8787';
-export const DEFAULT_SUWAYOMI_URL = 'http://naski:4567';
+/** Production Kaniyomi Sync server (HTTPS, public). */
+export const DEFAULT_SYNC_SERVER_URL = 'https://kaniyomi.ishiroart.com';
+/** Back-compat alias used across the renderer. */
+export const DEFAULT_SYNC_SERVER = DEFAULT_SYNC_SERVER_URL;
+/** Optional LAN / Tailscale fallback (self-hosted on naski). */
+export const LAN_SYNC_SERVER_URL = 'http://naski:8787';
+/** Authenticated Suwayomi bridge on the production sync server (needs a Kaniyomi login). */
+export const DEFAULT_SUWAYOMI_URL = `${DEFAULT_SYNC_SERVER_URL}/suwayomi`;
+/** Suwayomi straight on the LAN / Tailscale (no login, only reachable at home). */
+export const LAN_SUWAYOMI_URL = 'http://naski:4567';
 
 const SESSION_KEY = 'kaniyomi:social.session';
 const SERVER_KEY = 'kaniyomi:social.serverUrl';
@@ -55,12 +67,42 @@ function writeJson(key: string, value: unknown): void {
   }
 }
 
-/** `naski:8787/` → `http://naski:8787` */
+/** Hosts that only make sense over plain HTTP (LAN, Tailscale, loopback, explicit ports). */
+function looksLocal(hostPart: string): boolean {
+  const host = hostPart.split('/')[0];
+  const name = host.replace(/:\d+$/, '');
+  return (
+    /:\d+$/.test(host) ||
+    !name.includes('.') ||
+    name === 'localhost' ||
+    /^\d{1,3}(\.\d{1,3}){3}$/.test(name) ||
+    /\.(local|lan|home|internal|ts\.net)$/i.test(name)
+  );
+}
+
+/**
+ * `naski:8787/` → `http://naski:8787` · `kaniyomi.ishiroart.com` → `https://kaniyomi.ishiroart.com`
+ */
 export function normalizeServerUrl(url: string | undefined | null): string {
   let u = (url ?? '').trim();
-  if (!u) return DEFAULT_SYNC_SERVER;
-  if (!/^https?:\/\//i.test(u)) u = `http://${u}`;
+  if (!u) return DEFAULT_SYNC_SERVER_URL;
+  if (!/^https?:\/\//i.test(u)) u = `${looksLocal(u) ? 'http' : 'https'}://${u}`;
   return u.replace(/\/+$/, '');
+}
+
+/** True when `url` is a sync server's Suwayomi bridge (`<server>/suwayomi`), which needs a login. */
+export function isSuwayomiBridgeUrl(url: string | undefined | null): boolean {
+  return /^https?:\/\/[^/]+\/suwayomi$/i.test((url ?? '').trim().replace(/\/+$/, '').replace(/\/api\/graphql$/i, ''));
+}
+
+/**
+ * Session token to send to the Suwayomi at `url`: only when it is the bridge of the very
+ * server the user is logged in to. '' for a plain Suwayomi or any other server.
+ */
+export function suwayomiTokenFor(url: string | undefined | null, session: AuthSession | null = state.session): string {
+  if (!session || !isSuwayomiBridgeUrl(url)) return '';
+  const base = (url ?? '').trim().replace(/\/+$/, '').replace(/\/api\/graphql$/i, '');
+  return base.toLowerCase() === `${normalizeServerUrl(session.serverUrl)}/suwayomi`.toLowerCase() ? session.token : '';
 }
 
 /* ───────────────────────── session store ───────────────────────── */
@@ -85,7 +127,10 @@ function isSession(v: unknown): v is AuthSession {
 let state: SocialState = (() => {
   const stored = readJson<AuthSession>(SESSION_KEY);
   const session = isSession(stored) ? { ...stored, serverUrl: normalizeServerUrl(stored.serverUrl) } : null;
-  const serverUrl = normalizeServerUrl(session?.serverUrl ?? readJson<string>(SERVER_KEY) ?? DEFAULT_SYNC_SERVER);
+  let storedServer = readJson<string>(SERVER_KEY);
+  // Migration: logged-out installs that only ever had the old LAN default move to production.
+  if (!session && storedServer && normalizeServerUrl(storedServer) === LAN_SYNC_SERVER_URL) storedServer = null;
+  const serverUrl = normalizeServerUrl(session?.serverUrl ?? storedServer ?? DEFAULT_SYNC_SERVER_URL);
   return { session, serverUrl, syncMeta: readJson<SyncMeta>(SYNC_META_KEY) ?? {} };
 })();
 
@@ -207,7 +252,7 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
     const aborted = (err as { name?: string })?.name === 'AbortError';
     throw new SocialApiError(
       aborted
-        ? `${base} no respondió a tiempo. ¿Está encendido naski y en la misma red?`
+        ? `${base} no respondió a tiempo. Comprueba tu conexión (o que naski esté encendido si usas el servidor LAN).`
         : `No se pudo conectar con ${base}. Comprueba que kaniyomi-sync está en marcha y que la URL es correcta.`,
       { offline: true },
     );
@@ -309,7 +354,11 @@ export interface ProfilePatch {
   displayName?: string;
   bio?: string;
   avatarUrl?: string;
+  bannerColor?: string;
   shareActivity?: boolean;
+  shareFavorites?: boolean;
+  shareStats?: boolean;
+  shareExtensions?: boolean;
 }
 
 export async function updateProfile(patch: ProfilePatch): Promise<UserProfile> {
@@ -317,6 +366,20 @@ export async function updateProfile(patch: ProfilePatch): Promise<UserProfile> {
   updateSessionUser(user);
   return user;
 }
+
+/** `POST /api/auth/change-password` — the session token stays valid. */
+export async function changePassword(currentPassword: string, newPassword: string): Promise<void> {
+  await request<unknown>('/api/auth/change-password', { method: 'POST', body: { currentPassword, newPassword } });
+}
+
+/** Full public profile of a friend / club member (respects their privacy switches). */
+export const getUserProfile = (username: string) =>
+  request<PublicProfileBundle>(`/api/users/${encodeURIComponent(username.replace(/^@/, ''))}/profile`).then((b) => ({
+    profile: b.profile,
+    favorites: b.favorites ?? [],
+    sharedExtensions: b.sharedExtensions ?? [],
+    recentActivity: b.recentActivity ?? [],
+  }));
 
 /* ───────────────────────── friends & activity ───────────────────────── */
 
@@ -335,7 +398,9 @@ export interface GroupDetail {
   group: SocialGroup;
   members: GroupMember[];
   recommendations: GroupRecommendation[];
-  messages: GroupMessage[];
+  /** Legacy: still returned by the server, no longer rendered (no chat UI). */
+  messages?: GroupMessage[];
+  sharedExtensions?: SharedExtension[];
   watchParty?: WatchPartyState | null;
 }
 
@@ -360,13 +425,50 @@ export const recommendToGroup = (groupId: string, input: RecommendationInput) =>
     method: 'POST',
     body: input,
   });
-export const sendGroupMessage = (groupId: string, body: string) =>
-  request<GroupMessage>(`/api/groups/${encodeURIComponent(groupId)}/messages`, {
-    method: 'POST',
-    body: { body: body.trim() },
-  });
+/** Alias matching the server naming (`POST /api/groups/:id/recommendations`). */
+export const postRecommendation = recommendToGroup;
 export const broadcastWatchParty = (groupId: string, party: WatchPartyState) =>
   request<WatchPartyState>(`/api/groups/${encodeURIComponent(groupId)}/watch-party`, { method: 'POST', body: party });
+
+/* ───────────────────────── shared extensions ───────────────────────── */
+
+export type ShareExtensionInput = Pick<
+  SharedExtension,
+  'extId' | 'name' | 'type' | 'lang' | 'version' | 'baseUrl' | 'kind'
+> &
+  Partial<Pick<SharedExtension, 'description' | 'groupId' | 'code' | 'pkgName' | 'repoUrl'>>;
+
+export const listSharedExtensions = () =>
+  request<SharedExtension[]>('/api/shared/extensions').then((l) => l ?? []);
+export const shareExtension = (payload: ShareExtensionInput) =>
+  request<SharedExtension>('/api/shared/extensions', { method: 'POST', body: payload, timeoutMs: 30_000 });
+export const deleteSharedExtension = (id: string) =>
+  request<void>(`/api/shared/extensions/${encodeURIComponent(id)}`, { method: 'DELETE' });
+
+/* ───────────────────────── direct media shares ───────────────────────── */
+
+export interface ShareMediaInput {
+  /** Recipient (accepted friend). Both are sent; the server resolves whichever it prefers. */
+  toUserId?: string;
+  toUsername: string;
+  mediaType: MediaType;
+  sourceId: string;
+  mediaUrl: string;
+  title: string;
+  thumbnailUrl?: string;
+  note: string;
+  rating?: number;
+}
+
+export const listDirectShares = () =>
+  request<{ incoming?: DirectMediaShare[]; outgoing?: DirectMediaShare[] }>('/api/shared/media').then((r) => ({
+    incoming: r?.incoming ?? [],
+    outgoing: r?.outgoing ?? [],
+  }));
+export const shareMediaToFriend = (payload: ShareMediaInput) =>
+  request<DirectMediaShare>('/api/shared/media', { method: 'POST', body: payload });
+export const deleteDirectShare = (id: string) =>
+  request<void>(`/api/shared/media/${encodeURIComponent(id)}`, { method: 'DELETE' });
 
 /* ───────────────────────── library sync ───────────────────────── */
 
@@ -449,6 +551,7 @@ export async function syncNow(): Promise<SyncReport> {
         thumbnailUrl: entry.thumbnailUrl,
         author: entry.author,
         status: entry.status,
+        headers: entry.headers,
       };
       try {
         await bridge.addToLibrary(item, entry.category || undefined);
@@ -511,7 +614,7 @@ export async function syncNow(): Promise<SyncReport> {
 
 /** Built-in crab mascot avatars, stored as `preset:<id>` in `avatarUrl`. */
 export const AVATAR_PRESETS: Array<{ id: string; label: string; hue: number; bg: string }> = [
-  { id: 'crab', label: 'Bermellón', hue: 0, bg: '#2a1a10' },
+  { id: 'crab', label: 'Ramen Crab', hue: 0, bg: '#2a1a10' },
   { id: 'crab-jade', label: 'Jade', hue: 130, bg: '#11231a' },
   { id: 'crab-amber', label: 'Ámbar', hue: 25, bg: '#2a2210' },
   { id: 'crab-sakura', label: 'Sakura', hue: 300, bg: '#2a1020' },

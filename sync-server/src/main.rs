@@ -7,12 +7,15 @@
 
 mod api;
 mod auth;
+mod community;
+mod community_api;
 mod db;
 mod error;
 mod mirror;
 mod models;
 mod social;
 mod social_api;
+mod suwayomi_proxy;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -198,6 +201,17 @@ async fn run() -> Result<()> {
     mirror.clone().spawn_background();
 
     // ── HTTP ────────────────────────────────────────────────────────────
+    let suwayomi = match env_str("KANIYOMI_SUWAYOMI_URL") {
+        Some(url) => {
+            let proxy = suwayomi_proxy::SuwayomiProxy::new(&url)?;
+            tracing::info!(upstream = proxy.upstream(), "suwayomi bridge enabled at /suwayomi (requires a Kaniyomi login)");
+            Some(proxy)
+        }
+        None => {
+            tracing::info!("suwayomi bridge disabled (set KANIYOMI_SUWAYOMI_URL to enable /suwayomi)");
+            None
+        }
+    };
     let state = api::AppState { db, mirror, started: Instant::now(), invite_code: invite_code.into() };
     let app = api::router(
         state,
@@ -205,6 +219,7 @@ async fn run() -> Result<()> {
             auth: Arc::new(auth_mode),
             mirror_requires_auth: env_bool("KANIYOMI_MIRROR_REQUIRE_AUTH", false),
             max_body_bytes: (env_u64("KANIYOMI_MAX_BODY_MB", 32).max(1) * 1024 * 1024) as usize,
+            suwayomi,
         },
     );
 

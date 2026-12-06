@@ -99,6 +99,7 @@ async fn get_settings(state: tauri::State<'_, AppState>) -> CmdResult<AppSetting
 async fn update_settings(state: tauri::State<'_, AppState>, patch: Value) -> CmdResult<AppSettings> {
     let before = state.settings()?;
     let after = state.db.update_settings(&patch)?;
+    suwayomi::set_bridge_auth(&after.suwayomi_url, &after.suwayomi_token);
     if before.user_extensions_dir != after.user_extensions_dir {
         let dir = state.user_dir(&after);
         if let Err(e) = state.ext_host.set_user_dir(dir).await {
@@ -218,6 +219,57 @@ async fn scaffold_extension(state: tauri::State<'_, AppState>, input: Value) -> 
         ext["enabled"] = Value::Bool(enabled);
     }
     Ok(res)
+}
+
+#[tauri::command]
+async fn install_shared_extension(state: tauri::State<'_, AppState>, input: Value) -> CmdResult<Value> {
+    let raw_name = input
+        .get("fileName")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let code = input
+        .get("code")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Extension code is required".to_string())?;
+    if code.trim().is_empty() || code.len() > 512 * 1024 {
+        return Err("Invalid extension code size".into());
+    }
+    let clean_stem: String = raw_name
+        .trim_end_matches(".ts")
+        .trim_end_matches(".js")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    let safe_stem = clean_stem.trim_matches('-');
+    if safe_stem.is_empty() {
+        return Err("Invalid extension filename".into());
+    }
+    let ext_suffix = if raw_name.ends_with(".js") { "js" } else { "ts" };
+    let settings = state.settings()?;
+    let user_dir = state.user_dir(&settings);
+    std::fs::create_dir_all(&user_dir).map_err(|e| format!("Cannot create extensions dir: {e}"))?;
+    let target = user_dir.join(format!("{safe_stem}.{ext_suffix}"));
+    std::fs::write(&target, code).map_err(|e| format!("Cannot write shared extension: {e}"))?;
+
+    let all = state
+        .ext_host
+        .request("reloadExtensions", json!({}), DEFAULT_TIMEOUT)
+        .await
+        .ok();
+    let target_str = target.to_string_lossy().into_owned();
+    let loaded_ext = all
+        .as_ref()
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|e| e.get("filePath").and_then(Value::as_str) == Some(target_str.as_str()))
+                .cloned()
+        });
+    Ok(json!({
+        "filePath": target_str,
+        "extension": loaded_ext,
+    }))
 }
 
 // ============================================================================ Source operations
@@ -480,12 +532,16 @@ async fn fetch_external_repo_catalog(
 // ============================================================================ Suwayomi
 
 #[tauri::command]
-async fn test_suwayomi_connection(state: tauri::State<'_, AppState>, url: Option<String>) -> CmdResult<SuwayomiStatus> {
+async fn test_suwayomi_connection(
+    state: tauri::State<'_, AppState>,
+    url: Option<String>,
+    token: Option<String>,
+) -> CmdResult<SuwayomiStatus> {
     let url = match url.filter(|u| !u.trim().is_empty()) {
         Some(u) => u,
         None => state.settings()?.suwayomi_url,
     };
-    Ok(state.suwayomi.test_connection(&url).await)
+    Ok(state.suwayomi.test_connection_as(&url, token.as_deref()).await)
 }
 
 #[tauri::command]
@@ -614,29 +670,20 @@ async fn probe_url(client: &reqwest::Client, url: &str) -> ProbeOutcome {
 #[tauri::command]
 async fn ping_extensions(state: tauri::State<'_, AppState>) -> CmdResult<Vec<Value>> {
     let settings = state.settings()?;
-    let mut items: Vec<(String, String)> = Vec::new();
+    let all = collect_extensions(&state, false).await.unwrap_or_default();
+    let mut items: Vec<(String, String)> = Vec::with_capacity(all.len());
 
-    if let Ok(Value::Array(native)) = state.ext_host.request("list", json!({}), DEFAULT_TIMEOUT).await {
-        for ext in native {
-            if let Some(id) = ext.get("id").and_then(Value::as_str) {
-                let base_url = ext.get("baseUrl").and_then(Value::as_str).unwrap_or("").to_string();
-                items.push((id.to_string(), base_url));
-            }
-        }
-    }
-    if settings.suwayomi_enabled {
-        if let Ok(sw_list) = state.suwayomi.list_extension_metas(&settings.suwayomi_url, false).await {
-            for ext in sw_list {
-                if let Some(id) = ext.get("id").and_then(Value::as_str) {
-                    let base_url = ext.get("baseUrl").and_then(Value::as_str).unwrap_or("").to_string();
-                    let target = if base_url.starts_with("http://") || base_url.starts_with("https://") {
-                        base_url
-                    } else {
-                        settings.suwayomi_url.clone()
-                    };
-                    items.push((id.to_string(), target));
-                }
-            }
+    for ext in all {
+        if let Some(id) = ext.get("id").and_then(Value::as_str) {
+            let base_url = ext.get("baseUrl").and_then(Value::as_str).unwrap_or("").to_string();
+            let target = if base_url.starts_with("http://") || base_url.starts_with("https://") {
+                base_url
+            } else if ext.get("sourceOrigin").and_then(Value::as_str) == Some("suwayomi") {
+                settings.suwayomi_url.clone()
+            } else {
+                String::new()
+            };
+            items.push((id.to_string(), target));
         }
     }
 
@@ -765,6 +812,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         AppSettings::defaults(default_user_dir.to_string_lossy().into_owned()),
     )?;
     let settings = db.get_settings()?;
+    suwayomi::set_bridge_auth(&settings.suwayomi_url, &settings.suwayomi_token);
 
     let proxy_handle = tauri::async_runtime::block_on(proxy::start(settings.proxy_port))?;
     let proxy_base_url = proxy_handle.base_url.clone();
@@ -852,6 +900,7 @@ pub fn run() {
             toggle_extension,
             get_extension_source_code,
             scaffold_extension,
+            install_shared_extension,
             get_popular,
             get_latest,
             search,

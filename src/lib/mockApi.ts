@@ -212,6 +212,7 @@ export function createMockApi(): KaniyomiApi {
     playerAutoNext: true,
     suwayomiEnabled: false,
     suwayomiUrl: 'http://127.0.0.1:4567',
+    suwayomiToken: '',
     userExtensionsDir: '~/.config/kaniyomi/extensions',
     proxyPort: 0,
   };
@@ -282,6 +283,10 @@ export function createMockApi(): KaniyomiApi {
       extensions.push(meta);
       return { filePath: `${settings.userExtensionsDir}/${input.id}.ts`, extension: meta };
     },
+    async installSharedExtension(input) {
+      await wait(250);
+      return { filePath: `${settings.userExtensionsDir}/${input.fileName}` };
+    },
 
     async getPopular(sourceId, page = 1) { await wait(); return pageOf(sourceId, page); },
     async getLatest(sourceId, page = 1) { await wait(); return pageOf(sourceId, page, 9); },
@@ -330,7 +335,7 @@ export function createMockApi(): KaniyomiApi {
 
     async getLibrary() { await wait(150); return [...library.values()].sort((a, b) => b.lastUpdatedAt - a.lastUpdatedAt); },
     async addToLibrary(item, category = 'Por defecto') {
-      const entry: LibraryEntry = { mediaId: item.id, sourceId: item.sourceId, type: item.type, url: item.url, title: item.title, thumbnailUrl: item.thumbnailUrl, author: item.author, status: item.status, category, addedAt: Date.now(), lastUpdatedAt: Date.now() };
+      const entry: LibraryEntry = { mediaId: item.id, sourceId: item.sourceId, type: item.type, url: item.url, title: item.title, thumbnailUrl: item.thumbnailUrl, author: item.author, status: item.status, category, addedAt: Date.now(), lastUpdatedAt: Date.now(), ...(item.headers ? { headers: item.headers } : {}) };
       library.set(item.id, entry);
       return entry;
     },

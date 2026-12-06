@@ -18,7 +18,9 @@ import {
 } from '@/lib/trackerStore';
 import {
   DEFAULT_SUWAYOMI_URL,
-  DEFAULT_SYNC_SERVER,
+  suwayomiTokenFor,
+  DEFAULT_SYNC_SERVER_URL,
+  LAN_SYNC_SERVER_URL,
   checkServerHealth,
   normalizeServerUrl,
   setServerUrl,
@@ -275,7 +277,8 @@ export function TrackerSettings() {
           <span className="text-[12.5px] font-medium text-amber">Proxy CORS para MAL</span>
           <span className="text-[11.5px] leading-relaxed text-faint">
             La API de MyAnimeList no admite CORS desde el navegador/renderer. Indica un prefijo de proxy al que se añade la URL codificada (p. ej.{' '}
-            <span className="font-mono text-muted">http://naski:8787/api/proxy?url=</span>). Déjalo vacío si tu entorno ya permite peticiones directas.
+            <span className="font-mono text-muted">{DEFAULT_SYNC_SERVER_URL}/api/proxy?url=</span> o, en LAN,{' '}
+            <span className="font-mono text-muted">{LAN_SYNC_SERVER_URL}/api/proxy?url=</span>). Déjalo vacío si tu entorno ya permite peticiones directas.
             AniList no lo necesita.
           </span>
           <TextInput
@@ -330,10 +333,10 @@ export function SyncServerSettings() {
     setBusy('suwa');
     try {
       await updateSettings({ suwayomiUrl: DEFAULT_SUWAYOMI_URL, suwayomiEnabled: true });
-      const r = await api().testSuwayomiConnection(DEFAULT_SUWAYOMI_URL);
+      const r = await api().testSuwayomiConnection(DEFAULT_SUWAYOMI_URL, suwayomiTokenFor(DEFAULT_SUWAYOMI_URL));
       setSuwa({ ok: r.ok, text: r.ok ? `Conectado${r.version ? ` · ${r.version}` : ''}${r.sourceCount !== undefined ? ` · ${r.sourceCount} fuentes` : ''}` : r.error ?? 'Sin respuesta' });
       await refreshExtensions(true);
-      toast(r.ok ? 'Puente Suwayomi apuntando a naski' : 'Guardado, pero Suwayomi no respondió', r.ok ? 'success' : 'error');
+      toast(r.ok ? 'Puente Suwayomi apuntando al servidor' : 'Guardado, pero Suwayomi no respondió', r.ok ? 'success' : 'error');
     } catch (e) {
       toast(errorMessage(e), 'error');
     } finally {
@@ -345,7 +348,7 @@ export function SyncServerSettings() {
     <>
       <div className="flex flex-col gap-2">
         <div className="flex gap-2">
-          <TextInput icon={Server} mono value={url} onChange={(e) => setUrl(e.target.value)} placeholder={DEFAULT_SYNC_SERVER} className="flex-1" />
+          <TextInput icon={Server} mono value={url} onChange={(e) => setUrl(e.target.value)} placeholder={DEFAULT_SYNC_SERVER_URL} className="flex-1" />
           <Button onClick={test} loading={busy === 'health'}>
             Probar
           </Button>
@@ -353,12 +356,31 @@ export function SyncServerSettings() {
             Guardar
           </Button>
         </div>
-        {health && (
-          <span className={cn('flex items-center gap-2 text-xs', health.ok ? 'text-jade' : 'text-danger')}>
-            <span className={cn('size-1.5 rounded-full', health.ok ? 'bg-jade' : 'bg-danger')} />
-            {health.text}
-          </span>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {health && (
+            <span className={cn('flex items-center gap-2 text-xs', health.ok ? 'text-jade' : 'text-danger')}>
+              <span className={cn('size-1.5 rounded-full', health.ok ? 'bg-jade' : 'bg-danger')} />
+              {health.text}
+            </span>
+          )}
+          <span className="flex-1" />
+          {[
+            { u: DEFAULT_SYNC_SERVER_URL, label: 'Producción' },
+            { u: LAN_SYNC_SERVER_URL, label: 'LAN / Tailscale (opcional)' },
+          ].map(({ u, label }) => (
+            <button
+              key={u}
+              type="button"
+              onClick={() => setUrl(u)}
+              className={cn(
+                'rounded-md border px-2 py-0.5 font-mono text-[10.5px] transition-colors',
+                normalizeServerUrl(url) === u ? 'border-crab/45 bg-crab/10 text-glow' : 'border-line text-faint hover:text-bone',
+              )}
+            >
+              {label} · {u.replace(/^https?:\/\//, '')}
+            </button>
+          ))}
+        </div>
       </div>
 
       <div className="flex flex-wrap items-center gap-3 rounded-xl border border-line bg-canvas/50 px-3.5 py-3">
@@ -377,7 +399,7 @@ export function SyncServerSettings() {
           </>
         ) : (
           <>
-            <span className="flex-1 text-[13px] text-muted">Sin sesión. Inicia sesión o regístrate con invitación desde Comunidad.</span>
+            <span className="flex-1 text-[13px] text-muted">Sin sesión. Inicia sesión o regístrate con invitación en Ajustes → Mi Perfil o en Comunidad.</span>
             <Button variant="outline" icon={UsersRound} onClick={() => navigate('social')}>
               Ir a Comunidad
             </Button>
@@ -387,7 +409,7 @@ export function SyncServerSettings() {
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-col">
-          <span className="text-[13.5px] font-medium text-bone">Suwayomi en naski</span>
+          <span className="text-[13.5px] font-medium text-bone">Suwayomi del servidor</span>
           <span className="text-xs text-faint">
             Atajo para el puente APK: <span className="font-mono text-muted">{DEFAULT_SUWAYOMI_URL}</span>
             {settings?.suwayomiUrl === DEFAULT_SUWAYOMI_URL && settings.suwayomiEnabled && <span className="text-jade"> · en uso</span>}

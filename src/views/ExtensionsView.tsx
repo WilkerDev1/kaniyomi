@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import type { ExtensionMeta, ExternalRepoConfig, ExternalRepoExtension, MediaType } from '@shared/types';
 import { useApp } from '@/context/AppContext';
+import { DEFAULT_SUWAYOMI_URL, suwayomiTokenFor } from '@/lib/socialClient';
 import { api, errorMessage } from '@/lib/api';
 import { useAsync } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
@@ -662,7 +663,7 @@ function CatalogRow({ ext, expanded, onToggle }: { ext: ExternalRepoExtension; e
 
 function SuwayomiTab() {
   const { settings, updateSettings, refreshExtensions, toast } = useApp();
-  const [url, setUrl] = useState(settings?.suwayomiUrl || 'http://naski:4567');
+  const [url, setUrl] = useState(settings?.suwayomiUrl || DEFAULT_SUWAYOMI_URL);
   const [testing, setTesting] = useState(false);
   const [result, setResult] = useState<Awaited<ReturnType<ReturnType<typeof api>['testSuwayomiConnection']>> | null>(null);
   const enabled = settings?.suwayomiEnabled ?? true;
@@ -672,7 +673,7 @@ function SuwayomiTab() {
     setTesting(true);
     setResult(null);
     try {
-      setResult(await api().testSuwayomiConnection(url.trim()));
+      setResult(await api().testSuwayomiConnection(url.trim(), suwayomiTokenFor(url)));
     } catch (err) {
       setResult({ ok: false, error: errorMessage(err) });
     } finally {
@@ -703,9 +704,12 @@ function SuwayomiTab() {
           <Switch checked={enabled} onChange={(v) => save({ suwayomiEnabled: v, suwayomiUrl: url.trim() })} label="Activar puente" />
         </div>
 
-        <Field label="URL del servidor" hint="Por defecto Suwayomi escucha en el puerto 4567.">
+        <Field
+          label="URL del servidor"
+          hint="El puente de tu servidor Kaniyomi (…/suwayomi) exige haber iniciado sesión; un Suwayomi local escucha en el puerto 4567."
+        >
           <div className="flex gap-2">
-            <TextInput icon={Link2} mono value={url} onChange={(e) => setUrl(e.target.value)} className="flex-1" placeholder="http://127.0.0.1:4567" />
+            <TextInput icon={Link2} mono value={url} onChange={(e) => setUrl(e.target.value)} className="flex-1" placeholder={DEFAULT_SUWAYOMI_URL} />
             <Button disabled={!dirty} onClick={() => save({ suwayomiUrl: url.trim() })}>
               Guardar
             </Button>

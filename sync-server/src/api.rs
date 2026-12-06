@@ -18,7 +18,9 @@ use crate::db::{Db, ImportMode};
 use crate::error::HttpError;
 use crate::mirror::Mirror;
 use crate::models::*;
+use crate::community_api;
 use crate::social_api;
+use crate::suwayomi_proxy::{self, SuwayomiProxy};
 
 pub const SERVICE: &str = "kaniyomi-sync";
 
@@ -35,6 +37,8 @@ pub struct RouterOptions {
     pub auth: Arc<AuthMode>,
     pub mirror_requires_auth: bool,
     pub max_body_bytes: usize,
+    /// Authenticated bridge to a private Suwayomi-Server (`/suwayomi/api/*`); `None` = disabled.
+    pub suwayomi: Option<SuwayomiProxy>,
 }
 
 /// Permissive CORS so Kaniyomi Desktop (Tauri v2 WebView: `tauri://localhost`,
@@ -63,7 +67,11 @@ pub fn router(state: AppState, opts: RouterOptions) -> Router {
         .route("/api/mirror/refresh", post(mirror_refresh))
         .route("/api/mirror/status", get(mirror_status))
         .merge(social_api::protected_routes())
+        .merge(community_api::protected_routes())
         .route_layer(auth_layer.clone());
+
+    // Always behind auth, whatever the mirror setting: Suwayomi has no login of its own.
+    let suwayomi = opts.suwayomi.map(|p| suwayomi_proxy::routes(p).route_layer(auth_layer.clone()));
 
     let mut mirror = Router::new().route("/mirror/{name}/{*path}", get(mirror_file));
     if opts.mirror_requires_auth {
@@ -81,6 +89,7 @@ pub fn router(state: AppState, opts: RouterOptions) -> Router {
         .merge(mirror)
         .fallback(|| async { (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "not found" }))) })
         .with_state(state)
+        .merge(suwayomi.unwrap_or_default())
         .layer(DefaultBodyLimit::max(opts.max_body_bytes))
         .layer(CompressionLayer::new())
         .layer(cors_layer())
@@ -306,6 +315,7 @@ pub mod tests {
                 auth: Arc::new(AuthMode::Token(TOKEN.into())),
                 mirror_requires_auth: false,
                 max_body_bytes: 1024 * 1024,
+                suwayomi: None,
             },
         )
     }

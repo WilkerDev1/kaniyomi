@@ -32,6 +32,7 @@ import {
 import { Cover } from '@/components/Cover';
 import { TrackerBar } from '@/components/TrackerBar';
 import { RecommendModal } from '@/components/social/RecommendModal';
+import { getPreferences } from '@/lib/preferences';
 import {
   Button,
   EmptyState,
@@ -142,7 +143,8 @@ export function DetailView({ target }: { target: DetailTarget }) {
         setInLibrary(false);
         toast(`«${media.title}» quitado de la biblioteca`);
       } else {
-        await api().addToLibrary({ ...media, id: mediaId });
+        const cat = getPreferences().defaultCategory;
+        await api().addToLibrary({ ...media, id: mediaId }, cat === 'Por defecto' ? undefined : cat);
         setInLibrary(true);
         toast(`«${media.title}» añadido a tu biblioteca`, 'success');
       }
@@ -267,7 +269,7 @@ export function DetailView({ target }: { target: DetailTarget }) {
                   {inLibrary ? 'En Biblioteca' : 'Añadir a Biblioteca'}
                 </Button>
                 <Button size="lg" variant="ghost" icon={Share2} disabled={!media.title} onClick={() => setRecommendOpen(true)}>
-                  Recomendar a un grupo
+                  Compartir
                 </Button>
                 <IconButton
                   icon={ExternalLink}

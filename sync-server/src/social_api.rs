@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use crate::api::{blocking, ApiResult, AppState};
 use crate::auth::{self, AuthUser};
 use crate::db::now_ms;
-use crate::error::{forbidden, unauthorized};
+use crate::error::{bad_request, forbidden, unauthorized};
 use crate::social::{self, *};
 
 /// Routes reachable without a token.
@@ -23,6 +23,7 @@ pub fn public_routes() -> Router<AppState> {
 pub fn protected_routes() -> Router<AppState> {
     Router::new()
         .route("/api/auth/me", get(me))
+        .route("/api/auth/change-password", post(change_password))
         .route("/api/profile", patch(update_profile))
         .route("/api/admin/invite-code", get(admin_invite_code))
         .route("/api/friends", get(list_friends))
@@ -108,6 +109,30 @@ async fn update_profile(
     Json(patch): Json<ProfilePatch>,
 ) -> ApiResult<Json<UserProfile>> {
     Ok(Json(with_db(&s, move |c| social::update_profile(c, &u.id, &patch)).await?))
+}
+
+/// Verifies `currentPassword` (Argon2id) before storing a new hash. Existing
+/// sessions stay valid. A wrong current password is 403, not 401, so clients
+/// don't treat it as an expired session.
+async fn change_password(
+    State(s): State<AppState>,
+    Extension(u): Extension<AuthUser>,
+    Json(input): Json<ChangePasswordInput>,
+) -> ApiResult<Json<Value>> {
+    if input.new_password.chars().count() < 6 {
+        return Err(bad_request("newPassword must be at least 6 characters").into());
+    }
+    validate_password(&input.new_password)?;
+    let uid = u.id.clone();
+    let phc = with_db(&s, move |c| social::password_hash(c, &uid)).await?;
+    if !auth::verify_password(input.current_password, phc).await? {
+        return Err(forbidden("current password is incorrect").into());
+    }
+    let hash = auth::hash_password(input.new_password).await?;
+    let uid = u.id.clone();
+    with_db(&s, move |c| social::set_password_hash(c, &uid, &hash)).await?;
+    tracing::info!(user = %u.id, "password changed");
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn admin_invite_code(State(s): State<AppState>, Extension(u): Extension<AuthUser>) -> ApiResult<Json<Value>> {

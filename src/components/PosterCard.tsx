@@ -2,6 +2,7 @@ import type { ReactNode } from 'react';
 import { BookmarkCheck } from 'lucide-react';
 import type { MediaType } from '@shared/types';
 import { cn } from '@/lib/cn';
+import { GRID_MIN_WIDTH, usePreferences } from '@/lib/preferences';
 import { Cover } from './Cover';
 import { ProgressBar, Skeleton, TypePill } from './ui';
 
@@ -15,6 +16,8 @@ export interface PosterCardProps {
   subtitle?: ReactNode;
   inLibrary?: boolean;
   progress?: number;
+  /** Unread chapters / unseen episodes badge (honors Ajustes → Apariencia). */
+  unreadCount?: number;
   onClick: () => void;
   index?: number;
 }
@@ -29,16 +32,23 @@ export function PosterCard({
   subtitle,
   inLibrary,
   progress,
+  unreadCount,
   onClick,
 }: PosterCardProps) {
+  const [prefs] = usePreferences();
+  const compact = prefs.gridDensity === 'compact';
+  const badges = prefs.showCoverBadges;
+  const unread = prefs.showUnreadCount && typeof unreadCount === 'number' && unreadCount > 0 ? unreadCount : 0;
+  // NOTE: no backdrop-blur on repeated cards — keeps WebKitGTK scrolling at 60 FPS.
   return (
     <button
       onClick={onClick}
-      className="group flex w-full flex-col gap-2.5 text-left focus:outline-none"
+      className={cn('group flex w-full flex-col text-left focus:outline-none', compact ? 'gap-1.5' : 'gap-2.5')}
     >
       <div
         className={cn(
-          'relative aspect-[2/3] w-full overflow-hidden rounded-xl border border-line bg-card transition-all duration-300 ease-out',
+          'relative aspect-[2/3] w-full overflow-hidden border border-line bg-card transition-[transform,border-color,box-shadow] duration-300 ease-out',
+          compact ? 'rounded-lg' : 'rounded-xl',
           'group-hover:-translate-y-1.5 group-hover:border-crab/40 group-hover:shadow-poster group-focus-visible:-translate-y-1.5 group-focus-visible:shadow-poster',
         )}
       >
@@ -52,13 +62,20 @@ export function PosterCard({
         />
         <div className="pointer-events-none absolute inset-x-0 top-0 h-16 bg-gradient-to-b from-black/55 to-transparent" />
         <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/75 via-black/25 to-transparent opacity-80 transition-opacity group-hover:opacity-100" />
-        <TypePill type={type} onMedia className="absolute top-2 left-2" />
-        {inLibrary && (
+        {badges && <TypePill type={type} onMedia className="absolute top-2 left-2" />}
+        {unread > 0 ? (
+          <span
+            title={`${unread} sin ${type === 'manga' ? 'leer' : 'ver'}`}
+            className="absolute top-2 right-2 flex h-6 min-w-6 items-center justify-center rounded-md bg-crab px-1.5 font-mono text-[11px] font-bold text-[#1a0d05] shadow-lg"
+          >
+            {unread > 999 ? '999+' : unread}
+          </span>
+        ) : inLibrary ? (
           <span className="absolute top-2 right-2 flex size-6 items-center justify-center rounded-md bg-crab text-[#1a0d05] shadow-lg">
             <BookmarkCheck size={13} strokeWidth={2.5} />
           </span>
-        )}
-        {sourceLabel && (
+        ) : null}
+        {badges && sourceLabel && !compact && (
           <span className="absolute bottom-2 left-2 max-w-[calc(100%-1rem)] truncate rounded-md border border-white/12 bg-[#120f0d]/85 px-1.5 py-0.5 font-mono text-[10px] text-bone/90">
             {sourceLabel}
           </span>
@@ -68,10 +85,15 @@ export function PosterCard({
         )}
       </div>
       <div className="flex min-w-0 flex-col gap-0.5 px-0.5">
-        <span className="line-clamp-2 text-[13.5px] font-semibold leading-snug text-bone transition-colors group-hover:text-glow">
+        <span
+          className={cn(
+            'line-clamp-2 font-semibold leading-snug text-bone transition-colors group-hover:text-glow',
+            compact ? 'text-[12.5px]' : prefs.gridDensity === 'wide' ? 'text-[14.5px]' : 'text-[13.5px]',
+          )}
+        >
           {title}
         </span>
-        {subtitle && <span className="truncate text-xs text-muted">{subtitle}</span>}
+        {subtitle && <span className={cn('truncate text-muted', compact ? 'text-[11px]' : 'text-xs')}>{subtitle}</span>}
       </div>
     </button>
   );
@@ -87,8 +109,20 @@ export function PosterSkeleton() {
   );
 }
 
+/** Responsive poster grid; column width follows Ajustes → Apariencia → Densidad. */
 export function PosterGrid({ children, className }: { children: ReactNode; className?: string }) {
+  const [prefs] = usePreferences();
+  const min = GRID_MIN_WIDTH[prefs.gridDensity];
   return (
-    <div className={cn('grid grid-cols-[repeat(auto-fill,minmax(152px,1fr))] gap-x-4 gap-y-7', className)}>{children}</div>
+    <div
+      className={cn(
+        'grid',
+        prefs.gridDensity === 'compact' ? 'gap-x-3 gap-y-5' : prefs.gridDensity === 'wide' ? 'gap-x-5 gap-y-8' : 'gap-x-4 gap-y-7',
+        className,
+      )}
+      style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${min}px, 1fr))` }}
+    >
+      {children}
+    </div>
   );
 }

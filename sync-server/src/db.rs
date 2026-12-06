@@ -34,7 +34,9 @@ pub const MAX_FUTURE_SKEW_MS: i64 = 5 * 60 * 1000;
 pub const LEGACY_USER_ID: &str = "legacy-default";
 
 /// v1: single-user tables. v2: `user_id` scoping + social tables.
-const SCHEMA_VERSION: i64 = 2;
+/// v3: profile customisation/privacy columns on `users`, `shared_extensions`
+/// and `direct_media_shares` (added idempotently by `social::migrate`).
+const SCHEMA_VERSION: i64 = 3;
 
 const SYNC_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS library (
@@ -214,6 +216,7 @@ impl Db {
         }
         tx.execute_batch(SYNC_SCHEMA)?;
         tx.execute_batch(social::SCHEMA)?;
+        social::migrate(&tx)?;
         if migrate_v1 {
             tx.execute_batch(MIGRATE_V1_COPY)?;
             tracing::info!("database migrated to multi-user schema v{SCHEMA_VERSION}; existing data now belongs to '{LEGACY_USER_ID}'");
@@ -1044,6 +1047,62 @@ pub mod tests {
         // Reopening a v2 database is a no-op.
         let db = Db::open(&path).unwrap();
         assert_eq!(db.snapshot(LEGACY_USER_ID).unwrap().library.len(), 1);
+    }
+
+    /// A database created by the previous (v2) release: old `users` table
+    /// without the profile/privacy columns and no sharing tables.
+    #[test]
+    fn migrates_v2_db_adding_profile_columns_and_share_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v2.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(SYNC_SCHEMA).unwrap();
+            c.execute_batch(
+                "CREATE TABLE users (
+                     id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE, display_name TEXT NOT NULL,
+                     password_hash TEXT NOT NULL, avatar_url TEXT, bio TEXT NOT NULL DEFAULT '',
+                     role TEXT NOT NULL DEFAULT 'member', friend_code TEXT NOT NULL UNIQUE,
+                     share_activity INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL);
+                 CREATE TABLE sessions (token TEXT PRIMARY KEY, user_id TEXT NOT NULL,
+                     label TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
+                 INSERT INTO users VALUES ('u1', 'alice', 'Alice', 'phc', 'preset:crab', 'hola', 'admin', 'AAAA-BBBB', 0, 5);
+                 INSERT INTO sessions VALUES ('digest', 'u1', 'old device', 6);
+                 PRAGMA user_version = 2;",
+            )
+            .unwrap();
+            let e = serde_json::to_string(&lib("m1", "Berserk", 100)).unwrap();
+            c.execute("INSERT INTO library VALUES ('u1', 'm1', 100, 0, ?1, ?2)", params![NOW, e]).unwrap();
+        }
+        for _ in 0..2 {
+            // Second open: migration is a no-op.
+            let db = Db::open(&path).unwrap();
+            db.with_conn(|c| {
+                let cols: Vec<String> = c
+                    .prepare("SELECT name FROM pragma_table_info('users')")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                for col in ["banner_color", "share_favorites", "share_stats", "share_extensions"] {
+                    assert_eq!(cols.iter().filter(|c| *c == col).count(), 1, "{col} in {cols:?}");
+                }
+                assert!(table_exists(c, "shared_extensions")? && table_exists(c, "direct_media_shares")?);
+                // Existing account, session and data survive with sane defaults.
+                let p = social::profile(c, "u1", "u1")?;
+                assert_eq!((p.username.as_str(), p.bio.as_str(), p.avatar_url.as_deref()), ("alice", "hola", Some("preset:crab")));
+                assert!(!p.share_activity, "existing values are kept");
+                assert_eq!(p.banner_color, social::DEFAULT_BANNER_COLOR);
+                assert!(p.share_favorites && p.share_stats && p.share_extensions);
+                assert_eq!(p.stats.manga_in_library, 1);
+                assert_eq!(social::session_user(c, "digest")?.unwrap().id, "u1");
+                assert_eq!(social::login_lookup(c, "ALICE")?.unwrap(), ("u1".to_string(), "phc".to_string()));
+                let v: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
+                assert_eq!(v, SCHEMA_VERSION);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(db.snapshot(LEGACY_USER_ID).unwrap().library.len(), 0);
+            assert_eq!(db.snapshot("u1").unwrap().library[0].title, "Berserk");
+        }
     }
 
     #[test]

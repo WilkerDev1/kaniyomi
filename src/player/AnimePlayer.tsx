@@ -5,6 +5,7 @@ import {
   Check,
   ChevronLeft,
   CircleCheck,
+  FastForward,
   Gauge,
   ListVideo,
   Maximize,
@@ -27,14 +28,46 @@ import { isTypingTarget, useDismiss, useStoredState } from '@/lib/hooks';
 import { looksLikeHls } from '@/lib/proxy';
 import { cn } from '@/lib/cn';
 import { formatNumber, formatTime } from '@/lib/format';
+import { getPreferences, PLAYER_SPEEDS, usePreferences, type Preferences } from '@/lib/preferences';
 import { Button, CrabMark, IconButton, Spinner } from '@/components/ui';
 
-const SPEEDS = [0.75, 1, 1.25, 1.5, 2];
+const SPEEDS: readonly number[] = PLAYER_SPEEDS;
 type MenuKey = 'speed' | 'subs' | 'server' | null;
+/** The floating «Saltar intro» chip is offered during the first minutes of an episode. */
+const INTRO_WINDOW_SECS = 240;
+
+/** Picks the initial server honoring Ajustes → Reproductor (calidad + audio SUB/DUB). */
+function pickPreferredSource(list: VideoSource[], prefs: Pick<Preferences, 'playerQuality' | 'playerAudio'>): number {
+  if (list.length <= 1) return 0;
+  const target = prefs.playerQuality === 'auto' ? null : parseInt(prefs.playerQuality, 10);
+  const isDub = (s: VideoSource) => /\b(dub|doblad[oa]|latino|lat|castellano|cast)\b/i.test(`${s.server ?? ''} ${s.quality ?? ''}`);
+  const heightOf = (s: VideoSource) => {
+    const m = /(\d{3,4})\s*p/i.exec(s.quality ?? '');
+    return m ? parseInt(m[1], 10) : null;
+  };
+  let best = 0;
+  let bestScore = -Infinity;
+  list.forEach((s, i) => {
+    let score = 0;
+    const dub = isDub(s);
+    score += prefs.playerAudio === 'dub' ? (dub ? 40 : 0) : dub ? -40 : 0;
+    const h = heightOf(s);
+    if (target && h) score += h === target ? 30 : -Math.abs(h - target) / 40;
+    else if (!target && h) score += h / 200; // auto → slight bias to higher
+    score -= i * 0.01; // stable: keep source order on ties
+    if (score > bestScore) {
+      bestScore = score;
+      best = i;
+    }
+  });
+  return best;
+}
 
 export default function AnimePlayer({ session }: { session: PlaybackSession }) {
   const { closePlayback, settings, streamUrl, toast } = useApp();
   const { media, items } = session;
+  const [prefs] = usePreferences();
+  const skipSecs = prefs.playerSkipSeconds;
 
   const [epIdx, setEpIdx] = useState(session.index);
   const episode = items[epIdx];
@@ -54,7 +87,8 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
   const [bufferedEnd, setBufferedEnd] = useState(0);
   const [volume, setVolume] = useStoredState<number>('player.volume', 1);
   const [muted, setMuted] = useStoredState<boolean>('player.muted', false);
-  const [rate, setRate] = useStoredState<number>('player.rate', 1);
+  // Default speed comes from Ajustes → Reproductor; changes in the menu last for this session.
+  const [rate, setRate] = useState<number>(() => getPreferences().playerDefaultSpeed);
   const [subIdx, setSubIdx] = useState(-1);
   const [subUrls, setSubUrls] = useState<string[]>([]);
   const [menu, setMenu] = useState<MenuKey>(null);
@@ -100,6 +134,7 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
         mediaTitle: media.title,
         mediaUrl: media.url,
         thumbnailUrl: media.thumbnailUrl,
+        headers: media.headers,
         itemUrl: ep.url,
         itemName: ep.name,
         itemNumber: ep.number,
@@ -131,7 +166,7 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
       .then((list) => {
         if (!alive) return;
         setSources(list);
-        setSrcIdx(0);
+        setSrcIdx(pickPreferredSource(list, getPreferences()));
         if (!list.length) setListError('La fuente no devolvió servidores de video para este episodio.');
       })
       .catch((err) => alive && setListError(errorMessage(err)))
@@ -213,8 +248,20 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
     ).then((urls) => {
       if (!alive) return;
       setSubUrls(urls);
-      const prefs = (settings?.preferredLangs ?? ['es']).map((l) => String(l).toLowerCase());
-      const preferred = subs.findIndex((s) => prefs.some((p) => s.lang.toLowerCase().startsWith(p) || s.label.toLowerCase().includes(p === 'es' ? 'españ' : p)));
+      const subPref = getPreferences().playerSubtitleLang;
+      if (subPref === 'off') {
+        setSubIdx(-1);
+        return;
+      }
+      const matches = (s: { lang: string; label: string }, p: string) =>
+        s.lang.toLowerCase().startsWith(p) ||
+        s.label.toLowerCase().includes(p === 'es' ? 'españ' : p === 'en' ? 'english' : p);
+      const ordered = [subPref, ...(settings?.preferredLangs ?? ['es']).map((l) => String(l).toLowerCase())];
+      let preferred = -1;
+      for (const p of ordered) {
+        preferred = subs.findIndex((s) => matches(s, p));
+        if (preferred >= 0) break;
+      }
       setSubIdx(preferred >= 0 ? preferred : 0);
     });
     return () => {
@@ -284,6 +331,10 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
     if (!v || !Number.isFinite(v.duration)) return;
     v.currentTime = Math.max(0, Math.min(v.duration - 0.5, v.currentTime + delta));
   }, []);
+
+  const skipIntro = useCallback(() => {
+    seekBy(skipSecs);
+  }, [seekBy, skipSecs]);
 
   const seekTo = useCallback((t: number) => {
     const v = videoRef.current;
@@ -377,6 +428,10 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
         case 'C':
           if (subUrls.length) setSubIdx(subIdx + 1 >= subUrls.length ? -1 : subIdx + 1);
           break;
+        case 's':
+        case 'S':
+          skipIntro();
+          break;
         case 'Escape':
           if (menu) setMenu(null);
           else if (drawer) setDrawer(false);
@@ -390,7 +445,7 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [togglePlay, seekBy, toggleFullscreen, goEpisode, close, poke, menu, drawer, muted, setMuted, volume, setVolume, subIdx, subUrls.length]);
+  }, [togglePlay, seekBy, skipIntro, toggleFullscreen, goEpisode, close, poke, menu, drawer, muted, setMuted, volume, setVolume, subIdx, subUrls.length]);
 
   /* ───── Video element events ───── */
   const onLoadedMetadata = () => {
@@ -466,7 +521,10 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
         const a = document.activeElement;
         if (a instanceof HTMLButtonElement) a.blur();
       }}
-      className="fixed inset-0 z-50 flex animate-fade-in overflow-hidden bg-black text-bone select-none"
+      className={cn(
+        'fixed inset-0 z-50 flex animate-fade-in overflow-hidden bg-black text-bone select-none',
+        `k-subs-${prefs.playerSubtitleSize}`,
+      )}
       style={{ cursor: showControls ? 'default' : 'none' }}
     >
       <div className="relative flex-1">
@@ -570,6 +628,20 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
           </div>
         )}
 
+        {source && !playError && duration > skipSecs * 2 && time > 3 && time < Math.min(INTRO_WINDOW_SECS, duration - skipSecs) && autoNextIn === null && (
+          <button
+            onClick={skipIntro}
+            className={cn(
+              'absolute right-8 bottom-28 flex items-center gap-2 rounded-xl border border-white/15 bg-black/75 py-2.5 pr-3 pl-3.5 text-[13.5px] font-semibold text-bone shadow-float transition-all duration-300 hover:border-crab/60 hover:bg-crab hover:text-[#1a0d05]',
+              showControls ? 'translate-y-0 opacity-100' : 'translate-y-1 opacity-80',
+            )}
+          >
+            <FastForward size={16} fill="currentColor" />
+            Saltar intro
+            <span className="rounded-md bg-white/10 px-1.5 py-0.5 font-mono text-[11px]">+{skipSecs}s</span>
+          </button>
+        )}
+
         {autoNextIn !== null && hasNext && (
           <div className="absolute right-8 bottom-32 flex w-[320px] animate-slide-in-right flex-col gap-3 rounded-2xl border border-white/10 bg-panel/95 p-4 shadow-float backdrop-blur-xl">
             <span className="text-[11px] font-semibold uppercase tracking-[0.14em] text-crab">Siguiente episodio en {autoNextIn}s</span>
@@ -638,6 +710,16 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
             <span className="ml-2 font-mono text-[12.5px] text-bone/85 tabular-nums">
               {formatTime(time)} <span className="text-bone/40">/ {formatTime(duration)}</span>
             </span>
+
+            <button
+              onClick={skipIntro}
+              disabled={!source || !Number.isFinite(duration) || duration <= 0}
+              title={`Saltar intro / OP: +${skipSecs}s (S)`}
+              className="ml-3 flex h-8 items-center gap-1.5 rounded-lg border border-crab/35 bg-crab/10 px-2.5 text-[12px] font-semibold text-glow transition-colors hover:border-crab/70 hover:bg-crab hover:text-[#1a0d05] disabled:opacity-35"
+            >
+              <FastForward size={14} fill="currentColor" />
+              <span className="font-mono">+{skipSecs}s</span> Intro
+            </button>
 
             <div className="flex-1" />
 

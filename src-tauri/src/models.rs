@@ -4,7 +4,31 @@
 //! JSON the frontend receives is byte-compatible with what the Electron build produced.
 //! Shapes that Rust only forwards (MediaItem, MediaPage, …) stay as `serde_json::Value`.
 
-use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+
+/// Per-source request headers (`Referer`, `User-Agent`, …) an extension attached to a media
+/// item. They are persisted with library / progress rows so saved covers are requested exactly
+/// like the source asked, instead of with a guessed Referer.
+pub type SourceHeaders = BTreeMap<String, String>;
+
+/// Lenient read of a JSON `headers` object: keeps string values only and yields `None` for
+/// anything that is not a non-empty object, so a malformed blob can never break a row.
+pub fn headers_from_value(v: &Value) -> Option<SourceHeaders> {
+    let map: SourceHeaders = v
+        .as_object()?
+        .iter()
+        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+        .filter(|(k, _)| !k.trim().is_empty())
+        .collect();
+    (!map.is_empty()).then_some(map)
+}
+
+fn lenient_headers<'de, D: Deserializer<'de>>(d: D) -> Result<Option<SourceHeaders>, D::Error> {
+    Ok(Option::<Value>::deserialize(d)?.as_ref().and_then(headers_from_value))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -15,12 +39,19 @@ pub struct AppSettings {
     pub player_auto_next: bool,
     pub suwayomi_enabled: bool,
     pub suwayomi_url: String,
+    /// Kaniyomi session token sent as `Authorization: Bearer` to `suwayomi_url` when it is the
+    /// authenticated bridge of a sync server (`https://<server>/suwayomi`). Empty for a plain
+    /// LAN Suwayomi. The UI keeps it in step with the social session.
+    pub suwayomi_token: String,
     pub user_extensions_dir: String,
     pub proxy_port: u16,
 }
 
 pub const DEFAULT_PROXY_PORT: u16 = 47821;
-pub const DEFAULT_SUWAYOMI_URL: &str = "http://naski:4567";
+/// Authenticated bridge on the public sync server (needs a Kaniyomi login).
+pub const DEFAULT_SUWAYOMI_URL: &str = "https://kaniyomi.ishiroart.com/suwayomi";
+/// The previous default: Suwayomi straight on the LAN / Tailscale, no login.
+pub const LAN_SUWAYOMI_URL: &str = "http://naski:4567";
 
 impl AppSettings {
     pub fn defaults(user_extensions_dir: String) -> Self {
@@ -31,6 +62,7 @@ impl AppSettings {
             player_auto_next: true,
             suwayomi_enabled: true,
             suwayomi_url: DEFAULT_SUWAYOMI_URL.into(),
+            suwayomi_token: String::new(),
             user_extensions_dir,
             proxy_port: DEFAULT_PROXY_PORT,
         }
@@ -57,6 +89,9 @@ pub struct LibraryEntry {
     pub last_updated_at: i64,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub unread_count: Option<i64>,
+    /// Headers of the saved `MediaItem` (read back from the `data` blob).
+    #[serde(skip_serializing_if = "Option::is_none", default, deserialize_with = "lenient_headers")]
+    pub headers: Option<SourceHeaders>,
 }
 
 /// Input of `addToLibrary` — a `MediaItem` (extra fields are kept verbatim in `data`).
@@ -95,6 +130,8 @@ pub struct ProgressEntry {
     pub total: f64,
     pub completed: bool,
     pub updated_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none", default, deserialize_with = "lenient_headers")]
+    pub headers: Option<SourceHeaders>,
 }
 
 /// `Omit<ProgressEntry, 'updatedAt'>` — lenient so a partially filled object still saves.
@@ -123,6 +160,8 @@ pub struct ProgressInput {
     pub total: f64,
     #[serde(default)]
     pub completed: bool,
+    #[serde(default, deserialize_with = "lenient_headers")]
+    pub headers: Option<SourceHeaders>,
 }
 
 fn default_media_type() -> String {

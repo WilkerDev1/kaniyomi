@@ -27,6 +27,18 @@ function trimBase(proxyBaseUrl: string): string {
   return proxyBaseUrl.replace(/\/+$/, '');
 }
 
+/**
+ * Cache generation of proxied image URLs. The proxy answers images with
+ * `Cache-Control: public, max-age=604800, immutable`, so the WebView never revalidates an
+ * entry: whatever was stored under a URL is replayed for a week. Bump this whenever the proxy
+ * may have stored non-image bodies under image URLs.
+ *
+ * 2 — early builds forwarded upstream HTML (MangaDex "Browser verification" page) as a
+ *     cacheable 200, poisoning the WebKit disk cache for every cover requested with the
+ *     Referer-only fallback headers (library, history, social).
+ */
+const IMAGE_CACHE_EPOCH = 2;
+
 export function buildProxyImageUrl(
   proxyBaseUrl: string | undefined | null,
   url: string,
@@ -34,7 +46,7 @@ export function buildProxyImageUrl(
 ): string {
   if (!url) return '';
   if (!proxyBaseUrl || isLocalOnly(url)) return url;
-  return `${trimBase(proxyBaseUrl)}/image?url=${encodeURIComponent(url)}&headers=${encodeProxyHeaders(headers)}`;
+  return `${trimBase(proxyBaseUrl)}/image?url=${encodeURIComponent(url)}&headers=${encodeProxyHeaders(headers)}&v=${IMAGE_CACHE_EPOCH}`;
 }
 
 export function buildProxyStreamUrl(
