@@ -15,21 +15,31 @@ import { MangaDexEnSource } from './mangadex-en';
 import { MangaDexEsSource } from './mangadex-es';
 import { MangaKatanaEnSource } from './mangakatana-en';
 import { MangapillEnSource } from './mangapill-en';
+import { MangaPlusEnSource } from './mangaplus-en';
+import { MangaPlusEsSource } from './mangaplus-es';
 import { ManhwaWebEsSource } from './manhwaweb-es';
+import { WebtoonEnSource } from './webtoon-en';
 
 export { MangaDexBaseSource } from './mangadex/mangadex-base';
-export { MangaDexEnSource, MangaDexEsSource, MangaKatanaEnSource, MangapillEnSource, ManhwaWebEsSource };
+export { MangaPlusBaseSource } from './mangaplus-base';
+export {
+  MangaDexEnSource, MangaDexEsSource, MangaKatanaEnSource, MangapillEnSource,
+  MangaPlusEnSource, MangaPlusEsSource, ManhwaWebEsSource, WebtoonEnSource,
+};
 
 /** Returns fresh instances of every verified built-in manga source (ES first, then EN). */
 export function createMangaExtensions(): KaniyomiMangaSource[] {
   return [
     // Español
     new MangaDexEsSource(),
+    new MangaPlusEsSource(),
     new ManhwaWebEsSource(),
     // English
     new MangaDexEnSource(),
+    new MangaPlusEnSource(),
     new MangapillEnSource(),
     new MangaKatanaEnSource(),
+    new WebtoonEnSource(),
   ];
 }
 
@@ -40,13 +50,18 @@ export function createMangaExtensions(): KaniyomiMangaSource[] {
  */
 export const MANGA_EXTENSION_FILES: Record<string, string> = {
   'mangadex-es': 'extensions/manga/mangadex-es.ts',
+  'mangaplus-es': 'extensions/manga/mangaplus-es.ts',
   'manhwaweb-es': 'extensions/manga/manhwaweb-es.ts',
   'mangadex-en': 'extensions/manga/mangadex-en.ts',
+  'mangaplus-en': 'extensions/manga/mangaplus-en.ts',
   'mangapill-en': 'extensions/manga/mangapill-en.ts',
   'mangakatana-en': 'extensions/manga/mangakatana-en.ts',
+  'webtoon-en': 'extensions/manga/webtoon-en.ts',
 };
 
 /** Shared helper modules (not sources themselves) that the Studio may also want to display. */
 export const MANGA_EXTENSION_SHARED_FILES: Record<string, string> = {
   mangadex: 'extensions/manga/mangadex/mangadex-base.ts',
+  mangaplus: 'extensions/manga/mangaplus-base.ts',
+  'mangaplus-protobuf': 'extensions/manga/mangaplus-protobuf.ts',
 };

@@ -1,15 +1,15 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import Hls, { type ErrorData } from 'hls.js';
 import {
   Captions,
-  Check,
-  ChevronLeft,
   CircleCheck,
   FastForward,
   Gauge,
+  Glasses,
   ListVideo,
   Maximize,
   Minimize,
+  MonitorPlay,
   Pause,
   Play,
   Rewind,
@@ -17,25 +17,37 @@ import {
   Server,
   SkipBack,
   SkipForward,
+  SunMedium,
   Volume1,
   Volume2,
   VolumeX,
-  X,
 } from 'lucide-react';
-import type { ProgressEntry, VideoSource } from '@shared/types';
-import { useApp, type PlaybackSession } from '@/context/AppContext';
+import type { NativePlayerCapabilities, NativePlayRequest, NativePlayResult, ProgressEntry, VideoSource } from '@shared/types';
+import { useApp, useImmersive, type PlaybackSession } from '@/context/AppContext';
 import { api, errorMessage } from '@/lib/api';
-import { isTypingTarget, useDismiss, useStoredState } from '@/lib/hooks';
+import { isTypingTarget, useStoredState } from '@/lib/hooks';
 import { looksLikeHls } from '@/lib/proxy';
 import { cn } from '@/lib/cn';
 import { formatNumber, formatTime } from '@/lib/format';
-import { getPreferences, PLAYER_SPEEDS, usePreferences, type Preferences } from '@/lib/preferences';
-import { Button, CrabMark, IconButton, Spinner } from '@/components/ui';
+import { getPreferences, nativePlayerOptions, pickSubtitleTrack, PLAYER_SPEEDS, usePreferences, type Preferences } from '@/lib/preferences';
+import { Spinner } from '@/components/ui';
+import { IconArrowBack, IconCheck, IconClose, M3BottomSheet, M3Button, M3IconButton, M3ListItem, M3SectionHeader, M3Tabs } from '@/components/m3';
+import { M3Chip } from '@/views/ExtensionsView';
+import { withAppLockSuspended } from '@/views/settings/AppLock';
 
-const SPEEDS: readonly number[] = PLAYER_SPEEDS;
-type MenuKey = 'speed' | 'subs' | 'server' | null;
-/** The floating «Saltar intro» chip is offered during the first minutes of an episode. */
+type SheetTab = 'server' | 'subs' | 'speed';
+/** With the controls hidden, «Saltar intro» is still offered during the first minutes of an episode. */
 const INTRO_WINDOW_SECS = 240;
+/** A horizontal drag across the whole screen moves this many seconds. */
+const SWIPE_SEEK_SECS = 90;
+const DRAG_THRESHOLD = 12;
+const NO_NATIVE: NativePlayerCapabilities = { available: false, backend: 'webview' };
+const NATIVE_NAMES: Record<string, string> = { mpv: 'mpv', exoplayer: 'ExoPlayer' };
+
+/** «A qué punto marcar el episodio como visto». 100 % tolerates the last frames some players never report. */
+function isWatched(position: number, total: number, percent: number): boolean {
+  return total > 0 && position / total >= Math.min(percent / 100, 0.995);
+}
 
 /** Picks the initial server honoring Ajustes → Reproductor (calidad + audio SUB/DUB). */
 function pickPreferredSource(list: VideoSource[], prefs: Pick<Preferences, 'playerQuality' | 'playerAudio'>): number {
@@ -65,10 +77,11 @@ function pickPreferredSource(list: VideoSource[], prefs: Pick<Preferences, 'play
 }
 
 export default function AnimePlayer({ session }: { session: PlaybackSession }) {
-  const { closePlayback, settings, streamUrl, toast, isMobile } = useApp();
+  const { closePlayback, streamUrl, toast, isMobile, appInfo, bumpData } = useApp();
   const { media, items } = session;
   const [prefs] = usePreferences();
-  const skipSecs = prefs.playerSkipSeconds;
+  const skipSecs = prefs.playerSkipIntroSec;
+  const watchedPercent = prefs.playerMarkWatchedPercent;
 
   const [epIdx, setEpIdx] = useState(session.index);
   const episode = items[epIdx];
@@ -82,6 +95,7 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
   const [attachKey, setAttachKey] = useState(0);
 
   const [playing, setPlaying] = useState(false);
+  const { isFullscreen, toggleFullscreen, exitFullscreen } = useImmersive({ keepAwake: playing, fullscreenOnOpen: false });
   const [buffering, setBuffering] = useState(true);
   const [time, setTime] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -92,14 +106,24 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
   const [rate, setRate] = useState<number>(() => getPreferences().playerDefaultSpeed);
   const [subIdx, setSubIdx] = useState(-1);
   const [subUrls, setSubUrls] = useState<string[]>([]);
-  const [menu, setMenu] = useState<MenuKey>(null);
+  const [sheet, setSheet] = useState<SheetTab | null>(null);
   const [drawer, setDrawer] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
-  const [isFullscreen, setIsFullscreen] = useState(false);
   const [autoNextIn, setAutoNextIn] = useState<number | null>(null);
   const [progressMap, setProgressMap] = useState<Map<string, ProgressEntry>>(new Map());
 
-  const rootRef = useRef<HTMLDivElement>(null);
+  const [storedBrightness, storeBrightness] = useStoredState<number>('player.brightness', 1);
+  const [brightness, setBrightness] = useState(() => (getPreferences().playerRememberBrightness ? storedBrightness : 1));
+
+  /* Native player (mpv on desktop, ExoPlayer on Android) */
+  const [caps, setCaps] = useState<NativePlayerCapabilities | null>(null);
+  /** Choice made while watching, or the fallback after a native failure. Wins over Ajustes. */
+  const [engine, setEngine] = useState<'native' | 'webview' | null>(null);
+  const wantsNative = (engine ?? (prefs.playerBackend === 'webview' ? 'webview' : 'native')) === 'native' && caps?.available !== false;
+  const nativeName = NATIVE_NAMES[caps?.backend ?? ''] ?? 'el reproductor nativo';
+  const nativeRun = useRef<symbol | null>(null);
+  const mounted = useRef(true);
+
   const videoRef = useRef<HTMLVideoElement>(null);
   const trackRefs = useRef<Array<HTMLTrackElement | null>>([]);
   const pendingSeek = useRef<number>(session.startPosition ?? 0);
@@ -107,7 +131,6 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
   const lastSave = useRef(0);
   const completedRef = useRef(false);
   const hideTimer = useRef<number | undefined>(undefined);
-  const menuRef = useDismiss(menu !== null, () => setMenu(null));
 
   /* ───── Progress for the episode drawer ───── */
   useEffect(() => {
@@ -117,35 +140,39 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
       .catch(() => undefined);
   }, [media.id]);
 
-  /* ───── Persist progress ───── */
+  /* ───── Persist progress (`api()` keeps nothing in incognito) ───── */
+  const saveProgress = useCallback(
+    (ep: PlaybackSession['items'][number], position: number, total: number, completed: boolean) =>
+      api()
+        .saveProgress({
+          mediaId: media.id,
+          sourceId: media.sourceId,
+          type: 'anime',
+          mediaTitle: media.title,
+          mediaUrl: media.url,
+          thumbnailUrl: media.thumbnailUrl,
+          headers: media.headers,
+          itemUrl: ep.url,
+          itemName: ep.name,
+          itemNumber: ep.number,
+          position: Math.floor(position),
+          total: Math.floor(total),
+          completed,
+        })
+        .then((entry) => setProgressMap((m) => new Map(m).set(entry.itemUrl, entry)))
+        .catch(() => undefined),
+    [media],
+  );
+
   const saveNow = useCallback(() => {
     const v = videoRef.current;
     const ep = epRef.current;
     if (!v || !ep) return;
     const d = v.duration;
     if (!Number.isFinite(d) || d <= 0) return;
-    const t = v.currentTime;
-    const completed = completedRef.current || t / d >= 0.9;
     lastSave.current = Date.now();
-    api()
-      .saveProgress({
-        mediaId: media.id,
-        sourceId: media.sourceId,
-        type: 'anime',
-        mediaTitle: media.title,
-        mediaUrl: media.url,
-        thumbnailUrl: media.thumbnailUrl,
-        headers: media.headers,
-        itemUrl: ep.url,
-        itemName: ep.name,
-        itemNumber: ep.number,
-        position: Math.floor(t),
-        total: Math.floor(d),
-        completed,
-      })
-      .then((entry) => setProgressMap((m) => new Map(m).set(entry.itemUrl, entry)))
-      .catch(() => undefined);
-  }, [media]);
+    void saveProgress(ep, v.currentTime, d, completedRef.current || isWatched(v.currentTime, d, getPreferences().playerMarkWatchedPercent));
+  }, [saveProgress]);
 
   /* ───── Fetch video servers for the current episode ───── */
   useEffect(() => {
@@ -179,10 +206,10 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [epIdx, listReload]);
 
-  /* ───── Attach stream (hls.js or native) ───── */
+  /* ───── Attach stream (hls.js or the <video> element) ───── */
   useEffect(() => {
     const video = videoRef.current;
-    if (!video || !source) return;
+    if (!video || !source || wantsNative) return;
     setPlayError(null);
     setBuffering(true);
     const proxied = streamUrl(source.url, source.headers);
@@ -219,11 +246,11 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
       video.removeAttribute('src');
       video.load();
     };
-  }, [source, streamUrl, attachKey]);
+  }, [source, streamUrl, attachKey, wantsNative]);
 
   /* ───── Subtitles → blob URLs (avoids cross-origin <track> issues) ───── */
   useEffect(() => {
-    const subs = source?.subtitles ?? [];
+    const subs = wantsNative ? [] : (source?.subtitles ?? []);
     if (!subs.length) {
       setSubUrls([]);
       setSubIdx(-1);
@@ -249,28 +276,14 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
     ).then((urls) => {
       if (!alive) return;
       setSubUrls(urls);
-      const subPref = getPreferences().playerSubtitleLang;
-      if (subPref === 'off') {
-        setSubIdx(-1);
-        return;
-      }
-      const matches = (s: { lang: string; label: string }, p: string) =>
-        s.lang.toLowerCase().startsWith(p) ||
-        s.label.toLowerCase().includes(p === 'es' ? 'españ' : p === 'en' ? 'english' : p);
-      const ordered = [subPref, ...(settings?.preferredLangs ?? ['es']).map((l) => String(l).toLowerCase())];
-      let preferred = -1;
-      for (const p of ordered) {
-        preferred = subs.findIndex((s) => matches(s, p));
-        if (preferred >= 0) break;
-      }
-      setSubIdx(preferred >= 0 ? preferred : 0);
+      setSubIdx(pickSubtitleTrack(subs));
     });
     return () => {
       alive = false;
       created.forEach((u) => URL.revokeObjectURL(u));
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [source]);
+  }, [source, wantsNative]);
 
   useEffect(() => {
     trackRefs.current.forEach((el, i) => {
@@ -308,6 +321,77 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
     [epIdx, items, progressMap, toast],
   );
 
+  /* ───── Native playback ───── */
+  useEffect(() => {
+    mounted.current = true;
+    api()
+      .getPlayerCapabilities()
+      .then(setCaps, () => setCaps(NO_NATIVE));
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  const playNative = async (video: VideoSource, ep: PlaybackSession['items'][number]) => {
+    const run = Symbol('native-playback');
+    nativeRun.current = run;
+    const startAt = pendingSeek.current;
+    // Android release builds only allow cleartext to the local proxy, which also carries the headers.
+    const android = appInfo?.platform?.toLowerCase() === 'android';
+    const viaProxy = (url: string) => android && /^http:\/\//i.test(url);
+    const nativeUrl = (url: string) => (viaProxy(url) ? streamUrl(url, video.headers) : url);
+    const request: NativePlayRequest = {
+      ...nativePlayerOptions(),
+      url: nativeUrl(video.url),
+      title: media.title,
+      subtitle: ep.name,
+      headers: viaProxy(video.url) ? undefined : video.headers,
+      startPositionSec: startAt > 0 ? startAt : undefined,
+      subtitles: video.subtitles?.map((t) => ({ ...t, url: nativeUrl(t.url) })),
+    };
+    let result: NativePlayResult;
+    try {
+      result = await withAppLockSuspended(() => api().playNativeVideo(request));
+    } catch (err) {
+      result = { ok: false, positionSec: 0, durationSec: 0, completed: false, backend: '', error: errorMessage(err) };
+    }
+    if (nativeRun.current !== run) return; // the user moved on to the built-in player
+    nativeRun.current = null;
+
+    if (!result.ok) {
+      if (!mounted.current) return;
+      console.warn('[player] native playback failed:', result.error);
+      toast(`No se pudo usar ${nativeName}. Sigues en el reproductor integrado.`);
+      pendingSeek.current = result.positionSec || startAt;
+      setEngine('webview');
+      return;
+    }
+    // The player reports 85 %; with a known length the user's own threshold decides.
+    const completed = result.durationSec > 0 ? isWatched(result.positionSec, result.durationSec, getPreferences().playerMarkWatchedPercent) : result.completed;
+    if (result.durationSec > 0 || completed) await saveProgress(ep, result.positionSec, result.durationSec, completed);
+    if (!mounted.current) bumpData();
+    else if (completed && getPreferences().playerAutoNext && epIdx < items.length - 1) goEpisode(1);
+    else close();
+  };
+
+  useEffect(() => {
+    // `sources` is emptied on every episode change, so this never pairs an episode with old servers.
+    if (wantsNative && caps && source && episode && !nativeRun.current) void playNative(source, episode);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [wantsNative, caps, source]);
+
+  const switchToNative = () => {
+    const v = videoRef.current;
+    saveNow();
+    if (v && v.currentTime > 1) pendingSeek.current = v.currentTime;
+    exitFullscreen();
+    setEngine('native');
+  };
+  const switchToBuiltIn = () => {
+    nativeRun.current = null;
+    setEngine('webview');
+  };
+
   // Auto-next countdown
   useEffect(() => {
     if (autoNextIn === null) return;
@@ -333,9 +417,7 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
     v.currentTime = Math.max(0, Math.min(v.duration - 0.5, v.currentTime + delta));
   }, []);
 
-  const skipIntro = useCallback(() => {
-    seekBy(skipSecs);
-  }, [seekBy, skipSecs]);
+  const skipIntro = useCallback(() => seekBy(skipSecs), [seekBy, skipSecs]);
 
   const seekTo = useCallback((t: number) => {
     const v = videoRef.current;
@@ -344,29 +426,18 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
     setTime(t);
   }, []);
 
-  const toggleFullscreen = useCallback(() => {
-    if (document.fullscreenElement) void document.exitFullscreen();
-    else void rootRef.current?.requestFullscreen?.();
-  }, []);
-
-  useEffect(() => {
-    const onFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
-    document.addEventListener('fullscreenchange', onFs);
-    return () => document.removeEventListener('fullscreenchange', onFs);
-  }, []);
-
   const close = useCallback(() => {
     saveNow();
-    if (document.fullscreenElement) void document.exitFullscreen();
+    exitFullscreen();
     closePlayback();
-  }, [closePlayback, saveNow]);
+  }, [closePlayback, exitFullscreen, saveNow]);
 
   const switchSource = useCallback(
     (i: number) => {
       const v = videoRef.current;
       if (v && Number.isFinite(v.currentTime) && v.currentTime > 1) pendingSeek.current = v.currentTime;
       setSrcIdx(i);
-      setMenu(null);
+      setSheet(null);
     },
     [],
   );
@@ -378,28 +449,92 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
     hideTimer.current = window.setTimeout(() => setControlsVisible(false), 2800);
   }, []);
   useEffect(() => () => window.clearTimeout(hideTimer.current), []);
-  const showControls = controlsVisible || !playing || menu !== null || drawer || Boolean(playError) || autoNextIn !== null;
+  const showControls = controlsVisible || !playing || sheet !== null || drawer || Boolean(playError) || autoNextIn !== null;
 
-  /* ───── Touch: tap toggles controls, double-tap left / right seeks ±10s (Aniyomi) ───── */
+  /* ───── Touch (Aniyomi): tap, double tap and drags ───── */
   const lastTap = useRef<{ t: number; side: -1 | 1 } | null>(null);
-  const [seekFlash, setSeekFlash] = useState<{ side: -1 | 1; nonce: number } | null>(null);
-  const onVideoTap = (e: ReactMouseEvent<HTMLVideoElement>) => {
+  const [seekFlash, setSeekFlash] = useState<{ side: -1 | 1; secs: number; nonce: number } | null>(null);
+  const [gesture, setGesture] = useState<{ kind: 'brightness' | 'volume'; value: number } | { kind: 'seek'; from: number; to: number } | null>(null);
+  const drag = useRef<{ id: number; x: number; y: number; kind: 'brightness' | 'volume' | 'seek' | null; base: number; value: number } | null>(null);
+  /** The browser still sends a click after a drag; and mouse clicks must not act like taps. */
+  const lastPointer = useRef<{ touch: boolean; dragged: boolean }>({ touch: isMobile, dragged: false });
+
+  const onPointerDown = (e: ReactPointerEvent<HTMLVideoElement>) => {
+    const touch = e.pointerType !== 'mouse';
+    lastPointer.current = { touch, dragged: false };
+    // A second finger, or a swipe that starts on the system bars, is not ours.
+    const nearSystemBars = e.clientY < 32 || e.clientY > window.innerHeight - 32;
+    drag.current = touch && e.isPrimary && !nearSystemBars ? { id: e.pointerId, x: e.clientX, y: e.clientY, kind: null, base: 0, value: 0 } : null;
+  };
+
+  const onPointerMove = (e: ReactPointerEvent<HTMLVideoElement>) => {
+    const d = drag.current;
+    const v = videoRef.current;
+    if (!d || !v || d.id !== e.pointerId) return;
+    const { width, height, left } = e.currentTarget.getBoundingClientRect();
+    const dx = e.clientX - d.x;
+    const dy = e.clientY - d.y;
+    if (!d.kind) {
+      if (Math.max(Math.abs(dx), Math.abs(dy)) < DRAG_THRESHOLD) return;
+      const x = (d.x - left) / width;
+      if (Math.abs(dx) > Math.abs(dy)) d.kind = prefs.gestureHorizontalSeek && Number.isFinite(v.duration) ? 'seek' : null;
+      else if (x < 0.4) d.kind = prefs.gestureBrightness ? 'brightness' : null;
+      else if (x > 0.6) d.kind = prefs.gestureVolume ? 'volume' : null;
+      lastPointer.current.dragged = true;
+      if (!d.kind) {
+        drag.current = null;
+        return;
+      }
+      d.base = d.kind === 'seek' ? v.currentTime : d.kind === 'brightness' ? brightness : muted ? 0 : volume;
+      e.currentTarget.setPointerCapture(e.pointerId);
+    }
+    if (d.kind === 'seek') {
+      d.value = Math.max(0, Math.min(v.duration - 0.5, d.base + (dx / width) * SWIPE_SEEK_SECS));
+      setGesture({ kind: 'seek', from: d.base, to: d.value });
+      return;
+    }
+    // 70 % of the height covers the whole range: no need to reach both edges.
+    d.value = Math.max(0, Math.min(1, d.base - dy / (height * 0.7)));
+    setGesture({ kind: d.kind, value: d.value });
+    if (d.kind === 'brightness') setBrightness(d.value);
+    else {
+      setVolume(d.value);
+      setMuted(false);
+    }
+  };
+
+  const endDrag = (commit: boolean) => {
+    const d = drag.current;
+    drag.current = null;
+    if (!d?.kind) return;
+    setGesture(null);
+    if (d.kind === 'seek' && commit) seekTo(d.value);
+    if (d.kind === 'brightness' && prefs.playerRememberBrightness) storeBrightness(d.value);
+  };
+
+  const onVideoClick = (e: ReactMouseEvent<HTMLVideoElement>) => {
+    const { touch, dragged } = lastPointer.current;
+    if (dragged) return;
+    if (!touch) {
+      togglePlay();
+      return;
+    }
     const rect = e.currentTarget.getBoundingClientRect();
     const x = (e.clientX - rect.left) / rect.width;
     const side: -1 | 1 = x < 0.5 ? -1 : 1;
     const now = Date.now();
     const prev = lastTap.current;
-    if (prev && now - prev.t < 300 && prev.side === side && (x < 0.38 || x > 0.62)) {
-      seekBy(side * 10);
-      setSeekFlash({ side, nonce: now });
-      lastTap.current = { t: now, side };
+    lastTap.current = { t: now, side };
+    const jump = prefs.gestureDoubleTapSec;
+    if (jump > 0 && prev && now - prev.t < 300 && prev.side === side && (x < 0.38 || x > 0.62)) {
+      seekBy(side * jump);
+      // Further taps on the same side add up, like in Aniyomi.
+      setSeekFlash((f) => ({ side, secs: (f?.side === side ? f.secs : 0) + jump, nonce: now }));
       return;
     }
-    lastTap.current = { t: now, side };
     if (controlsVisible) {
       window.clearTimeout(hideTimer.current);
       setControlsVisible(false);
-      setMenu(null);
     } else {
       poke();
     }
@@ -410,10 +545,33 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
     return () => window.clearTimeout(t);
   }, [seekFlash]);
 
+  /* ───── Media keys and headset buttons ───── */
+  useEffect(() => {
+    const ms = navigator.mediaSession;
+    if (!ms || !prefs.gestureMediaControls || wantsNative) return;
+    if (typeof MediaMetadata !== 'undefined') ms.metadata = new MediaMetadata({ title: episode?.name, artist: media.title });
+    const handlers: Array<[MediaSessionAction, () => void]> = [
+      ['play', () => void videoRef.current?.play().catch(() => undefined)],
+      ['pause', () => videoRef.current?.pause()],
+      ['previoustrack', () => goEpisode(-1)],
+      ['nexttrack', () => goEpisode(1)],
+    ];
+    handlers.forEach(([action, run]) => ms.setActionHandler(action, run));
+    return () => {
+      handlers.forEach(([action]) => ms.setActionHandler(action, null));
+      ms.metadata = null;
+    };
+  }, [prefs.gestureMediaControls, wantsNative, episode, media.title, goEpisode]);
+
   /* ───── Keyboard ───── */
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (isTypingTarget(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
+      const typing = isTypingTarget(e.target) && (e.target as HTMLInputElement).type !== 'range';
+      if (sheet || typing || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (wantsNative) {
+        if (e.key === 'Escape') close();
+        return;
+      }
       const v = videoRef.current;
       switch (e.key) {
         case ' ':
@@ -464,9 +622,8 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
           skipIntro();
           break;
         case 'Escape':
-          if (menu) setMenu(null);
-          else if (drawer) setDrawer(false);
-          else if (document.fullscreenElement) void document.exitFullscreen();
+          if (drawer) setDrawer(false);
+          else if (document.fullscreenElement) exitFullscreen();
           else close();
           break;
         default:
@@ -476,7 +633,7 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [togglePlay, seekBy, skipIntro, toggleFullscreen, goEpisode, close, poke, menu, drawer, muted, setMuted, volume, setVolume, subIdx, subUrls.length]);
+  }, [togglePlay, seekBy, skipIntro, toggleFullscreen, exitFullscreen, goEpisode, close, poke, sheet, wantsNative, drawer, muted, setMuted, volume, setVolume, subIdx, subUrls.length]);
 
   /* ───── Video element events ───── */
   const onLoadedMetadata = () => {
@@ -495,7 +652,7 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
     setTime(v.currentTime);
     const d = v.duration;
     if (!Number.isFinite(d) || d <= 0) return;
-    if (!completedRef.current && v.currentTime / d >= 0.9) {
+    if (!completedRef.current && isWatched(v.currentTime, d, watchedPercent)) {
       completedRef.current = true;
       saveNow();
     } else if (!v.paused && Date.now() - lastSave.current >= 10_000) {
@@ -517,7 +674,7 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
   const onEnded = () => {
     completedRef.current = true;
     saveNow();
-    if (settings?.playerAutoNext && epIdx < items.length - 1) setAutoNextIn(5);
+    if (prefs.playerAutoNext && epIdx < items.length - 1) setAutoNextIn(5);
   };
 
   const onVideoError = () => {
@@ -544,27 +701,36 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
   const hasNext = epIdx < items.length - 1;
   const VolumeIcon = muted || volume === 0 ? VolumeX : volume < 0.5 ? Volume1 : Volume2;
 
+  const ready = Boolean(source) && !playError && !listError && autoNextIn === null;
+  const canSkipIntro = ready && !wantsNative && duration > skipSecs * 2 && time < duration - skipSecs;
+  const inIntro = time > 3 && time < INTRO_WINDOW_SECS;
+  const overlayButton = 'k-media-bar m3-press rounded-full text-md-on-surface! before:inset-0! after:inset-0!';
+
   return (
     <div
-      ref={rootRef}
       onMouseMove={isMobile ? undefined : poke}
       onPointerUp={() => {
         const a = document.activeElement;
         if (a instanceof HTMLButtonElement) a.blur();
       }}
       className={cn(
-        'fixed inset-0 z-50 flex animate-fade-in overflow-hidden bg-black text-bone select-none',
+        'k-media fixed inset-0 z-50 flex animate-fade-in overflow-hidden bg-black select-none',
         `k-subs-${prefs.playerSubtitleSize}`,
+        prefs.subtitleBold && 'k-subs-bold',
       )}
       style={{ cursor: showControls ? 'default' : 'none' }}
     >
-      <div className="relative flex-1">
+      <div className="relative min-w-0 flex-1">
         <video
           ref={videoRef}
-          className="absolute inset-0 h-full w-full bg-black object-contain"
+          className="absolute inset-0 h-full w-full touch-none bg-black object-contain"
           playsInline
-          onClick={isMobile ? onVideoTap : togglePlay}
-          onDoubleClick={isMobile ? undefined : toggleFullscreen}
+          onPointerDown={onPointerDown}
+          onPointerMove={onPointerMove}
+          onPointerUp={() => endDrag(true)}
+          onPointerCancel={() => endDrag(false)}
+          onClick={onVideoClick}
+          onDoubleClick={() => !lastPointer.current.touch && toggleFullscreen()}
           onPlay={() => setPlaying(true)}
           onPause={() => {
             setPlaying(false);
@@ -601,78 +767,87 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
           ))}
         </video>
 
+        {/* A webview cannot change the backlight: dimming is a veil over the picture, never fully black. */}
+        {brightness < 1 && <div className="pointer-events-none absolute inset-0 bg-black" style={{ opacity: (1 - brightness) * 0.85 }} />}
+
         {/* Center states */}
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-          {listLoading || (buffering && !playError && !listError && source) ? (
-            <div className="flex flex-col items-center gap-4">
-              {listLoading ? (
-                <>
-                  <div className="relative">
-                    <div className="absolute inset-0 animate-pulse rounded-full bg-crab/30 blur-2xl" />
-                    <CrabMark className="relative size-16 animate-bounce" />
-                  </div>
-                  <span className="text-sm text-muted">Buscando servidores…</span>
-                </>
-              ) : (
-                <Spinner size={42} />
-              )}
+          {listLoading ? (
+            <div className="flex flex-col items-center gap-4 text-body-medium">
+              <Spinner size={40} />
+              Buscando servidores…
             </div>
-          ) : isMobile && showControls && !playError && !listError && source && autoNextIn === null ? (
+          ) : wantsNative || !ready || gesture ? null : buffering ? (
+            <Spinner size={44} />
+          ) : showControls && (isMobile || !playing) ? (
             <div className="pointer-events-auto flex items-center gap-8">
-              <IconButton icon={SkipBack} label="Episodio anterior" tone="onMedia" size={24} className="size-14 rounded-full! bg-black/45" onClick={() => goEpisode(-1)} disabled={!hasPrev} />
+              {isMobile && <M3IconButton icon={SkipBack} label="Episodio anterior" className={cn(overlayButton, 'size-14')} onClick={() => goEpisode(-1)} disabled={!hasPrev} />}
               <button
+                type="button"
                 onClick={() => {
                   togglePlay();
                   poke();
                 }}
-                className="flex size-[72px] items-center justify-center rounded-full bg-crab/90 text-[#1a0d05] shadow-[0_0_50px_rgb(255_106_26/0.4)] active:scale-95"
+                // Expressive: round while it offers to play, squircle while playing.
+                className={cn('m3-press flex size-20 items-center justify-center bg-md-primary text-md-on-primary', playing ? 'rounded-[28px]' : 'rounded-[40px]')}
                 aria-label={playing ? 'Pausar' : 'Reproducir'}
               >
-                {playing ? <Pause size={30} fill="currentColor" /> : <Play size={30} fill="currentColor" className="ml-1" />}
+                {playing ? <Pause size={34} fill="currentColor" /> : <Play size={34} fill="currentColor" className="ml-1" />}
               </button>
-              <IconButton icon={SkipForward} label="Episodio siguiente" tone="onMedia" size={24} className="size-14 rounded-full! bg-black/45" onClick={() => goEpisode(1)} disabled={!hasNext} />
+              {isMobile && <M3IconButton icon={SkipForward} label="Episodio siguiente" className={cn(overlayButton, 'size-14')} onClick={() => goEpisode(1)} disabled={!hasNext} />}
             </div>
-          ) : !playing && !playError && !listError && source && autoNextIn === null ? (
-            <button
-              onClick={togglePlay}
-              className="pointer-events-auto flex size-20 items-center justify-center rounded-full bg-crab/90 text-[#1a0d05] shadow-[0_0_60px_rgb(255_106_26/0.45)] transition-transform hover:scale-105"
-              aria-label="Reproducir"
-            >
-              <Play size={32} fill="currentColor" className="ml-1" />
-            </button>
           ) : null}
         </div>
 
-        {isMobile && seekFlash && (
+        {gesture && <GesturePill gesture={gesture} />}
+
+        {seekFlash && (
           <div
-            key={seekFlash.nonce}
             className={cn(
-              'pointer-events-none absolute inset-y-0 flex w-2/5 animate-fade-in items-center justify-center bg-white/[0.06]',
+              'pointer-events-none absolute inset-y-0 flex w-2/5 items-center justify-center bg-white/10',
               seekFlash.side < 0 ? 'left-0 rounded-r-[50%]' : 'right-0 rounded-l-[50%]',
             )}
           >
-            <span className="flex items-center gap-1.5 rounded-full bg-black/60 px-3 py-1.5 font-mono text-[13px] font-semibold text-bone">
-              {seekFlash.side < 0 ? <Rewind size={15} fill="currentColor" /> : <FastForward size={15} fill="currentColor" />}
-              {seekFlash.side < 0 ? '−10s' : '+10s'}
+            <span key={seekFlash.nonce} className="k-media-bar m3-pop flex items-center gap-2 rounded-full px-4 py-2 text-title-medium tabular-nums">
+              {seekFlash.side < 0 ? <Rewind size={18} fill="currentColor" /> : <FastForward size={18} fill="currentColor" />}
+              {seekFlash.side < 0 ? '−' : '+'}
+              {seekFlash.secs} s
             </span>
           </div>
         )}
 
-        {(listError || playError) && (
-          <div className="absolute inset-0 flex items-center justify-center bg-black/70 backdrop-blur-sm">
-            <div className={cn('flex max-w-md flex-col items-center gap-4 rounded-2xl border border-white/10 bg-panel/90 text-center', isMobile ? 'mx-4 px-5 py-6' : 'px-8 py-8')}>
-              <CrabMark className="size-14 opacity-80 grayscale-[40%]" />
-              <p className="font-display text-lg font-semibold">
-                {listError ? 'No hay video disponible' : 'No se pudo reproducir este servidor'}
+        {wantsNative && source && !listError && (
+          <div className="absolute inset-0 flex items-center justify-center bg-black p-4">
+            <div className="flex max-w-md flex-col items-center gap-4 rounded-[28px] bg-md-surface-container px-6 py-8 text-center">
+              <MonitorPlay size={40} className="text-md-primary" />
+              <p className="text-title-large">{caps ? `Reproduciendo en ${nativeName}` : 'Preparando el reproductor…'}</p>
+              <p className="text-body-medium text-md-on-surface-variant">
+                {media.title}
+                <br />
+                {episode?.name}
               </p>
-              <p className="font-mono text-xs leading-relaxed break-words text-muted">{listError || playError}</p>
+              <p className="text-body-small text-md-on-surface-variant">Al cerrarlo se guarda por dónde ibas{prefs.incognitoMode ? ', salvo en modo incógnito' : ''}.</p>
               <div className="flex flex-wrap justify-center gap-2">
-                {playError && srcIdx < sources.length - 1 && (
-                  <Button variant="primary" icon={Server} onClick={() => switchSource(srcIdx + 1)}>
-                    Probar siguiente servidor
-                  </Button>
-                )}
-                <Button
+                <M3Button variant="text" onClick={switchToBuiltIn}>
+                  Usar el integrado
+                </M3Button>
+                <M3Button onClick={close}>Volver</M3Button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {(listError || playError) && (
+          <div className="absolute inset-0 flex items-center justify-center bg-black/70 p-4">
+            <div className="flex max-w-md flex-col items-center gap-4 rounded-[28px] bg-md-surface-container px-6 py-8 text-center">
+              <p className="text-title-large">{listError ? 'No hay video disponible' : 'No se pudo reproducir este servidor'}</p>
+              <p className="text-body-medium break-words text-md-on-surface-variant">{listError || playError}</p>
+              <div className="flex flex-wrap justify-center gap-2">
+                <M3Button variant="text" onClick={close}>
+                  Salir
+                </M3Button>
+                <M3Button
+                  variant={playError && srcIdx < sources.length - 1 ? 'outlined' : 'filled'}
                   icon={RotateCcw}
                   onClick={() => {
                     if (listError) setListReload((k) => k + 1);
@@ -680,231 +855,261 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
                   }}
                 >
                   Reintentar
-                </Button>
-                <Button variant="ghost" onClick={close}>
-                  Salir
-                </Button>
+                </M3Button>
+                {playError && srcIdx < sources.length - 1 && (
+                  <M3Button icon={Server} onClick={() => switchSource(srcIdx + 1)}>
+                    Probar otro servidor
+                  </M3Button>
+                )}
               </div>
             </div>
           </div>
         )}
 
-        {source && !playError && duration > skipSecs * 2 && time > 3 && time < Math.min(INTRO_WINDOW_SECS, duration - skipSecs) && autoNextIn === null && (
+        {canSkipIntro && (showControls || inIntro) && !gesture && (
           <button
+            type="button"
             onClick={skipIntro}
+            title="Saltar intro (S)"
             className={cn(
-              isMobile ? 'right-4 bottom-[calc(env(safe-area-inset-bottom)+124px)]' : 'right-8 bottom-28',
-              'absolute flex items-center gap-2 rounded-xl border border-white/15 bg-black/75 py-2.5 pr-3 pl-3.5 text-[13.5px] font-semibold text-bone shadow-float transition-all duration-300 hover:border-crab/60 hover:bg-crab hover:text-[#1a0d05]',
-              showControls ? 'translate-y-0 opacity-100' : 'translate-y-1 opacity-80',
+              'm3-press m3-pop absolute right-[max(16px,env(safe-area-inset-right))] flex h-14 items-center gap-2 rounded-2xl bg-md-primary px-5 text-label-large text-md-on-primary shadow-float',
+              showControls ? 'bottom-[calc(env(safe-area-inset-bottom)+128px)]' : 'bottom-[calc(env(safe-area-inset-bottom)+32px)]',
             )}
           >
-            <FastForward size={16} fill="currentColor" />
-            Saltar intro
-            <span className="rounded-md bg-white/10 px-1.5 py-0.5 font-mono text-[11px]">+{skipSecs}s</span>
+            <FastForward size={20} fill="currentColor" />+{skipSecs}s Saltar intro
           </button>
         )}
 
         {autoNextIn !== null && hasNext && (
           <div
             className={cn(
-              'absolute flex animate-slide-in-right flex-col gap-3 rounded-2xl border border-white/10 bg-panel/95 p-4 shadow-float backdrop-blur-xl',
-              isMobile ? 'inset-x-4 bottom-[calc(env(safe-area-inset-bottom)+132px)]' : 'right-8 bottom-32 w-[320px]',
+              'absolute bottom-[calc(env(safe-area-inset-bottom)+128px)] flex animate-slide-in-right flex-col gap-3 rounded-[28px] bg-md-surface-container p-5 shadow-float',
+              isMobile ? 'inset-x-4' : 'right-6 w-[340px]',
             )}
           >
-            <span className="text-[11px] font-semibold uppercase tracking-[0.14em] text-crab">Siguiente episodio en {autoNextIn}s</span>
-            <span className="truncate font-display text-[15px] font-semibold">{items[epIdx + 1].name}</span>
-            <div className="flex gap-2">
-              <Button variant="primary" size="sm" icon={SkipForward} onClick={() => setAutoNextIn(0)}>
-                Reproducir ahora
-              </Button>
-              <Button size="sm" variant="ghost" onClick={() => setAutoNextIn(null)}>
+            <span className="text-label-large text-md-primary">Siguiente episodio en {autoNextIn} s</span>
+            <span className="truncate text-title-medium">{items[epIdx + 1].name}</span>
+            <div className="flex justify-end gap-2">
+              <M3Button variant="text" onClick={() => setAutoNextIn(null)}>
                 Cancelar
-              </Button>
+              </M3Button>
+              <M3Button icon={SkipForward} onClick={() => setAutoNextIn(0)}>
+                Reproducir
+              </M3Button>
             </div>
           </div>
         )}
 
         {/* Top bar */}
-        <div
+        <header
+          inert={!showControls}
           className={cn(
-            'absolute inset-x-0 top-0 flex items-center bg-gradient-to-b from-black/85 via-black/50 to-transparent transition-all duration-300',
-            isMobile
-              ? 'gap-1.5 pt-[calc(env(safe-area-inset-top)+6px)] pr-[max(12px,env(safe-area-inset-right))] pb-10 pl-[max(4px,env(safe-area-inset-left))]'
-              : 'gap-3 px-5 pt-4 pb-12',
-            showControls ? 'opacity-100' : 'pointer-events-none -translate-y-3 opacity-0',
+            'absolute inset-x-0 top-0 flex items-center bg-gradient-to-b from-black/85 via-black/50 to-transparent pt-[calc(env(safe-area-inset-top)+4px)] pr-[max(4px,env(safe-area-inset-right))] pb-10 pl-[max(4px,env(safe-area-inset-left))] transition-[translate,opacity] duration-300 ease-m3-standard',
+            !showControls && '-translate-y-4 opacity-0',
           )}
         >
-          <IconButton icon={ChevronLeft} label="Volver (Esc)" tone="onMedia" size={isMobile ? 24 : 20} onClick={close} className={isMobile ? 'size-11 rounded-full!' : undefined} />
-          <div className="flex min-w-0 flex-1 flex-col">
-            <span className={cn('truncate font-display font-semibold', isMobile ? 'text-[15px]' : 'text-base')}>{media.title}</span>
-            <span className={cn('truncate text-bone/65', isMobile ? 'text-[12px]' : 'text-[13px]')}>
-              Episodio {episode ? formatNumber(episode.number) : '?'} · {episode?.name}
+          <M3IconButton icon={IconArrowBack} label="Volver (Esc)" onClick={close} className="text-md-on-surface!" />
+          <div className="flex min-w-0 flex-1 flex-col px-1">
+            <span className="truncate text-title-medium">{media.title}</span>
+            <span className="flex min-w-0 items-center gap-1.5 text-body-small text-md-on-surface-variant">
+              {prefs.incognitoMode && <Glasses size={14} aria-label="Modo incógnito: no se guarda el progreso" className="shrink-0 text-md-primary" />}
+              <span className="truncate">{episode?.name}</span>
             </span>
           </div>
-          {source && (
-            <span className="shrink-0 rounded-lg border border-white/10 bg-black/40 px-2.5 py-1 font-mono text-[11px] text-bone/80 backdrop-blur-md">
-              {isMobile ? source.quality : `${source.server ?? 'Servidor'} · ${source.quality} · ${looksLikeHls(source.url, source.isHls) ? 'HLS' : 'MP4'}`}
-            </span>
+          {caps?.available && !wantsNative && source && (
+            <M3IconButton icon={MonitorPlay} label={`Abrir en ${nativeName}`} onClick={switchToNative} className="text-md-on-surface!" />
           )}
-        </div>
+          <M3IconButton icon={ListVideo} label="Episodios" active={drawer} aria-expanded={drawer} onClick={() => setDrawer(!drawer)} className={drawer ? undefined : 'text-md-on-surface!'} />
+        </header>
 
         {/* Bottom controls */}
         <div
+          inert={!showControls || wantsNative}
           className={cn(
-            'absolute inset-x-0 bottom-0 flex flex-col gap-2 bg-gradient-to-t from-black/90 via-black/60 to-transparent transition-all duration-300',
-            isMobile
-              ? 'pt-14 pr-[max(12px,env(safe-area-inset-right))] pb-[calc(env(safe-area-inset-bottom)+8px)] pl-[max(12px,env(safe-area-inset-left))]'
-              : 'px-5 pt-16 pb-4',
-            showControls ? 'opacity-100' : 'pointer-events-none translate-y-3 opacity-0',
+            'absolute inset-x-0 bottom-0 flex flex-col bg-gradient-to-t from-black/90 via-black/60 to-transparent pt-12 pr-[max(12px,env(safe-area-inset-right))] pb-[calc(env(safe-area-inset-bottom)+8px)] pl-[max(12px,env(safe-area-inset-left))] transition-[translate,opacity] duration-300 ease-m3-standard',
+            (!showControls || wantsNative) && 'translate-y-4 opacity-0',
+            wantsNative && 'invisible',
           )}
         >
-          {isMobile ? (
-            <div className="flex items-center gap-2.5">
-              <span className="font-mono text-[11.5px] text-bone/85 tabular-nums">{formatTime(time)}</span>
-              <div className="min-w-0 flex-1">
-                <SeekBar time={time} duration={duration} buffered={bufferedEnd} onSeek={seekTo} touch />
-              </div>
-              <span className="font-mono text-[11.5px] text-bone/50 tabular-nums">{formatTime(duration)}</span>
+          <div className="flex items-center gap-3 px-1 text-label-large tabular-nums">
+            <span>{formatTime(time)}</span>
+            <div className="min-w-0 flex-1">
+              <SeekBar time={time} duration={duration} buffered={bufferedEnd} onSeek={seekTo} />
             </div>
-          ) : (
-            <SeekBar time={time} duration={duration} buffered={bufferedEnd} onSeek={seekTo} />
-          )}
-          <div className="flex items-center gap-1">
+            <span className="text-md-on-surface-variant">{formatTime(duration)}</span>
+          </div>
+          <div className="flex items-center">
             {!isMobile && (
-            <>
-            <IconButton icon={playing ? Pause : Play} label={playing ? 'Pausar (Espacio)' : 'Reproducir (Espacio)'} tone="onMedia" size={20} onClick={togglePlay} />
-            <IconButton icon={SkipBack} label="Episodio anterior (P)" tone="onMedia" onClick={() => goEpisode(-1)} disabled={!hasPrev} />
-            <IconButton icon={SkipForward} label="Episodio siguiente (N)" tone="onMedia" onClick={() => goEpisode(1)} disabled={!hasNext} />
-            <div className="group/vol flex items-center">
-              <IconButton icon={VolumeIcon} label="Silenciar (M)" tone="onMedia" onClick={() => setMuted(!muted)} />
-              <input
-                type="range"
-                min={0}
-                max={1}
-                step={0.02}
-                value={muted ? 0 : volume}
-                onChange={(e) => {
-                  setVolume(Number(e.target.value));
-                  setMuted(false);
-                }}
-                className="k-range w-0 opacity-0 transition-all duration-200 group-hover/vol:ml-1 group-hover/vol:w-24 group-hover/vol:opacity-100 focus:ml-1 focus:w-24 focus:opacity-100"
-                style={{ '--fill': `${(muted ? 0 : volume) * 100}%` } as CSSProperties}
-                aria-label="Volumen"
-              />
-            </div>
-            <span className="ml-2 font-mono text-[12.5px] text-bone/85 tabular-nums">
-              {formatTime(time)} <span className="text-bone/40">/ {formatTime(duration)}</span>
-            </span>
-            </>
+              <>
+                <M3IconButton icon={playing ? Pause : Play} label={playing ? 'Pausar (Espacio)' : 'Reproducir (Espacio)'} onClick={togglePlay} className="text-md-on-surface!" />
+                <M3IconButton icon={SkipBack} label="Episodio anterior (P)" onClick={() => goEpisode(-1)} disabled={!hasPrev} className="text-md-on-surface!" />
+                <M3IconButton icon={SkipForward} label="Episodio siguiente (N)" onClick={() => goEpisode(1)} disabled={!hasNext} className="text-md-on-surface!" />
+                <M3IconButton icon={VolumeIcon} label={muted ? 'Activar sonido (M)' : 'Silenciar (M)'} onClick={() => setMuted(!muted)} className="text-md-on-surface!" />
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.02}
+                  value={muted ? 0 : volume}
+                  onChange={(e) => {
+                    setVolume(Number(e.target.value));
+                    setMuted(false);
+                  }}
+                  className="k-range w-24"
+                  style={{ '--fill': `${(muted ? 0 : volume) * 100}%` } as CSSProperties}
+                  aria-label="Volumen"
+                />
+              </>
             )}
-
-            <button
-              onClick={skipIntro}
-              disabled={!source || !Number.isFinite(duration) || duration <= 0}
-              title={`Saltar intro / OP: +${skipSecs}s (S)`}
-              className={cn(
-                'flex items-center gap-1.5 rounded-lg border border-crab/35 bg-crab/10 px-2.5 text-[12px] font-semibold text-glow transition-colors hover:border-crab/70 hover:bg-crab hover:text-[#1a0d05] disabled:opacity-35',
-                isMobile ? 'h-10' : 'ml-3 h-8',
-              )}
-            >
-              <FastForward size={14} fill="currentColor" />
-              <span className="font-mono">+{skipSecs}s</span> Intro
-            </button>
-
             <div className="flex-1" />
-
-            <div ref={menuRef} className="relative flex items-center gap-1">
-              <MenuButton
-                icon={Gauge}
-                label={`${rate}x`}
-                title="Velocidad"
-                open={menu === 'speed'}
-                onClick={() => setMenu(menu === 'speed' ? null : 'speed')}
-                compact={isMobile}
-              />
-              <MenuButton
-                icon={Captions}
-                label={subIdx >= 0 && subs[subIdx] ? subs[subIdx].lang.toUpperCase() : 'Off'}
-                title="Subtítulos (C)"
-                open={menu === 'subs'}
-                disabled={!subs.length}
-                onClick={() => setMenu(menu === 'subs' ? null : 'subs')}
-                compact={isMobile}
-              />
-              <MenuButton
-                icon={Server}
-                label={source?.quality ?? '—'}
-                title="Servidor / calidad"
-                open={menu === 'server'}
-                disabled={!sources.length}
-                onClick={() => setMenu(menu === 'server' ? null : 'server')}
-                compact={isMobile}
-              />
-
-              {menu === 'speed' && (
-                <Menu title="Velocidad de reproducción">
-                  {SPEEDS.map((s) => (
-                    <MenuItem key={s} active={rate === s} onClick={() => { setRate(s); setMenu(null); }}>
-                      {s === 1 ? 'Normal (1x)' : `${s}x`}
-                    </MenuItem>
-                  ))}
-                </Menu>
-              )}
-              {menu === 'subs' && (
-                <Menu title="Subtítulos">
-                  <MenuItem active={subIdx === -1} onClick={() => { setSubIdx(-1); setMenu(null); }}>
-                    Desactivados
-                  </MenuItem>
-                  {subs.map((s, i) => (
-                    <MenuItem key={`${s.url}-${i}`} active={subIdx === i} onClick={() => { setSubIdx(i); setMenu(null); }} meta={s.lang.toUpperCase()}>
-                      {s.label}
-                    </MenuItem>
-                  ))}
-                </Menu>
-              )}
-              {menu === 'server' && (
-                <Menu title="Servidor y calidad" wide>
-                  {groupedSources.map(([server, list]) => (
-                    <div key={server} className="flex flex-col">
-                      <span className="px-3 pt-2 pb-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-faint">{server}</span>
-                      {list.map(({ s, i }) => (
-                        <MenuItem key={`${s.url}-${i}`} active={srcIdx === i} onClick={() => switchSource(i)} meta={looksLikeHls(s.url, s.isHls) ? 'HLS' : 'MP4'}>
-                          {s.quality || `Opción ${i + 1}`}
-                        </MenuItem>
-                      ))}
-                    </div>
-                  ))}
-                </Menu>
-              )}
-            </div>
-
-            <IconButton icon={ListVideo} label="Episodios" tone="onMedia" active={drawer} onClick={() => setDrawer(!drawer)} className={isMobile ? 'size-10' : undefined} />
-            <IconButton icon={isFullscreen ? Minimize : Maximize} label="Pantalla completa (F)" tone="onMedia" onClick={toggleFullscreen} className={isMobile ? 'size-10' : undefined} />
+            <SheetButton icon={Server} label={source?.quality || 'Servidor'} title="Servidor y calidad" disabled={!sources.length} onClick={() => setSheet('server')} />
+            <SheetButton
+              icon={Captions}
+              label={subIdx >= 0 && subs[subIdx] ? subs[subIdx].lang.toUpperCase() : 'No'}
+              title="Subtítulos (C)"
+              disabled={!subs.length}
+              onClick={() => setSheet('subs')}
+            />
+            <SheetButton icon={Gauge} label={`${rate}x`} title="Velocidad" onClick={() => setSheet('speed')} />
+            <M3IconButton icon={isFullscreen ? Minimize : Maximize} label="Pantalla completa (F)" onClick={toggleFullscreen} className="text-md-on-surface!" />
           </div>
         </div>
       </div>
 
+      <M3BottomSheet open={sheet !== null} onClose={() => setSheet(null)} ariaLabel="Opciones de reproducción">
+        <M3Tabs<SheetTab>
+          ariaLabel="Opciones de reproducción"
+          value={sheet ?? 'server'}
+          onChange={setSheet}
+          tabs={[
+            { id: 'server', label: 'Servidor' },
+            { id: 'subs', label: 'Subtítulos' },
+            { id: 'speed', label: 'Velocidad' },
+          ]}
+          className="bg-transparent"
+        />
+        {sheet === 'server' &&
+          groupedSources.map(([server, list]) => (
+            <div key={server}>
+              <M3SectionHeader>{server}</M3SectionHeader>
+              {list.map(({ s, i }) => (
+                <OptionRow key={`${s.url}-${i}`} title={s.quality || `Opción ${i + 1}`} meta={looksLikeHls(s.url, s.isHls) ? 'HLS' : 'MP4'} selected={srcIdx === i} onClick={() => switchSource(i)} />
+              ))}
+            </div>
+          ))}
+        {sheet === 'subs' && (
+          <>
+            <OptionRow title="Desactivados" selected={subIdx === -1} onClick={() => setSubIdx(-1)} />
+            {subs.map((t, i) => (
+              <OptionRow key={`${t.url}-${i}`} title={t.label} meta={t.lang.toUpperCase()} selected={subIdx === i} onClick={() => setSubIdx(i)} />
+            ))}
+            {!subs.length && <p className="px-4 py-3 text-body-medium text-md-on-surface-variant">Este servidor no ofrece subtítulos aparte.</p>}
+          </>
+        )}
+        {sheet === 'speed' && (
+          <div role="group" aria-label="Velocidad" className="flex flex-wrap gap-2 px-6 py-5">
+            {PLAYER_SPEEDS.map((v) => (
+              <M3Chip key={v} selected={rate === v} onClick={() => setRate(v)}>
+                {v === 1 ? 'Normal' : `${v}x`}
+              </M3Chip>
+            ))}
+          </div>
+        )}
+      </M3BottomSheet>
+
       {/* Episode drawer */}
       {drawer && (
         <aside
+          aria-label="Episodios"
           className={cn(
-            'flex animate-slide-in-right flex-col border-l border-white/10 bg-panel/95 backdrop-blur-xl',
-            isMobile
-              ? 'absolute inset-y-0 right-0 z-10 w-[86%] max-w-[360px] pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] shadow-float'
-              : 'w-[340px] shrink-0',
+            'flex animate-slide-in-right flex-col bg-md-surface-container pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)]',
+            isMobile ? 'absolute inset-y-0 right-0 z-10 w-[86%] max-w-[380px] rounded-l-[28px] shadow-float' : 'w-[360px] shrink-0',
           )}
         >
-          <div className="flex items-center justify-between border-b border-line px-4 py-3.5">
-            <div className="flex flex-col">
-              <span className="font-display text-[15px] font-semibold">Episodios</span>
-              <span className="text-xs text-faint">{items.length} disponibles</span>
-            </div>
-            <IconButton icon={X} label="Cerrar" onClick={() => setDrawer(false)} />
+          <div className="flex h-16 shrink-0 items-center justify-between pr-1 pl-5">
+            <span className="text-title-large">Episodios</span>
+            <M3IconButton icon={IconClose} label="Cerrar" onClick={() => setDrawer(false)} />
           </div>
-          <EpisodeList items={items} current={epIdx} progress={progressMap} onPick={(i) => { pendingSeek.current = 0; setEpIdx(i); }} />
+          <EpisodeList
+            items={items}
+            current={epIdx}
+            progress={progressMap}
+            onPick={(i) => {
+              goEpisode(i - epIdx);
+              if (isMobile) setDrawer(false);
+            }}
+          />
         </aside>
       )}
     </div>
+  );
+}
+
+/** Live value of a drag. Brightness and volume sit on the side opposite to the finger. */
+function GesturePill({ gesture }: { gesture: { kind: 'brightness' | 'volume'; value: number } | { kind: 'seek'; from: number; to: number } }) {
+  if (gesture.kind === 'seek') {
+    const delta = Math.round(gesture.to - gesture.from);
+    return (
+      <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+        <span className="k-media-bar flex items-baseline gap-3 rounded-full px-6 py-3 text-title-large tabular-nums">
+          {formatTime(gesture.to)}
+          <span className="text-title-medium text-md-primary">
+            {delta < 0 ? '−' : '+'}
+            {Math.abs(delta)} s
+          </span>
+        </span>
+      </div>
+    );
+  }
+  const Icon = gesture.kind === 'brightness' ? SunMedium : gesture.value === 0 ? VolumeX : gesture.value < 0.5 ? Volume1 : Volume2;
+  const percent = Math.round(gesture.value * 100);
+  return (
+    <div
+      role="status"
+      aria-label={`${gesture.kind === 'brightness' ? 'Brillo' : 'Volumen'} ${percent} %`}
+      className={cn('pointer-events-none absolute inset-y-0 flex items-center', gesture.kind === 'brightness' ? 'right-8' : 'left-8')}
+    >
+      <div className="k-media-bar flex h-52 max-h-[70vh] w-14 flex-col items-center gap-3 rounded-full py-4">
+        <span className="text-label-large tabular-nums">{percent}</span>
+        <div className="relative w-4 flex-1 overflow-hidden rounded-full bg-md-primary/28">
+          <div className="absolute inset-x-0 bottom-0 bg-md-primary" style={{ height: `${percent}%` }} />
+        </div>
+        <Icon size={22} />
+      </div>
+    </div>
+  );
+}
+
+function OptionRow({ title, meta, selected, onClick }: { title: string; meta?: string; selected: boolean; onClick: () => void }) {
+  return (
+    <M3ListItem
+      title={title}
+      selected={selected}
+      onClick={onClick}
+      trailing={
+        <span className="flex items-center gap-3">
+          {meta}
+          <span className="flex size-5">{selected && <IconCheck size={20} className="text-md-primary" />}</span>
+        </span>
+      }
+    />
+  );
+}
+
+function SheetButton({ icon: Icon, label, title, disabled, onClick }: { icon: typeof Gauge; label: string; title: string; disabled?: boolean; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      title={title}
+      aria-label={`${title}: ${label}`}
+      aria-haspopup="dialog"
+      disabled={disabled}
+      onClick={onClick}
+      className="m3-state-layer flex h-12 min-w-0 items-center gap-1.5 rounded-full px-3 text-label-large disabled:opacity-38"
+    >
+      <Icon size={20} className="shrink-0" />
+      <span className="max-w-24 truncate">{label}</span>
+    </button>
   );
 }
 
@@ -935,30 +1140,22 @@ function EpisodeList({
             ref={active ? currentRef : undefined}
             onClick={() => !active && onPick(i)}
             className={cn(
-              'flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left transition-colors',
-              active ? 'bg-crab/12 ring-1 ring-crab/35' : 'hover:bg-white/[0.04]',
+              'flex min-h-14 w-full items-center gap-3 rounded-2xl px-3 py-2 text-left transition-colors',
+              active ? 'bg-md-primary text-md-on-primary' : 'hover:bg-white/5',
             )}
           >
-            <span className={cn('w-9 shrink-0 font-display text-base font-semibold', active ? 'text-glow' : 'text-muted')}>
-              {formatNumber(ep.number)}
+            <span className={cn('w-9 shrink-0 text-title-medium tabular-nums', !active && 'text-md-on-surface-variant')}>
+              {ep.number >= 0 ? formatNumber(ep.number) : i + 1}
             </span>
-            <div className="flex min-w-0 flex-1 flex-col gap-1">
-              <span className={cn('truncate text-[13px]', active ? 'font-semibold text-bone' : 'text-bone/85')}>{ep.name}</span>
+            <span className="flex min-w-0 flex-1 flex-col gap-1">
+              <span className="truncate text-body-medium">{ep.name}</span>
               {p && !p.completed && ratio > 0 && (
-                <div className="h-0.5 overflow-hidden rounded-full bg-white/10">
-                  <div className="h-full bg-crab" style={{ width: `${ratio * 100}%` }} />
-                </div>
+                <span className="h-1 overflow-hidden rounded-full bg-current/20">
+                  <span className="block h-full rounded-full bg-current" style={{ width: `${ratio * 100}%` }} />
+                </span>
               )}
-            </div>
-            {active ? (
-              <span className="flex items-end gap-0.5">
-                {[0, 1, 2].map((b) => (
-                  <span key={b} className="w-0.5 animate-pulse rounded-full bg-crab" style={{ height: 6 + b * 3, animationDelay: `${b * 150}ms` }} />
-                ))}
-              </span>
-            ) : p?.completed ? (
-              <CircleCheck size={16} className="shrink-0 text-jade" />
-            ) : null}
+            </span>
+            {p?.completed && <CircleCheck size={18} aria-label="Visto" className="shrink-0" />}
           </button>
         );
       })}
@@ -971,14 +1168,11 @@ function SeekBar({
   duration,
   buffered,
   onSeek,
-  touch,
 }: {
   time: number;
   duration: number;
   buffered: number;
   onSeek: (t: number) => void;
-  /** Mobile: taller hit area and an always-visible thumb. */
-  touch?: boolean;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const [hover, setHover] = useState<number | null>(null);
@@ -993,7 +1187,7 @@ function SeekBar({
   return (
     <div
       ref={ref}
-      className={cn('group/seek relative flex cursor-pointer items-center', touch ? 'h-9 touch-none' : 'h-4')}
+      className="relative flex h-10 cursor-pointer touch-none items-center"
       onPointerDown={(e) => {
         if (!valid) return;
         e.currentTarget.setPointerCapture(e.pointerId);
@@ -1008,95 +1202,31 @@ function SeekBar({
       onPointerUp={(e) => {
         if (drag !== null && valid) onSeek(ratioAt(e.clientX) * duration);
         setDrag(null);
+        if (e.pointerType !== 'mouse') setHover(null);
+      }}
+      onPointerCancel={() => {
+        setDrag(null);
+        setHover(null);
       }}
       onPointerLeave={() => setHover(null)}
     >
-      <div className="relative h-1 w-full overflow-hidden rounded-full bg-white/15 transition-all group-hover/seek:h-1.5">
+      <div className="relative h-2 w-full overflow-hidden rounded-full bg-white/20">
         <div className="absolute inset-y-0 left-0 bg-white/25" style={{ width: `${valid ? Math.min(1, buffered / duration) * 100 : 0}%` }} />
-        <div className="absolute inset-y-0 left-0 bg-gradient-to-r from-crab to-glow" style={{ width: `${shown * 100}%` }} />
+        <div className="absolute inset-y-0 left-0 bg-md-primary" style={{ width: `${shown * 100}%` }} />
       </div>
       <div
-        className={cn(
-          'absolute size-3.5 -translate-x-1/2 rounded-full border-[3px] border-crab bg-bone shadow-[0_0_0_4px_rgb(255_106_26/0.25)] transition-transform group-hover/seek:scale-100',
-          touch ? 'scale-100' : 'scale-0',
-        )}
+        className={cn('m3-spring absolute w-1 -translate-x-1/2 rounded-full bg-md-primary shadow-[0_0_0_3px_rgb(0_0_0/0.55)] transition-[height]', drag !== null ? 'h-5' : 'h-7')}
         style={{ left: `${shown * 100}%` }}
       />
       {hover !== null && valid && (
         <div
-          className="pointer-events-none absolute bottom-5 -translate-x-1/2 rounded-md border border-white/10 bg-black/85 px-2 py-0.5 font-mono text-[11px] text-bone"
+          className="k-media-bar pointer-events-none absolute bottom-10 -translate-x-1/2 rounded-full px-3 py-1 text-label-large tabular-nums"
           style={{ left: `${hover * 100}%` }}
         >
           {formatTime(hover * duration)}
         </div>
       )}
     </div>
-  );
-}
-
-function MenuButton({
-  icon: Icon,
-  label,
-  title,
-  open,
-  disabled,
-  onClick,
-  compact,
-}: {
-  icon: typeof Gauge;
-  label: string;
-  title: string;
-  open: boolean;
-  disabled?: boolean;
-  onClick: () => void;
-  /** Mobile: icon only, larger hit area. */
-  compact?: boolean;
-}) {
-  return (
-    <button
-      title={title}
-      aria-label={title}
-      disabled={disabled}
-      onClick={onClick}
-      className={cn(
-        'flex items-center gap-1.5 rounded-lg text-[12px] font-semibold transition-colors disabled:opacity-35',
-        compact ? 'h-10 w-10 justify-center' : 'h-9 px-2.5',
-        open ? 'bg-white/15 text-glow' : 'text-bone/85 hover:bg-white/10 hover:text-white',
-      )}
-    >
-      <Icon size={compact ? 19 : 17} />
-      {!compact && <span className="font-mono">{label}</span>}
-    </button>
-  );
-}
-
-function Menu({ title, children, wide }: { title: string; children: ReactNode; wide?: boolean }) {
-  return (
-    <div
-      className={cn(
-        'k-scroll absolute right-0 bottom-12 max-h-[50vh] animate-fade-up overflow-y-auto rounded-xl border border-white/10 bg-panel/95 p-1.5 shadow-float backdrop-blur-xl',
-        wide ? 'w-[280px] max-w-[calc(100vw-24px)]' : 'w-[220px]',
-      )}
-    >
-      <div className="px-3 pt-1.5 pb-2 text-[11px] font-semibold text-muted">{title}</div>
-      {children}
-    </div>
-  );
-}
-
-function MenuItem({ active, onClick, children, meta }: { active: boolean; onClick: () => void; children: ReactNode; meta?: string }) {
-  return (
-    <button
-      onClick={onClick}
-      className={cn(
-        'flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-[13px] transition-colors',
-        active ? 'bg-crab/12 text-glow' : 'text-bone/90 hover:bg-white/[0.06]',
-      )}
-    >
-      <span className="flex size-4 items-center justify-center">{active && <Check size={14} strokeWidth={2.6} />}</span>
-      <span className="flex-1 truncate">{children}</span>
-      {meta && <span className="font-mono text-[10px] text-faint">{meta}</span>}
-    </button>
   );
 }
 

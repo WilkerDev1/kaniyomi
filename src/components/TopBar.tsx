@@ -1,18 +1,16 @@
-import { useEffect, useRef, useState } from 'react';
-import { ArrowLeft, BookOpen, Clapperboard, CornerDownLeft, Keyboard, Layers, Search, X } from 'lucide-react';
-import { useApp, type ModeFilter } from '@/context/AppContext';
-import { useDismiss } from '@/lib/hooks';
-import { cn } from '@/lib/cn';
-import { NAV_ITEMS } from './NavRail';
-import { CrabMark, IconButton, Kbd, Segmented } from './ui';
+import { useEffect, useState, type ReactNode } from 'react';
+import { Keyboard, Puzzle, Settings } from 'lucide-react';
+import { useApp, type ModeFilter, type ViewKey } from '@/context/AppContext';
+import { IconFilterList, M3Dialog, M3Menu, M3TopAppBar, NAV_RAIL_IDS, useNavDestinations } from './m3';
+import { Kbd } from './ui';
 
 const SHORTCUTS: Array<{ group: string; items: Array<[string, string]> }> = [
   {
     group: 'Global',
     items: [
       ['Ctrl K', 'Buscar en la fuente activa'],
-      ['Alt 1–7', 'Cambiar de sección'],
-      ['Alt M', 'Alternar modo Todo / Manga / Anime'],
+      [`Alt 1–${NAV_RAIL_IDS.length}`, 'Cambiar de sección'],
+      ['Alt M', 'Alternar Todo / Manga / Anime'],
       ['Esc', 'Cerrar detalle o diálogo'],
     ],
   },
@@ -21,7 +19,7 @@ const SHORTCUTS: Array<{ group: string; items: Array<[string, string]> }> = [
     items: [
       ['← →', 'Página anterior / siguiente'],
       ['Espacio', 'Avanzar'],
-      ['H', 'Mostrar / ocultar HUD'],
+      ['H', 'Mostrar / ocultar controles'],
       ['F', 'Pantalla completa'],
     ],
   },
@@ -36,12 +34,43 @@ const SHORTCUTS: Array<{ group: string; items: Array<[string, string]> }> = [
   },
 ];
 
-export function TopBar() {
+const TITLES: Partial<Record<ViewKey, string>> = {
+  browse: 'Explorar',
+  extensions: 'Extensiones',
+  studio: 'Taller Dev',
+  history: 'Historial',
+  social: 'Comunidad',
+  settings: 'Ajustes',
+  more: 'Más',
+};
+const LIBRARY_TITLE: Record<ModeFilter, string> = { all: 'Biblioteca', manga: 'Manga', anime: 'Anime' };
+/** Views whose list honors the Todo / Manga / Anime filter. */
+const FILTERABLE = new Set<ViewKey>(['library', 'browse', 'history', 'extensions']);
+const MODES: Array<{ value: ModeFilter; label: string }> = [
+  { value: 'all', label: 'Todo' },
+  { value: 'manga', label: 'Manga' },
+  { value: 'anime', label: 'Anime' },
+];
+
+export interface TopBarProps {
+  /** Overrides the title derived from the current view. */
+  title?: ReactNode;
+  /** Extra `M3IconButton`s between search and the overflow menu. */
+  actions?: ReactNode;
+  /**
+   * For views that draw their own `M3TopAppBar`. Keep `TopBar` mounted with `hidden` instead of
+   * removing it: the global shortcuts stay alive, and Ctrl+K still brings up its search field.
+   */
+  hidden?: boolean;
+}
+
+/** App-level top bar: title, search, type filter and overflow. Also owns the global shortcuts. */
+export function TopBar({ title, actions, hidden }: TopBarProps) {
   const { view, mode, setMode, searchInBrowse, detail, closeDetail, navigate, reader, player, isMobile } = useApp();
+  const { select } = useNavDestinations(NAV_RAIL_IDS);
+  const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [showKeys, setShowKeys] = useState(false);
-  const inputRef = useRef<HTMLInputElement>(null);
-  const keysRef = useDismiss(showKeys, () => setShowKeys(false));
 
   // Global shortcuts (disabled while immersive overlays are open)
   useEffect(() => {
@@ -49,13 +78,13 @@ export function TopBar() {
       if (reader || player) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        inputRef.current?.focus();
-        inputRef.current?.select();
+        setSearchOpen(true);
         return;
       }
-      if (e.altKey && /^[1-7]$/.test(e.key)) {
+      const destination = e.altKey && /^[1-9]$/.test(e.key) ? NAV_RAIL_IDS[Number(e.key) - 1] : undefined;
+      if (destination) {
         e.preventDefault();
-        navigate(NAV_ITEMS[Number(e.key) - 1].key);
+        select(destination);
         return;
       }
       if (e.altKey && e.key.toLowerCase() === 'm') {
@@ -63,204 +92,79 @@ export function TopBar() {
         setMode(mode === 'all' ? 'manga' : mode === 'manga' ? 'anime' : 'all');
         return;
       }
-      if (e.key === 'Escape' && detail && document.activeElement?.tagName !== 'INPUT') {
-        closeDetail();
-      }
+      if (e.key === 'Escape' && detail && document.activeElement?.tagName !== 'INPUT') closeDetail();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [reader, player, navigate, mode, setMode, detail, closeDetail]);
+  });
 
-  const current = NAV_ITEMS.find((n) => n.key === view);
-
-  if (isMobile) {
-    return (
-      <MobileTopBar
-        title={current?.label ?? 'Kaniyomi'}
-        mode={mode}
-        setMode={setMode}
-        onSearch={(q) => searchInBrowse(q)}
-      />
-    );
-  }
+  const closeSearch = () => {
+    setSearchOpen(false);
+    setQuery('');
+  };
 
   return (
-    <div className="relative z-20 flex h-15 shrink-0 items-center gap-4 border-b border-line bg-canvas/85 px-6 backdrop-blur-xl">
-      <div className="hidden min-w-[120px] items-center gap-2 xl:flex">
-        <span className="font-display text-[15px] font-semibold text-bone">{current?.label}</span>
-        {detail && <span className="text-sm text-faint">/ Detalle</span>}
-      </div>
-
-      <form
-        className="flex-1"
-        onSubmit={(e) => {
-          e.preventDefault();
-          const q = query.trim();
-          if (q) searchInBrowse(q);
-          inputRef.current?.blur();
-        }}
-      >
-        <label className="group flex h-9.5 max-w-[520px] items-center gap-2.5 rounded-xl border border-line bg-panel px-3.5 transition-colors focus-within:border-crab/55 focus-within:bg-card hover:border-line-strong">
-          <Search size={15} className="text-faint group-focus-within:text-crab" />
-          <input
-            ref={inputRef}
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Escape') {
-                setQuery('');
-                inputRef.current?.blur();
-              }
-            }}
-            placeholder="Buscar manga o anime en la fuente activa…"
-            className="min-w-0 flex-1 bg-transparent text-sm text-bone placeholder:text-faint focus:outline-none"
-          />
-          {query ? (
-            <span className="flex items-center gap-1 text-[11px] text-faint">
-              <CornerDownLeft size={12} /> buscar
-            </span>
-          ) : (
-            <Kbd>Ctrl K</Kbd>
-          )}
-        </label>
-      </form>
-
-      <div className="flex items-center gap-2.5">
-        <span className="hidden text-[11px] font-semibold uppercase tracking-[0.14em] text-faint lg:inline">Modo</span>
-        <Segmented<ModeFilter>
-          value={mode}
-          onChange={setMode}
-          options={[
-            { value: 'all', label: 'Todo', icon: Layers },
-            { value: 'manga', label: 'Manga', icon: BookOpen },
-            { value: 'anime', label: 'Anime', icon: Clapperboard },
-          ]}
+    <>
+      {(!hidden || searchOpen) && (
+        <M3TopAppBar
+          title={title ?? (view === 'library' ? LIBRARY_TITLE[mode] : (TITLES[view] ?? 'Kaniyomi'))}
+          onBack={detail ? closeDetail : isMobile && (view === 'settings' || view === 'extensions') ? () => navigate('more') : undefined}
+          search={{
+            open: searchOpen,
+            value: query,
+            onChange: setQuery,
+            onOpen: () => setSearchOpen(true),
+            onClose: closeSearch,
+            onSubmit: (q) => {
+              if (q) searchInBrowse(q);
+              closeSearch();
+            },
+            placeholder: 'Buscar en la fuente activa…',
+          }}
+          actions={
+            <>
+              {FILTERABLE.has(view) && !detail && (
+                <M3Menu
+                  icon={IconFilterList}
+                  label="Filtrar por tipo"
+                  active={mode !== 'all' && view !== 'library'}
+                  items={MODES.map((m) => ({ id: m.value, label: m.label, checked: mode === m.value, onSelect: () => setMode(m.value) }))}
+                />
+              )}
+              {actions}
+              {!isMobile && (
+                <M3Menu
+                  items={[
+                    { id: 'extensions', label: 'Extensiones', icon: Puzzle, onSelect: () => navigate('extensions') },
+                    { id: 'settings', label: 'Ajustes', icon: Settings, onSelect: () => navigate('settings') },
+                    { id: 'keys', label: 'Atajos de teclado', icon: Keyboard, onSelect: () => setShowKeys(true) },
+                  ]}
+                />
+              )}
+            </>
+          }
         />
-      </div>
-
-      <div ref={keysRef} className="relative">
-        <button
-          onClick={() => setShowKeys((s) => !s)}
-          className={cn(
-            'flex size-9.5 items-center justify-center rounded-xl border transition-colors',
-            showKeys ? 'border-crab/50 bg-crab/10 text-glow' : 'border-line bg-panel text-muted hover:text-bone',
-          )}
-          title="Atajos de teclado"
-          aria-label="Atajos de teclado"
-        >
-          <Keyboard size={16} />
-        </button>
-        {showKeys && (
-          <div className="absolute top-12 right-0 w-[340px] animate-fade-up rounded-2xl border border-line bg-panel p-4 shadow-float">
-            <div className="mb-3 flex items-center justify-between">
-              <span className="font-display text-sm font-semibold text-bone">Atajos de teclado</span>
-              <span className="text-[11px] text-faint">ショートカット</span>
-            </div>
-            <div className="flex flex-col gap-4">
-              {SHORTCUTS.map((g) => (
-                <div key={g.group} className="flex flex-col gap-1.5">
-                  <span className="text-[10.5px] font-semibold uppercase tracking-[0.14em] text-crab/80">{g.group}</span>
-                  {g.items.map(([k, d]) => (
-                    <div key={k + d} className="flex items-center justify-between gap-3 text-[13px]">
-                      <span className="text-muted">{d}</span>
-                      <Kbd>{k}</Kbd>
-                    </div>
-                  ))}
+      )}
+      <M3Dialog
+        open={showKeys}
+        onClose={() => setShowKeys(false)}
+        title="Atajos de teclado"
+        actions={[{ label: 'Cerrar', onClick: () => setShowKeys(false) }]}
+      >
+        <div className="flex flex-col gap-5">
+          {SHORTCUTS.map((g) => (
+            <section key={g.group} className="flex flex-col gap-2">
+              <h3 className="text-title-small text-md-primary">{g.group}</h3>
+              {g.items.map(([keys, what]) => (
+                <div key={keys + what} className="flex items-center justify-between gap-4">
+                  <span>{what}</span>
+                  <Kbd className="shrink-0">{keys}</Kbd>
                 </div>
               ))}
-            </div>
-          </div>
-        )}
-      </div>
-    </div>
-  );
-}
-
-/** Compact Mihon / Aniyomi top app bar: section title, type filter and an expanding search field. */
-function MobileTopBar({
-  title,
-  mode,
-  setMode,
-  onSearch,
-}: {
-  title: string;
-  mode: ModeFilter;
-  setMode: (m: ModeFilter) => void;
-  onSearch: (query: string) => void;
-}) {
-  const [open, setOpen] = useState(false);
-  const [query, setQuery] = useState('');
-  const inputRef = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    if (open) inputRef.current?.focus();
-  }, [open]);
-
-  if (open) {
-    return (
-      <form
-        className="relative z-20 flex h-14 shrink-0 items-center gap-1 border-b border-line bg-canvas/95 px-1.5 backdrop-blur-xl"
-        onSubmit={(e) => {
-          e.preventDefault();
-          const q = query.trim();
-          if (q) onSearch(q);
-          inputRef.current?.blur();
-          setOpen(false);
-        }}
-      >
-        <IconButton icon={ArrowLeft} label="Cerrar búsqueda" size={20} className="size-11 rounded-full!" type="button" onClick={() => setOpen(false)} />
-        <input
-          ref={inputRef}
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Escape') setOpen(false);
-          }}
-          enterKeyHint="search"
-          placeholder="Buscar en la fuente activa…"
-          className="h-11 min-w-0 flex-1 bg-transparent px-1 text-[15px] text-bone placeholder:text-faint focus:outline-none"
-        />
-        {query && (
-          <IconButton icon={X} label="Limpiar" size={18} className="size-11 rounded-full!" type="button" onClick={() => setQuery('')} />
-        )}
-      </form>
-    );
-  }
-
-  return (
-    <div className="relative z-20 flex h-14 shrink-0 items-center gap-2 border-b border-line bg-canvas/95 pr-1.5 pl-4 backdrop-blur-xl">
-      <CrabMark className="size-7 shrink-0" />
-      <span className="min-w-0 flex-1 truncate font-display text-[18px] font-semibold text-bone">{title}</span>
-      <div role="tablist" aria-label="Tipo de contenido" className="flex shrink-0 items-center gap-0.5 rounded-full border border-line bg-panel p-0.5">
-        {(
-          [
-            { value: 'all', label: 'Todo', icon: Layers },
-            { value: 'manga', label: 'Manga', icon: BookOpen },
-            { value: 'anime', label: 'Anime', icon: Clapperboard },
-          ] as const
-        ).map((opt) => {
-          const on = mode === opt.value;
-          const Icon = opt.icon;
-          return (
-            <button
-              key={opt.value}
-              type="button"
-              role="tab"
-              aria-selected={on}
-              aria-label={opt.label}
-              title={opt.label}
-              onClick={() => setMode(opt.value)}
-              className={cn(
-                'flex h-9 w-10 items-center justify-center rounded-full transition-colors',
-                on ? 'bg-crab/15 text-crab' : 'text-muted active:bg-white/[0.06]',
-              )}
-            >
-              <Icon size={17} strokeWidth={on ? 2.3 : 1.9} />
-            </button>
-          );
-        })}
-      </div>
-      <IconButton icon={Search} label="Buscar" size={20} className="size-11 rounded-full!" onClick={() => setOpen(true)} />
-    </div>
+            </section>
+          ))}
+        </div>
+      </M3Dialog>
+    </>
   );
 }

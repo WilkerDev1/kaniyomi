@@ -1,4 +1,5 @@
-//! Kaniyomi Tauri v2 plugin for native Android in-app APK self-updates.
+//! Kaniyomi Tauri v2 plugin for native Android features: in-app APK self-updates and a
+//! fullscreen Media3 ExoPlayer video player (`KaniyomiPlayerActivity`).
 //!
 //! Android: `FileProvider` content URI + `ACTION_VIEW` installer intent, gated by
 //! `REQUEST_INSTALL_PACKAGES` / "install unknown apps" (API 26+).
@@ -46,7 +47,9 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
     Builder::new(PLUGIN_NAME)
         .invoke_handler(tauri::generate_handler![
             commands::install_apk,
-            commands::can_request_package_installs
+            commands::can_request_package_installs,
+            commands::play_video,
+            commands::player_capabilities
         ])
         .setup(|app, api| {
             #[cfg(target_os = "android")]
@@ -121,5 +124,52 @@ mod tests {
             installer.can_request_package_installs().unwrap(),
             CanRequestPackageInstallsResponse { granted: false }
         );
+        assert_eq!(
+            serde_json::to_value(installer.player_capabilities().unwrap()).unwrap(),
+            json!({ "available": false, "backend": "webview" })
+        );
+        let play = |url: &str| {
+            let req = PlayVideoRequest { url: url.into(), ..Default::default() };
+            tauri::async_runtime::block_on(installer.play_video(req))
+        };
+        assert!(matches!(play("https://x/v.m3u8"), Err(Error::UnsupportedPlatform)));
+        assert!(matches!(play(" "), Err(Error::EmptyUrl)));
+    }
+
+    #[test]
+    fn play_request_serializes_for_kotlin() {
+        let req = PlayVideoRequest {
+            url: "https://x/v.m3u8".into(),
+            title: "Serie".into(),
+            headers: Some([("Referer".to_string(), "https://x/".to_string())].into()),
+            start_position_sec: Some(61.5),
+            subtitles: Some(vec![PlayVideoSubtitle {
+                url: "https://x/es.vtt".into(),
+                lang: "es".into(),
+                label: "Español".into(),
+            }]),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            json!({
+                "url": "https://x/v.m3u8",
+                "title": "Serie",
+                "headers": { "Referer": "https://x/" },
+                "startPositionSec": 61.5,
+                "subtitles": [{ "url": "https://x/es.vtt", "lang": "es", "label": "Español" }],
+            })
+        );
+    }
+
+    #[test]
+    fn play_response_deserializes_kotlin_payloads() {
+        let res: PlayVideoResponse = serde_json::from_value(json!({
+            "ok": true, "positionSec": 1300, "durationSec": 1440.5, "completed": true,
+            "backend": "exoplayer"
+        }))
+        .unwrap();
+        assert!(res.ok && res.completed && res.error.is_none());
+        assert_eq!((res.position_sec, res.duration_sec), (1300.0, 1440.5));
     }
 }

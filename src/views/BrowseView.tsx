@@ -1,16 +1,339 @@
+/**
+ * Explorar (Aniyomi «Browse»): Fuentes, Extensiones y Migrar, each for anime and manga.
+ *
+ * Props: `active` (as every view) and the optional `initialTab`.
+ * The view draws its own top app bar, so on mobile the shell should not render `TopBar` above it.
+ *
+ * `browseIntent` (AppContext): `{ sourceId, query? }` opens that catalogue; `{ query }` searches in
+ * the open catalogue, or in every enabled source when none is open.
+ * From outside, `openSourceInBrowse(id, tab)` + `navigate('browse')` opens a catalogue too.
+ */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, BookOpen, ChevronsUpDown, Clapperboard, Clock, Flame, Puzzle, RefreshCw, Search, X } from 'lucide-react';
-import type { ExtensionHealth, ExtensionMeta, MediaItem, MediaType } from '@shared/types';
+import { ArrowRight, CircleHelp, ListFilter, Pin, RefreshCw, Search } from 'lucide-react';
+import type { ExtensionMeta, MediaItem, MediaType } from '@shared/types';
 import { useApp } from '@/context/AppContext';
 import { api, errorMessage } from '@/lib/api';
-import { useAsync, useStoredState } from '@/lib/hooks';
+import { isTypingTarget, useAsync, useStoredState } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
-import { hostOf, langLabel } from '@/lib/format';
-import { usePreference } from '@/lib/preferences';
+import { usePreferences } from '@/lib/preferences';
+import { Cover } from '@/components/Cover';
 import { PosterCard, PosterGrid, PosterSkeleton } from '@/components/PosterCard';
-import { Button, EmptyState, ErrorState, LangBadge, Pill, Segmented, Spinner, TextInput } from '@/components/ui';
+import { ErrorState, Spinner, Switch } from '@/components/ui';
+import {
+  baseLang,
+  ExtensionsPanel,
+  HealthDot,
+  HealthPill,
+  hiddenLangsStore,
+  isEnabled,
+  langName,
+  ListNote,
+  M3Button,
+  M3Chip,
+  M3Dialog,
+  M3IconButton,
+  M3Menu,
+  M3SearchBar,
+  M3Tabs,
+  M3TopBar,
+  openSourceStore,
+  pinnedStore,
+  RepoManagerDialog,
+  SectionHeader,
+  SourceGlyph,
+  SuwayomiDialog,
+  useStore,
+  type CatalogTab,
+} from './ExtensionsView';
+import { MigrateView, useMultiSearch } from './MigrateView';
 
-type Tab = 'popular' | 'latest' | 'search';
+export { HealthDot, HealthPill, SourceGlyph };
+
+export type BrowseTab = 'anime-sources' | 'manga-sources' | 'anime-extensions' | 'manga-extensions' | 'anime-migrate' | 'manga-migrate';
+
+const TABS: Array<{ value: BrowseTab; label: string }> = [
+  { value: 'anime-sources', label: 'Fuentes Anime' },
+  { value: 'manga-sources', label: 'Fuentes Manga' },
+  { value: 'anime-extensions', label: 'Extensiones Anime' },
+  { value: 'manga-extensions', label: 'Extensiones Manga' },
+  { value: 'anime-migrate', label: 'Migrar Anime' },
+  { value: 'manga-migrate', label: 'Migrar Manga' },
+];
+
+/** Material «travel_explore», the global search icon of Aniyomi. */
+function GlobalSearchIcon({ size = 24, className }: { size?: number; className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" width={size} height={size} fill="currentColor" aria-hidden className={className}>
+      <path d="M19.3 16.9c.4-.7.7-1.5.7-2.4 0-2.5-2-4.5-4.5-4.5S11 12 11 14.5s2 4.5 4.5 4.5c.9 0 1.7-.3 2.4-.7l3.2 3.2 1.4-1.4-3.2-3.2zm-3.8.1c-1.4 0-2.5-1.1-2.5-2.5s1.1-2.5 2.5-2.5 2.5 1.1 2.5 2.5-1.1 2.5-2.5 2.5zM12 20v2C6.48 22 2 17.52 2 12S6.48 2 12 2c4.84 0 8.87 3.44 9.8 8h-2.07c-.64-2.46-2.4-4.47-4.73-5.41V5c0 1.1-.9 2-2 2h-2v2c0 .55-.45 1-1 1H8v2h2v3H9l-4.79-4.79C4.08 10.79 4 11.38 4 12c0 4.41 3.59 8 8 8z" />
+    </svg>
+  );
+}
+
+interface OpenCatalog {
+  sourceId: string;
+  tab: CatalogTab;
+  query: string;
+  nonce: number;
+}
+
+export function BrowseView({ active, initialTab }: { active: boolean; initialTab?: BrowseTab }) {
+  const { mode, browseIntent, pingAllExtensions, pingingHealth, extensions, dataVersion, detail } = useApp();
+  const [storedTab, setTab] = useStoredState<BrowseTab>('browse.tab', initialTab ?? (mode === 'manga' ? 'manga-sources' : 'anime-sources'));
+  const tab = TABS.some((t) => t.value === storedTab) ? storedTab : 'anime-sources';
+  const [mediaType, section] = tab.split('-') as [MediaType, 'sources' | 'extensions' | 'migrate'];
+
+  const [catalog, setCatalog] = useState<OpenCatalog | null>(null);
+  const [globalQuery, setGlobalQuery] = useState<{ query: string; nonce: number } | null>(null);
+  const [extQuery, setExtQuery] = useState<string | null>(null);
+  const [dialog, setDialog] = useState<'repos' | 'suwayomi' | 'filter' | 'help' | null>(null);
+  const nonce = useRef(0);
+
+  const library = useAsync(() => api().getLibrary(), [dataVersion], active);
+  const libraryIds = useMemo(() => new Set((library.data ?? []).map((e) => e.mediaId)), [library.data]);
+
+  const openCatalog = useCallback((sourceId: string, catalogTab: CatalogTab = 'popular', query = '') => {
+    setCatalog({ sourceId, tab: catalogTab, query, nonce: ++nonce.current });
+  }, []);
+  const source = catalog ? extensions.find((e) => e.id === catalog.sourceId && isEnabled(e)) : undefined;
+
+  // An uninstalled source closes its catalogue for good instead of popping up again on reinstall.
+  useEffect(() => {
+    if (catalog && !source && extensions.length > 0) setCatalog(null);
+  }, [catalog, source, extensions.length]);
+
+  // Requests from other screens (standalone Extensiones, Wave 2 deep links).
+  const request = useStore(openSourceStore);
+  useEffect(() => {
+    if (!request) return;
+    openCatalog(request.sourceId, request.tab);
+    openSourceStore.set(null);
+  }, [request, openCatalog]);
+
+  useEffect(() => {
+    if (!browseIntent) return;
+    const query = browseIntent.query?.trim() ?? '';
+    const target = browseIntent.sourceId ?? source?.id;
+    if (target) openCatalog(target, query ? 'search' : 'popular', query);
+    else if (query) setGlobalQuery({ query, nonce: ++nonce.current });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [browseIntent?.nonce]);
+
+  // Escape walks back like the arrow; dialogs and the detail screen handle it first.
+  useEffect(() => {
+    if (!active || detail || !(source || globalQuery)) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented || isTypingTarget(e.target)) return;
+      if (source) setCatalog(null);
+      else setGlobalQuery(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [active, detail, source, globalQuery]);
+
+  const covered = Boolean(source || globalQuery);
+
+  return (
+    <div className="relative isolate h-full bg-(--md-surface) text-(--md-on-surface)">
+      <div className="flex h-full flex-col" inert={covered}>
+        {section === 'extensions' && extQuery !== null ? (
+          <M3SearchBar value={extQuery} onChange={setExtQuery} onBack={() => setExtQuery(null)} placeholder="Buscar extensiones…" />
+        ) : (
+          <M3TopBar title="Explorar">
+            <M3IconButton icon={GlobalSearchIcon} size={24} label="Búsqueda global" onClick={() => setGlobalQuery({ query: '', nonce: ++nonce.current })} />
+            {section === 'sources' && <M3IconButton icon={ListFilter} label="Filtrar idiomas" onClick={() => setDialog('filter')} />}
+            {section === 'extensions' && <M3IconButton icon={Search} label="Buscar extensiones" onClick={() => setExtQuery('')} />}
+            {section === 'migrate' && <M3IconButton icon={CircleHelp} label="Cómo funciona la migración" onClick={() => setDialog('help')} />}
+            <M3Menu
+              items={[
+                { label: 'Repositorios de extensiones', onClick: () => setDialog('repos') },
+                { label: pingingHealth ? 'Probando conexión…' : 'Probar conexión (Ping)', onClick: () => void pingAllExtensions() },
+                { label: 'Puente Suwayomi', onClick: () => setDialog('suwayomi') },
+              ]}
+            />
+          </M3TopBar>
+        )}
+        <M3Tabs<BrowseTab> label="Secciones de Explorar" tabs={TABS} value={tab} onChange={setTab} />
+        {/* Not `relative`: MigrateView's full-screen steps are positioned against the view root. */}
+        <div key={tab} role="tabpanel" aria-label={TABS.find((t) => t.value === tab)?.label} className="k-scroll min-h-0 flex-1 overflow-y-auto">
+          {section === 'sources' && <SourcesPanel mediaType={mediaType} onOpen={openCatalog} onExtensions={() => setTab(`${mediaType}-extensions`)} onFilter={() => setDialog('filter')} />}
+          {section === 'extensions' && <ExtensionsPanel mediaType={mediaType} query={extQuery ?? ''} onOpenSource={openCatalog} />}
+          {section === 'migrate' && <MigrateView mediaType={mediaType} active={active} />}
+        </div>
+      </div>
+
+      {globalQuery && (
+        <GlobalSearchScreen
+          key={`g${globalQuery.nonce}`}
+          initialQuery={globalQuery.query}
+          inert={Boolean(source)}
+          libraryIds={libraryIds}
+          onBack={() => setGlobalQuery(null)}
+          onOpenSource={(id, q) => openCatalog(id, 'search', q)}
+        />
+      )}
+      {catalog && source && (
+        <CatalogScreen key={`c${catalog.nonce}`} source={source} initialTab={catalog.tab} initialQuery={catalog.query} active={active} libraryIds={libraryIds} onBack={() => setCatalog(null)} />
+      )}
+
+      <RepoManagerDialog open={dialog === 'repos'} onClose={() => setDialog(null)} />
+      <SuwayomiDialog open={dialog === 'suwayomi'} onClose={() => setDialog(null)} />
+      <FilterDialog open={dialog === 'filter'} onClose={() => setDialog(null)} mediaType={mediaType} />
+      <M3Dialog open={dialog === 'help'} onClose={() => setDialog(null)} title="Migrar de fuente">
+        <p>Elige la fuente de origen y después un título. Kaniyomi lo busca en todas tus fuentes instaladas y, al tocar Migrar, mueve la categoría, el progreso y los trackers.</p>
+        <p className="mt-3">El triángulo marca fuentes que no tienes instaladas, por ejemplo las de una copia de Aniyomi o Mihon.</p>
+      </M3Dialog>
+    </div>
+  );
+}
+
+/* ═════════════════════ Fuentes ═════════════════════ */
+
+const GROUPS = ['Fijadas', 'Español', 'English', 'Multi', 'Otras'] as const;
+
+function groupOf(ext: ExtensionMeta, pinned: Set<string>): (typeof GROUPS)[number] {
+  if (pinned.has(ext.id)) return 'Fijadas';
+  const lang = baseLang(ext.lang);
+  return lang === 'es' ? 'Español' : lang === 'en' ? 'English' : lang === 'all' ? 'Multi' : 'Otras';
+}
+
+function SourcesPanel({
+  mediaType,
+  onOpen,
+  onExtensions,
+  onFilter,
+}: {
+  mediaType: MediaType;
+  onOpen: (id: string, tab?: CatalogTab) => void;
+  onExtensions: () => void;
+  onFilter: () => void;
+}) {
+  const { extensions, extensionsLoading, extensionsError, refreshExtensions, extensionHealth } = useApp();
+  const [{ hideNsfwSources }] = usePreferences();
+  const pinned = useStore(pinnedStore);
+  const hiddenLangs = useStore(hiddenLangsStore);
+
+  const installed = useMemo(() => extensions.filter((e) => isEnabled(e) && e.type === mediaType), [extensions, mediaType]);
+  const groups = useMemo(() => {
+    const pins = new Set(pinned);
+    const visible = installed
+      .filter((e) => !(hideNsfwSources && e.nsfw) && (pins.has(e.id) || !hiddenLangs.includes(baseLang(e.lang))))
+      .sort((a, b) => a.name.localeCompare(b.name, 'es'));
+    return GROUPS.map((name) => ({ name, items: visible.filter((e) => groupOf(e, pins) === name) })).filter((g) => g.items.length > 0);
+  }, [installed, pinned, hiddenLangs, hideNsfwSources]);
+
+  if (extensions.length === 0 && extensionsLoading) {
+    return (
+      <div className="flex justify-center py-16">
+        <Spinner size={26} />
+      </div>
+    );
+  }
+  if (extensions.length === 0 && extensionsError) {
+    return (
+      <div className="p-4">
+        <ErrorState message={extensionsError} onRetry={() => refreshExtensions(true)} />
+      </div>
+    );
+  }
+  if (groups.length === 0) {
+    return (
+      <div className="flex flex-col items-center gap-4 px-8 py-16 text-center">
+        <p className="max-w-sm text-[15px] leading-relaxed text-(--md-on-surface-variant)">
+          {installed.length > 0 ? `Tus fuentes de ${mediaType} están ocultas por el filtro.` : `No tienes fuentes de ${mediaType}. Instala una extensión nativa: funcionan sin cuenta.`}
+        </p>
+        {installed.length > 0 ? (
+          <M3Button variant="filled" onClick={onFilter}>
+            Cambiar filtro
+          </M3Button>
+        ) : (
+          <M3Button variant="filled" onClick={onExtensions}>
+            Ver extensiones
+          </M3Button>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div className="mx-auto w-full max-w-[920px] pb-10">
+      {groups.map((g) => (
+        <section key={g.name} aria-label={g.name}>
+          <SectionHeader>{g.name}</SectionHeader>
+          <ul>
+            {g.items.map((ext) => {
+              const isPinned = pinned.includes(ext.id);
+              return (
+                <li key={ext.id} className="flex items-center pr-2 hover:bg-(--md-on-surface)/4">
+                  <button type="button" onClick={() => onOpen(ext.id)} className="flex min-h-16 min-w-0 flex-1 items-center gap-4 py-2 pl-4 text-left focus-visible:-outline-offset-2">
+                    <SourceGlyph ext={ext} />
+                    <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                      <span className="truncate text-[15.5px] text-(--md-on-surface)">{ext.name}</span>
+                      <span className="flex min-w-0 items-center gap-1.5 text-[12.5px] text-(--md-on-surface-variant)">
+                        <span className="truncate">{langName(ext.lang)}</span>
+                        {ext.nsfw && <span className="shrink-0 text-(--md-error)">+18</span>}
+                        <HealthPill health={extensionHealth[ext.id]} />
+                      </span>
+                    </span>
+                  </button>
+                  {ext.supportsLatest && (
+                    <M3Button label={`Últimos de ${ext.name}`} onClick={() => onOpen(ext.id, 'latest')}>
+                      Últimos
+                    </M3Button>
+                  )}
+                  <button
+                    type="button"
+                    aria-pressed={isPinned}
+                    aria-label={isPinned ? `Desfijar ${ext.name}` : `Fijar ${ext.name}`}
+                    title={isPinned ? 'Desfijar' : 'Fijar'}
+                    onClick={() => pinnedStore.set(isPinned ? pinned.filter((id) => id !== ext.id) : [...pinned, ext.id])}
+                    className={cn('flex size-11 shrink-0 items-center justify-center rounded-full hover:bg-(--md-on-surface)/8', isPinned ? 'text-(--md-primary)' : 'text-(--md-on-surface-variant)')}
+                  >
+                    <Pin size={20} className={isPinned ? 'fill-current' : undefined} />
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      ))}
+    </div>
+  );
+}
+
+function FilterDialog({ open, onClose, mediaType }: { open: boolean; onClose: () => void; mediaType: MediaType }) {
+  const { extensions } = useApp();
+  const [prefs, setPrefs] = usePreferences();
+  const hidden = useStore(hiddenLangsStore);
+  const langs = useMemo(() => {
+    const count = new Map<string, number>();
+    for (const e of extensions) if (isEnabled(e) && e.type === mediaType) count.set(baseLang(e.lang), (count.get(baseLang(e.lang)) ?? 0) + 1);
+    const rank = (l: string) => ['es', 'en', 'all'].indexOf(l) + 1 || 9;
+    return [...count].sort(([a], [b]) => rank(a) - rank(b) || langName(a).localeCompare(langName(b), 'es'));
+  }, [extensions, mediaType]);
+
+  return (
+    <M3Dialog open={open} onClose={onClose} title="Filtrar fuentes">
+      {langs.map(([lang, n]) => (
+        <div key={lang} className="flex min-h-12 items-center justify-between gap-4 text-(--md-on-surface)">
+          <span>
+            {langName(lang)} <span className="text-(--md-on-surface-variant)">({n})</span>
+          </span>
+          <Switch
+            checked={!hidden.includes(lang)}
+            onChange={(on) => hiddenLangsStore.set(on ? hidden.filter((l) => l !== lang) : [...hidden, lang])}
+            label={`Mostrar fuentes en ${langName(lang)}`}
+          />
+        </div>
+      ))}
+      <div className="mt-2 flex min-h-14 items-center justify-between gap-4 border-t border-(--md-outline-variant) pt-2 text-(--md-on-surface)">
+        Mostrar fuentes +18
+        <Switch checked={!prefs.hideNsfwSources} onChange={(on) => setPrefs({ hideNsfwSources: !on })} label="Mostrar fuentes +18" />
+      </div>
+    </M3Dialog>
+  );
+}
+
+/* ═════════════════════ Source catalogue ═════════════════════ */
 
 interface ListState {
   items: MediaItem[];
@@ -19,663 +342,269 @@ interface ListState {
   loading: boolean;
   error: string | null;
 }
-
 const EMPTY: ListState = { items: [], page: 0, hasNextPage: false, loading: false, error: null };
 
-function langBucket(lang: string): 'es' | 'en' | 'other' {
-  const l = lang.toLowerCase();
-  if (l.startsWith('es')) return 'es';
-  if (l.startsWith('en')) return 'en';
-  return 'other';
-}
-
-export function BrowseView({ active }: { active: boolean }) {
-  const {
-    extensions,
-    extensionsLoading,
-    extensionsError,
-    refreshExtensions,
-    extensionHealth,
-    pingingHealth,
-    pingAllExtensions,
-    mode,
-    navigate,
-    openDetail,
-    browseIntent,
-    dataVersion,
-    settings,
-    isMobile,
-  } = useApp();
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const [storedSource, setStoredSource] = useStoredState<string>('browse.source', '');
-  const [tab, setTab] = useState<Tab>('popular');
-  const [query, setQuery] = useState('');
-  const [submitted, setSubmitted] = useState('');
+function CatalogScreen({
+  source,
+  initialTab,
+  initialQuery,
+  active,
+  libraryIds,
+  onBack,
+}: {
+  source: ExtensionMeta;
+  initialTab: CatalogTab;
+  initialQuery: string;
+  active: boolean;
+  libraryIds: Set<string>;
+  onBack: () => void;
+}) {
+  const { extensionHealth, openDetail, toast } = useApp();
+  const [tab, setTab] = useState<CatalogTab>(initialTab === 'latest' && !source.supportsLatest ? 'popular' : initialTab);
+  const [query, setQuery] = useState(initialQuery);
+  const [submitted, setSubmitted] = useState(initialQuery);
   const [list, setList] = useState<ListState>(EMPTY);
   const reqId = useRef(0);
   const scrollRef = useRef<HTMLDivElement>(null);
   const sentinelRef = useRef<HTMLDivElement>(null);
-  const searchRef = useRef<HTMLInputElement>(null);
-
-  const hideNsfwSources = usePreference('hideNsfwSources');
-  const library = useAsync(() => api().getLibrary(), [dataVersion], active);
-  const libraryIds = useMemo(() => new Set((library.data ?? []).map((e) => e.mediaId)), [library.data]);
-
-  const sources = useMemo(
-    () => extensions.filter((e) => e.enabled !== false && (mode === 'all' || e.type === mode) && !(hideNsfwSources && e.nsfw)),
-    [extensions, mode, hideNsfwSources],
-  );
-
-  const source: ExtensionMeta | undefined = sources.find((s) => s.id === storedSource) ?? sources[0];
-
-  // Keep stored selection valid
-  useEffect(() => {
-    if (source && source.id !== storedSource) setStoredSource(source.id);
-  }, [source, storedSource, setStoredSource]);
-
-  // Group: type → lang bucket (preferred languages first)
-  const groups = useMemo(() => {
-    const pref = settings?.preferredLangs ?? ['es', 'en'];
-    const order = (b: string) => {
-      const i = pref.findIndex((p) => langBucket(String(p)) === b);
-      return i < 0 ? 99 : i;
-    };
-    const types: MediaType[] = mode === 'all' ? ['manga', 'anime'] : [mode];
-    return types
-      .map((type) => {
-        const ofType = sources.filter((s) => s.type === type);
-        const buckets = (['es', 'en', 'other'] as const)
-          .map((b) => ({ bucket: b, items: ofType.filter((s) => langBucket(String(s.lang)) === b).sort((x, y) => x.name.localeCompare(y.name)) }))
-          .filter((g) => g.items.length > 0)
-          .sort((a, b) => order(a.bucket) - order(b.bucket));
-        return { type, buckets, total: ofType.length };
-      })
-      .filter((g) => g.total > 0);
-  }, [sources, mode, settings?.preferredLangs]);
+  const idle = tab === 'search' && !submitted;
 
   const fetchPage = useCallback(
-    async (page: number, reset: boolean) => {
-      if (!source) return;
+    async (page: number) => {
       const id = ++reqId.current;
-      setList((prev) => ({ ...(reset ? EMPTY : prev), loading: true, error: null }));
+      setList((prev) => ({ ...(page === 1 ? EMPTY : prev), loading: true, error: null }));
       try {
         const res =
-          tab === 'search'
-            ? await api().search(source.id, submitted, page)
-            : tab === 'latest'
-              ? await api().getLatest(source.id, page)
-              : await api().getPopular(source.id, page);
+          tab === 'search' ? await api().search(source.id, submitted, page) : tab === 'latest' ? await api().getLatest(source.id, page) : await api().getPopular(source.id, page);
         if (id !== reqId.current) return;
         setList((prev) => {
-          const base = reset ? [] : prev.items;
-          const seen = new Set(base.map((i) => i.id));
-          const merged = [...base, ...res.items.filter((i) => !seen.has(i.id) && seen.add(i.id))];
-          return { items: merged, page, hasNextPage: res.hasNextPage, loading: false, error: null };
+          const seen = new Set(prev.items.map((i) => i.id));
+          const fresh = res.items.filter((i) => !seen.has(i.id) && seen.add(i.id));
+          // A page without anything new means the source is repeating itself: stop there.
+          return { items: [...prev.items, ...fresh], page, hasNextPage: res.hasNextPage && fresh.length > 0, loading: false, error: null };
         });
       } catch (err) {
-        if (id !== reqId.current) return;
-        setList((prev) => ({ ...prev, loading: false, error: errorMessage(err) }));
+        if (id === reqId.current) setList((prev) => ({ ...prev, loading: false, error: errorMessage(err) }));
       }
     },
-    [source, tab, submitted],
+    [source.id, tab, submitted],
   );
 
-  // Reset & load first page on source / tab / query change
   useEffect(() => {
-    if (!source) return;
-    if (tab === 'search' && !submitted) {
-      reqId.current++;
-      setList(EMPTY);
-      return;
-    }
-    if (tab === 'latest' && !source.supportsLatest) {
-      setTab('popular');
-      return;
-    }
     scrollRef.current?.scrollTo({ top: 0 });
-    void fetchPage(1, true);
-  }, [source?.id, tab, submitted]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (idle) setList(EMPTY);
+    else void fetchPage(1);
+    return () => {
+      reqId.current++;
+    };
+  }, [fetchPage, idle]);
 
-  // Top-bar search intent
-  useEffect(() => {
-    if (!browseIntent?.query) return;
-    setTab('search');
-    setQuery(browseIntent.query);
-    setSubmitted(browseIntent.query);
-  }, [browseIntent?.nonce]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  // Infinite scroll
   useEffect(() => {
     const el = sentinelRef.current;
-    const root = scrollRef.current;
-    if (!el || !root || !active) return;
-    const io = new IntersectionObserver(
-      (entries) => {
-        if (entries[0]?.isIntersecting && list.hasNextPage && !list.loading && !list.error) {
-          void fetchPage(list.page + 1, false);
-        }
-      },
-      { root, rootMargin: '600px 0px' },
-    );
+    if (!el || !active || !list.hasNextPage || list.loading || list.error) return;
+    const io = new IntersectionObserver((entries) => entries[0]?.isIntersecting && void fetchPage(list.page + 1), { root: scrollRef.current, rootMargin: '600px 0px' });
     io.observe(el);
     return () => io.disconnect();
-  }, [active, list.hasNextPage, list.loading, list.error, list.page, fetchPage]);
-
-  if (extensionsLoading && extensions.length === 0) {
-    return (
-      <div className="flex h-full items-center justify-center">
-        <Spinner size={26} />
-      </div>
-    );
-  }
-
-  if (extensionsError && extensions.length === 0) {
-    return (
-      <div className="mx-auto max-w-xl p-10">
-        <ErrorState message={extensionsError} onRetry={() => refreshExtensions()} />
-      </div>
-    );
-  }
-
-  if (!source) {
-    return (
-      <div className={cn('mx-auto max-w-2xl', isMobile ? 'p-4' : 'p-10')}>
-        <EmptyState
-          kanji="探"
-          title={mode === 'all' ? 'No hay fuentes activas' : `No hay fuentes de ${mode === 'manga' ? 'manga' : 'anime'} activas`}
-          description={
-            isMobile
-              ? 'Activa o instala extensiones nativas de Kaniyomi desde el Hub de Extensiones.'
-              : 'Activa o instala extensiones nativas de Kaniyomi desde el Hub de Extensiones, o crea la tuya en el Taller Dev.'
-          }
-          action={
-            <>
-              <Button variant="primary" icon={Puzzle} onClick={() => navigate('extensions')}>
-                Abrir Extensiones
-              </Button>
-              {!isMobile && <Button onClick={() => navigate('studio')}>Ir al Taller Dev</Button>}
-            </>
-          }
-        />
-      </div>
-    );
-  }
-
-  const submitSearch = () => {
-    const q = query.trim();
-    setTab('search');
-    setSubmitted(q);
-  };
-
-
-  const tabOptions = [
-    { value: 'popular' as Tab, label: 'Populares', icon: Flame },
-    ...(source.supportsLatest ? [{ value: 'latest' as Tab, label: 'Recientes', icon: Clock }] : []),
-    { value: 'search' as Tab, label: 'Buscar', icon: Search },
-  ];
-  const onTabChange = (t: Tab) => {
-    setTab(t);
-    if (t === 'search') {
-      searchRef.current?.focus();
-      if (query.trim()) setSubmitted(query.trim());
-    }
-  };
-  const clearQuery = () => {
-    setQuery('');
-    if (tab === 'search') {
-      setSubmitted('');
-      setTab('popular');
-    }
-  };
-
-  const body = (
-    <>
-    {tab === 'search' && !submitted ? (
-      <EmptyState
-        compact
-        kanji="検"
-        title={`Busca en ${source.name}`}
-        description={`Escribe un título y pulsa Enter. La búsqueda se ejecuta en vivo contra ${hostOf(source.baseUrl)} (${langLabel(source.lang)}).`}
-      />
-    ) : list.error && list.items.length === 0 ? (
-      <ErrorState message={list.error} onRetry={() => fetchPage(1, true)} />
-    ) : list.loading && list.items.length === 0 ? (
-      <PosterGrid>
-        {Array.from({ length: 18 }).map((_, i) => (
-          <PosterSkeleton key={i} />
-        ))}
-      </PosterGrid>
-    ) : list.items.length === 0 ? (
-      <EmptyState
-        compact
-        title="Sin resultados"
-        description={tab === 'search' ? `La fuente no devolvió nada para «${submitted}».` : 'Esta fuente no devolvió obras.'}
-        action={
-          <Button size="sm" icon={RefreshCw} onClick={() => fetchPage(1, true)}>
-            Volver a cargar
-          </Button>
-        }
-      />
-    ) : (
-      <>
-        <PosterGrid>
-          {list.items.map((item, i) => (
-            <PosterCard
-              key={item.id}
-              index={i % 24}
-              title={item.title}
-              type={item.type}
-              thumbnailUrl={item.thumbnailUrl}
-              headers={item.headers}
-              sourceId={item.sourceId}
-              inLibrary={libraryIds.has(item.id)}
-              subtitle={item.author}
-              onClick={() => openDetail({ sourceId: item.sourceId, url: item.url, seed: item })}
-            />
-          ))}
-          {list.loading &&
-            Array.from({ length: 6 }).map((_, i) => <PosterSkeleton key={`sk-${i}`} />)}
-        </PosterGrid>
-        <div ref={sentinelRef} className="h-px" />
-        <div className="mt-10 flex justify-center">
-          {list.error ? (
-            <ErrorState compact message={list.error} onRetry={() => fetchPage(list.page + 1, false)} />
-          ) : list.hasNextPage ? (
-            <Button loading={list.loading} onClick={() => fetchPage(list.page + 1, false)}>
-              Cargar más
-            </Button>
-          ) : (
-            <span className="font-mono text-[11px] text-faint">— fin del catálogo —</span>
-          )}
-        </div>
-      </>
-    )}
-    </>
-  );
-
-  if (isMobile) {
-    const health = extensionHealth[source.id];
-    return (
-      <div className="flex h-full flex-col">
-        <div ref={scrollRef} className="k-scroll relative min-h-0 flex-1 overflow-y-auto">
-          <div className="sticky top-0 z-10 flex flex-col gap-2.5 border-b border-line bg-canvas/95 px-4 pt-3 pb-3">
-            {/* Active source selector → opens the slide-over drawer */}
-            <button
-              type="button"
-              onClick={() => setDrawerOpen(true)}
-              className="flex w-full items-center gap-3 rounded-2xl border border-line bg-panel px-3 py-2.5 text-left transition-colors active:bg-card"
-              aria-label={`Fuente activa: ${source.name}. Cambiar fuente`}
-            >
-              <span className="relative shrink-0">
-                <SourceGlyph ext={source} active />
-                <HealthDot health={health} className="absolute -right-0.5 -bottom-0.5 ring-2 ring-panel" />
-              </span>
-              <span className="flex min-w-0 flex-1 flex-col leading-tight">
-                <span className="flex min-w-0 items-center gap-1.5">
-                  <span className="truncate font-display text-[15px] font-semibold text-bone">{source.name}</span>
-                  {source.nsfw && <Pill tone="danger">+18</Pill>}
-                </span>
-                <span className="truncate font-mono text-[11px] text-faint">
-                  {hostOf(source.baseUrl)}
-                  {health?.status === 'online' ? ` · ${health.latencyMs}ms` : ''}
-                </span>
-              </span>
-              <LangBadge lang={source.lang} />
-              <span className="flex size-8 shrink-0 items-center justify-center rounded-full bg-crab/12 text-glow">
-                <ChevronsUpDown size={16} />
-              </span>
-            </button>
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                submitSearch();
-                searchRef.current?.blur();
-              }}
-            >
-              <TextInput
-                ref={searchRef}
-                icon={Search}
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                enterKeyHint="search"
-                placeholder={`Buscar en ${source.name}…`}
-                className="h-10 w-full rounded-xl"
-                trailing={
-                  query ? (
-                    <button type="button" onClick={clearQuery} className="-mr-1 flex size-8 items-center justify-center text-faint" aria-label="Limpiar">
-                      <X size={15} />
-                    </button>
-                  ) : null
-                }
-              />
-            </form>
-            <div className="flex items-center gap-2">
-              <Segmented<Tab> value={tab} onChange={onTabChange} options={tabOptions} className="max-w-full overflow-x-auto [scrollbar-width:none]" />
-            </div>
-            {tab === 'search' && submitted && (
-              <span className="truncate text-[12.5px] text-muted">
-                Resultados para <span className="font-semibold text-glow">«{submitted}»</span>
-              </span>
-            )}
-          </div>
-          <div className="px-4 pt-4 pb-8">{body}</div>
-        </div>
-
-        {drawerOpen && (
-          <div className="fixed inset-0 z-[60] flex">
-            <div className="absolute inset-0 animate-fade-in bg-black/65" onClick={() => setDrawerOpen(false)} />
-            <aside
-              role="dialog"
-              aria-modal="true"
-              aria-label="Elegir fuente"
-              className="animate-drawer-in relative flex h-full w-[86%] max-w-[340px] flex-col border-r border-line bg-panel pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] shadow-float"
-            >
-              <div className="flex items-center gap-2 border-b border-line py-2 pr-2 pl-4">
-                <span className="flex-1 font-display text-[17px] font-semibold text-bone">Fuentes</span>
-                <button
-                  onClick={() => void pingAllExtensions()}
-                  className="flex size-10 items-center justify-center rounded-full text-faint active:bg-white/[0.06]"
-                  aria-label="Ping extensiones"
-                >
-                  <Activity size={17} className={pingingHealth ? 'animate-pulse text-crab' : undefined} />
-                </button>
-                <button
-                  onClick={() => refreshExtensions(true)}
-                  className="flex size-10 items-center justify-center rounded-full text-faint active:bg-white/[0.06]"
-                  aria-label="Recargar extensiones"
-                >
-                  <RefreshCw size={17} className={extensionsLoading ? 'animate-spin' : undefined} />
-                </button>
-                <button
-                  onClick={() => setDrawerOpen(false)}
-                  className="flex size-10 items-center justify-center rounded-full text-muted active:bg-white/[0.06]"
-                  aria-label="Cerrar"
-                >
-                  <X size={19} />
-                </button>
-              </div>
-              <div className="k-scroll flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-3 py-4">
-                <SourceGroups
-                  groups={groups}
-                  selectedId={source.id}
-                  touch
-                  onPick={(id) => {
-                    setStoredSource(id);
-                    setDrawerOpen(false);
-                  }}
-                />
-              </div>
-            </aside>
-          </div>
-        )}
-      </div>
-    );
-  }
+  }, [active, list, fetchPage]);
 
   return (
-    <div className="flex h-full">
-      {/* Source rail */}
-      <aside className="k-scroll flex w-[264px] shrink-0 flex-col gap-5 overflow-y-auto border-r border-line bg-panel/40 px-3 py-5">
-        <div className="flex items-center justify-between px-2">
-          <span className="text-[10.5px] font-semibold uppercase tracking-[0.16em] text-faint">Fuentes</span>
-          <div className="flex items-center gap-2">
-            <button
-              onClick={() => void pingAllExtensions()}
-              title="Probar estado de todas las extensiones (auto cada 60s)"
-              className="text-faint transition-colors hover:text-jade"
-              aria-label="Ping extensiones"
-            >
-              <Activity size={13} className={pingingHealth ? 'animate-pulse text-crab' : undefined} />
-            </button>
-            <button
-              onClick={() => refreshExtensions(true)}
-              title="Recargar extensiones"
-              className="text-faint transition-colors hover:text-glow"
-              aria-label="Recargar extensiones"
-            >
-              <RefreshCw size={13} className={extensionsLoading ? 'animate-spin' : undefined} />
-            </button>
-          </div>
-        </div>
-        <SourceGroups groups={groups} selectedId={source.id} onPick={setStoredSource} />
-      </aside>
-
-      {/* Content */}
-      <div ref={scrollRef} className="k-scroll relative min-w-0 flex-1 overflow-y-auto">
-        <div className="sticky top-0 z-10 border-b border-line bg-canvas/95 px-8 pt-6 pb-4">
-          <div className="flex flex-wrap items-end justify-between gap-4">
-            <div className="flex min-w-0 items-center gap-3.5">
-              <SourceGlyph ext={source} active large />
-              <div className="flex min-w-0 flex-col gap-1">
-                <div className="flex items-center gap-2">
-                  <h1 className="truncate font-display text-2xl font-semibold text-bone">{source.name}</h1>
-                  <LangBadge lang={source.lang} />
-                  <Pill mono>v{source.version}</Pill>
-                  {source.nsfw && <Pill tone="danger">+18</Pill>}
-                  {source.sourceOrigin === 'suwayomi' && <Pill tone="amber">Suwayomi</Pill>}
-                  <HealthPill health={extensionHealth[source.id]} />
-                </div>
-                <span className="truncate font-mono text-[11.5px] text-faint">{hostOf(source.baseUrl)}</span>
-              </div>
+    <div className="absolute inset-0 z-[7] flex flex-col bg-(--md-surface)">
+      {tab === 'search' ? (
+        <M3SearchBar value={query} onChange={setQuery} onSubmit={setSubmitted} onBack={onBack} autoFocus={!initialQuery} placeholder={`Buscar en ${source.name}…`} />
+      ) : (
+        <M3TopBar
+          title={source.name}
+          subtitle={
+            <span className="flex items-center gap-1.5">
+              {langName(source.lang)} <HealthPill health={extensionHealth[source.id]} />
+            </span>
+          }
+          onBack={onBack}
+        >
+          <M3IconButton icon={RefreshCw} size={20} label="Recargar" spinning={list.loading} disabled={list.loading} onClick={() => void fetchPage(1)} />
+          {/^https?:/.test(source.baseUrl) && (
+            <M3Menu items={[{ label: 'Abrir sitio web', onClick: () => void api().openExternalUrl(source.baseUrl).catch((e) => toast(errorMessage(e), 'error')) }]} />
+          )}
+        </M3TopBar>
+      )}
+      <M3Tabs<CatalogTab>
+        label={`Catálogo de ${source.name}`}
+        value={tab}
+        onChange={setTab}
+        tabs={[
+          { value: 'popular', label: 'Populares' },
+          ...(source.supportsLatest ? [{ value: 'latest' as const, label: 'Últimos' }] : []),
+          { value: 'search', label: 'Buscar' },
+        ]}
+      />
+      <div ref={scrollRef} className="k-scroll min-h-0 flex-1 overflow-y-auto p-4 pb-10">
+        {idle ? (
+          <p className="py-16 text-center text-[14.5px] text-(--md-on-surface-variant)">Escribe un título para buscarlo en {source.name}.</p>
+        ) : list.error && list.items.length === 0 ? (
+          <ErrorState message={list.error} onRetry={() => void fetchPage(1)} />
+        ) : list.items.length === 0 && (list.loading || list.page === 0) ? (
+          <PosterGrid>
+            {Array.from({ length: 18 }).map((_, i) => (
+              <PosterSkeleton key={i} />
+            ))}
+          </PosterGrid>
+        ) : list.items.length === 0 ? (
+          <p className="py-16 text-center text-[14.5px] text-(--md-on-surface-variant)">{tab === 'search' ? `${source.name} no tiene resultados para «${submitted}».` : `${source.name} no devolvió ningún título.`}</p>
+        ) : (
+          <>
+            <PosterGrid>
+              {list.items.map((item) => (
+                <PosterCard
+                  key={item.id}
+                  title={item.title}
+                  type={item.type}
+                  thumbnailUrl={item.thumbnailUrl}
+                  headers={item.headers}
+                  sourceId={item.sourceId}
+                  inLibrary={libraryIds.has(item.id)}
+                  onClick={() => openDetail({ sourceId: item.sourceId, url: item.url, seed: item })}
+                />
+              ))}
+              {list.loading && Array.from({ length: 6 }).map((_, i) => <PosterSkeleton key={`sk-${i}`} />)}
+            </PosterGrid>
+            <div ref={sentinelRef} className="h-px" />
+            <div className="mt-6 flex justify-center">
+              {list.error ? (
+                <ErrorState compact message={list.error} onRetry={() => void fetchPage(list.page + 1)} />
+              ) : (
+                list.hasNextPage && (
+                  <M3Button variant="tonal" loading={list.loading} onClick={() => void fetchPage(list.page + 1)}>
+                    Cargar más
+                  </M3Button>
+                )
+              )}
             </div>
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                submitSearch();
-              }}
-            >
-              <TextInput
-                ref={searchRef}
-                icon={Search}
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder={`Buscar en ${source.name}…`}
-                className="w-[320px]"
-                trailing={
-                  query ? (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setQuery('');
-                        if (tab === 'search') {
-                          setSubmitted('');
-                          setTab('popular');
-                        }
-                      }}
-                      className="text-faint hover:text-bone"
-                      aria-label="Limpiar"
-                    >
-                      <X size={14} />
-                    </button>
-                  ) : null
-                }
-              />
-            </form>
-          </div>
-          <div className="mt-4 flex items-center gap-3">
-            <Segmented<Tab>
-              value={tab}
-              onChange={(t) => {
-                setTab(t);
-                if (t === 'search') {
-                  searchRef.current?.focus();
-                  if (query.trim()) setSubmitted(query.trim());
-                }
-              }}
-              options={[
-                { value: 'popular', label: 'Populares', icon: Flame },
-                ...(source.supportsLatest ? [{ value: 'latest' as Tab, label: 'Recientes', icon: Clock }] : []),
-                { value: 'search', label: 'Buscar', icon: Search },
-              ]}
-            />
-            {tab === 'search' && submitted && (
-              <span className="text-[13px] text-muted">
-                Resultados para <span className="font-semibold text-glow">«{submitted}»</span>
-              </span>
-            )}
-            <div className="flex-1" />
-            {list.items.length > 0 && (
-              <span className="font-mono text-[11px] text-faint">
-                {list.items.length} obras · pág. {list.page}
-              </span>
-            )}
-          </div>
-        </div>
-
-        <div className="px-8 pt-6 pb-16">
-          {body}
-        </div>
+          </>
+        )}
       </div>
     </div>
   );
 }
 
-type SourceGroup = {
-  type: MediaType;
-  total: number;
-  buckets: Array<{ bucket: 'es' | 'en' | 'other'; items: ExtensionMeta[] }>;
-};
+/* ═════════════════════ Global search ═════════════════════ */
 
-/** Sources grouped by type → language bucket (desktop rail and mobile drawer). */
-function SourceGroups({
-  groups,
-  selectedId,
-  onPick,
-  touch,
+function GlobalSearchScreen({
+  initialQuery,
+  inert,
+  libraryIds,
+  onBack,
+  onOpenSource,
 }: {
-  groups: SourceGroup[];
-  selectedId: string;
-  onPick: (id: string) => void;
-  touch?: boolean;
+  initialQuery: string;
+  inert: boolean;
+  libraryIds: Set<string>;
+  onBack: () => void;
+  onOpenSource: (id: string, query: string) => void;
 }) {
-  const { extensionHealth } = useApp();
+  const { extensions, openDetail } = useApp();
+  const [{ hideNsfwSources }] = usePreferences();
+  const pinned = useStore(pinnedStore);
+  const [query, setQuery] = useState(initialQuery);
+  const [submitted, setSubmitted] = useState(initialQuery);
+  const [type, setType] = useState<MediaType | 'all'>('all');
+  const [onlyHits, setOnlyHits] = useState(false);
+
+  // Every enabled source is searched; the chips only narrow what is shown.
+  const sources = useMemo(
+    () => extensions.filter((e) => isEnabled(e) && !(hideNsfwSources && e.nsfw)).sort((a, b) => a.name.localeCompare(b.name, 'es')),
+    [extensions, hideNsfwSources],
+  );
+  const { results, retry } = useMultiSearch(sources, submitted);
+
+  const rows = useMemo(() => {
+    const rank = (e: ExtensionMeta) => {
+      const r = results[e.id];
+      return (r?.items.length ? 0 : !r || r.status === 'loading' ? 2 : 4) + (pinned.includes(e.id) ? 0 : 1);
+    };
+    return sources.filter((e) => (type === 'all' || e.type === type) && (!onlyHits || (results[e.id]?.items.length ?? 0) > 0)).sort((a, b) => rank(a) - rank(b));
+  }, [sources, results, type, onlyHits, pinned]);
+  const answered = sources.filter((e) => results[e.id] && results[e.id].status !== 'loading').length;
+
   return (
-    <>
-    {groups.map((g) => (
-      <div key={g.type} className="flex flex-col gap-2">
-        <div className="flex items-center gap-2 px-2">
-          {g.type === 'manga' ? <BookOpen size={14} className="text-crab" /> : <Clapperboard size={14} className="text-crab" />}
-          <span className="font-display text-[13px] font-semibold text-bone">{g.type === 'manga' ? 'Manga' : 'Anime'}</span>
-          <span className="font-mono text-[10px] text-faint">{g.total}</span>
-        </div>
-        {g.buckets.map((b) => (
-          <div key={b.bucket} className="flex flex-col gap-0.5">
-            <span className="px-2 pt-1 pb-0.5 font-mono text-[10px] tracking-wider text-faint">
-              {b.bucket === 'es' ? 'ESPAÑOL' : b.bucket === 'en' ? 'ENGLISH' : 'MULTI / OTROS'}
-            </span>
-            {b.items.map((s) => {
-              const sel = s.id === selectedId;
-              const health = extensionHealth[s.id];
-              return (
-                <button
-                  key={s.id}
-                  onClick={() => onPick(s.id)}
-                  className={cn(
-                    'group flex items-center gap-2 rounded-lg px-2 text-left transition-colors',
-                    touch ? 'min-h-11 gap-3 py-2' : 'py-1.5',
-                    sel ? 'bg-card ring-1 ring-crab/30' : touch ? 'active:bg-white/[0.05]' : 'hover:bg-white/[0.03]',
-                  )}
-                >
-                  <span className="relative shrink-0">
-                    <SourceGlyph ext={s} active={sel} />
-                    <HealthDot health={health} className="absolute -right-0.5 -bottom-0.5 ring-2 ring-panel" />
-                  </span>
-                  <span className={cn('min-w-0 flex-1 truncate', touch ? 'text-[14px]' : 'text-[13px]', sel ? 'font-semibold text-bone' : 'text-muted group-hover:text-bone')}>
-                    {s.name}
-                  </span>
-                  <LangBadge lang={s.lang} />
-                </button>
-              );
-            })}
-          </div>
-        ))}
+    <div className="absolute inset-0 z-[6] flex flex-col bg-(--md-surface)" inert={inert}>
+      <M3SearchBar value={query} onChange={setQuery} onSubmit={setSubmitted} onBack={onBack} autoFocus={!initialQuery} placeholder="Búsqueda global…" />
+      <div className="h-[3px] shrink-0 bg-(--md-outline-variant)/50">
+        {submitted && answered < sources.length && <div className="h-full bg-(--md-primary) transition-[width] duration-300" style={{ width: `${(answered / sources.length) * 100}%` }} />}
       </div>
-    ))}
-    </>
+      <div className="k-noscroll flex shrink-0 gap-2 overflow-x-auto px-4 py-3">
+        {(
+          [
+            ['all', 'Todo'],
+            ['anime', 'Anime'],
+            ['manga', 'Manga'],
+          ] as const
+        ).map(([value, label]) => (
+          <M3Chip key={value} selected={type === value} onClick={() => setType(value)}>
+            {label}
+          </M3Chip>
+        ))}
+        <M3Chip selected={onlyHits} onClick={() => setOnlyHits((v) => !v)}>
+          Con resultados
+        </M3Chip>
+      </div>
+      <div className="k-scroll min-h-0 flex-1 overflow-y-auto pb-10">
+        {sources.length === 0 ? (
+          <ListNote>No tienes fuentes activas. Instala alguna desde las pestañas de Extensiones.</ListNote>
+        ) : !submitted ? (
+          <p className="px-8 py-16 text-center text-[14.5px] text-(--md-on-surface-variant)">
+            Busca un título en {sources.length === 1 ? 'tu fuente' : `tus ${sources.length} fuentes`} a la vez.
+          </p>
+        ) : rows.length === 0 ? (
+          <ListNote>{answered < sources.length ? 'Buscando…' : `Ninguna fuente tiene resultados para «${submitted}».`}</ListNote>
+        ) : (
+          rows.map((source) => {
+            const result = results[source.id];
+            return (
+              <section key={source.id} aria-label={source.name}>
+                <button type="button" onClick={() => onOpenSource(source.id, submitted)} className="flex min-h-14 w-full items-center gap-3 px-4 text-left hover:bg-(--md-on-surface)/4 focus-visible:-outline-offset-2">
+                  <span className="flex min-w-0 flex-1 flex-col">
+                    <span className="truncate text-[15.5px] text-(--md-on-surface)">{source.name}</span>
+                    <span className="text-[12.5px] text-(--md-on-surface-variant)">
+                      {langName(source.lang)} · {source.type === 'anime' ? 'Anime' : 'Manga'}
+                    </span>
+                  </span>
+                  <ArrowRight size={20} className="shrink-0 text-(--md-on-surface-variant)" aria-hidden />
+                </button>
+                {!result || result.status === 'loading' ? (
+                  <div className="px-4 py-3">
+                    <Spinner size={20} />
+                  </div>
+                ) : result.status === 'error' ? (
+                  <div className="flex items-center gap-2 px-4 pb-2 text-[13px] text-(--md-on-surface-variant)">
+                    <span className="line-clamp-2 min-w-0 flex-1 break-words">{result.error}</span>
+                    <M3Button icon={RefreshCw} label={`Reintentar en ${source.name}`} onClick={() => retry(source.id)}>
+                      Reintentar
+                    </M3Button>
+                  </div>
+                ) : result.items.length === 0 ? (
+                  <p className="px-4 pb-3 text-[13px] text-(--md-on-surface-variant)">Sin resultados</p>
+                ) : (
+                  <ul className="k-noscroll flex gap-3 overflow-x-auto px-4 pt-1 pb-3">
+                    {result.items.slice(0, 20).map((item) => (
+                      <li key={item.id} className="w-[108px] shrink-0">
+                        <button type="button" onClick={() => openDetail({ sourceId: item.sourceId, url: item.url, seed: item })} className="flex w-full flex-col gap-1.5 text-left">
+                          <span className="relative block aspect-[2/3] w-full overflow-hidden rounded-lg">
+                            <Cover url={item.thumbnailUrl} headers={item.headers} sourceId={item.sourceId} title={item.title} className={cn('absolute inset-0 h-full w-full', libraryIds.has(item.id) && 'opacity-50')} />
+                            {libraryIds.has(item.id) && (
+                              <span className="absolute top-1 left-1 rounded bg-(--md-primary) px-1.5 py-0.5 text-[10.5px] font-medium text-(--md-on-primary)">En biblioteca</span>
+                            )}
+                          </span>
+                          <span className="line-clamp-2 text-[12.5px] leading-snug text-(--md-on-surface)">{item.title}</span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </section>
+            );
+          })
+        )}
+      </div>
+    </div>
   );
 }
-
-function HealthDot({ health, className }: { health?: ExtensionHealth; className?: string }) {
-  const status = health?.status ?? 'unknown';
-  const color =
-    status === 'online'
-      ? 'bg-jade'
-      : status === 'degraded'
-        ? 'bg-amber'
-        : status === 'offline'
-          ? 'bg-danger'
-          : 'bg-faint/60';
-  const label = health?.message ?? 'Comprobando estado…';
-  return (
-    <span
-      title={label}
-      aria-label={label}
-      className={cn('inline-block size-2 rounded-full', color, className)}
-    />
-  );
-}
-
-function HealthPill({ health }: { health?: ExtensionHealth }) {
-  if (!health) return null;
-  const tone =
-    health.status === 'online'
-      ? 'jade'
-      : health.status === 'degraded'
-        ? 'amber'
-        : health.status === 'offline'
-          ? 'danger'
-          : 'neutral';
-  const text =
-    health.status === 'online'
-      ? `Activa · ${health.latencyMs}ms`
-      : health.status === 'degraded'
-        ? health.message || 'Restringida'
-        : health.status === 'offline'
-          ? health.message || 'Caída'
-          : 'Sin comprobar';
-  return (
-    <Pill tone={tone} mono>
-      <span className="inline-flex items-center gap-1.5">
-        <HealthDot health={health} className="size-1.5" />
-        {text}
-      </span>
-    </Pill>
-  );
-}
-
-function SourceGlyph({ ext, active, large }: { ext: ExtensionMeta; active?: boolean; large?: boolean }) {
-  const { imageUrl, isDesktop, appInfo } = useApp();
-  const proxyReady = !isDesktop || Boolean(appInfo?.proxyBaseUrl);
-  const src = ext.iconUrl && proxyReady ? imageUrl(ext.iconUrl, undefined, ext.id) : '';
-  const [failed, setFailed] = useState(false);
-  const [prevSrc, setPrevSrc] = useState(src);
-  if (src !== prevSrc) {
-    setPrevSrc(src);
-    setFailed(false);
-  }
-  const size = large ? 'size-12 rounded-xl text-lg' : 'size-7 rounded-md text-[11px]';
-  if (src && !failed) {
-    return (
-      <img
-        src={src}
-        alt=""
-        loading="eager"
-        onError={() => setFailed(true)}
-        className={cn('shrink-0 border border-line bg-card object-cover', size)}
-      />
-    );
-  }
-  return (
-    <span
-      className={cn(
-        'flex shrink-0 items-center justify-center border font-display font-bold',
-        size,
-        active ? 'border-crab/40 bg-crab/15 text-glow' : 'border-line bg-card text-muted',
-      )}
-    >
-      {ext.name.slice(0, 2).toUpperCase()}
-    </span>
-  );
-}
-
-export { HealthDot, HealthPill, SourceGlyph };

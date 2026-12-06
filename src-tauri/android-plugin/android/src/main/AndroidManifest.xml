@@ -4,7 +4,14 @@
     <!-- Lets the app hand APKs to the system installer (user still confirms). -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
-    <application>
+    <!-- Streaming in the native player. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <!--
+        Release builds forbid cleartext HTTP. This config lifts that for loopback only, so the
+        player can open streams served by Kaniyomi's own proxy (http://127.0.0.1).
+    -->
+    <application android:networkSecurityConfig="@xml/kaniyomi_network_security">
         <!--
             Dedicated FileProvider subclass so the manifest merger never collides with another
             `androidx.core.content.FileProvider` declared by the app or other Tauri plugins.
@@ -19,5 +26,14 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/kaniyomi_update_paths" />
         </provider>
+
+        <activity
+            android:name="com.ishiroart.kaniyomi.installer.KaniyomiPlayerActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density"
+            android:exported="false"
+            android:hardwareAccelerated="true"
+            android:launchMode="singleTop"
+            android:screenOrientation="sensorLandscape"
+            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen" />
     </application>
 </manifest>

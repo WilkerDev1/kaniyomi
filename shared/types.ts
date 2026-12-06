@@ -221,6 +221,101 @@ export interface UpdateInstallResult {
   message: string;
 }
 
+export interface CategoryEntry {
+  id: number;
+  name: string;
+  type: MediaType;
+  sortOrder: number;
+  hidden: boolean;
+}
+
+export interface BackupRestoreSummary {
+  format: 'aniyomi' | 'mihon' | 'kaniyomi';
+  mangaCount: number;
+  animeCount: number;
+  categoriesCount: number;
+  progressCount: number;
+  sourcesMapped: number;
+  warnings: string[];
+}
+
+export interface BackupCreateResult {
+  fileName: string;
+  dataBase64: string;
+  mangaCount: number;
+  animeCount: number;
+  categoriesCount: number;
+}
+
+export interface DownloadTask {
+  id: string;
+  mediaId: string;
+  sourceId: string;
+  type: MediaType;
+  mediaTitle: string;
+  mediaUrl: string;
+  itemUrl: string;
+  itemName: string;
+  status: 'queued' | 'downloading' | 'paused' | 'completed' | 'failed';
+  progress: number;
+  total: number;
+  bytesDownloaded: number;
+  localPath?: string;
+  error?: string;
+  createdAt: number;
+}
+
+export interface StorageStats {
+  dataDir: string;
+  cacheBytes: number;
+  downloadsBytes: number;
+  dbBytes: number;
+  availableBytes: number;
+  totalBytes: number;
+}
+
+export interface NativePlayerCapabilities {
+  available: boolean;
+  backend: 'mpv' | 'exoplayer' | 'webview';
+  version?: string;
+}
+
+export interface NativePlayRequest {
+  url: string;
+  title: string;
+  subtitle?: string;
+  headers?: Record<string, string>;
+  startPositionSec?: number;
+  subtitles?: SubtitleTrack[];
+  mpvConf?: string;
+  inputConf?: string;
+  hwdec?: string;
+  preferredAudioLang?: string;
+  preferredSubtitleLang?: string;
+  playbackSpeed?: number;
+}
+
+export interface NativePlayResult {
+  ok: boolean;
+  positionSec: number;
+  durationSec: number;
+  completed: boolean;
+  backend: string;
+  error?: string;
+}
+
+export interface PingTarget {
+  id: string;
+  baseUrl: string;
+}
+
+export interface CustomExtensionRecord {
+  id: string;
+  fileName: string;
+  code: string;
+  enabled: boolean;
+}
+
 export interface KaniyomiApi {
   // App & environment
   getAppInfo(): Promise<{
@@ -260,14 +355,55 @@ export interface KaniyomiApi {
     targetUrl?: string;
   }): Promise<ExtensionTestResult>;
 
-  // Library & History & Progress
+  // Library & History & Progress & Categories
   getLibrary(): Promise<LibraryEntry[]>;
   addToLibrary(item: MediaItem, category?: string): Promise<LibraryEntry>;
   removeFromLibrary(mediaId: string): Promise<void>;
   isInLibrary(mediaId: string): Promise<boolean>;
+  setLibraryCategory(mediaId: string, category: string): Promise<LibraryEntry>;
   getHistory(limit?: number): Promise<ProgressEntry[]>;
   getProgressForMedia(mediaId: string): Promise<ProgressEntry[]>;
   saveProgress(entry: Omit<ProgressEntry, 'updatedAt'>): Promise<ProgressEntry>;
+  deleteHistoryEntry(mediaId: string, itemUrl?: string): Promise<void>;
+  clearHistory(type?: MediaType): Promise<void>;
+
+  // Categories (Anime & Manga)
+  listCategories(type?: MediaType): Promise<CategoryEntry[]>;
+  createCategory(input: { name: string; type: MediaType }): Promise<CategoryEntry>;
+  updateCategory(input: { id: number; name?: string; hidden?: boolean; sortOrder?: number }): Promise<CategoryEntry>;
+  deleteCategory(id: number): Promise<void>;
+  reorderCategories(type: MediaType, orderedIds: number[]): Promise<CategoryEntry[]>;
+
+  // Backups (Aniyomi & Mihon .tachibk / .proto.gz compatible)
+  restoreBackup(input: { dataBase64: string; fileName?: string }): Promise<BackupRestoreSummary>;
+  createBackup(): Promise<BackupCreateResult>;
+
+  // Offline Downloads & Storage
+  listDownloads(): Promise<DownloadTask[]>;
+  enqueueDownload(input: {
+    mediaId: string;
+    sourceId: string;
+    type: MediaType;
+    mediaTitle: string;
+    mediaUrl: string;
+    itemUrl: string;
+    itemName: string;
+    pages?: MangaPageImage[];
+    videoUrl?: string;
+    headers?: Record<string, string>;
+  }): Promise<DownloadTask>;
+  cancelDownload(id: string): Promise<void>;
+  clearDownloads(status?: 'completed' | 'failed' | 'all'): Promise<void>;
+  getStorageStats(): Promise<StorageStats>;
+  clearChapterCache(): Promise<{ freedBytes: number }>;
+
+  // Native Rust/Media3 Video Player
+  getPlayerCapabilities(): Promise<NativePlayerCapabilities>;
+  playNativeVideo(input: NativePlayRequest): Promise<NativePlayResult>;
+
+  // Custom / User Extensions (desktop + mobile)
+  getInstalledCustomExtensions(): Promise<CustomExtensionRecord[]>;
+  uninstallExtension(id: string): Promise<void>;
 
   // External Mihon (index.pb) & Aniyomi (index.min.json) Repositories
   listExternalRepos(): Promise<ExternalRepoConfig[]>;
@@ -278,7 +414,7 @@ export interface KaniyomiApi {
   // Optional Suwayomi Bridge check & 1-click extension install + live health ping
   testSuwayomiConnection(url: string, token?: string): Promise<{ ok: boolean; version?: string; sourceCount?: number; error?: string }>;
   installSuwayomiExtension(pkgName: string): Promise<{ ok: boolean; name?: string; error?: string }>;
-  pingExtensions(): Promise<ExtensionHealth[]>;
+  pingExtensions(extraTargets?: PingTarget[]): Promise<ExtensionHealth[]>;
 
   // Built-in Mihon/Aniyomi-style auto-updater (Desktop Linux/Windows + Android)
   checkForUpdates(): Promise<UpdateInfo>;

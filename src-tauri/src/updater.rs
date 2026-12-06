@@ -28,8 +28,8 @@
 //! ## Installing (`download_and_install_update`)
 //!
 //! Streams the asset to a temporary file, emitting `kaniyomi:update-progress` events
-//! (`{ stage, downloaded, total, percent, message }`), verifies SHA-256 (and the optional
-//! Ed25519 signature) and then installs:
+//! (`{ stage, downloaded, total, percent, message }`), verifies SHA-256 and the release
+//! signature according to the policy below, and then installs:
 //!
 //! * **Linux** — AppImage (`$APPIMAGE` set): atomic swap of the AppImage + relaunch.
 //!   `.tar.gz` / raw binary with a writable executable (portable tree or `~/.local/bin`):
@@ -43,11 +43,11 @@
 //! returned by the last check, from the `KANIYOMI_UPDATE_URL` host or from hosts listed in
 //! `KANIYOMI_UPDATE_ALLOWED_HOSTS` (comma separated).
 //!
-//! ## Signatures (optional, Ed25519)
+//! ## Ed25519 signatures
 //!
-//! When a release provides `signature` (in `latest.json`) **and** a public key is configured,
-//! the signature is verified and a mismatch aborts the update. `signature` is the base64 (or
-//! hex) 64-byte Ed25519 signature of either
+//! A configured public key requires a valid signature for official Kaniyomi GitHub releases.
+//! For other update sources, a supplied signature is verified when a key is configured.
+//! `signature` in `latest.json` is the base64 (or hex) 64-byte Ed25519 signature of either
 //!
 //! * the **asset bytes** — what `scripts/sign-and-publish-release.sh` produces
 //!   (`openssl pkeyutl -sign -rawin -in <asset>`, the `<asset>.sig` files), or
@@ -71,8 +71,9 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use futures_util::StreamExt;
@@ -847,7 +848,7 @@ fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Streams `url` into `dest` (via `dest.part`), hashing on the fly and reporting progress.
+/// Streams an asset into a unique partial file, hashes it, and renames it to the destination.
 pub async fn download_to<F>(
     client: &reqwest::Client,
     url: &str,
@@ -867,26 +868,30 @@ where
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "kaniyomi-update".into());
-    let part = dest.with_file_name(format!("{file_name}.part"));
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let part = dest.with_file_name(format!("{file_name}.part-{}-{timestamp}", std::process::id()));
 
+    let resp = client
+        .get(url)
+        .header(reqwest::header::USER_AGENT, user_agent())
+        .header(reqwest::header::ACCEPT, "application/octet-stream, */*;q=0.5")
+        .send()
+        .await
+        .map_err(|e| format!("Descarga fallida: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("La descarga respondió HTTP {}", resp.status().as_u16()));
+    }
+    let total = resp.content_length().or(size_hint).unwrap_or(0);
+    if total > MAX_ASSET_BYTES {
+        return Err("El paquete de actualización es demasiado grande".into());
+    }
+    let mut file = tokio::fs::File::create_new(&part)
+        .await
+        .map_err(|e| format!("No se pudo crear {}: {e}", part.display()))?;
     let result = async {
-        let resp = client
-            .get(url)
-            .header(reqwest::header::USER_AGENT, user_agent())
-            .header(reqwest::header::ACCEPT, "application/octet-stream, */*;q=0.5")
-            .send()
-            .await
-            .map_err(|e| format!("Descarga fallida: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("La descarga respondió HTTP {}", resp.status().as_u16()));
-        }
-        let total = resp.content_length().or(size_hint).unwrap_or(0);
-        if total > MAX_ASSET_BYTES {
-            return Err("El paquete de actualización es demasiado grande".into());
-        }
-        let mut file = tokio::fs::File::create(&part)
-            .await
-            .map_err(|e| format!("No se pudo crear {}: {e}", part.display()))?;
         let mut hasher = Sha256::new();
         let mut downloaded = 0u64;
         let mut last_emit = Instant::now();
@@ -1033,12 +1038,17 @@ pub fn verify_package_signature(d: &Downloaded, signature: &str, public_key: &st
 }
 
 /// SHA-256 + optional signature policy; returns a human summary of what was verified.
-pub fn verify_download(d: &Downloaded, expected_sha256: Option<&str>, signature: Option<&str>) -> Result<String, String> {
+fn verify_download(
+    d: &Downloaded,
+    expected_sha256: Option<&str>,
+    signature: Option<&str>,
+    public_key: Option<&str>,
+) -> Result<String, String> {
     let sha_ok = verify_sha256(&d.sha256, expected_sha256)?;
     let signature = signature.map(str::trim).filter(|s| !s.is_empty());
-    let sig_ok = match (signature, configured_public_key()) {
+    let sig_ok = match (signature, public_key) {
         (Some(sig), Some(key)) => {
-            verify_package_signature(d, sig, &key)?;
+            verify_package_signature(d, sig, key)?;
             true
         }
         (Some(_), None) => {
@@ -1473,6 +1483,34 @@ fn download_dir_for<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<Path
     }
 }
 
+static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+struct UpdateGuard;
+
+impl UpdateGuard {
+    fn acquire() -> Result<Self, String> {
+        UPDATE_IN_PROGRESS
+            .compare_exchange(false, true, AtomicOrdering::Acquire, AtomicOrdering::Relaxed)
+            .map_err(|_| "Ya hay una instalación de actualización en curso".to_owned())?;
+        Ok(Self)
+    }
+}
+
+impl Drop for UpdateGuard {
+    fn drop(&mut self) {
+        UPDATE_IN_PROGRESS.store(false, AtomicOrdering::Release);
+    }
+}
+
+fn require_official_signature(url: &Url, signature: Option<&str>, public_key: Option<&str>) -> Result<(), String> {
+    let official = url.host_str() == Some("github.com")
+        && url.path().to_ascii_lowercase().starts_with("/wilkerdev1/kaniyomi/releases/");
+    if official && public_key.is_some() && signature.map_or(true, |value| value.trim().is_empty()) {
+        return Err("La actualización oficial de Kaniyomi no incluye la firma Ed25519 requerida".into());
+    }
+    Ok(())
+}
+
 /// Backs the `download_and_install_update` command.
 pub async fn download_and_install<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
@@ -1480,6 +1518,7 @@ pub async fn download_and_install<R: tauri::Runtime>(
     input: UpdateInstallInput,
 ) -> Result<UpdateInstallResult, String> {
     use tauri::Emitter;
+    let _update = UpdateGuard::acquire()?;
     let emitter = {
         let app = app.clone();
         move |p: UpdateProgress| {
@@ -1504,6 +1543,9 @@ where
     F: Fn(UpdateProgress) + Send + Sync,
 {
     let url = asset_url_allowed(&input.asset_url)?;
+    let public_key = configured_public_key();
+    let signature = input.signature.as_deref();
+    require_official_signature(&url, signature, public_key.as_deref())?;
     let asset_name = sanitize_file_name(
         &input
             .asset_name
@@ -1516,7 +1558,12 @@ where
     let downloaded = download_to(client, url.as_str(), &dest, None, emit).await?;
 
     emit(UpdateProgress::new(Stage::Verifying, downloaded.size, downloaded.size, Some("Verificando…".into())));
-    let summary = match verify_download(&downloaded, input.expected_sha256.as_deref(), input.signature.as_deref()) {
+    let summary = match verify_download(
+        &downloaded,
+        input.expected_sha256.as_deref(),
+        signature,
+        public_key.as_deref(),
+    ) {
         Ok(s) => s,
         Err(e) => {
             let _ = fs::remove_file(&downloaded.path);
@@ -2071,6 +2118,27 @@ mod tests {
         assert!(info.error.is_some());
     }
 
+    #[test]
+    fn official_updates_require_signatures_when_a_key_is_configured() {
+        let official = Url::parse("https://github.com/WilkerDev1/kaniyomi/releases/download/v1/a.AppImage").unwrap();
+        let local = Url::parse("http://127.0.0.1:1234/WilkerDev1/kaniyomi/releases/download/v1/a.AppImage").unwrap();
+        assert!(require_official_signature(&official, None, Some(DEFAULT_PUBLIC_KEY))
+            .unwrap_err()
+            .contains("firma Ed25519"));
+        assert!(require_official_signature(&official, Some(" "), Some(DEFAULT_PUBLIC_KEY)).is_err());
+        assert!(require_official_signature(&official, Some("sig"), Some(DEFAULT_PUBLIC_KEY)).is_ok());
+        assert!(require_official_signature(&official, None, None).is_ok());
+        assert!(require_official_signature(&local, None, Some(DEFAULT_PUBLIC_KEY)).is_ok());
+    }
+
+    #[test]
+    fn update_guard_releases_the_install_slot_on_drop() {
+        let guard = UpdateGuard::acquire().unwrap();
+        assert!(UpdateGuard::acquire().is_err());
+        drop(guard);
+        assert!(UpdateGuard::acquire().is_ok());
+    }
+
     #[tokio::test]
     async fn downloads_with_progress_and_verifies_checksum() {
         let base = fake_github(false).await;
@@ -2085,7 +2153,7 @@ mod tests {
         assert_eq!(fs::read(&dest).unwrap(), PACKAGE);
         assert_eq!(d.size, PACKAGE.len() as u64);
         assert_eq!(d.sha256, package_sha());
-        assert!(!tmp.path().join("nested/Kaniyomi.AppImage.part").exists());
+        assert_eq!(fs::read_dir(dest.parent().unwrap()).unwrap().count(), 1);
 
         let evs = events.lock().unwrap().clone();
         assert!(evs.len() >= 2, "{evs:?}");
@@ -2098,15 +2166,15 @@ mod tests {
         assert!(evs.windows(2).all(|w| w[0].downloaded <= w[1].downloaded), "monotonic progress");
 
         // SHA-256: pass, mismatch, nothing published.
-        assert_eq!(verify_download(&d, Some(&package_sha()), None).unwrap(), "SHA-256 verificado");
-        assert!(verify_download(&d, Some(&"a".repeat(64)), None).unwrap_err().contains("SHA-256"));
-        assert!(verify_download(&d, None, None).is_ok());
+        assert_eq!(verify_download(&d, Some(&package_sha()), None, Some(DEFAULT_PUBLIC_KEY)).unwrap(), "SHA-256 verificado");
+        assert!(verify_download(&d, Some(&"a".repeat(64)), None, Some(DEFAULT_PUBLIC_KEY)).unwrap_err().contains("SHA-256"));
+        assert!(verify_download(&d, None, None, Some(DEFAULT_PUBLIC_KEY)).is_ok());
 
         // HTTP errors fail cleanly without leaving partial files behind.
         let err = download_to(&c, &format!("{base}/dl/missing"), &tmp.path().join("x.bin"), None, &progress)
             .await
             .unwrap_err();
         assert!(err.contains("404"), "{err}");
-        assert!(!tmp.path().join("x.bin").exists() && !tmp.path().join("x.bin.part").exists());
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
     }
 }

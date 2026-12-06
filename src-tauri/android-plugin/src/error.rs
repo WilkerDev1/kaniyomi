@@ -9,6 +9,8 @@ pub enum Error {
     UnsupportedPlatform,
     #[error("APK path must not be empty")]
     EmptyPath,
+    #[error("Video URL must not be empty")]
+    EmptyUrl,
     #[cfg(target_os = "android")]
     #[error(transparent)]
     PluginInvoke(#[from] tauri::plugin::mobile::PluginInvokeError),

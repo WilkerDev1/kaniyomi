@@ -27,8 +27,8 @@
     <p>Features:</p>
     <p xml:lang="es">Características:</p>
     <ul>
-      <li>9 built-in Spanish and English sources: 5 for manga, 4 for anime</li>
-      <li xml:lang="es">9 fuentes integradas en español e inglés: 5 de manga y 4 de anime</li>
+      <li>13 built-in Spanish and English sources: 8 for manga, 5 for anime</li>
+      <li xml:lang="es">13 fuentes integradas en español e inglés: 8 de manga y 5 de anime</li>
       <li>Compatible with Mihon index.pb stores and Tachiyomi/Aniyomi index.min.json repositories</li>
       <li xml:lang="es">Compatible con tiendas Mihon index.pb y repositorios Tachiyomi/Aniyomi index.min.json</li>
       <li>Authenticated Suwayomi bridge for Mihon APK extensions</li>
@@ -81,6 +81,20 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.3.0" date="2026-12-06" type="stable">
+      <url type="details">https://github.com/WilkerDev1/kaniyomi/releases/tag/v0.3.0</url>
+      <description>
+        <ul>
+          <li>Material Design 3 Expressive redesign, with light, dark and pure black modes</li>
+          <li>Restore and create Aniyomi and Mihon .tachibk backups</li>
+          <li>Native playback with mpv on desktop and Media3 ExoPlayer on Android</li>
+          <li>13 built-in sources: new MANGA Plus, WEBTOON and AnimeHeaven; MangaDex and MANGA Plus run in pure Rust</li>
+          <li>Offline downloads and an on-disk image cache</li>
+          <li>All 11 settings sections and 8 player settings screens</li>
+          <li>Fixed source ping and extension installation on Android</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-12-05" type="stable">
       <url type="details">https://github.com/WilkerDev1/kaniyomi/releases/tag/v0.2.0</url>
       <description>

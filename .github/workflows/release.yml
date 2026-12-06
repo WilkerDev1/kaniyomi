@@ -154,7 +154,7 @@ jobs:
           java-version: '21'
       - uses: android-actions/setup-android@v3
         with:
-          packages: 'platform-tools platforms;android-36 platforms;android-35 build-tools;36.0.0'
+          packages: 'platform-tools platforms;android-37.0 platforms;android-36 platforms;android-35 build-tools;36.0.0'
       - name: Install NDK and Rust target
         run: |
           sdkmanager "ndk;$KANIYOMI_NDK_VERSION"

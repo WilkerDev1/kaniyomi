@@ -5,10 +5,11 @@
  *     remoto) en localStorage y sincroniza el progreso automáticamente con
  *     `syncProgressToTrackers` cada vez que se completa un capítulo/episodio.
  *
- *     MyAnimeList NO permite CORS desde navegador: si las llamadas fallan,
- *     configura un "proxy MAL" (prefijo al que se añade la URL codificada,
- *     p. ej. `http://naski:8787/api/proxy?url=`). AniList (GraphQL) funciona
- *     directamente, incluso la búsqueda sin iniciar sesión.
+ *     MyAnimeList NO permite CORS desde navegador: en la app (escritorio y
+ *     Android) sus llamadas salen por el proxy local de Rust (`POST /fetch`).
+ *     El "proxy MAL" (prefijo al que se añade la URL codificada) solo hace
+ *     falta en la vista previa web. AniList (GraphQL) funciona directamente,
+ *     incluso la búsqueda sin iniciar sesión.
  */
 import { useSyncExternalStore } from 'react';
 import type { MediaType, ProgressEntry } from '@shared/types';
@@ -30,6 +31,7 @@ import {
   type TrackerSearchResult,
   type TrackerUser,
 } from '../../packages/trackers';
+import { getProxyBaseUrl, hasDesktopBridge } from './api';
 
 const STORE_KEY = 'kaniyomi:trackers.v1';
 
@@ -125,21 +127,61 @@ export function updateTrackerConfig(
 
 /* ───────────────────────── clients ───────────────────────── */
 
-function malFetch(): FetchLike | undefined {
-  const prefix = state.malProxyPrefix.trim();
-  if (!prefix) return undefined;
-  return (input, init) => fetch(`${prefix}${encodeURIComponent(input)}`, init);
+/** Answer of the Rust `/fetch` endpoint. `status: 0` = the upstream was never reached. */
+interface ProxyFetchReply {
+  status: number;
+  statusText?: string;
+  headers?: Record<string, string>;
+  body?: string;
+  bodyEncoding?: string;
+  error?: string;
 }
+
+const MAL_TIMEOUT_MS = 30_000;
+
+/** MAL request made by the Rust core, where CORS does not apply. */
+async function fetchThroughCore(proxyBaseUrl: string, url: string, init?: RequestInit): Promise<Response> {
+  const res = await fetch(`${proxyBaseUrl.replace(/\/+$/, '')}/fetch`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      url,
+      method: init?.method ?? 'GET',
+      headers: Object.fromEntries(new Headers(init?.headers)),
+      body: init?.body == null ? undefined : String(init.body),
+      timeoutMs: MAL_TIMEOUT_MS,
+    }),
+    signal: init?.signal,
+  });
+  const reply = (await res.json().catch(() => null)) as ProxyFetchReply | null;
+  if (!reply?.status) throw new Error(`Sin conexión con MyAnimeList: ${reply?.error ?? `el proxy local respondió ${res.status}`}`);
+  const body =
+    reply.bodyEncoding === 'base64' ? Uint8Array.from(atob(reply.body ?? ''), (c) => c.charCodeAt(0)) : (reply.body ?? '');
+  // The body arrives decoded, so the upstream's transfer headers no longer describe it.
+  const headers = new Headers(reply.headers);
+  headers.delete('content-encoding');
+  headers.delete('content-length');
+  const bodyless = [204, 205, 304].includes(reply.status);
+  return new Response(bodyless ? null : body, { status: reply.status, statusText: reply.statusText, headers });
+}
+
+/** Local core when there is one; else the configured prefix; else direct (MAL refuses it from browsers). */
+const malFetch: FetchLike = async (input, init) => {
+  const core = await getProxyBaseUrl();
+  if (core) return fetchThroughCore(core, input, init);
+  const prefix = state.malProxyPrefix.trim();
+  return fetch(prefix ? `${prefix}${encodeURIComponent(input)}` : input, init);
+};
 
 let clientCache: { key: string; anilist: AniListTracker; mal: MalTracker } | null = null;
 
 function clients() {
-  const key = `${state.malProxyPrefix}|${state.malClientId}|${state.anilistClientId}`;
+  const key = `${state.malClientId}|${state.anilistClientId}`;
   if (!clientCache || clientCache.key !== key) {
     clientCache = {
       key,
       anilist: new AniListTracker({ clientId: state.anilistClientId || undefined }),
-      mal: new MalTracker({ fetch: malFetch(), clientId: state.malClientId || undefined }),
+      mal: new MalTracker({ fetch: malFetch, clientId: state.malClientId || undefined }),
     };
   }
   return clientCache;
@@ -158,8 +200,8 @@ export function trackerErrorMessage(err: unknown, provider?: TrackerProviderId):
   if (err instanceof TrackerError && err.isAuthError) {
     return `${PROVIDER_LABEL[err.provider]}: sesión caducada o token inválido. Vuelve a conectar la cuenta en Ajustes.`;
   }
-  if ((provider === 'mal' || (err instanceof TrackerError && err.provider === 'mal')) && /fetch|network|cors/i.test(msg)) {
-    return 'MyAnimeList bloquea CORS desde el navegador. Configura un proxy MAL en Ajustes → Trackers (p. ej. https://kaniyomi.ishiroart.com/api/proxy?url=).';
+  if ((provider === 'mal' || (err instanceof TrackerError && err.provider === 'mal')) && !hasDesktopBridge() && /fetch|network|cors/i.test(msg)) {
+    return 'MyAnimeList bloquea CORS desde el navegador. Usa la app de escritorio o Android, o configura un proxy MAL en Ajustes → Trackers.';
   }
   return msg;
 }

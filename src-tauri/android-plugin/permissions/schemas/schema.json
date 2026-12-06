@@ -319,10 +319,34 @@
           "markdownDescription": "Denies the install_apk command without any pre-configured scope."
         },
         {
-          "description": "Allows checking the unknown-sources permission and launching the system APK installer for in-app updates.\n#### This default permission set includes:\n\n- `allow-install-apk`\n- `allow-can-request-package-installs`",
+          "description": "Enables the play_video command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-play-video",
+          "markdownDescription": "Enables the play_video command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the play_video command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-play-video",
+          "markdownDescription": "Denies the play_video command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the player_capabilities command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-player-capabilities",
+          "markdownDescription": "Enables the player_capabilities command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the player_capabilities command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-player-capabilities",
+          "markdownDescription": "Denies the player_capabilities command without any pre-configured scope."
+        },
+        {
+          "description": "Allows checking the unknown-sources permission and launching the system APK installer for in-app updates, and playing videos in the native player.\n#### This default permission set includes:\n\n- `allow-install-apk`\n- `allow-can-request-package-installs`\n- `allow-play-video`\n- `allow-player-capabilities`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Allows checking the unknown-sources permission and launching the system APK installer for in-app updates.\n#### This default permission set includes:\n\n- `allow-install-apk`\n- `allow-can-request-package-installs`"
+          "markdownDescription": "Allows checking the unknown-sources permission and launching the system APK installer for in-app updates, and playing videos in the native player.\n#### This default permission set includes:\n\n- `allow-install-apk`\n- `allow-can-request-package-installs`\n- `allow-play-video`\n- `allow-player-capabilities`"
         }
       ]
     }

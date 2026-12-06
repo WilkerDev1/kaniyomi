@@ -6,7 +6,9 @@
 
 #[cfg(any(target_os = "android", test))]
 pub mod android;
+pub mod backup;
 pub mod db;
+pub mod downloads;
 // Desktop: persistent bun/node child process. Android: no child processes — a lightweight stub
 // with the same API (native extensions run in the WebView runtime + the Rust `/fetch` proxy).
 #[cfg(not(target_os = "android"))]
@@ -19,6 +21,8 @@ pub mod ext_host;
 #[path = "ext_host_android.rs"]
 mod ext_host_android;
 pub mod models;
+pub mod native_sources;
+pub mod player;
 pub mod proxy;
 pub mod repo_parsers;
 pub mod suwayomi;
@@ -35,8 +39,8 @@ use tauri::{Emitter, Manager, RunEvent};
 use crate::db::Database;
 use crate::ext_host::{EventSink, ExtHost, DEFAULT_TIMEOUT};
 use crate::models::{
-    AppSettings, ExternalRepoConfig, ExternalRepoExtension, LibraryEntry, ProgressEntry, ProgressInput,
-    SuwayomiStatus,
+    AppSettings, BackupCreateResult, BackupRestoreSummary, CategoryEntry, CustomExtensionRecord, ExternalRepoConfig,
+    ExternalRepoExtension, LibraryEntry, PingTarget, ProgressEntry, ProgressInput, SuwayomiStatus,
 };
 use crate::suwayomi::{is_suwayomi_source_id, SuwayomiClient};
 
@@ -47,6 +51,8 @@ type CmdResult<T> = Result<T, String>;
 
 pub struct AppState {
     pub db: Database,
+    pub downloads: Arc<downloads::DownloadManager>,
+    pub data_dir: PathBuf,
     pub ext_host: Arc<ExtHost>,
     pub suwayomi: SuwayomiClient,
     pub http: reqwest::Client,
@@ -175,10 +181,13 @@ async fn collect_extensions(state: &AppState, force_suwayomi: bool) -> CmdResult
         .request("listExtensions", json!({}), Duration::from_secs(60))
         .await;
 
-    let mut out: Vec<Value> = Vec::new();
+    let mut out = native_sources::list_native_rust_extensions();
     let native_err = match native {
         Ok(Value::Array(list)) => {
-            out.extend(list);
+            out.extend(
+                list.into_iter()
+                    .filter(|meta| !meta["id"].as_str().is_some_and(native_sources::is_native_rust_source)),
+            );
             None
         }
         Ok(other) => Some(format!("Unexpected extension list: {other}")),
@@ -272,9 +281,11 @@ async fn install_shared_extension(state: tauri::State<'_, AppState>, input: Valu
     if code.trim().is_empty() || code.len() > 512 * 1024 {
         return Err("Invalid extension code size".into());
     }
-    let clean_stem: String = raw_name
-        .trim_end_matches(".ts")
-        .trim_end_matches(".js")
+    let (stem, ext_suffix) = raw_name
+        .rsplit_once('.')
+        .filter(|(_, ext)| matches!(*ext, "ts" | "js" | "mjs"))
+        .unwrap_or((raw_name, "ts"));
+    let clean_stem: String = stem
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
         .collect();
@@ -282,7 +293,6 @@ async fn install_shared_extension(state: tauri::State<'_, AppState>, input: Valu
     if safe_stem.is_empty() {
         return Err("Invalid extension filename".into());
     }
-    let ext_suffix = if raw_name.ends_with(".js") { "js" } else { "ts" };
     let settings = state.settings()?;
     let user_dir = state.user_dir(&settings);
     std::fs::create_dir_all(&user_dir).map_err(|e| format!("Cannot create extensions dir: {e}"))?;
@@ -309,10 +319,106 @@ async fn install_shared_extension(state: tauri::State<'_, AppState>, input: Valu
     }))
 }
 
+fn custom_extension_id(code: &str, fallback: &str) -> String {
+    static ID_PATTERN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let pattern = ID_PATTERN.get_or_init(|| {
+        regex::Regex::new(r#"(?m)@id\s+([\w.-]+)|\bid\s*(?:=|:)\s*["']([\w.-]+)["']"#)
+            .expect("valid extension ID pattern")
+    });
+    pattern
+        .captures(code)
+        .and_then(|caps| caps.get(1).or_else(|| caps.get(2)))
+        .map_or_else(|| fallback.to_owned(), |id| id.as_str().to_owned())
+}
+
+fn custom_extensions(state: &AppState) -> CmdResult<Vec<CustomExtensionRecord>> {
+    let dir = state.user_dir(&state.settings()?);
+    let states = state.db.get_extension_states()?;
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("Cannot read extensions directory: {error}")),
+    };
+    let mut records = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let file = entry.path();
+        if !matches!(file.extension().and_then(|ext| ext.to_str()), Some("js" | "ts" | "mjs"))
+            || !entry.file_type().map_err(|error| error.to_string())?.is_file()
+        {
+            continue;
+        }
+        let Some(file_name) = file.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let code = match std::fs::read_to_string(&file) {
+            Ok(code) => code,
+            Err(error) => {
+                log::warn!("[extensions] Cannot read {}: {error}", file.display());
+                continue;
+            }
+        };
+        let id = custom_extension_id(
+            &code,
+            file.file_stem().and_then(|stem| stem.to_str()).unwrap_or(file_name),
+        );
+        let enabled = states.get(&id).copied().unwrap_or(true);
+        records.push(CustomExtensionRecord {
+            id,
+            file_name: file_name.to_owned(),
+            code,
+            enabled,
+        });
+    }
+    records.sort_by(|a, b| a.file_name.cmp(&b.file_name));
+    Ok(records)
+}
+
+#[tauri::command]
+async fn get_installed_custom_extensions(state: tauri::State<'_, AppState>) -> CmdResult<Vec<CustomExtensionRecord>> {
+    custom_extensions(&state)
+}
+
+fn is_bundled_extension(id: &str) -> bool {
+    // Both registries publish the IDs of built-in sources, including WebView-only sources.
+    let registry = [
+        include_str!("../../extensions/manga/index.ts"),
+        include_str!("../../extensions/anime/index.ts"),
+    ];
+    let registry_key = format!("'{id}':");
+    native_sources::is_native_rust_source(id)
+        || registry
+            .iter()
+            .any(|text| text.lines().any(|line| line.trim_start().starts_with(&registry_key)))
+}
+
+#[tauri::command]
+async fn uninstall_extension(state: tauri::State<'_, AppState>, id: String) -> CmdResult<()> {
+    if id.trim().is_empty() {
+        return Err("Extension id is required".into());
+    }
+    if is_bundled_extension(&id) || is_suwayomi_source_id(&id) {
+        return state.db.set_extension_enabled(&id, false);
+    }
+    let dir = state.user_dir(&state.settings()?);
+    for record in custom_extensions(&state)?.into_iter().filter(|record| record.id == id) {
+        std::fs::remove_file(dir.join(&record.file_name))
+            .map_err(|error| format!("Cannot remove extension {}: {error}", record.file_name))?;
+    }
+    #[cfg(not(target_os = "android"))]
+    if let Err(error) = host_op(&state, "reloadExtensions", json!({})).await {
+        log::warn!("[ext-host] Reload after uninstall failed: {error}");
+        state.ext_host.restart().await;
+    }
+    Ok(())
+}
+
 // ============================================================================ Source operations
 
-fn page_or_default(page: Option<f64>) -> i64 {
-    page.filter(|p| p.is_finite() && *p >= 1.0).map(|p| p as i64).unwrap_or(1)
+fn page_or_default(page: Option<f64>) -> u32 {
+    page.filter(|p| p.is_finite() && *p >= 1.0)
+        .map(|p| p as u32)
+        .unwrap_or(1)
 }
 
 async fn host_op(state: &AppState, method: &str, params: Value) -> CmdResult<Value> {
@@ -322,9 +428,15 @@ async fn host_op(state: &AppState, method: &str, params: Value) -> CmdResult<Val
 #[tauri::command]
 async fn get_popular(state: tauri::State<'_, AppState>, source_id: String, page: Option<f64>) -> CmdResult<Value> {
     let page = page_or_default(page);
+    if native_sources::is_native_rust_source(&source_id) {
+        return native_sources::get_popular(&state.http, &source_id, page).await;
+    }
     if is_suwayomi_source_id(&source_id) {
         let s = state.settings()?;
-        return state.suwayomi.fetch_source_manga(&s.suwayomi_url, &source_id, "POPULAR", page, None).await;
+        return state
+            .suwayomi
+            .fetch_source_manga(&s.suwayomi_url, &source_id, "POPULAR", i64::from(page), None)
+            .await;
     }
     host_op(&state, "getPopular", json!({ "sourceId": source_id, "page": page })).await
 }
@@ -332,9 +444,15 @@ async fn get_popular(state: tauri::State<'_, AppState>, source_id: String, page:
 #[tauri::command]
 async fn get_latest(state: tauri::State<'_, AppState>, source_id: String, page: Option<f64>) -> CmdResult<Value> {
     let page = page_or_default(page);
+    if native_sources::is_native_rust_source(&source_id) {
+        return native_sources::get_latest(&state.http, &source_id, page).await;
+    }
     if is_suwayomi_source_id(&source_id) {
         let s = state.settings()?;
-        return state.suwayomi.fetch_source_manga(&s.suwayomi_url, &source_id, "LATEST", page, None).await;
+        return state
+            .suwayomi
+            .fetch_source_manga(&s.suwayomi_url, &source_id, "LATEST", i64::from(page), None)
+            .await;
     }
     host_op(&state, "getLatest", json!({ "sourceId": source_id, "page": page })).await
 }
@@ -348,11 +466,14 @@ async fn search(
 ) -> CmdResult<Value> {
     let page = page_or_default(page);
     let query = query.unwrap_or_default();
+    if native_sources::is_native_rust_source(&source_id) {
+        return native_sources::search(&state.http, &source_id, &query, page).await;
+    }
     if is_suwayomi_source_id(&source_id) {
         let s = state.settings()?;
         return state
             .suwayomi
-            .fetch_source_manga(&s.suwayomi_url, &source_id, "SEARCH", page, Some(&query))
+            .fetch_source_manga(&s.suwayomi_url, &source_id, "SEARCH", i64::from(page), Some(&query))
             .await;
     }
     host_op(&state, "search", json!({ "sourceId": source_id, "query": query, "page": page })).await
@@ -360,6 +481,9 @@ async fn search(
 
 #[tauri::command]
 async fn get_details(state: tauri::State<'_, AppState>, source_id: String, media_url: String) -> CmdResult<Value> {
+    if native_sources::is_native_rust_source(&source_id) {
+        return native_sources::get_details(&state.http, &source_id, &media_url).await;
+    }
     if is_suwayomi_source_id(&source_id) {
         let s = state.settings()?;
         return state.suwayomi.get_details(&s.suwayomi_url, &source_id, &media_url).await;
@@ -373,6 +497,9 @@ async fn get_chapters_or_episodes(
     source_id: String,
     media_url: String,
 ) -> CmdResult<Value> {
+    if native_sources::is_native_rust_source(&source_id) {
+        return native_sources::get_chapters(&state.http, &source_id, &media_url).await;
+    }
     if is_suwayomi_source_id(&source_id) {
         let s = state.settings()?;
         return state.suwayomi.get_chapters(&s.suwayomi_url, &source_id, &media_url).await;
@@ -380,8 +507,58 @@ async fn get_chapters_or_episodes(
     host_op(&state, "getChaptersOrEpisodes", json!({ "sourceId": source_id, "mediaUrl": media_url })).await
 }
 
+fn relative_download_path(path: &Path, root: &Path) -> Option<String> {
+    path.strip_prefix(root)
+        .ok()?
+        .to_str()
+        .map(|path| path.replace('\\', "/"))
+}
+
+fn offline_url(state: &AppState, path: &Path) -> Option<String> {
+    let relpath = relative_download_path(path, &state.data_dir.join("downloads"))?;
+    Some(proxy::offline_file_url(&state.proxy_base_url, &relpath))
+}
+
+fn matching_downloads(state: &AppState, source_id: &str, item_url: &str) -> Vec<downloads::DownloadTask> {
+    state
+        .downloads
+        .list()
+        .into_iter()
+        .filter(|task| task.source_id == source_id && task.item_url == item_url && task.status == "completed")
+        .collect()
+}
+
 #[tauri::command]
 async fn get_manga_pages(state: tauri::State<'_, AppState>, source_id: String, chapter_url: String) -> CmdResult<Value> {
+    for task in matching_downloads(&state, &source_id, &chapter_url) {
+        if let Some(pages) = state.downloads.get_local_pages(&task.media_id, &chapter_url) {
+            let pages: Option<Vec<_>> = pages
+                .iter()
+                .enumerate()
+                .map(|(index, path)| offline_url(&state, path).map(|url| json!({ "index": index, "imageUrl": url })))
+                .collect();
+            if let Some(pages) = pages {
+                return Ok(json!(pages));
+            }
+        }
+    }
+    if native_sources::is_native_rust_source(&source_id) {
+        let pages = native_sources::get_manga_pages(&state.http, &source_id, &chapter_url).await?;
+        let prefetch = pages
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(3)
+            .filter_map(|page| {
+                Some((
+                    page["imageUrl"].as_str()?.to_owned(),
+                    models::headers_from_value(&page["headers"]).unwrap_or_default(),
+                ))
+            })
+            .collect();
+        native_sources::spawn_prefetch_pages(state.http.clone(), state.proxy_base_url.clone(), prefetch, 3);
+        return Ok(pages);
+    }
     if is_suwayomi_source_id(&source_id) {
         let s = state.settings()?;
         return state.suwayomi.get_pages(&s.suwayomi_url, &chapter_url).await;
@@ -391,6 +568,14 @@ async fn get_manga_pages(state: tauri::State<'_, AppState>, source_id: String, c
 
 #[tauri::command]
 async fn get_anime_videos(state: tauri::State<'_, AppState>, source_id: String, episode_url: String) -> CmdResult<Value> {
+    for task in matching_downloads(&state, &source_id, &episode_url) {
+        if let Some(path) = state.downloads.get_local_video(&task.media_id, &episode_url) {
+            if let Some(url) = offline_url(&state, &path) {
+                let is_hls = path.extension().is_some_and(|ext| ext == "m3u8");
+                return Ok(json!([{ "url": url, "quality": "Offline", "server": "Offline", "isHls": is_hls }]));
+            }
+        }
+    }
     if is_suwayomi_source_id(&source_id) {
         return Err("Suwayomi sources are manga-only".into());
     }
@@ -410,66 +595,64 @@ struct TestParams {
     target_url: Option<String>,
 }
 
-async fn suwayomi_test(state: &AppState, p: &TestParams) -> Value {
-    let s = match state.settings() {
-        Ok(s) => s,
-        Err(e) => return json!({ "step": p.step, "ok": false, "durationMs": 0, "error": e }),
-    };
-    let base = s.suwayomi_url.as_str();
-    let sw = &state.suwayomi;
+async fn backend_source_test(state: tauri::State<'_, AppState>, p: &TestParams) -> Value {
     let started = Instant::now();
+    let source_id = &p.source_id;
     let first_media = || async {
-        let page = sw.fetch_source_manga(base, &p.source_id, "POPULAR", 1, None).await?;
+        let page = get_popular(state.clone(), source_id.clone(), Some(1.0)).await?;
         page["items"][0]["url"]
             .as_str()
             .map(String::from)
-            .ok_or_else(|| "getPopular() returned no items — provide a targetUrl".to_string())
+            .ok_or_else(|| "getPopular() returned no items — provide a targetUrl".to_owned())
     };
-    let target = p.target_url.clone().filter(|t| !t.trim().is_empty());
-    let result: Result<(Value, Instant), String> = async {
-        match p.step.as_str() {
-            "popular" => Ok((sw.fetch_source_manga(base, &p.source_id, "POPULAR", 1, None).await?, started)),
-            "latest" => Ok((sw.fetch_source_manga(base, &p.source_id, "LATEST", 1, None).await?, started)),
+    let target = p.target_url.clone().filter(|url| !url.trim().is_empty());
+    let result: CmdResult<(Value, Instant)> = async {
+        let data = match p.step.as_str() {
+            "popular" => get_popular(state.clone(), source_id.clone(), Some(1.0)).await?,
+            "latest" => get_latest(state.clone(), source_id.clone(), Some(1.0)).await?,
             "search" => {
-                let q = p.query.clone().filter(|q| !q.trim().is_empty()).unwrap_or_else(|| "one piece".into());
-                Ok((sw.fetch_source_manga(base, &p.source_id, "SEARCH", 1, Some(&q)).await?, started))
+                let query = p.query.clone().filter(|query| !query.trim().is_empty());
+                search(state.clone(), source_id.clone(), query.or_else(|| Some("one piece".into())), Some(1.0)).await?
             }
-            "details" => {
-                let url = match target { Some(t) => t, None => first_media().await? };
-                let t0 = Instant::now();
-                Ok((sw.get_details(base, &p.source_id, &url).await?, t0))
-            }
-            "chapters" => {
-                let url = match target { Some(t) => t, None => first_media().await? };
-                let t0 = Instant::now();
-                Ok((sw.get_chapters(base, &p.source_id, &url).await?, t0))
+            "details" | "chapters" => {
+                let url = match target {
+                    Some(url) => url,
+                    None => first_media().await?,
+                };
+                let started = Instant::now();
+                let data = if p.step == "details" {
+                    get_details(state.clone(), source_id.clone(), url).await?
+                } else {
+                    get_chapters_or_episodes(state.clone(), source_id.clone(), url).await?
+                };
+                return Ok((data, started));
             }
             "content" => {
                 let url = match target {
-                    Some(t) => t,
+                    Some(url) => url,
                     None => {
-                        let ch = sw.get_chapters(base, &p.source_id, &first_media().await?).await?;
-                        ch[0]["url"].as_str().map(String::from).ok_or("No chapters found — provide a targetUrl")?
+                        let chapters = get_chapters_or_episodes(state.clone(), source_id.clone(), first_media().await?).await?;
+                        chapters[0]["url"].as_str().map(String::from).ok_or("No chapters found — provide a targetUrl")?
                     }
                 };
-                let t0 = Instant::now();
-                Ok((sw.get_pages(base, &url).await?, t0))
+                let started = Instant::now();
+                return Ok((get_manga_pages(state.clone(), source_id.clone(), url).await?, started));
             }
-            other => Err(format!("Unknown test step \"{other}\"")),
-        }
-    }
-    .await;
+            other => return Err(format!("Unknown test step \"{other}\"")),
+        };
+        Ok((data, started))
+    }.await;
     match result {
-        Ok((data, t0)) => json!({ "step": p.step, "ok": true, "durationMs": t0.elapsed().as_millis() as u64, "data": data }),
-        Err(e) => json!({ "step": p.step, "ok": false, "durationMs": started.elapsed().as_millis() as u64, "error": e }),
+        Ok((data, started)) => json!({ "step": p.step, "ok": true, "durationMs": started.elapsed().as_millis() as u64, "data": data }),
+        Err(error) => json!({ "step": p.step, "ok": false, "durationMs": started.elapsed().as_millis() as u64, "error": error }),
     }
 }
 
 #[tauri::command]
 async fn run_extension_test(state: tauri::State<'_, AppState>, params: Value) -> CmdResult<Value> {
     let p: TestParams = serde_json::from_value(params.clone()).map_err(|e| format!("Invalid test parameters: {e}"))?;
-    if is_suwayomi_source_id(&p.source_id) {
-        return Ok(suwayomi_test(&state, &p).await);
+    if is_suwayomi_source_id(&p.source_id) || native_sources::is_native_rust_source(&p.source_id) {
+        return Ok(backend_source_test(state, &p).await);
     }
     match state
         .ext_host
@@ -520,6 +703,175 @@ async fn get_progress_for_media(state: tauri::State<'_, AppState>, media_id: Str
 #[tauri::command]
 async fn save_progress(state: tauri::State<'_, AppState>, entry: ProgressInput) -> CmdResult<ProgressEntry> {
     state.db.save_progress(entry)
+}
+
+#[tauri::command]
+async fn set_library_category(
+    state: tauri::State<'_, AppState>,
+    media_id: String,
+    category: String,
+) -> CmdResult<LibraryEntry> {
+    state.db.set_library_category(&media_id, &category)
+}
+
+#[tauri::command]
+async fn delete_history_entry(
+    state: tauri::State<'_, AppState>,
+    media_id: String,
+    item_url: Option<String>,
+) -> CmdResult<()> {
+    state.db.delete_history_entry(&media_id, item_url.as_deref())
+}
+
+#[tauri::command]
+async fn clear_history(state: tauri::State<'_, AppState>, r#type: Option<String>) -> CmdResult<()> {
+    state.db.clear_history(r#type.as_deref())
+}
+
+#[tauri::command]
+async fn list_categories(state: tauri::State<'_, AppState>, r#type: Option<String>) -> CmdResult<Vec<CategoryEntry>> {
+    state.db.list_categories(r#type.as_deref())
+}
+
+#[derive(Deserialize)]
+struct CreateCategoryInput {
+    name: String,
+    #[serde(rename = "type")]
+    media_type: String,
+}
+
+#[tauri::command]
+async fn create_category(state: tauri::State<'_, AppState>, input: CreateCategoryInput) -> CmdResult<CategoryEntry> {
+    state.db.create_category(&input.name, &input.media_type)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateCategoryInput {
+    id: i64,
+    name: Option<String>,
+    hidden: Option<bool>,
+    sort_order: Option<i64>,
+}
+
+#[tauri::command]
+async fn update_category(state: tauri::State<'_, AppState>, input: UpdateCategoryInput) -> CmdResult<CategoryEntry> {
+    state
+        .db
+        .update_category(input.id, input.name.as_deref(), input.hidden, input.sort_order)
+}
+
+#[tauri::command]
+async fn delete_category(state: tauri::State<'_, AppState>, id: i64) -> CmdResult<()> {
+    state.db.delete_category(id)
+}
+
+#[tauri::command]
+async fn reorder_categories(
+    state: tauri::State<'_, AppState>,
+    r#type: String,
+    ordered_ids: Vec<i64>,
+) -> CmdResult<Vec<CategoryEntry>> {
+    state.db.reorder_categories(&r#type, &ordered_ids)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RestoreBackupInput {
+    data_base64: String,
+}
+
+#[tauri::command]
+async fn restore_backup(app: tauri::AppHandle, input: RestoreBackupInput) -> CmdResult<BackupRestoreSummary> {
+    tokio::task::spawn_blocking(move || {
+        let parsed = backup::decode_backup_base64(&input.data_base64)?;
+        app.state::<AppState>().db.restore_parsed_backup(&parsed)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn create_backup(app: tauri::AppHandle) -> CmdResult<BackupCreateResult> {
+    tokio::task::spawn_blocking(move || {
+        let parsed = app.state::<AppState>().db.export_to_parsed_backup()?;
+        Ok(BackupCreateResult {
+            file_name: format!("kaniyomi-{}.tachibk", models::now_ms()),
+            data_base64: backup::encode_backup_base64(&parsed)?,
+            manga_count: parsed.manga.iter().filter(|entry| entry.favorite).count(),
+            anime_count: parsed.anime.iter().filter(|entry| entry.favorite).count(),
+            categories_count: parsed.manga_categories.len() + parsed.anime_categories.len(),
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn list_downloads(state: tauri::State<'_, AppState>) -> CmdResult<Vec<downloads::DownloadTask>> {
+    let mut tasks = state.downloads.list();
+    let root = state.data_dir.join("downloads");
+    for task in &mut tasks {
+        task.local_path = task
+            .local_path
+            .as_deref()
+            .and_then(|path| relative_download_path(Path::new(path), &root));
+    }
+    Ok(tasks)
+}
+
+#[tauri::command]
+async fn enqueue_download(
+    state: tauri::State<'_, AppState>,
+    input: downloads::EnqueueDownloadInput,
+) -> CmdResult<downloads::DownloadTask> {
+    let mut task = state.downloads.enqueue(input)?;
+    let root = state.data_dir.join("downloads");
+    task.local_path = task
+        .local_path
+        .as_deref()
+        .and_then(|path| relative_download_path(Path::new(path), &root));
+    Ok(task)
+}
+
+#[tauri::command]
+async fn cancel_download(state: tauri::State<'_, AppState>, id: String) -> CmdResult<()> {
+    state.downloads.cancel(&id)
+}
+
+#[tauri::command]
+async fn clear_downloads(state: tauri::State<'_, AppState>, status: Option<String>) -> CmdResult<()> {
+    state.downloads.clear(status.as_deref())
+}
+
+#[tauri::command]
+async fn get_storage_stats(state: tauri::State<'_, AppState>) -> CmdResult<downloads::StorageStats> {
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || downloads::compute_storage_stats(&data_dir))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn clear_chapter_cache(state: tauri::State<'_, AppState>) -> CmdResult<Value> {
+    let data_dir = state.data_dir.clone();
+    let freed_bytes = tokio::task::spawn_blocking(move || downloads::clear_chapter_cache(&data_dir))
+        .await
+        .map_err(|error| error.to_string())??;
+    Ok(json!({ "freedBytes": freed_bytes }))
+}
+
+#[tauri::command]
+async fn get_player_capabilities(app: tauri::AppHandle) -> CmdResult<player::NativePlayerCapabilities> {
+    Ok(player::player_capabilities(&app).await)
+}
+
+#[tauri::command]
+async fn play_native_video(
+    app: tauri::AppHandle,
+    input: player::NativePlayRequest,
+) -> CmdResult<player::NativePlayResult> {
+    player::play_native(&app, input).await
 }
 
 // ============================================================================ External repositories
@@ -600,10 +952,12 @@ async fn install_suwayomi_extension(state: tauri::State<'_, AppState>, pkg_name:
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 struct ProbeOutcome {
     status: &'static str,
     latency_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     http_status: Option<u16>,
     message: String,
     checked_at: i64,
@@ -615,26 +969,38 @@ async fn probe_url(client: &reqwest::Client, url: &str) -> ProbeOutcome {
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
     let started = std::time::Instant::now();
-    let probe_target = if url.contains("mangadex.org") {
+    let host = url::Url::parse(url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned));
+    let probe_target = if matches!(host.as_deref(), Some("mangadex.org" | "www.mangadex.org")) {
         "https://api.mangadex.org/ping".to_string()
-    } else if url.contains("manhwaweb.com") {
+    } else if matches!(host.as_deref(), Some("manhwaweb.com" | "www.manhwaweb.com")) {
         "https://api.manhwaweb.com/manhwa/library?buscar=&estado=&tipo=&erotico=&demografia=&order_item=alfabetico&order_dir=desc&page=0".to_string()
     } else {
         url.to_string()
     };
-    let ua = if probe_target.contains("mangadex.org") {
-        "Kaniyomi/0.1.0 (health check)"
+    let ua = if probe_target == "https://api.mangadex.org/ping" {
+        "Kaniyomi/0.3.0 (health check)"
     } else {
         proxy::DEFAULT_UA
     };
 
-    let res = client
-        .get(&probe_target)
-        .header(reqwest::header::USER_AGENT, ua)
-        .header(reqwest::header::ACCEPT, "text/html,application/json,*/*;q=0.8")
-        .timeout(std::time::Duration::from_secs(6))
-        .send()
-        .await;
+    let request = |method, timeout| {
+        client
+            .request(method, &probe_target)
+            .header(reqwest::header::USER_AGENT, ua)
+            .header(reqwest::header::ACCEPT, "text/html,application/json,*/*;q=0.8")
+            .timeout(timeout)
+    };
+    let mut res = request(reqwest::Method::HEAD, Duration::from_secs(3)).send().await;
+    if !res
+        .as_ref()
+        .is_ok_and(|response| response.status().is_success() || response.status().is_redirection())
+    {
+        if let Some(remaining) = Duration::from_secs(6).checked_sub(started.elapsed()) {
+            res = request(reqwest::Method::GET, remaining).send().await;
+        }
+    }
     let latency_ms = started.elapsed().as_millis() as u64;
 
     match res {
@@ -704,80 +1070,67 @@ async fn probe_url(client: &reqwest::Client, url: &str) -> ProbeOutcome {
     }
 }
 
+#[derive(serde::Serialize)]
+struct ExtensionHealth {
+    id: String,
+    #[serde(flatten)]
+    outcome: ProbeOutcome,
+}
+
 #[tauri::command]
-async fn ping_extensions(state: tauri::State<'_, AppState>) -> CmdResult<Vec<Value>> {
+async fn ping_extensions(
+    state: tauri::State<'_, AppState>,
+    extra_targets: Option<Vec<PingTarget>>,
+) -> CmdResult<Vec<ExtensionHealth>> {
     let settings = state.settings()?;
+    let disabled = state.db.get_extension_states()?;
     let all = collect_extensions(&state, false).await.unwrap_or_default();
-    let mut items: Vec<(String, String)> = Vec::with_capacity(all.len());
-
-    for ext in all {
-        if let Some(id) = ext.get("id").and_then(Value::as_str) {
-            let base_url = ext.get("baseUrl").and_then(Value::as_str).unwrap_or("").to_string();
-            let target = if base_url.starts_with("http://") || base_url.starts_with("https://") {
-                base_url
-            } else if ext.get("sourceOrigin").and_then(Value::as_str) == Some("suwayomi") {
-                settings.suwayomi_url.clone()
-            } else {
-                String::new()
-            };
-            items.push((id.to_string(), target));
+    let mut targets = std::collections::BTreeMap::new();
+    let http_url = |url: &str| url::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"));
+    for ext in all.into_iter().filter(|meta| meta["enabled"].as_bool().unwrap_or(true)) {
+        let Some(id) = ext["id"].as_str() else { continue };
+        let base_url = ext["baseUrl"].as_str().unwrap_or_default();
+        let target = if http_url(base_url) {
+            base_url
+        } else if ext["sourceOrigin"].as_str() == Some("suwayomi") && http_url(&settings.suwayomi_url) {
+            &settings.suwayomi_url
+        } else {
+            ""
+        };
+        targets.entry(id.to_owned()).or_insert_with(|| target.to_owned());
+    }
+    for target in extra_targets.into_iter().flatten() {
+        if target.id.is_empty() || !http_url(&target.base_url) || disabled.get(&target.id) == Some(&false) {
+            continue;
+        }
+        let url = targets.entry(target.id).or_default();
+        if url.is_empty() {
+            *url = target.base_url;
         }
     }
 
-    // Deduplicate identical URLs so multi-language sources (e.g. MANGA Plus) are probed once.
-    let mut unique_urls: Vec<String> = Vec::new();
-    for (_, u) in &items {
-        if !u.is_empty() && !unique_urls.contains(u) {
-            unique_urls.push(u.clone());
-        }
-    }
-
-    let mut handles = Vec::with_capacity(unique_urls.len());
-    for url in unique_urls {
-        let client = state.http.clone();
-        handles.push(tokio::spawn(async move {
-            let outcome = probe_url(&client, &url).await;
-            (url, outcome)
-        }));
-    }
-
-    let mut by_url = std::collections::HashMap::<String, ProbeOutcome>::new();
-    for h in handles {
-        if let Ok((url, outcome)) = h.await {
-            by_url.insert(url, outcome);
-        }
-    }
-
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-
-    let results = items
-        .into_iter()
-        .map(|(id, url)| {
-            if let Some(o) = by_url.get(&url) {
-                json!({
-                    "id": id,
-                    "status": o.status,
-                    "latencyMs": o.latency_ms,
-                    "httpStatus": o.http_status,
-                    "message": o.message,
-                    "checkedAt": o.checked_at,
-                })
-            } else {
-                json!({
-                    "id": id,
-                    "status": "unknown",
-                    "latencyMs": 0,
-                    "message": "Sin URL base",
-                    "checkedAt": now,
-                })
-            }
+    // Several language variants can share one server. Probe each URL once.
+    let urls: std::collections::BTreeSet<_> = targets.values().filter(|url| !url.is_empty()).collect();
+    let probes = futures_util::future::join_all(urls.into_iter().map(|url| {
+        let client = &state.http;
+        async move { (url, probe_url(client, url).await) }
+    }))
+    .await;
+    let by_url: std::collections::HashMap<_, _> = probes.into_iter().collect();
+    let now = models::now_ms();
+    Ok(targets
+        .iter()
+        .map(|(id, url)| ExtensionHealth {
+            id: id.clone(),
+            outcome: by_url.get(url).cloned().unwrap_or_else(|| ProbeOutcome {
+                status: "unknown",
+                latency_ms: 0,
+                http_status: None,
+                message: "Sin URL base".into(),
+                checked_at: now,
+            }),
         })
-        .collect();
-
-    Ok(results)
+        .collect())
 }
 
 // ============================================================================ Auto-updater
@@ -882,7 +1235,8 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let settings = db.get_settings()?;
     suwayomi::set_bridge_auth(&settings.suwayomi_url, &settings.suwayomi_token);
 
-    let proxy_handle = tauri::async_runtime::block_on(proxy::start(settings.proxy_port))?;
+    let proxy_handle =
+        tauri::async_runtime::block_on(proxy::start_with_data_dir(settings.proxy_port, Some(data_dir.clone())))?;
     let proxy_base_url = proxy_handle.base_url.clone();
 
     let root = resolve_root(app);
@@ -907,11 +1261,27 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     });
     let ext_host = Arc::new(ExtHost::new(root, user_dir, Some(sink)));
 
+    let handle = app.handle().clone();
+    let downloads_dir = data_dir.join("downloads");
+    let dl_sink: downloads::DownloadEventSink = Arc::new(move |event, mut payload| {
+        if let Some(path) = payload["localPath"].as_str() {
+            payload["localPath"] = json!(relative_download_path(Path::new(path), &downloads_dir));
+        }
+        let _ = handle.emit(event, payload);
+    });
+    let http = proxy::build_client();
+    let downloads = Arc::new(downloads::DownloadManager::new(
+        data_dir.clone(),
+        http.clone(),
+        Some(dl_sink),
+    ));
     app.manage(AppState {
         db,
+        downloads,
+        data_dir,
         ext_host: ext_host.clone(),
         suwayomi: SuwayomiClient::new(),
-        http: proxy::build_client(),
+        http,
         proxy_base_url,
         default_user_dir,
         proxy: Mutex::new(Some(proxy_handle)),
@@ -985,6 +1355,26 @@ pub fn run() {
             get_history,
             get_progress_for_media,
             save_progress,
+            set_library_category,
+            delete_history_entry,
+            clear_history,
+            list_categories,
+            create_category,
+            update_category,
+            delete_category,
+            reorder_categories,
+            restore_backup,
+            create_backup,
+            list_downloads,
+            enqueue_download,
+            cancel_download,
+            clear_downloads,
+            get_storage_stats,
+            clear_chapter_cache,
+            get_player_capabilities,
+            play_native_video,
+            get_installed_custom_extensions,
+            uninstall_extension,
             list_external_repos,
             add_external_repo,
             remove_external_repo,
@@ -1019,7 +1409,19 @@ mod tests {
         let re = regex::Regex::new(r"(?m)^\s{2}([a-zA-Z]+)\(").unwrap();
         let methods: Vec<String> = re.captures_iter(body).map(|c| c[1].to_string()).collect();
         assert!(methods.len() >= 30, "parsed only {} methods", methods.len());
-        let handler_block = lib.split("generate_handler![").nth(1).unwrap().split("])").next().unwrap();
+        let bridge_methods = regex::Regex::new(r"(?m)^ {4}[a-zA-Z]+: function").unwrap();
+        assert_eq!(bridge_methods.find_iter(BRIDGE_JS).count(), methods.len());
+        let handler_block = lib
+            .split("generate_handler![")
+            .nth(1)
+            .unwrap()
+            .split("])")
+            .next()
+            .unwrap();
+        assert_eq!(
+            handler_block.split(',').filter(|name| !name.trim().is_empty()).count(),
+            methods.len()
+        );
         for m in &methods {
             assert!(BRIDGE_JS.contains(&format!("    {m}: function")), "bridge.js is missing {m}");
             // camelCase → snake_case command name

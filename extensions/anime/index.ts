@@ -13,11 +13,12 @@
  */
 import type { KaniyomiAnimeSource } from '../../packages/extension-sdk';
 import { AnimeAv1EsSource } from './animeav1-es';
+import { AnimeHeavenEnSource } from './animeheaven-en';
 import { JkAnimeEsSource } from './jkanime-es';
 import { MiruroEnSource } from './miruro-en';
 import { TioAnimeEsSource } from './tioanime-es';
 
-export { AnimeAv1EsSource, JkAnimeEsSource, MiruroEnSource, TioAnimeEsSource };
+export { AnimeAv1EsSource, AnimeHeavenEnSource, JkAnimeEsSource, MiruroEnSource, TioAnimeEsSource };
 
 /** Returns fresh instances of every verified built-in anime source (ES first, then EN). */
 export function createAnimeExtensions(): KaniyomiAnimeSource[] {
@@ -28,6 +29,7 @@ export function createAnimeExtensions(): KaniyomiAnimeSource[] {
     new TioAnimeEsSource(),
     // English
     new MiruroEnSource(),
+    new AnimeHeavenEnSource(),
   ];
 }
 
@@ -37,6 +39,7 @@ export const ANIME_EXTENSION_FILES: Record<string, string> = {
   'jkanime-es': 'extensions/anime/jkanime-es.ts',
   'tioanime-es': 'extensions/anime/tioanime-es.ts',
   'miruro-en': 'extensions/anime/miruro-en.ts',
+  'animeheaven-en': 'extensions/anime/animeheaven-en.ts',
 };
 
 /** Shared helper modules (not sources) that the Studio may also want to display. */

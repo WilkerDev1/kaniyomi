@@ -15,6 +15,7 @@ import type {
   ExtensionMeta,
   KaniyomiApi,
   MediaItem,
+  MediaType,
   ProgressEntry,
   UpdateInfo,
 } from '@shared/types';
@@ -24,19 +25,27 @@ import { buildProxyImageUrl, buildProxyStreamUrl } from '@/lib/proxy';
 import { sortItemsAsc } from '@/lib/format';
 import { getPreferences, usePreference } from '@/lib/preferences';
 import { suwayomiTokenFor, useSocial } from '@/lib/socialClient';
+import type { SettingsSection } from '@/views/settings/model';
 
-export type ViewKey = 'library' | 'browse' | 'extensions' | 'studio' | 'history' | 'social' | 'settings' | 'more';
-/** Ajustes categories that other screens can deep-link into (Mobile «Más», trackers bar…). */
-export type SettingsCategoryKey =
-  | 'profile'
-  | 'appearance'
-  | 'library'
-  | 'reader'
-  | 'player'
+/** Screens of the shell. The first five are the bottom bar; the rest hang from «Más» or the rail. */
+export type Screen =
+  | 'anime'
+  | 'manga'
+  | 'updates'
   | 'browse'
-  | 'trackers'
-  | 'backup'
-  | 'advanced';
+  | 'more'
+  | 'social'
+  | 'history'
+  | 'downloads'
+  | 'categories'
+  | 'statistics'
+  | 'settings'
+  | 'studio'
+  | 'extensions';
+/** `library` is an alias: `navigate('library')` opens the Anime or Manga library, whichever was last used. */
+export type ViewKey = Screen | 'library';
+/** Ajustes sections other screens can deep-link into, plus the old names SettingsView still resolves. */
+export type SettingsCategoryKey = SettingsSection | 'trackers' | 'backup';
 export type ModeFilter = 'all' | 'manga' | 'anime';
 export type AppInfo = Awaited<ReturnType<KaniyomiApi['getAppInfo']>>;
 
@@ -68,7 +77,10 @@ export interface SettingsIntent {
 }
 
 const SKIPPED_UPDATE_KEY = 'kaniyomi:update.skippedVersion';
-const MOBILE_QUERY = '(max-width: 767px)';
+/** Below the M3 «expanded» window class the bottom bar replaces the rail. */
+const MOBILE_QUERY = '(max-width: 839px)';
+/** Screens opened on top of another one: their back arrow returns to wherever they were opened from. */
+const SUB_SCREENS: ReadonlySet<Screen> = new Set(['downloads', 'categories', 'statistics', 'settings', 'extensions', 'history']);
 
 export function getSkippedUpdateVersion(): string {
   try {
@@ -99,7 +111,7 @@ export interface Toast {
 
 interface AppContextValue {
   isDesktop: boolean;
-  /** Android, or any viewport narrower than 768px → Mihon / Aniyomi-style mobile shell. */
+  /** Android, or any viewport narrower than 840px → Aniyomi-style shell with a bottom bar. */
   isMobile: boolean;
   appInfo: AppInfo | null;
   settings: AppSettings | null;
@@ -117,6 +129,8 @@ interface AppContextValue {
 
   view: ViewKey;
   navigate: (view: ViewKey) => void;
+  /** Leaves a sub-screen (Ajustes, Descargas, Categorías…) towards the screen that opened it. */
+  goBack: () => void;
   mode: ModeFilter;
   setMode: (mode: ModeFilter) => void;
 
@@ -132,6 +146,10 @@ interface AppContextValue {
 
   browseIntent: BrowseIntent | null;
   searchInBrowse: (query: string) => void;
+  /** Opens Explorar → Migrar for a media type. */
+  openMigration: (type: MediaType) => void;
+  /** Remount key of Explorar: it reads its stored tab only when it mounts. */
+  browseKey: number;
   studioTarget: string | null;
   inspectExtension: (id: string) => void;
   settingsIntent: SettingsIntent | null;
@@ -170,14 +188,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [extensionHealth, setExtensionHealth] = useState<Record<string, ExtensionHealth>>({});
   const [pingingHealth, setPingingHealth] = useState(false);
   const pingInFlight = useRef(false);
-  const [view, setView] = useState<ViewKey>('library');
-  const [mode, setMode] = useState<ModeFilter>(() => getPreferences().libraryStartMode);
+  // «Manga» unless Ajustes → Biblioteca says to start in Anime.
+  const [view, setView] = useState<Screen>(() => (getPreferences().libraryStartMode === 'anime' ? 'anime' : 'manga'));
+  const [mode, setModeState] = useState<ModeFilter>(() => getPreferences().libraryStartMode);
+  const lastLibrary = useRef<MediaType>(view === 'anime' ? 'anime' : 'manga');
+  const backStack = useRef<Screen[]>([]);
   const pingInterval = usePreference('pingInterval');
   const reducedMotion = usePreference('reducedMotion');
   const [detail, setDetail] = useState<DetailTarget | null>(null);
   const [reader, setReader] = useState<PlaybackSession | null>(null);
   const [player, setPlayer] = useState<PlaybackSession | null>(null);
   const [browseIntent, setBrowseIntent] = useState<BrowseIntent | null>(null);
+  const [browseKey, setBrowseKey] = useState(0);
   const [studioTarget, setStudioTarget] = useState<string | null>(null);
   const [settingsIntent, setSettingsIntent] = useState<SettingsIntent | null>(null);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
@@ -331,28 +353,62 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const isMobile = appInfo?.platform?.toLowerCase() === 'android' || narrowViewport;
 
+  /** Every change of screen goes through here: closes the detail and keeps the way back. */
+  const show = useCallback(
+    (next: Screen) => {
+      setDetail(null);
+      if (next === view) return;
+      if (SUB_SCREENS.has(next)) {
+        // Reopening a screen that is already on the way back returns to it instead of looping.
+        const at = backStack.current.indexOf(next);
+        backStack.current = at >= 0 ? backStack.current.slice(0, at) : [...backStack.current, view];
+      } else {
+        backStack.current = [];
+      }
+      if (next === 'anime' || next === 'manga') {
+        lastLibrary.current = next;
+        setModeState(next);
+      }
+      setView(next);
+    },
+    [view],
+  );
+
   const navigate = useCallback(
     (v: ViewKey) => {
-      setDetail(null);
-      // The Extension Dev Studio is desktop-only; «Más» only exists in the mobile shell.
-      if (isMobile && v === 'studio') v = 'library';
-      if (!isMobile && v === 'more') v = 'settings';
-      setView(v);
+      if (v === 'library') show(lastLibrary.current);
+      // The Extension Dev Studio is desktop-only.
+      else show(isMobile && v === 'studio' ? 'more' : v);
     },
-    [isMobile],
+    [isMobile, show],
+  );
+
+  const goBack = useCallback(() => {
+    setDetail(null);
+    setView(backStack.current.pop() ?? 'more');
+  }, []);
+
+  /** In a library, choosing the other type also switches to the other library. */
+  const setMode = useCallback(
+    (next: ModeFilter) => {
+      setModeState(next);
+      if (next !== 'all' && (view === 'anime' || view === 'manga')) show(next);
+    },
+    [view, show],
   );
 
   // Crossing the breakpoint (resize / rotation) must never strand the user on a hidden view.
   useEffect(() => {
-    if (isMobile && view === 'studio') setView('library');
-    else if (!isMobile && view === 'more') setView('library');
+    if (isMobile && view === 'studio') setView('more');
   }, [isMobile, view]);
 
-  const openSettings = useCallback((category?: SettingsCategoryKey) => {
-    if (category) setSettingsIntent({ category, nonce: Date.now() });
-    setDetail(null);
-    setView('settings');
-  }, []);
+  const openSettings = useCallback(
+    (category: SettingsCategoryKey = 'main') => {
+      setSettingsIntent({ category, nonce: Date.now() });
+      show('settings');
+    },
+    [show],
+  );
 
   /* ───── Auto-updater ───── */
   const checkForUpdatesNow = useCallback(
@@ -371,7 +427,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           // Startup checks respect «Omitir esta versión»; a manual check always shows the dialog.
           if (manual || info.latestVersion !== getSkippedUpdateVersion()) setUpdateModalOpen(true);
         } else if (manual) {
-          toast(`Ya tienes la última versión (v${info.currentVersion || appInfo?.version || '0.1.0'})`, 'success');
+          toast(`Ya tienes la última versión (v${info.currentVersion || appInfo?.version || '?'})`, 'success');
         }
       } catch (err) {
         if (manual) toast(`Sin conexión con GitHub: ${errorMessage(err)}`, 'error');
@@ -399,7 +455,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   // Silent startup check (~2.5s after launch) on the real app: Tauri injects the bridge on both
   // desktop and Android, so `isDesktop` covers both. The browser preview (mock API, which always
-  // reports a fake v0.2.0) never auto-opens the dialog — use «Buscar actualizaciones» there.
+  // reports a fake update) never auto-opens the dialog — use «Buscar actualizaciones» there.
   const startupChecked = useRef(false);
   useEffect(() => {
     if (startupChecked.current || !autoCheckUpdates || !isDesktop) return;
@@ -465,20 +521,35 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [openPlayback, toast],
   );
 
-  const searchInBrowse = useCallback((query: string) => {
-    setBrowseIntent({ query, nonce: Date.now() });
-    setDetail(null);
-    setView('browse');
-  }, []);
+  const searchInBrowse = useCallback(
+    (query: string) => {
+      setBrowseIntent({ query, nonce: Date.now() });
+      show('browse');
+    },
+    [show],
+  );
+
+  const openMigration = useCallback(
+    (type: MediaType) => {
+      try {
+        localStorage.setItem('kaniyomi:browse.tab', JSON.stringify(`${type}-migrate`));
+      } catch {
+        /* storage blocked: Explorar opens on its default tab */
+      }
+      setBrowseIntent(null); // a remount would replay the last search
+      setBrowseKey((k) => k + 1);
+      show('browse');
+    },
+    [show],
+  );
 
   const inspectExtension = useCallback(
     (id: string) => {
       if (isMobile) return; // no Extension Dev Studio on mobile
       setStudioTarget(id);
-      setDetail(null);
-      setView('studio');
+      show('studio');
     },
-    [isMobile],
+    [isMobile, show],
   );
 
   const value: AppContextValue = {
@@ -498,6 +569,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     pingAllExtensions,
     view,
     navigate,
+    goBack,
     mode,
     setMode,
     detail,
@@ -510,6 +582,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
     resumeProgress,
     browseIntent,
     searchInBrowse,
+    openMigration,
+    browseKey,
     studioTarget,
     inspectExtension,
     settingsIntent,
@@ -537,4 +611,55 @@ export function useApp(): AppContextValue {
   const ctx = useContext(AppContext);
   if (!ctx) throw new Error('useApp must be used inside <AppProvider>');
   return ctx;
+}
+
+/** Reader and player: keeps the screen on and controls fullscreen while mounted. */
+export function useImmersive({ keepAwake, fullscreenOnOpen }: { keepAwake: boolean; fullscreenOnOpen: boolean }) {
+  const [isFullscreen, setIsFullscreen] = useState(() => Boolean(document.fullscreenElement));
+
+  useEffect(() => {
+    if (!keepAwake || !('wakeLock' in navigator)) return;
+    let lock: WakeLockSentinel | null = null;
+    let released = false;
+    const acquire = async () => {
+      if (document.visibilityState !== 'visible') return; // the system drops the lock when hidden
+      try {
+        const next = await navigator.wakeLock.request('screen');
+        if (released) void next.release();
+        else lock = next;
+      } catch {
+        /* battery saver or unsupported */
+      }
+    };
+    void acquire();
+    document.addEventListener('visibilitychange', acquire);
+    return () => {
+      released = true;
+      document.removeEventListener('visibilitychange', acquire);
+      void lock?.release();
+    };
+  }, [keepAwake]);
+
+  useEffect(() => {
+    const onChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', onChange);
+    return () => document.removeEventListener('fullscreenchange', onChange);
+  }, []);
+
+  // The whole document, not the overlay: sheets, dialogs and toasts are siblings of it.
+  const enter = useCallback(() => document.documentElement.requestFullscreen?.().catch(() => undefined), []);
+  const exitFullscreen = useCallback(() => {
+    if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined);
+  }, []);
+  const toggleFullscreen = useCallback(() => {
+    if (document.fullscreenElement) exitFullscreen();
+    else void enter();
+  }, [enter, exitFullscreen]);
+
+  useEffect(() => {
+    if (fullscreenOnOpen) void enter();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  return { isFullscreen, toggleFullscreen, exitFullscreen };
 }

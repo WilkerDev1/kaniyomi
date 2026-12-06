@@ -3,16 +3,10 @@ import { useApp } from '@/context/AppContext';
 import { cn } from '@/lib/cn';
 
 export function Toasts() {
-  const { toasts, dismissToast, isMobile, detail } = useApp();
+  const { toasts, dismissToast } = useApp();
   return (
-    <div
-      className={cn(
-        'pointer-events-none fixed z-[90] flex flex-col gap-2',
-        isMobile
-          ? cn('inset-x-3', detail ? 'bottom-[calc(env(safe-area-inset-bottom)+84px)]' : 'bottom-[calc(env(safe-area-inset-bottom)+80px)]')
-          : 'right-5 bottom-5 w-[360px]',
-      )}
-    >
+    // Top center: the bottom edge belongs to the FABs, the snackbars and the navigation bar.
+    <div className="pointer-events-none fixed top-[calc(env(safe-area-inset-top,0px)+12px)] left-1/2 z-[90] flex w-[min(400px,calc(100vw-24px))] -translate-x-1/2 flex-col gap-2">
       {toasts.map((t) => {
         const Icon = t.tone === 'success' ? CircleCheck : t.tone === 'error' ? CircleAlert : Info;
         return (
@@ -20,7 +14,7 @@ export function Toasts() {
             key={t.id}
             role="status"
             className={cn(
-              'pointer-events-auto flex animate-slide-in-right items-start gap-3 rounded-xl border bg-panel/95 px-4 py-3 shadow-float backdrop-blur-xl',
+              'pointer-events-auto flex animate-fade-in items-start gap-3 rounded-xl border bg-panel/95 px-4 py-3 shadow-float backdrop-blur-xl',
               t.tone === 'error' ? 'border-danger/30' : t.tone === 'success' ? 'border-jade/25' : 'border-line',
             )}
           >

@@ -1,11 +1,11 @@
 import type { ReactNode } from 'react';
-import { BookmarkCheck } from 'lucide-react';
 import type { MediaType } from '@shared/types';
-import { cn } from '@/lib/cn';
 import { useApp } from '@/context/AppContext';
+import { cn } from '@/lib/cn';
 import { GRID_MIN_WIDTH, usePreferences } from '@/lib/preferences';
 import { Cover } from './Cover';
-import { ProgressBar, Skeleton, TypePill } from './ui';
+import { IconAnimeFilled, IconMangaFilled, m3Ripple } from './m3';
+import { Skeleton } from './ui';
 
 export interface PosterCardProps {
   title: string;
@@ -13,16 +13,26 @@ export interface PosterCardProps {
   thumbnailUrl?: string;
   headers?: Record<string, string>;
   sourceId?: string;
+  /** Source name: part of the tooltip, not drawn on the cover. */
   sourceLabel?: string;
+  /** Secondary text: part of the tooltip when it is a plain string. */
   subtitle?: ReactNode;
+  /** Explorar: dims the cover and adds the bookmark badge. */
   inLibrary?: boolean;
+  /** 0–1, drawn as a thin bar on the bottom edge. */
   progress?: number;
   /** Unread chapters / unseen episodes badge (honors Ajustes → Apariencia). */
   unreadCount?: number;
+  /** Downloaded chapters / episodes badge. */
+  downloadedCount?: number;
+  selected?: boolean;
   onClick: () => void;
   index?: number;
 }
 
+const compactCount = (n: number) => (n > 9999 ? '9999+' : String(n));
+
+/** Mihon / Aniyomi compact grid item: 2:3 cover, title over a scrim, joined badges top-left. */
 export function PosterCard({
   title,
   type,
@@ -33,101 +43,104 @@ export function PosterCard({
   subtitle,
   inLibrary,
   progress,
-  unreadCount,
+  unreadCount = 0,
+  downloadedCount = 0,
+  selected,
   onClick,
 }: PosterCardProps) {
   const [prefs] = usePreferences();
-  const { isMobile } = useApp();
-  // Mobile always uses a fixed 3-column grid → compact card typography.
-  const compact = isMobile || prefs.gridDensity === 'compact';
-  const badges = prefs.showCoverBadges;
-  const unread = prefs.showUnreadCount && typeof unreadCount === 'number' && unreadCount > 0 ? unreadCount : 0;
-  // NOTE: no backdrop-blur on repeated cards — keeps WebKitGTK scrolling at 60 FPS.
+  const { mode, isMobile } = useApp();
+  const unread = prefs.showUnreadBadge ? unreadCount : 0;
+  const downloaded = prefs.showDownloadBadge ? downloadedCount : 0;
+  // Only useful while manga and anime share the grid; the in-library badge already uses a similar icon.
+  const showType = prefs.showCoverBadges && mode === 'all' && !inLibrary;
+  const TypeIcon = type === 'manga' ? IconMangaFilled : IconAnimeFilled;
+  const tooltip = [title, typeof subtitle === 'string' ? subtitle : '', sourceLabel].filter(Boolean).join('\n');
+  const unreadLabel = type === 'manga' ? 'sin leer' : 'sin ver';
+
+  // NOTE: no backdrop-blur or hover transforms on repeated cards — keeps WebKitGTK scrolling at 60 FPS.
   return (
     <button
+      type="button"
       onClick={onClick}
-      className={cn('group flex w-full flex-col text-left focus:outline-none', compact ? 'gap-1.5' : 'gap-2.5')}
+      onPointerDown={m3Ripple}
+      title={tooltip}
+      aria-pressed={selected}
+      className={cn(
+        'm3-state-layer block aspect-[2/3] w-full overflow-hidden rounded-lg bg-md-surface-container-highest text-left text-white',
+        selected && 'outline-4 outline-md-secondary',
+      )}
     >
-      <div
+      <Cover
+        url={thumbnailUrl}
+        headers={headers}
+        sourceId={sourceId}
+        title={title}
+        className={cn('absolute inset-0 h-full w-full', inLibrary && 'opacity-40', selected && 'opacity-75')}
+      />
+      <span className="pointer-events-none absolute inset-x-0 bottom-0 h-1/2 bg-gradient-to-t from-black/85 via-black/45 to-transparent" />
+
+      <span className="absolute top-1 left-1 flex overflow-hidden rounded-sm text-[12px] leading-4 font-medium">
+        {inLibrary && (
+          <span className="flex items-center bg-md-secondary px-1 py-0.5 text-md-on-secondary">
+            <IconMangaFilled size={14} />
+            <span className="sr-only">En biblioteca</span>
+          </span>
+        )}
+        {downloaded > 0 && (
+          <span className="bg-md-tertiary px-1 py-px text-md-on-tertiary">
+            {compactCount(downloaded)}
+            <span className="sr-only"> descargados</span>
+          </span>
+        )}
+        {unread > 0 && (
+          <span className="bg-md-secondary px-1 py-px text-md-on-secondary">
+            {compactCount(unread)}
+            <span className="sr-only"> {unreadLabel}</span>
+          </span>
+        )}
+      </span>
+      {showType && (
+        <span className="absolute top-1 right-1 rounded-sm bg-black/60 p-0.5 text-white">
+          <TypeIcon size={14} />
+          <span className="sr-only">{type === 'manga' ? 'Manga' : 'Anime'}</span>
+        </span>
+      )}
+
+      <span
         className={cn(
-          'relative aspect-[2/3] w-full overflow-hidden border border-line bg-card transition-[transform,border-color,box-shadow] duration-300 ease-out',
-          compact ? 'rounded-lg' : 'rounded-xl',
-          'group-hover:-translate-y-1.5 group-hover:border-crab/40 group-hover:shadow-poster group-focus-visible:-translate-y-1.5 group-focus-visible:shadow-poster',
+          'absolute inset-x-2 bottom-2 line-clamp-2 font-medium [text-shadow:0_0_4px_rgb(0_0_0/0.9)]',
+          isMobile || prefs.gridDensity === 'compact' ? 'text-[12px] leading-4' : 'text-[14px] leading-[18px]',
         )}
       >
-        <Cover
-          url={thumbnailUrl}
-          headers={headers}
-          sourceId={sourceId}
-          title={title}
-          className="absolute inset-0 h-full w-full"
-          imgClassName="transition-transform duration-500 ease-out group-hover:scale-[1.045]"
-        />
-        <div className="pointer-events-none absolute inset-x-0 top-0 h-16 bg-gradient-to-b from-black/55 to-transparent" />
-        <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/75 via-black/25 to-transparent opacity-80 transition-opacity group-hover:opacity-100" />
-        {badges && !isMobile && <TypePill type={type} onMedia className="absolute top-2 left-2" />}
-        {unread > 0 ? (
-          <span
-            title={`${unread} sin ${type === 'manga' ? 'leer' : 'ver'}`}
-            className="absolute top-2 right-2 flex h-6 min-w-6 items-center justify-center rounded-md bg-crab px-1.5 font-mono text-[11px] font-bold text-[#1a0d05] shadow-lg"
-          >
-            {unread > 999 ? '999+' : unread}
-          </span>
-        ) : inLibrary ? (
-          <span className="absolute top-2 right-2 flex size-6 items-center justify-center rounded-md bg-crab text-[#1a0d05] shadow-lg">
-            <BookmarkCheck size={13} strokeWidth={2.5} />
-          </span>
-        ) : null}
-        {badges && sourceLabel && !compact && (
-          <span className="absolute bottom-2 left-2 max-w-[calc(100%-1rem)] truncate rounded-md border border-white/12 bg-[#120f0d]/85 px-1.5 py-0.5 font-mono text-[10px] text-bone/90">
-            {sourceLabel}
-          </span>
-        )}
-        {typeof progress === 'number' && progress > 0 && (
-          <ProgressBar value={progress} className="absolute inset-x-2 bottom-1.5 h-[3px]" />
-        )}
-      </div>
-      <div className="flex min-w-0 flex-col gap-0.5 px-0.5">
-        <span
-          className={cn(
-            'line-clamp-2 font-semibold leading-snug text-bone transition-colors group-hover:text-glow',
-            isMobile ? 'text-[12px]' : compact ? 'text-[12.5px]' : prefs.gridDensity === 'wide' ? 'text-[14.5px]' : 'text-[13.5px]',
-          )}
-        >
-          {title}
+        {title}
+      </span>
+      {typeof progress === 'number' && progress > 0 && (
+        <span className="absolute inset-x-0 bottom-0 h-[3px] bg-white/25">
+          <span className="block h-full bg-md-primary" style={{ width: `${Math.min(1, progress) * 100}%` }} />
         </span>
-        {subtitle && <span className={cn('truncate text-muted', isMobile ? 'text-[10.5px]' : compact ? 'text-[11px]' : 'text-xs')}>{subtitle}</span>}
-      </div>
+      )}
     </button>
   );
 }
 
 export function PosterSkeleton() {
-  return (
-    <div className="flex flex-col gap-2.5">
-      <Skeleton className="aspect-[2/3] w-full rounded-xl" />
-      <Skeleton className="h-3.5 w-4/5" />
-      <Skeleton className="h-3 w-1/2" />
-    </div>
-  );
+  return <Skeleton className="aspect-[2/3] w-full rounded-lg!" />;
 }
 
-/** Responsive poster grid; column width follows Ajustes → Apariencia → Densidad. */
+/** Responsive poster grid; honors Ajustes → Biblioteca → Columnas (0 = automatic). */
 export function PosterGrid({ children, className }: { children: ReactNode; className?: string }) {
   const [prefs] = usePreferences();
   const { isMobile } = useApp();
-  const min = GRID_MIN_WIDTH[prefs.gridDensity];
-  if (isMobile) {
-    return <div className={cn('grid grid-cols-3 gap-x-2.5 gap-y-4', className)}>{children}</div>;
-  }
+  const columns = isMobile ? prefs.gridColumnsMobile || 3 : prefs.gridColumnsDesktop;
   return (
     <div
-      className={cn(
-        'grid',
-        prefs.gridDensity === 'compact' ? 'gap-x-3 gap-y-5' : prefs.gridDensity === 'wide' ? 'gap-x-5 gap-y-8' : 'gap-x-4 gap-y-7',
-        className,
-      )}
-      style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${min}px, 1fr))` }}
+      className={cn('grid', isMobile ? 'gap-2' : 'gap-3', className)}
+      style={{
+        gridTemplateColumns: columns
+          ? `repeat(${columns}, minmax(0, 1fr))`
+          : `repeat(auto-fill, minmax(${GRID_MIN_WIDTH[prefs.gridDensity]}px, 1fr))`,
+      }}
     >
       {children}
     </div>

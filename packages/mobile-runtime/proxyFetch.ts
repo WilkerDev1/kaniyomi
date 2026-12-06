@@ -54,7 +54,7 @@ function createWrapper(baseUrl: string, nativeFetch: typeof fetch): typeof fetch
         headers: Object.fromEntries(headers),
         body,
         // YourUpload reads Location before choosing a CDN node.
-        redirect: request.redirect === 'follow' ? undefined : request.redirect,
+        redirect: init?.redirect ?? (input instanceof Request ? input.redirect : undefined),
       }),
       signal,
     });

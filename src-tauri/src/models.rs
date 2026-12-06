@@ -235,3 +235,52 @@ pub fn validate_media_type(t: &str) -> Result<(), String> {
         other => Err(format!("Invalid media type \"{other}\" (expected 'manga' or 'anime')")),
     }
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CategoryEntry {
+    pub id: i64,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub media_type: String,
+    pub sort_order: i64,
+    pub hidden: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupRestoreSummary {
+    pub format: String,
+    pub manga_count: usize,
+    pub anime_count: usize,
+    pub categories_count: usize,
+    pub progress_count: usize,
+    pub sources_mapped: usize,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupCreateResult {
+    pub file_name: String,
+    pub data_base64: String,
+    pub manga_count: usize,
+    pub anime_count: usize,
+    pub categories_count: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PingTarget {
+    pub id: String,
+    pub base_url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomExtensionRecord {
+    pub id: String,
+    pub file_name: String,
+    pub code: String,
+    pub enabled: bool,
+}

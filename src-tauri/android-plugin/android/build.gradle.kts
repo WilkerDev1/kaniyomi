@@ -36,5 +36,13 @@ kotlin {
 dependencies {
     // FileProvider. 1.13.x only requires compileSdk 34 in the consuming app.
     implementation("androidx.core:core-ktx:1.13.1")
+    // ComponentActivity (back dispatcher) + ActivityResult for the native player.
+    implementation("androidx.activity:activity-ktx:1.9.3")
+    // Native video player. Keep in sync with MEDIA3_VERSION in ApkInstallerPlugin.kt.
+    val media3 = "1.5.1"
+    implementation("androidx.media3:media3-exoplayer:$media3")
+    implementation("androidx.media3:media3-exoplayer-hls:$media3")
+    implementation("androidx.media3:media3-datasource:$media3")
+    implementation("androidx.media3:media3-ui:$media3")
     implementation(project(":tauri-android"))
 }

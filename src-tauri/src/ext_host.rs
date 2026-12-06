@@ -240,11 +240,8 @@ impl ExtHost {
             let sink = self.sink.clone();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
-                loop {
-                    match lines.next_line().await {
-                        Ok(Some(line)) => dispatch_line(&line, &pending, sink.as_ref()),
-                        Ok(None) | Err(_) => break,
-                    }
+                while let Ok(Some(line)) = lines.next_line().await {
+                    dispatch_line(&line, &pending, sink.as_ref());
                 }
                 alive.store(false, Ordering::SeqCst);
                 Proc::fail_all(&pending, "Extension host exited unexpectedly");

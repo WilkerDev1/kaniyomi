@@ -1,6 +1,6 @@
 /**
  * Helpers that route remote images & streams through Kaniyomi's local proxy
- * (running in the Electron main process) so that per-source headers such as
+ * (running in the Rust core) so that per-source headers such as
  * Referer / User-Agent / cookies are applied and CORS never gets in the way.
  */
 
@@ -20,7 +20,7 @@ export function encodeProxyHeaders(headers?: Record<string, string>): string {
 }
 
 function isLocalOnly(url: string): boolean {
-  return url.startsWith('data:') || url.startsWith('blob:');
+  return url.startsWith('data:') || url.startsWith('blob:') || isOfflineFileUrl(url);
 }
 
 function trimBase(proxyBaseUrl: string): string {
@@ -39,6 +39,44 @@ function trimBase(proxyBaseUrl: string): string {
  */
 const IMAGE_CACHE_EPOCH = 2;
 
+/**
+ * User-driven half of the generation: «Borrar caché de capítulos» empties the proxy's disk cache,
+ * but the WebView would keep replaying its own immutable copies under the old URLs.
+ */
+const CACHE_GENERATION_KEY = 'kaniyomi:imageCache.generation';
+let cacheGeneration = readCacheGeneration();
+
+function readCacheGeneration(): number {
+  try {
+    const n = Number(localStorage.getItem(CACHE_GENERATION_KEY));
+    return Number.isSafeInteger(n) && n > 0 ? n : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** Makes every proxied image URL built from now on miss the WebView's HTTP cache. */
+export function bumpImageCacheGeneration(): void {
+  cacheGeneration = Math.max(cacheGeneration, readCacheGeneration()) + 1;
+  try {
+    localStorage.setItem(CACHE_GENERATION_KEY, String(cacheGeneration));
+  } catch {
+    /* storage blocked: the bump still applies to this session */
+  }
+}
+
+const imageCacheTag = () => (cacheGeneration ? `${IMAGE_CACHE_EPOCH}.${cacheGeneration}` : String(IMAGE_CACHE_EPOCH));
+
+/** URL of a file inside the downloads folder; `localPath` is relative to it (`DownloadTask.localPath`). */
+export function offlineFileUrl(proxyBaseUrl: string, localPath: string): string {
+  return `${trimBase(proxyBaseUrl)}/offline-file?path=${encodeURIComponent(localPath)}`;
+}
+
+/** Already served by the local proxy from disk: proxying it again would only add a hop (or be refused). */
+export function isOfflineFileUrl(url: string): boolean {
+  return /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\/offline-file\?/i.test(url);
+}
+
 export function buildProxyImageUrl(
   proxyBaseUrl: string | undefined | null,
   url: string,
@@ -46,7 +84,7 @@ export function buildProxyImageUrl(
 ): string {
   if (!url) return '';
   if (!proxyBaseUrl || isLocalOnly(url)) return url;
-  return `${trimBase(proxyBaseUrl)}/image?url=${encodeURIComponent(url)}&headers=${encodeProxyHeaders(headers)}&v=${IMAGE_CACHE_EPOCH}`;
+  return `${trimBase(proxyBaseUrl)}/image?url=${encodeURIComponent(url)}&headers=${encodeProxyHeaders(headers)}&v=${imageCacheTag()}`;
 }
 
 export function buildProxyStreamUrl(

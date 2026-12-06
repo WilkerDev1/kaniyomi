@@ -1,99 +1,134 @@
-import { CodeXml, Compass, History, Library, Puzzle, Settings2, UsersRound, type LucideIcon } from 'lucide-react';
-import { useApp, type ViewKey } from '@/context/AppContext';
+import { useApp } from '@/context/AppContext';
 import { cn } from '@/lib/cn';
-import { CrabMark, Kbd } from './ui';
+import { applyM3Theme, useM3Theme } from '@/theme/m3Themes';
+import {
+  IconDarkMode,
+  IconLightMode,
+  M3IconButton,
+  NAV_DESTINATIONS,
+  NAV_RAIL_IDS,
+  useNavDestinations,
+  type NavControl,
+  type NavDestination,
+} from './m3';
+import { CrabMark } from './ui';
 
-export const NAV_ITEMS: Array<{ key: ViewKey; label: string; kanji: string; icon: LucideIcon }> = [
-  { key: 'library', label: 'Biblioteca', kanji: '書庫', icon: Library },
-  { key: 'browse', label: 'Explorar', kanji: '探索', icon: Compass },
-  { key: 'extensions', label: 'Extensiones', kanji: '拡張', icon: Puzzle },
-  { key: 'studio', label: 'Taller Dev', kanji: '工房', icon: CodeXml },
-  { key: 'history', label: 'Historial', kanji: '履歴', icon: History },
-  { key: 'social', label: 'Comunidad', kanji: '仲間', icon: UsersRound },
-  { key: 'settings', label: 'Ajustes', kanji: '設定', icon: Settings2 },
-];
+export interface NavRailProps extends NavControl {
+  /** Dot on «Más»; defaults to "an app update is available". */
+  moreBadge?: boolean;
+  /** Taller Dev shortcut at the bottom (desktop only). */
+  showStudio?: boolean;
+  /**
+   * Persist the light/dark choice here. Without it the toggle only affects this session,
+   * because the theme engine itself stores nothing.
+   */
+  onToggleColorMode?: (next: 'light' | 'dark') => void;
+}
 
-export function NavRail() {
-  const { view, navigate, appInfo, isDesktop, extensions, extensionsLoading } = useApp();
-  const enabled = extensions.filter((e) => e.enabled !== false);
-  const mangaCount = enabled.filter((e) => e.type === 'manga').length;
-  const animeCount = enabled.filter((e) => e.type === 'anime').length;
-  let proxyPort = '';
-  try {
-    proxyPort = appInfo?.proxyBaseUrl ? new URL(appInfo.proxyBaseUrl).port : '';
-  } catch {
-    proxyPort = '';
-  }
+/** Mangayomi-style 80px navigation rail. */
+export function NavRail({ moreBadge, showStudio = true, onToggleColorMode, ...control }: NavRailProps) {
+  const { updateInfo, navigate } = useApp();
+  const { items, active, select } = useNavDestinations(NAV_RAIL_IDS, control);
+  const { themeId, amoledBlack, isDark } = useM3Theme();
+  const badge = moreBadge ?? Boolean(updateInfo?.available);
+  const next = isDark ? 'light' : 'dark';
 
   return (
-    <aside className="relative flex w-[236px] shrink-0 flex-col border-r border-line bg-panel">
-      {/* Brand */}
-      <div className="relative flex items-center gap-3 px-5 pt-5 pb-6">
-        <div className="relative flex size-11 items-center justify-center rounded-xl border border-crab/25 bg-gradient-to-br from-[#2a1a10] to-[#160f0b] shadow-[0_10px_30px_-12px_rgb(255_106_26/0.6)]">
-          <div className="absolute inset-0 rounded-xl bg-crab/10 blur-md" />
-          <CrabMark alt="Kaniyomi" className="relative size-8" />
-        </div>
-        <div className="flex min-w-0 flex-col">
-          <span className="font-display text-[19px] font-bold leading-tight tracking-tight text-bone">Kaniyomi</span>
-          <span className="font-mono text-[10.5px] text-faint">
-            蟹読み · v{appInfo?.version ?? '0.1.0'}
-          </span>
-        </div>
-      </div>
+    <aside className="flex w-20 shrink-0 flex-col items-center bg-md-surface-container-low">
+      <button
+        type="button"
+        onClick={() => select('manga')}
+        aria-label="Kaniyomi, ir a la biblioteca"
+        title="Kaniyomi"
+        className="mt-3 mb-2 flex size-12 shrink-0 items-center justify-center rounded-2xl"
+      >
+        <CrabMark className="size-10" />
+      </button>
 
-      <div className="px-5 pb-2 text-[10.5px] font-semibold uppercase tracking-[0.16em] text-faint">Navegar</div>
-      <nav className="flex flex-col gap-0.5 px-3">
-        {NAV_ITEMS.map((item, i) => {
-          const active = view === item.key;
-          const Icon = item.icon;
-          return (
-            <button
-              key={item.key}
-              onClick={() => navigate(item.key)}
-              aria-current={active ? 'page' : undefined}
-              className={cn(
-                'group relative flex h-10 items-center gap-3 rounded-lg px-3 text-[14px] font-medium transition-colors',
-                active ? 'bg-card text-bone' : 'text-muted hover:bg-white/[0.03] hover:text-bone',
-              )}
-            >
-              <span
-                className={cn(
-                  'absolute top-2 bottom-2 left-0 w-[3px] rounded-r-full bg-crab transition-all duration-200',
-                  active ? 'opacity-100 shadow-[0_0_12px_rgb(255_106_26/0.8)]' : 'opacity-0',
-                )}
-              />
-              <Icon size={17} strokeWidth={active ? 2.3 : 1.9} className={active ? 'text-crab' : 'text-faint group-hover:text-muted'} />
-              <span className="flex-1 text-left">{item.label}</span>
-              <span className="text-[11px] text-faint/70 transition-opacity group-hover:opacity-0">{item.kanji}</span>
-              <Kbd className="absolute right-2.5 opacity-0 transition-opacity group-hover:opacity-100">Alt {i + 1}</Kbd>
-            </button>
-          );
-        })}
+      <nav aria-label="Navegación principal" className="k-noscroll flex min-h-0 w-full flex-1 flex-col items-center gap-1 overflow-y-auto py-1">
+        {items.map((item, i) => (
+          <RailItem
+            key={item.id}
+            item={item}
+            selected={item.id === active}
+            badge={item.id === 'more' && badge}
+            shortcut={`Alt+${i + 1}`}
+            onClick={() => select(item.id)}
+          />
+        ))}
       </nav>
 
-      <div className="flex-1" />
-
-      {/* Status */}
-      <div className="m-3 flex flex-col gap-2.5 rounded-xl border border-line bg-canvas/60 p-3.5">
-        <div className="flex items-center gap-2">
-          <span className={cn('relative flex size-2')}>
-            <span className={cn('absolute inline-flex size-full animate-ping rounded-full opacity-60', isDesktop ? 'bg-jade' : 'bg-amber')} />
-            <span className={cn('relative inline-flex size-2 rounded-full', isDesktop ? 'bg-jade' : 'bg-amber')} />
-          </span>
-          <span className="text-[12px] font-semibold text-bone">{isDesktop ? 'Escritorio' : 'Vista previa web'}</span>
-          {isDesktop && proxyPort && <span className="ml-auto font-mono text-[10.5px] text-faint">proxy :{proxyPort}</span>}
-        </div>
-        <div className="grid grid-cols-2 gap-2">
-          <div className="rounded-lg bg-card/70 px-2.5 py-2">
-            <div className="font-display text-lg font-semibold leading-none text-bone">{extensionsLoading ? '…' : mangaCount}</div>
-            <div className="mt-1 text-[10.5px] text-faint">fuentes manga</div>
-          </div>
-          <div className="rounded-lg bg-card/70 px-2.5 py-2">
-            <div className="font-display text-lg font-semibold leading-none text-bone">{extensionsLoading ? '…' : animeCount}</div>
-            <div className="mt-1 text-[10.5px] text-faint">fuentes anime</div>
-          </div>
-        </div>
+      <div className="flex shrink-0 flex-col items-center py-2">
+        {showStudio && (
+          <M3IconButton
+            icon={NAV_DESTINATIONS.studio.icon}
+            label={NAV_DESTINATIONS.studio.label}
+            aria-current={active === 'studio' ? 'page' : undefined}
+            onClick={() => (control.onSelect ? control.onSelect('studio') : navigate('studio'))}
+            className={cn(
+              active === 'studio' && 'bg-md-secondary-container bg-clip-content p-1 text-md-on-secondary-container!',
+            )}
+          />
+        )}
+        <M3IconButton
+          icon={isDark ? IconLightMode : IconDarkMode}
+          label={isDark ? 'Cambiar a tema claro' : 'Cambiar a tema oscuro'}
+          onClick={() => (onToggleColorMode ? onToggleColorMode(next) : applyM3Theme(themeId, next, amoledBlack))}
+        />
       </div>
     </aside>
+  );
+}
+
+function RailItem({
+  item,
+  selected,
+  badge,
+  shortcut,
+  onClick,
+}: {
+  item: NavDestination;
+  selected: boolean;
+  badge: boolean;
+  shortcut: string;
+  onClick: () => void;
+}) {
+  const Icon = selected ? item.activeIcon : item.icon;
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-current={selected ? 'page' : undefined}
+      aria-label={badge ? `${item.label}, actualización disponible` : undefined}
+      title={`${item.label} (${shortcut})`}
+      className="group flex h-14 w-full shrink-0 flex-col items-center gap-1 outline-none"
+    >
+      <span
+        className={cn(
+          'relative flex h-8 w-14 shrink-0 items-center justify-center rounded-full',
+          'group-focus-visible:outline-2 group-focus-visible:-outline-offset-2 group-focus-visible:outline-md-primary',
+          selected ? 'text-md-on-secondary-container' : 'text-md-on-surface-variant group-hover:text-md-on-surface',
+        )}
+      >
+        <span
+          className={cn(
+            'absolute inset-0 rounded-full transition-[scale,opacity,background-color] duration-250 ease-m3-standard',
+            selected
+              ? 'scale-x-100 bg-md-secondary-container opacity-100'
+              : 'scale-x-50 bg-md-on-surface opacity-0 group-hover:scale-x-100 group-hover:opacity-8 group-active:opacity-12',
+          )}
+        />
+        <Icon size={24} className="relative" />
+        {badge && <span className="absolute top-1 right-3 size-1.5 rounded-full bg-md-error" />}
+      </span>
+      <span
+        className={cn(
+          'max-w-full truncate px-0.5 text-label-medium tracking-[0.2px]',
+          selected ? 'text-md-on-surface' : 'text-md-on-surface-variant',
+        )}
+      >
+        {item.label}
+      </span>
+    </button>
   );
 }

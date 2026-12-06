@@ -106,6 +106,27 @@
     getProgressForMedia: function (mediaId) { return invoke('get_progress_for_media', { mediaId: mediaId }); },
     saveProgress: function (entry) { return invoke('save_progress', { entry: entry }); },
 
+    setLibraryCategory: function (mediaId, category) { return invoke('set_library_category', { mediaId: mediaId, category: category }); },
+    deleteHistoryEntry: function (mediaId, itemUrl) { return invoke('delete_history_entry', { mediaId: mediaId, itemUrl: itemUrl }); },
+    clearHistory: function (type) { return invoke('clear_history', { type: type }); },
+    listCategories: function (type) { return invoke('list_categories', { type: type }); },
+    createCategory: function (input) { return invoke('create_category', { input: input }); },
+    updateCategory: function (input) { return invoke('update_category', { input: input }); },
+    deleteCategory: function (id) { return invoke('delete_category', { id: id }); },
+    reorderCategories: function (type, orderedIds) { return invoke('reorder_categories', { type: type, orderedIds: orderedIds }); },
+    restoreBackup: function (input) { return invoke('restore_backup', { input: input }); },
+    createBackup: function () { return invoke('create_backup'); },
+    listDownloads: function () { return invoke('list_downloads'); },
+    enqueueDownload: function (input) { return invoke('enqueue_download', { input: input }); },
+    cancelDownload: function (id) { return invoke('cancel_download', { id: id }); },
+    clearDownloads: function (status) { return invoke('clear_downloads', { status: status }); },
+    getStorageStats: function () { return invoke('get_storage_stats'); },
+    clearChapterCache: function () { return invoke('clear_chapter_cache'); },
+    getPlayerCapabilities: function () { return invoke('get_player_capabilities'); },
+    playNativeVideo: function (input) { return invoke('play_native_video', { input: input }); },
+    getInstalledCustomExtensions: function () { return invoke('get_installed_custom_extensions'); },
+    uninstallExtension: function (id) { return invoke('uninstall_extension', { id: id }); },
+
     // External Mihon (index.pb) & Aniyomi (index.min.json) Repositories
     listExternalRepos: function () { return invoke('list_external_repos'); },
     addExternalRepo: function (input) { return invoke('add_external_repo', { input: input }); },
@@ -115,7 +136,7 @@
     // Optional Suwayomi Bridge check & 1-click extension install + live health ping
     testSuwayomiConnection: function (url, token) { return invoke('test_suwayomi_connection', { url: url, token: token || null }); },
     installSuwayomiExtension: function (pkgName) { return invoke('install_suwayomi_extension', { pkgName: pkgName }); },
-    pingExtensions: function () { return invoke('ping_extensions'); },
+    pingExtensions: function (extraTargets) { return invoke('ping_extensions', { extraTargets: extraTargets }); },
 
     // Built-in Mihon/Aniyomi-style auto-updater (progress: 'kaniyomi:update-progress' DOM events)
     checkForUpdates: function () { return invoke('check_for_updates'); },
@@ -130,7 +151,7 @@
   });
 
   // Backend events → DOM events (best effort; requires the core event plugin, enabled by default).
-  var EVENTS = ['kaniyomi:extensions-changed', 'kaniyomi:ext-host-ready', 'kaniyomi:update-progress'];
+  var EVENTS = ['kaniyomi:extensions-changed', 'kaniyomi:ext-host-ready', 'kaniyomi:update-progress', 'kaniyomi:download-progress'];
   function subscribe() {
     var i = internals();
     if (!i || typeof i.transformCallback !== 'function') return false;

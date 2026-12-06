@@ -16,3 +16,18 @@ pub(crate) async fn can_request_package_installs<R: Runtime>(
 ) -> Result<CanRequestPackageInstallsResponse> {
     app.android_installer().can_request_package_installs()
 }
+
+#[command]
+pub(crate) async fn play_video<R: Runtime>(
+    app: AppHandle<R>,
+    req: PlayVideoRequest,
+) -> Result<PlayVideoResponse> {
+    app.android_installer().play_video(req).await
+}
+
+#[command]
+pub(crate) async fn player_capabilities<R: Runtime>(
+    app: AppHandle<R>,
+) -> Result<PlayerCapabilitiesResponse> {
+    app.android_installer().player_capabilities()
+}

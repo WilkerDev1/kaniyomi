@@ -40,4 +40,23 @@ impl<R: Runtime> AndroidInstaller<R> {
             .run_mobile_plugin("canRequestPackageInstalls", ())
             .map_err(Into::into)
     }
+
+    /// Opens the fullscreen ExoPlayer activity and resolves when the user closes it.
+    /// Async because that can take hours: a blocking call would hold a runtime thread.
+    pub async fn play_video(&self, req: PlayVideoRequest) -> crate::Result<PlayVideoResponse> {
+        if req.url.trim().is_empty() {
+            return Err(crate::Error::EmptyUrl);
+        }
+        self.0
+            .run_mobile_plugin_async("playVideo", req)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Reports the bundled Media3 ExoPlayer version.
+    pub fn player_capabilities(&self) -> crate::Result<PlayerCapabilitiesResponse> {
+        self.0
+            .run_mobile_plugin("playerCapabilities", ())
+            .map_err(Into::into)
+    }
 }

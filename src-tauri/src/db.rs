@@ -3,16 +3,21 @@
 //!
 //! Tables: `library`, `progress`, `external_repos`, `settings`, `extension_state`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde_json::{Map, Value};
 
+use crate::backup::{
+    self, ParsedBackup, ParsedBackupAnime, ParsedBackupCategory, ParsedBackupChapter, ParsedBackupEpisode,
+    ParsedBackupHistory, ParsedBackupManga,
+};
 use crate::models::{
-    headers_from_value, now_ms, validate_media_type, AppSettings, ExternalRepoConfig, LibraryEntry,
-    MediaItemInput, ProgressEntry, ProgressInput, SourceHeaders, DEFAULT_SUWAYOMI_URL, LAN_SUWAYOMI_URL,
+    headers_from_value, now_ms, validate_media_type, AppSettings, BackupRestoreSummary, CategoryEntry,
+    ExternalRepoConfig, LibraryEntry, MediaItemInput, ProgressEntry, ProgressInput, SourceHeaders,
+    DEFAULT_SUWAYOMI_URL, LAN_SUWAYOMI_URL,
 };
 
 pub struct DefaultRepo {
@@ -41,7 +46,7 @@ pub const DEFAULT_REPOS: [DefaultRepo; 2] = [
 ];
 
 /// 2 — `progress.headers` (per-title request headers, see [`SourceHeaders`]).
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS library (
@@ -217,9 +222,26 @@ impl Database {
             )
             .map_err(sql_err)?;
         }
-        if version != SCHEMA_VERSION {
-            conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+        if version < SCHEMA_VERSION {
+            let tx = conn.unchecked_transaction().map_err(sql_err)?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS categories (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    media_type TEXT NOT NULL,
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    hidden INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(name, media_type)
+                );
+                INSERT OR IGNORE INTO categories (name, media_type, sort_order)
+                SELECT category, type, ROW_NUMBER() OVER (PARTITION BY type ORDER BY category) - 1
+                  FROM (SELECT DISTINCT category, type FROM library
+                         WHERE trim(category) <> '' AND category NOT IN ('Default', 'Por defecto'));",
+            )
+            .map_err(sql_err)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(sql_err)?;
+            tx.commit().map_err(sql_err)?;
         }
         Ok(Self {
             conn: Mutex::new(conn),
@@ -512,6 +534,289 @@ impl Database {
         Ok(out)
     }
 
+    fn row_to_category(row: &Row) -> rusqlite::Result<CategoryEntry> {
+        Ok(CategoryEntry {
+            id: row.get("id")?,
+            name: row.get("name")?,
+            media_type: row.get("media_type")?,
+            sort_order: row.get("sort_order")?,
+            hidden: row.get("hidden")?,
+        })
+    }
+
+    fn categories(conn: &Connection, media_type: Option<&str>) -> rusqlite::Result<Vec<CategoryEntry>> {
+        let mut stmt = conn.prepare(
+            "SELECT * FROM categories WHERE (?1 IS NULL OR media_type = ?1)
+              ORDER BY media_type, sort_order, id",
+        )?;
+        let rows = stmt.query_map([media_type], Self::row_to_category)?;
+        rows.collect()
+    }
+
+    pub fn list_categories(&self, media_type: Option<&str>) -> DbResult<Vec<CategoryEntry>> {
+        self.with(|c| Self::categories(c, media_type))
+    }
+
+    pub fn create_category(&self, name: &str, media_type: &str) -> DbResult<CategoryEntry> {
+        let name = checked_category_name(name)?;
+        validate_media_type(media_type)?;
+        self.with(|c| {
+            c.query_row(
+                "INSERT INTO categories (name, media_type, sort_order)
+                 VALUES (?1, ?2, COALESCE((SELECT MAX(sort_order) + 1 FROM categories WHERE media_type = ?2), 0))
+                 RETURNING *",
+                params![name, media_type],
+                Self::row_to_category,
+            )
+        })
+    }
+
+    pub fn update_category(
+        &self,
+        id: i64,
+        name: Option<&str>,
+        hidden: Option<bool>,
+        sort_order: Option<i64>,
+    ) -> DbResult<CategoryEntry> {
+        let name = name.map(checked_category_name).transpose()?;
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let old = tx.query_row("SELECT * FROM categories WHERE id = ?1", [id], Self::row_to_category)?;
+            let entry = tx.query_row(
+                "UPDATE categories SET name = COALESCE(?2, name), hidden = COALESCE(?3, hidden),
+                                       sort_order = COALESCE(?4, sort_order) WHERE id = ?1 RETURNING *",
+                params![id, name, hidden, sort_order],
+                Self::row_to_category,
+            )?;
+            if entry.name != old.name {
+                tx.execute(
+                    "UPDATE library SET category = ?1 WHERE category = ?2 AND type = ?3",
+                    params![entry.name, old.name, old.media_type],
+                )?;
+            }
+            tx.commit()?;
+            Ok(entry)
+        })
+    }
+
+    pub fn delete_category(&self, id: i64) -> DbResult<()> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let old = tx
+                .query_row(
+                    "DELETE FROM categories WHERE id = ?1 RETURNING *",
+                    [id],
+                    Self::row_to_category,
+                )
+                .optional()?;
+            if let Some(old) = old {
+                tx.execute(
+                    "UPDATE library SET category = 'Default' WHERE category = ?1 AND type = ?2",
+                    params![old.name, old.media_type],
+                )?;
+            }
+            tx.commit()
+        })
+    }
+
+    pub fn reorder_categories(&self, media_type: &str, ordered_ids: &[i64]) -> DbResult<Vec<CategoryEntry>> {
+        validate_media_type(media_type)?;
+        let mut seen = HashSet::new();
+        if ordered_ids.iter().any(|id| !seen.insert(*id)) {
+            return Err("Category order contains duplicate IDs".into());
+        }
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let existing = Self::categories(&tx, Some(media_type))?;
+            let rest = existing.iter().map(|entry| entry.id).filter(|id| !seen.contains(id));
+            for (order, id) in ordered_ids.iter().copied().chain(rest).enumerate() {
+                let changed = tx.execute(
+                    "UPDATE categories SET sort_order = ?1 WHERE id = ?2 AND media_type = ?3",
+                    params![order as i64, id, media_type],
+                )?;
+                if changed == 0 {
+                    return Err(rusqlite::Error::QueryReturnedNoRows);
+                }
+            }
+            let entries = Self::categories(&tx, Some(media_type))?;
+            tx.commit()?;
+            Ok(entries)
+        })
+    }
+
+    pub fn set_library_category(&self, media_id: &str, category: &str) -> DbResult<LibraryEntry> {
+        let category = category.trim();
+        let category = if is_default_category(category) {
+            "Default"
+        } else {
+            category
+        };
+        self.with(|c| {
+            c.query_row(
+                "UPDATE library SET category = ?2 WHERE media_id = ?1
+                 RETURNING *, (SELECT COUNT(*) FROM progress p WHERE p.media_id = ?1 AND p.completed = 0) AS unread_count",
+                params![media_id, category],
+                Self::row_to_library,
+            )
+        })
+    }
+
+    pub fn delete_history_entry(&self, media_id: &str, item_url: Option<&str>) -> DbResult<()> {
+        self.with(|c| {
+            c.execute(
+                "DELETE FROM progress WHERE media_id = ?1 AND (?2 IS NULL OR item_url = ?2)",
+                params![media_id, item_url],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn clear_history(&self, media_type: Option<&str>) -> DbResult<()> {
+        if let Some(media_type) = media_type {
+            validate_media_type(media_type)?;
+        }
+        self.with(|c| {
+            c.execute("DELETE FROM progress WHERE (?1 IS NULL OR type = ?1)", [media_type])?;
+            Ok(())
+        })
+    }
+
+    pub fn restore_parsed_backup(&self, parsed: &ParsedBackup) -> DbResult<BackupRestoreSummary> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let mut summary = BackupRestoreSummary {
+                format: parsed.format.clone(),
+                warnings: parsed.warnings.clone(),
+                ..Default::default()
+            };
+            let manga_categories = restore_categories(&tx, "manga", &parsed.manga_categories, &mut summary)?;
+            let anime_categories = restore_categories(&tx, "anime", &parsed.anime_categories, &mut summary)?;
+            let mut mapped_sources = HashSet::new();
+
+            for manga in &parsed.manga {
+                let (source_id, url) = backup_identity(
+                    manga.source_id,
+                    manga.source_name.as_deref(),
+                    &parsed.manga_sources,
+                    &manga.url,
+                    false,
+                    &mut mapped_sources,
+                );
+                let title = BackupTitle::new(source_id, url, "manga", &manga.title, manga.thumbnail_url.as_deref());
+                if manga.favorite {
+                    title.restore_library(
+                        &tx,
+                        manga.author.as_deref(),
+                        manga.status,
+                        manga.date_added,
+                        backup_category_name(&manga_categories, &manga.categories),
+                    )?;
+                    summary.manga_count += 1;
+                }
+                let chapters = manga.chapters.iter().map(|chapter| ProgressEntry {
+                    item_url: absolute_backup_url(&title.source_id, &chapter.url),
+                    item_name: chapter.name.clone(),
+                    item_number: chapter.chapter_number,
+                    position: chapter.last_page_read.max(0) as f64,
+                    total: 0.0,
+                    completed: chapter.read,
+                    updated_at: chapter.last_modified_at,
+                    ..title.progress()
+                });
+                summary.progress_count += title.restore_progress(&tx, chapters, &manga.history)?;
+            }
+
+            for anime in &parsed.anime {
+                let (source_id, url) = backup_identity(
+                    anime.source_id,
+                    anime.source_name.as_deref(),
+                    &parsed.anime_sources,
+                    &anime.url,
+                    true,
+                    &mut mapped_sources,
+                );
+                let title = BackupTitle::new(source_id, url, "anime", &anime.title, anime.thumbnail_url.as_deref());
+                if anime.favorite {
+                    title.restore_library(
+                        &tx,
+                        anime.author.as_deref(),
+                        anime.status,
+                        anime.date_added,
+                        backup_category_name(&anime_categories, &anime.categories),
+                    )?;
+                    summary.anime_count += 1;
+                }
+                let episodes = anime.episodes.iter().map(|episode| ProgressEntry {
+                    item_url: absolute_backup_url(&title.source_id, &episode.url),
+                    item_name: episode.name.clone(),
+                    item_number: episode.episode_number,
+                    position: episode.last_second_seen.max(0) as f64 / 1000.0,
+                    total: episode.total_seconds.max(0) as f64 / 1000.0,
+                    completed: episode.seen,
+                    updated_at: episode.last_modified_at,
+                    ..title.progress()
+                });
+                summary.progress_count += title.restore_progress(&tx, episodes, &anime.history)?;
+            }
+            summary.sources_mapped = mapped_sources.len();
+            tx.commit()?;
+            Ok(summary)
+        })
+    }
+
+    pub fn export_to_parsed_backup(&self) -> DbResult<ParsedBackup> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let mut backup = ParsedBackup {
+                format: backup::FORMAT_KANIYOMI.into(),
+                ..Default::default()
+            };
+            let mut category_orders = HashMap::new();
+            for (media_type, target) in [
+                ("manga", &mut backup.manga_categories),
+                ("anime", &mut backup.anime_categories),
+            ] {
+                let entries = Self::categories(&tx, Some(media_type))?;
+                let mut used_orders = HashSet::new();
+                let distinct_orders = entries.iter().all(|entry| used_orders.insert(entry.sort_order));
+                for (index, category) in entries.into_iter().enumerate() {
+                    // Backup references use order as an identifier, so ties need unique values.
+                    let order = if distinct_orders { category.sort_order } else { index as i64 };
+                    target.push(ParsedBackupCategory {
+                        name: category.name.clone(),
+                        order,
+                        flags: i64::from(category.hidden),
+                    });
+                    category_orders.insert((category.media_type, category.name), order);
+                }
+            }
+
+            let library = {
+                let mut stmt = tx.prepare("SELECT *, NULL AS unread_count FROM library ORDER BY media_id")?;
+                let rows = stmt.query_map([], Self::row_to_library)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let mut titles: BTreeMap<_, _> = library
+                .into_iter()
+                .map(|entry| (entry.media_id.clone(), (Some(entry), Vec::new())))
+                .collect();
+            {
+                let mut stmt = tx.prepare(&format!(
+                    "SELECT p.*, {LIBRARY_DATA_OF_P} FROM progress p ORDER BY p.item_number, p.item_url"
+                ))?;
+                for row in stmt.query_map([], Self::row_to_progress)? {
+                    let row = row?;
+                    titles.entry(row.media_id.clone()).or_default().1.push(row);
+                }
+            }
+            for (library, progress) in titles.into_values() {
+                export_backup_title(&mut backup, &mut category_orders, library, progress);
+            }
+            tx.commit()?;
+            Ok(backup)
+        })
+    }
+
     // ------------------------------------------------------------------ external repos
 
     fn row_to_repo(r: &Row) -> rusqlite::Result<ExternalRepoConfig> {
@@ -633,6 +938,395 @@ impl Database {
             )
         })
         .map(|_| ())
+    }
+}
+
+fn is_default_category(name: &str) -> bool {
+    matches!(name, "" | "Default" | "Por defecto")
+}
+
+fn checked_category_name(name: &str) -> DbResult<&str> {
+    let name = name.trim();
+    if is_default_category(name) {
+        return Err("Choose a non-empty name other than the default category".into());
+    }
+    Ok(name)
+}
+
+fn restore_categories<'a>(
+    conn: &Connection,
+    media_type: &str,
+    categories: &'a [ParsedBackupCategory],
+    summary: &mut BackupRestoreSummary,
+) -> rusqlite::Result<HashMap<i64, &'a str>> {
+    let mut names = HashMap::new();
+    for category in categories {
+        let name = category.name.trim();
+        if is_default_category(name) {
+            continue;
+        }
+        conn.execute(
+            "INSERT INTO categories (name, media_type, sort_order, hidden) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(name, media_type) DO UPDATE SET sort_order = excluded.sort_order, hidden = excluded.hidden",
+            params![
+                name,
+                media_type,
+                category.order,
+                summary.format == backup::FORMAT_KANIYOMI && category.flags & 1 != 0
+            ],
+        )?;
+        names.insert(category.order, name);
+        summary.categories_count += 1;
+    }
+    Ok(names)
+}
+
+fn backup_category_name<'a>(names: &HashMap<i64, &'a str>, orders: &[i64]) -> &'a str {
+    orders
+        .iter()
+        .find_map(|order| names.get(order).copied())
+        .unwrap_or("Default")
+}
+
+fn backup_identity(
+    id: i64,
+    name: Option<&str>,
+    sources: &BTreeMap<i64, String>,
+    url: &str,
+    anime: bool,
+    mapped: &mut HashSet<(bool, i64)>,
+) -> (String, String) {
+    let id_name = name.or_else(|| sources.get(&id).map(String::as_str));
+    let source_id = backup::map_source_id_to_kaniyomi(id, id_name, anime);
+    let source_id = if source_id.starts_with("kaniyomi:suwayomi:") {
+        source_id.trim_start_matches("kaniyomi:").to_owned()
+    } else {
+        source_id
+    };
+    if !source_id.starts_with(backup::BACKUP_SOURCE_PREFIX) {
+        mapped.insert((anime, id));
+    }
+    let url = absolute_backup_url(&source_id, url);
+    (source_id, url)
+}
+
+fn absolute_backup_url(source_id: &str, raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let base = match source_id {
+        "mangadex-en" | "mangadex-es" => "https://mangadex.org",
+        "mangaplus-en" | "mangaplus-es" => "https://mangaplus.shueisha.co.jp",
+        "webtoon-en" => "https://www.webtoons.com",
+        "mangapill-en" => "https://mangapill.com",
+        "mangakatana-en" => "https://mangakatana.com",
+        "manhwaweb-es" => "https://manhwaweb.com",
+        "animeav1-es" => "https://animeav1.com",
+        "jkanime-es" => "https://jkanime.net",
+        "tioanime-es" => "https://tioanime.com",
+        "miruro-en" => "https://miruro.cx",
+        "animeheaven-en" => "https://animeheaven.me",
+        _ => return raw.into(),
+    };
+    let Some(mut resolved) = url::Url::parse(base).ok().and_then(|base| base.join(raw).ok()) else {
+        return raw.into();
+    };
+    if source_id.starts_with("mangadex-") && resolved.host_str() == Some("mangadex.org") {
+        if let Some(id) = resolved.path().strip_prefix("/manga/") {
+            resolved.set_path(&format!("/title/{id}"));
+        }
+    }
+    if source_id.starts_with("mangaplus-") && resolved.host_str() == Some("mangaplus.shueisha.co.jp") {
+        if let Some(path) = resolved.fragment().filter(|path| {
+            path.starts_with("/titles/") || path.starts_with("/viewer/")
+        }).map(str::to_owned) {
+            resolved.set_path(&path);
+            resolved.set_fragment(None);
+        }
+    }
+    resolved.into()
+}
+
+struct BackupTitle<'a> {
+    source_id: String,
+    url: String,
+    media_id: String,
+    media_type: &'a str,
+    title: &'a str,
+    thumbnail: Option<&'a str>,
+}
+
+impl<'a> BackupTitle<'a> {
+    fn new(source_id: String, url: String, media_type: &'a str, title: &'a str, thumbnail: Option<&'a str>) -> Self {
+        let media_id = format!("{source_id}::{url}");
+        Self {
+            source_id,
+            url,
+            media_id,
+            media_type,
+            title,
+            thumbnail,
+        }
+    }
+
+    fn restore_library(
+        &self,
+        conn: &Connection,
+        author: Option<&str>,
+        status: i32,
+        date_added: i64,
+        category: &str,
+    ) -> rusqlite::Result<()> {
+        conn.execute(
+            "INSERT INTO library (media_id, source_id, type, url, title, thumbnail_url, author, status,
+                                  category, added_at, last_updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)
+             ON CONFLICT(media_id) DO UPDATE SET
+               title = excluded.title, thumbnail_url = COALESCE(excluded.thumbnail_url, library.thumbnail_url),
+               author = COALESCE(excluded.author, library.author), status = excluded.status,
+               category = excluded.category, last_updated_at = MAX(library.last_updated_at, excluded.last_updated_at)",
+            params![
+                self.media_id,
+                self.source_id,
+                self.media_type,
+                self.url,
+                self.title,
+                self.thumbnail,
+                author,
+                backup::map_status(status),
+                category,
+                date_added
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn progress(&self) -> ProgressEntry {
+        ProgressEntry {
+            media_id: self.media_id.clone(),
+            source_id: self.source_id.clone(),
+            media_type: self.media_type.into(),
+            media_title: self.title.into(),
+            media_url: self.url.clone(),
+            thumbnail_url: self.thumbnail.map(str::to_owned),
+            item_url: String::new(),
+            item_name: String::new(),
+            item_number: 0.0,
+            position: 0.0,
+            total: 0.0,
+            completed: false,
+            updated_at: 0,
+            headers: None,
+        }
+    }
+
+    fn restore_progress(
+        &self,
+        conn: &Connection,
+        items: impl Iterator<Item = ProgressEntry>,
+        history: &[ParsedBackupHistory],
+    ) -> rusqlite::Result<usize> {
+        let mut history_by_url = BTreeMap::new();
+        for entry in history {
+            let url = absolute_backup_url(&self.source_id, &entry.url);
+            history_by_url
+                .entry(url)
+                .and_modify(|time: &mut i64| *time = (*time).max(entry.last_read))
+                .or_insert(entry.last_read);
+        }
+        let mut count = 0;
+        for mut item in items {
+            let last_read = history_by_url.remove(&item.item_url);
+            if item.item_url.is_empty()
+                || (!item.completed && item.position == 0.0 && item.total == 0.0 && last_read.is_none())
+            {
+                continue;
+            }
+            item.updated_at = last_read.unwrap_or(item.updated_at);
+            upsert_backup_progress(conn, &item)?;
+            count += 1;
+        }
+        for (item_url, updated_at) in history_by_url {
+            if item_url.is_empty() {
+                continue;
+            }
+            // History can reference a chapter absent from the backup. Keep any existing progress.
+            conn.execute(
+                "UPDATE progress SET updated_at = MAX(updated_at, ?3) WHERE media_id = ?1 AND item_url = ?2",
+                params![self.media_id, item_url, updated_at],
+            )
+            .and_then(|updated| {
+                if updated == 0 {
+                    upsert_backup_progress(
+                        conn,
+                        &ProgressEntry {
+                            item_name: item_url.clone(),
+                            item_url,
+                            updated_at,
+                            ..self.progress()
+                        },
+                    )?;
+                }
+                Ok(())
+            })?;
+            count += 1;
+        }
+        conn.execute(
+            "UPDATE library SET last_updated_at = MAX(last_updated_at, COALESCE(
+                 (SELECT MAX(updated_at) FROM progress WHERE media_id = ?1), last_updated_at))
+             WHERE media_id = ?1",
+            [&self.media_id],
+        )?;
+        Ok(count)
+    }
+}
+
+fn upsert_backup_progress(conn: &Connection, item: &ProgressEntry) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO progress (media_id, item_url, source_id, type, media_title, media_url,
+                               thumbnail_url, item_name, item_number, position, total, completed, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+         ON CONFLICT(media_id, item_url) DO UPDATE SET
+           source_id = excluded.source_id, type = excluded.type, media_title = excluded.media_title,
+           media_url = excluded.media_url, thumbnail_url = COALESCE(excluded.thumbnail_url, progress.thumbnail_url),
+           item_name = excluded.item_name, item_number = excluded.item_number,
+           position = excluded.position, total = CASE WHEN excluded.total > 0 THEN excluded.total ELSE progress.total END,
+           completed = excluded.completed, updated_at = excluded.updated_at
+         WHERE excluded.updated_at >= progress.updated_at",
+        params![item.media_id, item.item_url, item.source_id, item.media_type, item.media_title, item.media_url,
+                item.thumbnail_url, item.item_name, item.item_number, item.position, item.total, item.completed, item.updated_at],
+    )?;
+    Ok(())
+}
+
+fn export_backup_title(
+    backup: &mut ParsedBackup,
+    category_orders: &mut HashMap<(String, String), i64>,
+    library: Option<LibraryEntry>,
+    progress: Vec<ProgressEntry>,
+) {
+    let (source, media_type, url, title, thumbnail) = match (library.as_ref(), progress.first()) {
+        (Some(entry), _) => (
+            &entry.source_id,
+            &entry.media_type,
+            &entry.url,
+            &entry.title,
+            &entry.thumbnail_url,
+        ),
+        (None, Some(entry)) => (
+            &entry.source_id,
+            &entry.media_type,
+            &entry.media_url,
+            &entry.media_title,
+            &entry.thumbnail_url,
+        ),
+        (None, None) => return,
+    };
+    // Suwayomi URLs are numeric bridge IDs. Keep the origin distinct from a direct
+    // Android source ID, even when the bridge serves that same Android extension.
+    let (source_id, source_name) = if source.starts_with("suwayomi:") {
+        backup::map_kaniyomi_to_source(&format!("kaniyomi:{source}"))
+    } else {
+        backup::map_kaniyomi_to_source(source)
+    };
+    let history = progress
+        .iter()
+        .map(|entry| ParsedBackupHistory {
+            url: entry.item_url.clone(),
+            last_read: entry.updated_at,
+            read_duration: 0,
+        })
+        .collect();
+    let mut categories = Vec::new();
+    if let Some(entry) = library.as_ref().filter(|entry| !is_default_category(&entry.category)) {
+        let target = if media_type == "anime" {
+            &mut backup.anime_categories
+        } else {
+            &mut backup.manga_categories
+        };
+        let order = category_orders
+            .entry((media_type.clone(), entry.category.clone()))
+            .or_insert_with(|| {
+                let mut order = target.last().map_or(0, |category| category.order.saturating_add(1));
+                while target.iter().any(|category| category.order == order) {
+                    order = order.wrapping_add(1);
+                }
+                target.push(ParsedBackupCategory {
+                    name: entry.category.clone(),
+                    order,
+                    flags: 0,
+                });
+                order
+            });
+        categories.push(*order);
+    }
+    let author = library.as_ref().and_then(|entry| entry.author.clone());
+    let status = library
+        .as_ref()
+        .and_then(|entry| entry.status.as_deref())
+        .map_or(0, backup::map_status_to_code);
+    let date_added = library.as_ref().map_or(0, |entry| entry.added_at);
+    if media_type == "anime" {
+        if let Some(name) = &source_name {
+            backup.anime_sources.insert(source_id, name.clone());
+        }
+        backup.anime.push(ParsedBackupAnime {
+            source_id,
+            source_name,
+            url: url.clone(),
+            title: title.clone(),
+            author,
+            status,
+            thumbnail_url: thumbnail.clone(),
+            date_added,
+            categories,
+            history,
+            favorite: library.is_some(),
+            episodes: progress
+                .iter()
+                .map(|entry| ParsedBackupEpisode {
+                    url: entry.item_url.clone(),
+                    name: entry.item_name.clone(),
+                    seen: entry.completed,
+                    last_second_seen: (entry.position * 1000.0).round() as i64,
+                    total_seconds: (entry.total * 1000.0).round() as i64,
+                    episode_number: entry.item_number,
+                    last_modified_at: entry.updated_at,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+    } else {
+        if let Some(name) = &source_name {
+            backup.manga_sources.insert(source_id, name.clone());
+        }
+        backup.manga.push(ParsedBackupManga {
+            source_id,
+            source_name,
+            url: url.clone(),
+            title: title.clone(),
+            author,
+            status,
+            thumbnail_url: thumbnail.clone(),
+            date_added,
+            categories,
+            history,
+            favorite: library.is_some(),
+            chapters: progress
+                .iter()
+                .map(|entry| ParsedBackupChapter {
+                    url: entry.item_url.clone(),
+                    name: entry.item_name.clone(),
+                    read: entry.completed,
+                    last_page_read: entry.position as i64,
+                    chapter_number: entry.item_number,
+                    last_modified_at: entry.updated_at,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
     }
 }
 
@@ -827,7 +1521,7 @@ mod tests {
         db.save_progress(progress_input("src::/m/9", "/c/1", Some(json!("nope")))).unwrap();
         let rows = db.get_progress_for_media("src::/m/9").unwrap();
         assert_eq!(serde_json::to_value(&rows[0]).unwrap()["headers"], own);
-        assert!(serde_json::to_value(&db.get_progress_for_media("src::/m/3").unwrap()).unwrap().as_array().unwrap().is_empty());
+        assert!(serde_json::to_value(db.get_progress_for_media("src::/m/3").unwrap()).unwrap().as_array().unwrap().is_empty());
     }
 
     #[test]
@@ -871,6 +1565,227 @@ mod tests {
             db.get_history(None).unwrap()[0].headers.as_ref().and_then(|h| h.get("Referer")).map(String::as_str),
             Some("https://site.example/")
         );
+    }
+
+    #[test]
+    fn v3_category_migration_and_mutations_are_type_scoped() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version = 3;
+             INSERT INTO library (media_id, source_id, type, url, title, category, added_at, last_updated_at)
+             VALUES ('m', 'manga-src', 'manga', 'm-url', 'M', 'Reading', 1, 1),
+                    ('a', 'anime-src', 'anime', 'a-url', 'A', 'Reading', 1, 1),
+                    ('d', 'manga-src', 'manga', 'd-url', 'D', 'Por defecto', 1, 1);",
+        )
+        .unwrap();
+        let db = Database::from_connection(conn, AppSettings::defaults(String::new())).unwrap();
+        let categories = db.list_categories(None).unwrap();
+        assert_eq!(categories.len(), 2);
+        let anime = &categories[0];
+        let manga = &categories[1];
+        assert_eq!(manga.media_type, "manga");
+
+        let later = db.create_category("Later", "manga").unwrap();
+        assert!(db.reorder_categories("manga", &[later.id, anime.id]).is_err());
+        assert_eq!(db.list_categories(Some("manga")).unwrap()[0].id, manga.id);
+        let reordered = db.reorder_categories("manga", &[later.id, manga.id]).unwrap();
+        assert_eq!(reordered.iter().map(|c| c.id).collect::<Vec<_>>(), [later.id, manga.id]);
+
+        let renamed = db
+            .update_category(manga.id, Some("Reading now"), Some(true), None)
+            .unwrap();
+        assert!(renamed.hidden);
+        let category_for = |id: &str| {
+            db.get_library()
+                .unwrap()
+                .into_iter()
+                .find(|entry| entry.media_id == id)
+                .unwrap()
+                .category
+        };
+        assert_eq!(category_for("m"), "Reading now");
+        assert_eq!(category_for("a"), "Reading");
+        assert_eq!(db.set_library_category("m", "Later").unwrap().category, "Later");
+        db.delete_category(later.id).unwrap();
+        assert_eq!(category_for("m"), "Default");
+        assert_eq!(category_for("a"), "Reading");
+    }
+
+    #[test]
+    fn restore_and_export_preserve_categories_timestamps_and_existing_headers() {
+        let db = db();
+        let source = "mangadex-es";
+        let url = "https://mangadex.org/title/example";
+        let media_id = format!("{source}::{url}");
+        let chapter = "https://mangadex.org/chapter/c1";
+        let (manga_source, _) = backup::map_kaniyomi_to_source(source);
+        let (anime_source, _) = backup::map_kaniyomi_to_source("animeheaven-en");
+        db.add_to_library(
+            &serde_json::json!({
+                "id": media_id, "sourceId": source, "type": "manga", "url": url,
+                "title": "Manga", "headers": {"Referer": "https://mangadex.org/"},
+            }),
+            None,
+        )
+        .unwrap();
+        db.save_progress(progress_input(
+            &media_id,
+            chapter,
+            Some(serde_json::json!({"X-Test": "keep"})),
+        ))
+        .unwrap();
+        db.save_progress(progress_input(&media_id, "unmentioned", None))
+            .unwrap();
+        db.with(|c| {
+            c.execute(
+                "UPDATE progress SET updated_at = 986 WHERE media_id = ?1 AND item_url = ?2",
+                params![media_id, chapter],
+            )
+        })
+        .unwrap();
+        let parsed = ParsedBackup {
+            format: backup::FORMAT_ANIYOMI.into(),
+            manga_categories: vec![ParsedBackupCategory {
+                name: "Reading".into(),
+                order: 42,
+                flags: 0,
+            }],
+            manga: vec![ParsedBackupManga {
+                source_id: manga_source,
+                title: "Updated".into(),
+                url: "/manga/example".into(),
+                categories: vec![42],
+                chapters: vec![ParsedBackupChapter {
+                    url: "/chapter/c1".into(),
+                    name: "One".into(),
+                    read: true,
+                    last_page_read: 12,
+                    ..Default::default()
+                }],
+                history: vec![ParsedBackupHistory {
+                    url: "/chapter/c1".into(),
+                    last_read: 987,
+                    read_duration: 0,
+                }],
+                ..Default::default()
+            }],
+            anime: vec![ParsedBackupAnime {
+                source_id: anime_source,
+                title: "Anime".into(),
+                url: "/anime.php?1".into(),
+                favorite: false,
+                episodes: vec![ParsedBackupEpisode {
+                    url: "/gate.php#episode".into(),
+                    name: "Episode".into(),
+                    last_second_seen: 1250,
+                    total_seconds: 60_000,
+                    ..Default::default()
+                }],
+                history: vec![ParsedBackupHistory {
+                    url: "/gate.php#episode".into(),
+                    last_read: 654,
+                    read_duration: 0,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let summary = db.restore_parsed_backup(&parsed).unwrap();
+        assert_eq!(
+            (summary.manga_count, summary.anime_count, summary.progress_count),
+            (1, 0, 2)
+        );
+        assert_eq!(summary.sources_mapped, 2);
+        let library = db.get_library().unwrap();
+        assert_eq!(library.len(), 1);
+        assert_eq!(library[0].category, "Reading");
+        assert!(library[0].headers.as_ref().unwrap().contains_key("Referer"));
+        let progress = db.get_progress_for_media(&media_id).unwrap();
+        assert_eq!(progress.len(), 2);
+        let restored = progress.iter().find(|entry| entry.item_url == chapter).unwrap();
+        assert_eq!(
+            (restored.completed, restored.position, restored.updated_at),
+            (true, 12.0, 987)
+        );
+        assert_eq!(restored.headers.as_ref().unwrap()["X-Test"], "keep");
+        let anime_id = "animeheaven-en::https://animeheaven.me/anime.php?1";
+        let anime = db.get_progress_for_media(anime_id).unwrap().remove(0);
+        assert_eq!((anime.position, anime.total, anime.updated_at), (1.25, 60.0, 654));
+
+        let mut older = parsed.clone();
+        older.manga[0].chapters[0].last_page_read = 1;
+        older.manga[0].chapters[0].read = false;
+        older.manga[0].history[0].last_read = 900;
+        older.anime[0].episodes[0].last_second_seen = 100;
+        older.anime[0].episodes[0].total_seconds = 5_000;
+        older.anime[0].history[0].last_read = 600;
+        db.restore_parsed_backup(&older).unwrap();
+        assert_eq!(
+            db.get_progress_for_media(&media_id)
+                .unwrap()
+                .into_iter()
+                .find(|entry| entry.item_url == chapter)
+                .as_ref(),
+            Some(restored)
+        );
+        assert_eq!(db.get_progress_for_media(anime_id).unwrap(), vec![anime]);
+
+        let snapshot = db.export_to_parsed_backup().unwrap();
+        let decoded = backup::decode_backup_bytes(&backup::encode_backup_bytes(&snapshot).unwrap()).unwrap();
+        assert_eq!(decoded.format, backup::FORMAT_KANIYOMI);
+        assert_eq!(decoded.manga[0].categories, [42]);
+        assert_eq!(decoded.manga[0].chapters.len(), 2);
+        assert!(!decoded.anime[0].favorite);
+        assert_eq!(decoded.anime[0].episodes[0].last_second_seen, 1250);
+        db.delete_history_entry(&media_id, Some(chapter)).unwrap();
+        db.clear_history(Some("anime")).unwrap();
+        assert_eq!(db.get_progress_for_media(&media_id).unwrap().len(), 1);
+        assert!(db.get_progress_for_media(anime_id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn backup_keeps_bridge_ids_and_normalizes_manga_plus_fragment_urls() {
+        let original = db();
+        let parsed = ParsedBackup {
+            format: backup::FORMAT_MIHON.into(),
+            manga: vec![ParsedBackupManga {
+                source_id: 1286073245950890830,
+                url: "#/titles/42".into(),
+                title: "MANGA Plus".into(),
+                chapters: vec![ParsedBackupChapter {
+                    url: "#/viewer/10".into(),
+                    read: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        original.restore_parsed_backup(&parsed).unwrap();
+        let media_id = "mangaplus-es::https://mangaplus.shueisha.co.jp/titles/42";
+        assert!(original.is_in_library(media_id).unwrap());
+        let progress = original.get_progress_for_media(media_id).unwrap();
+        assert_eq!(progress[0].item_url, "https://mangaplus.shueisha.co.jp/viewer/10");
+
+        original
+            .add_to_library(
+                &json!({
+                    "id": "suwayomi:1286073245950890830::22",
+                    "sourceId": "suwayomi:1286073245950890830",
+                    "type": "manga",
+                    "url": "22",
+                    "title": "Bridge"
+                }),
+                None,
+            )
+            .unwrap();
+        let exported = original.export_to_parsed_backup().unwrap();
+        let decoded = backup::decode_backup_bytes(&backup::encode_backup_bytes(&exported).unwrap()).unwrap();
+        let restored = db();
+        restored.restore_parsed_backup(&decoded).unwrap();
+        assert!(restored.is_in_library("suwayomi:1286073245950890830::22").unwrap());
+        assert!(restored.is_in_library(media_id).unwrap());
     }
 
     #[test]

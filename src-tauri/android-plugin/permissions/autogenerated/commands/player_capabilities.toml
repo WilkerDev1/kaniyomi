@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-player-capabilities"
+description = "Enables the player_capabilities command without any pre-configured scope."
+commands.allow = ["player_capabilities"]
+
+[[permission]]
+identifier = "deny-player-capabilities"
+description = "Denies the player_capabilities command without any pre-configured scope."
+commands.deny = ["player_capabilities"]

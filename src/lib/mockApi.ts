@@ -4,7 +4,11 @@
  */
 import type {
   AppSettings,
+  BackupCreateResult,
+  CategoryEntry,
   ChapterOrEpisode,
+  CustomExtensionRecord,
+  DownloadTask,
   ExtensionMeta,
   ExternalRepoConfig,
   ExternalRepoExtension,
@@ -125,9 +129,8 @@ function chaptersFor(sourceId: string, mediaUrl: string): ChapterOrEpisode[] {
   });
 }
 
-const SAMPLE_CODE = `import { KaniyomiMangaSource } from '@sdk/base';
-import type { ChapterOrEpisode, MangaPageImage, MediaItem, MediaPage } from '@shared/types';
-import { DEFAULT_SUWAYOMI_URL } from './socialClient';
+const SAMPLE_CODE = `import { KaniyomiMangaSource } from '@kaniyomi/extension-sdk';
+import type { ChapterOrEpisode, MangaPageImage, MediaItem, MediaPage } from '@kaniyomi/types';
 
 /**
  * Tinta Roja — ejemplo de fuente nativa (equivale a un ParsedHttpSource de Mihon).
@@ -228,7 +231,7 @@ export function createMockApi(): KaniyomiApi {
   [makeItem('demo.manga.tintaroja', 1), makeItem('demo.manga.tintaroja', 4), makeItem('demo.anime.cinekani', 2), makeItem('demo.manga.inkharbor', 7)].forEach((it, i) => {
     library.set(it.id, {
       mediaId: it.id, sourceId: it.sourceId, type: it.type, url: it.url, title: it.title, thumbnailUrl: it.thumbnailUrl,
-      author: it.author, status: it.status, category: 'Por defecto', addedAt: Date.now() - i * 3_600_000, lastUpdatedAt: Date.now() - i * 3_600_000,
+      author: it.author, status: it.status, category: ['Leyendo', 'Default', 'Viendo', 'Pendiente'][i], addedAt: Date.now() - i * 3_600_000, lastUpdatedAt: Date.now() - i * 3_600_000,
     });
   });
   {
@@ -237,6 +240,68 @@ export function createMockApi(): KaniyomiApi {
     const a = makeItem('demo.anime.cinekani', 2);
     progress.set(`${a.id}|${a.url}/c/2`, { mediaId: a.id, sourceId: a.sourceId, type: 'anime', mediaTitle: a.title, mediaUrl: a.url, thumbnailUrl: a.thumbnailUrl, itemUrl: `${a.url}/c/2`, itemName: 'Episodio 2', itemNumber: 2, position: 312, total: 634, completed: false, updatedAt: Date.now() - 26 * 3_600_000 });
   }
+
+  // Like the Rust core, the default category is not a row: titles without one store `Default`.
+  let categorySeq = 0;
+  const makeCategory = (name: string, type: MediaType, sortOrder: number): CategoryEntry => ({ id: ++categorySeq, name, type, sortOrder, hidden: false });
+  const categories: CategoryEntry[] = [
+    ...['Leyendo', 'Pendiente', 'Favoritos', 'Completado'].map((n, i) => makeCategory(n, 'manga', i)),
+    ...['Viendo', 'Pendiente', 'En emisión', 'Completado'].map((n, i) => makeCategory(n, 'anime', i)),
+  ];
+  const categoriesOf = (type?: MediaType) =>
+    categories
+      .filter((c) => !type || c.type === type)
+      .sort((a, b) => a.type.localeCompare(b.type) || a.sortOrder - b.sortOrder)
+      .map((c) => ({ ...c }));
+  const categoryById = (id: number) => {
+    const c = categories.find((x) => x.id === id);
+    if (!c) throw new Error('La categoría ya no existe');
+    return c;
+  };
+  const checkedCategoryName = (raw: string, type: MediaType, ownId?: number) => {
+    const name = raw.trim();
+    if (!name) throw new Error('La categoría necesita un nombre');
+    if (categories.some((c) => c.id !== ownId && c.type === type && c.name.toLowerCase() === name.toLowerCase())) {
+      throw new Error(`Ya existe la categoría «${name}»`);
+    }
+    return name;
+  };
+  const moveEntries = (type: MediaType, from: string, to: string) => {
+    for (const e of library.values()) if (e.type === type && e.category === from) e.category = to;
+  };
+
+  const custom = new Map<string, CustomExtensionRecord>();
+
+  const MB = 1024 * 1024;
+  const PAGE_BYTES = 420 * 1024;
+  let chapterCacheBytes = 184 * MB;
+  const downloads = new Map<string, DownloadTask>();
+  {
+    const m = makeItem('demo.manga.tintaroja', 1);
+    [1, 2].forEach((n) => {
+      const id = `${m.id}|${m.url}/c/${n}`;
+      downloads.set(id, { id, mediaId: m.id, sourceId: m.sourceId, type: 'manga', mediaTitle: m.title, mediaUrl: m.url, itemUrl: `${m.url}/c/${n}`, itemName: `Capítulo ${n}`, status: 'completed', progress: 14, total: 14, bytesDownloaded: 14 * PAGE_BYTES, localPath: `demo/${n}`, createdAt: Date.now() - n * 3_600_000 });
+    });
+  }
+  const emitDownload = (task: DownloadTask) => window.dispatchEvent(new CustomEvent<DownloadTask>('kaniyomi:download-progress', { detail: { ...task } }));
+  let downloading = false;
+  /** One task at a time, like a phone on mobile data: enough to watch the queue move. */
+  const pumpDownloads = async () => {
+    if (downloading) return;
+    downloading = true;
+    for (let task = nextQueued(); task; task = nextQueued()) {
+      task.status = 'downloading';
+      while (task.progress < task.total && downloads.get(task.id) === task) {
+        await wait(220);
+        task.progress += 1;
+        task.bytesDownloaded += PAGE_BYTES;
+        if (task.progress === task.total) Object.assign(task, { status: 'completed', localPath: `demo/${encodeURIComponent(task.itemUrl)}` });
+        if (downloads.get(task.id) === task) emitDownload(task);
+      }
+    }
+    downloading = false;
+  };
+  const nextQueued = () => [...downloads.values()].find((t) => t.status === 'queued');
 
   const repos: ExternalRepoConfig[] = [
     { id: 'keiyoushi', name: 'Keiyoushi (Mihon)', url: 'https://raw.githubusercontent.com/keiyoushi/extensions/repo/index.pb', type: 'manga', format: 'pb', enabled: true, addedAt: Date.now() },
@@ -263,7 +328,7 @@ export function createMockApi(): KaniyomiApi {
 
   const api: KaniyomiApi = {
     async getAppInfo() {
-      return { name: 'Kaniyomi', version: '0.1.0', platform: 'web-preview', proxyBaseUrl: '', userExtensionsDir: settings.userExtensionsDir };
+      return { name: 'Kaniyomi', version: '0.3.0', platform: 'web-preview', proxyBaseUrl: '', userExtensionsDir: settings.userExtensionsDir };
     },
     async getSettings() { return settings; },
     async updateSettings(patch) { settings = { ...settings, ...patch }; return settings; },
@@ -289,7 +354,39 @@ export function createMockApi(): KaniyomiApi {
     },
     async installSharedExtension(input) {
       await wait(250);
-      return { filePath: `${settings.userExtensionsDir}/${input.fileName}` };
+      const filePath = `${settings.userExtensionsDir}/${input.fileName}`;
+      const field = (name: string) => new RegExp(`\\b${name}\\s*[=:]\\s*['"]([^'"]+)['"]`).exec(input.code)?.[1];
+      const id = field('id') ?? input.fileName.replace(/\.[cm]?[jt]s$/, '');
+      if (extensions.some((e) => e.id === id && e.isBuiltIn)) return { filePath };
+      const extension: ExtensionMeta = {
+        id,
+        name: field('name') ?? id,
+        type: /KaniyomiAnimeSource/.test(input.code) ? 'anime' : 'manga',
+        lang: field('lang') ?? 'all',
+        version: field('version') ?? '1.0.0',
+        baseUrl: field('baseUrl') ?? '',
+        supportsLatest: true,
+        isBuiltIn: false,
+        enabled: true,
+        sourceOrigin: 'native',
+        filePath,
+      };
+      const at = extensions.findIndex((e) => e.id === id);
+      if (at >= 0) extensions[at] = extension;
+      else extensions.push(extension);
+      custom.set(id, { id, fileName: input.fileName, code: input.code, enabled: true });
+      return { filePath, extension: { ...extension } };
+    },
+    async getInstalledCustomExtensions() {
+      return [...custom.values()].map((c) => ({ ...c, enabled: extensions.find((e) => e.id === c.id)?.enabled !== false }));
+    },
+    async uninstallExtension(id) {
+      await wait(200);
+      const i = extensions.findIndex((e) => e.id === id);
+      if (i < 0) return;
+      if (extensions[i].isBuiltIn) extensions[i].enabled = false;
+      else extensions.splice(i, 1);
+      custom.delete(id);
     },
 
     async getPopular(sourceId, page = 1) { await wait(); return pageOf(sourceId, page); },
@@ -338,13 +435,19 @@ export function createMockApi(): KaniyomiApi {
     },
 
     async getLibrary() { await wait(150); return [...library.values()].sort((a, b) => b.lastUpdatedAt - a.lastUpdatedAt); },
-    async addToLibrary(item, category = 'Por defecto') {
+    async addToLibrary(item, category = 'Default') {
       const entry: LibraryEntry = { mediaId: item.id, sourceId: item.sourceId, type: item.type, url: item.url, title: item.title, thumbnailUrl: item.thumbnailUrl, author: item.author, status: item.status, category, addedAt: Date.now(), lastUpdatedAt: Date.now(), ...(item.headers ? { headers: item.headers } : {}) };
       library.set(item.id, entry);
       return entry;
     },
     async removeFromLibrary(mediaId) { library.delete(mediaId); },
     async isInLibrary(mediaId) { return library.has(mediaId); },
+    async setLibraryCategory(mediaId, category) {
+      const entry = library.get(mediaId);
+      if (!entry) throw new Error('El título no está en la biblioteca');
+      entry.category = category.trim() || 'Default';
+      return { ...entry };
+    },
     async getHistory(limit = 50) {
       await wait(120);
       return [...progress.values()].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, limit);
@@ -356,6 +459,115 @@ export function createMockApi(): KaniyomiApi {
       const lib = library.get(entry.mediaId);
       if (lib) lib.lastUpdatedAt = Date.now();
       return full;
+    },
+    async deleteHistoryEntry(mediaId, itemUrl) {
+      for (const [key, p] of progress) if (p.mediaId === mediaId && (!itemUrl || p.itemUrl === itemUrl)) progress.delete(key);
+    },
+    async clearHistory(type) {
+      for (const [key, p] of progress) if (!type || p.type === type) progress.delete(key);
+    },
+
+    async listCategories(type) { await wait(90); return categoriesOf(type); },
+    async createCategory({ name, type }) {
+      const category = makeCategory(checkedCategoryName(name, type), type, Math.max(-1, ...categoriesOf(type).map((c) => c.sortOrder)) + 1);
+      categories.push(category);
+      return { ...category };
+    },
+    async updateCategory({ id, name, hidden, sortOrder }) {
+      const category = categoryById(id);
+      if (name !== undefined) {
+        const next = checkedCategoryName(name, category.type, id);
+        moveEntries(category.type, category.name, next);
+        category.name = next;
+      }
+      if (hidden !== undefined) category.hidden = hidden;
+      if (sortOrder !== undefined) category.sortOrder = sortOrder;
+      return { ...category };
+    },
+    async deleteCategory(id) {
+      const category = categoryById(id);
+      moveEntries(category.type, category.name, 'Default');
+      categories.splice(categories.indexOf(category), 1);
+    },
+    async reorderCategories(type, orderedIds) {
+      orderedIds.forEach((id, i) => { categoryById(id).sortOrder = i; });
+      return categoriesOf(type);
+    },
+
+    // The preview's copies are JSON: real .tachibk files (gzip + protobuf) need the Rust core.
+    async createBackup(): Promise<BackupCreateResult> {
+      await wait(400);
+      const json = JSON.stringify({ kaniyomiPreview: 1, library: [...library.values()], progress: [...progress.values()], categories });
+      const bytes = new TextEncoder().encode(json);
+      const count = (type: MediaType) => [...library.values()].filter((e) => e.type === type).length;
+      return {
+        fileName: `kaniyomi-${Date.now()}.tachibk`,
+        dataBase64: btoa(Array.from(bytes, (b) => String.fromCharCode(b)).join('')),
+        mangaCount: count('manga'),
+        animeCount: count('anime'),
+        categoriesCount: categories.length,
+      };
+    },
+    async restoreBackup({ dataBase64 }) {
+      await wait(600);
+      let data: { kaniyomiPreview?: number; library: LibraryEntry[]; progress: ProgressEntry[]; categories: CategoryEntry[] };
+      try {
+        data = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(dataBase64), (c) => c.charCodeAt(0))));
+        if (data.kaniyomiPreview !== 1) throw new Error('unknown format');
+      } catch {
+        throw new Error('La vista previa web solo restaura sus propias copias. Abre los .tachibk de Aniyomi o Mihon en la app.');
+      }
+      data.library.forEach((e) => library.set(e.mediaId, e));
+      data.progress.forEach((p) => progress.set(`${p.mediaId}|${p.itemUrl}`, p));
+      const missing = data.categories.filter((c) => !categories.some((x) => x.type === c.type && x.name === c.name));
+      missing.forEach((c) => categories.push(makeCategory(c.name, c.type, c.sortOrder)));
+      return {
+        format: 'kaniyomi',
+        mangaCount: data.library.filter((e) => e.type === 'manga').length,
+        animeCount: data.library.filter((e) => e.type === 'anime').length,
+        categoriesCount: missing.length,
+        progressCount: data.progress.length,
+        sourcesMapped: new Set(data.library.map((e) => e.sourceId)).size,
+        warnings: [],
+      };
+    },
+
+    async listDownloads() { await wait(80); return [...downloads.values()].map((t) => ({ ...t })); },
+    async enqueueDownload({ pages, videoUrl: _videoUrl, headers: _headers, ...item }) {
+      const id = `${item.mediaId}|${item.itemUrl}`;
+      const existing = downloads.get(id);
+      if (existing && existing.status !== 'failed') return { ...existing };
+      const task: DownloadTask = { ...item, id, status: 'queued', progress: 0, total: pages?.length || (item.type === 'anime' ? 40 : 14), bytesDownloaded: 0, createdAt: Date.now() };
+      downloads.set(id, task);
+      emitDownload(task);
+      void pumpDownloads();
+      return { ...task };
+    },
+    async cancelDownload(id) { downloads.delete(id); },
+    async clearDownloads(status = 'all') {
+      for (const [id, t] of downloads) if (status === 'all' || t.status === status) downloads.delete(id);
+    },
+    async getStorageStats() {
+      await wait(120);
+      return {
+        dataDir: '~/.local/share/kaniyomi',
+        cacheBytes: chapterCacheBytes,
+        downloadsBytes: [...downloads.values()].reduce((sum, t) => sum + t.bytesDownloaded, 0),
+        dbBytes: 2.4 * MB,
+        availableBytes: 48_211 * MB,
+        totalBytes: 119_276 * MB,
+      };
+    },
+    async clearChapterCache() {
+      await wait(300);
+      const freedBytes = chapterCacheBytes;
+      chapterCacheBytes = 0;
+      return { freedBytes };
+    },
+
+    async getPlayerCapabilities() { return { available: false, backend: 'webview' }; },
+    async playNativeVideo() {
+      return { ok: false, positionSec: 0, durationSec: 0, completed: false, backend: 'webview', error: 'Vista previa web: no hay reproductor nativo.' };
     },
 
     async listExternalRepos() { return repos.map((r) => ({ ...r })); },
@@ -382,11 +594,12 @@ export function createMockApi(): KaniyomiApi {
       await wait(400);
       return { ok: false, error: 'Vista previa web: requiere la app de escritorio conectada a Suwayomi.' };
     },
-    async pingExtensions() {
+    async pingExtensions(extraTargets = []) {
       await wait(200);
       const now = Date.now();
-      return extensions.map((e) => ({
-        id: e.id,
+      const ids = new Set([...extensions.filter((e) => e.enabled !== false), ...extraTargets].map((t) => t.id));
+      return [...ids].map((id) => ({
+        id,
         status: 'online' as const,
         latencyMs: 42,
         httpStatus: 200,
@@ -395,20 +608,20 @@ export function createMockApi(): KaniyomiApi {
       }));
     },
 
-    // Built-in updater (preview): pretends a signed v0.2.0 exists so the dialog can be designed.
+    // Built-in updater (preview): pretends a signed v0.4.0 exists so the dialog can be designed.
     async checkForUpdates(): Promise<UpdateInfo> {
       await wait(700);
-      const narrow = typeof window !== 'undefined' && window.matchMedia?.('(max-width: 767px)').matches;
+      const narrow = typeof window !== 'undefined' && window.matchMedia?.('(max-width: 839px)').matches;
       return {
         available: true,
-        currentVersion: '0.1.0',
-        latestVersion: '0.2.0',
-        releaseName: 'Kaniyomi v0.2.0 — Marea alta',
+        currentVersion: '0.3.0',
+        latestVersion: '0.4.0',
+        releaseName: 'Kaniyomi v0.4.0 — Marea alta',
         publishedAt: new Date(Date.now() - 2 * 86_400_000).toISOString(),
-        htmlUrl: 'https://github.com/WilkerDev1/kaniyomi/releases/tag/v0.2.0',
+        htmlUrl: 'https://github.com/WilkerDev1/kaniyomi/releases/tag/v0.4.0',
         platform: narrow ? 'android' : 'linux',
-        assetName: narrow ? 'kaniyomi-0.2.0-arm64-v8a.apk' : 'kaniyomi_0.2.0_amd64.AppImage',
-        assetUrl: 'https://github.com/WilkerDev1/kaniyomi/releases/download/v0.2.0/kaniyomi-preview.bin',
+        assetName: narrow ? 'kaniyomi-0.4.0-arm64-v8a.apk' : 'kaniyomi_0.4.0_amd64.AppImage',
+        assetUrl: 'https://github.com/WilkerDev1/kaniyomi/releases/download/v0.4.0/kaniyomi-preview.bin',
         sizeBytes: narrow ? 38_412_288 : 92_274_688,
         sha256: '9f2c4e7a1b3d5f60718293a4b5c6d7e8f9012a3b4c5d6e7f8091a2b3c4d5e6f7',
         signed: true,

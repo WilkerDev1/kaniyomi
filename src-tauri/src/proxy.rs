@@ -20,7 +20,9 @@
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -34,7 +36,8 @@ use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
 use regex::Regex;
 use serde::Deserialize;
-use std::sync::OnceLock;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use url::Url;
@@ -296,6 +299,7 @@ struct ProxyState {
     client: reqwest::Client,
     client_no_redirect: reqwest::Client,
     base_url: String,
+    data_dir: Option<PathBuf>,
 }
 
 pub struct ProxyHandle {
@@ -339,6 +343,10 @@ fn build_no_redirect_client() -> reqwest::Client {
 /// Binds `127.0.0.1:<preferred>` (default 47821) and falls back to an ephemeral port.
 /// Must be called from within a Tokio runtime.
 pub async fn start(preferred_port: u16) -> std::io::Result<ProxyHandle> {
+    start_with_data_dir(preferred_port, None).await
+}
+
+pub async fn start_with_data_dir(preferred_port: u16, data_dir: Option<PathBuf>) -> std::io::Result<ProxyHandle> {
     let port = if preferred_port == 0 { DEFAULT_PROXY_PORT } else { preferred_port };
     let listener = match TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await {
         Ok(l) => l,
@@ -353,6 +361,7 @@ pub async fn start(preferred_port: u16) -> std::io::Result<ProxyHandle> {
         client: build_client(),
         client_no_redirect: build_no_redirect_client(),
         base_url: base_url.clone(),
+        data_dir,
     });
     let app = router(state);
     let (tx, rx) = oneshot::channel::<()>();
@@ -377,6 +386,7 @@ fn router(state: Arc<ProxyState>) -> Router {
         .route("/health", get(health).options(preflight))
         .route("/image", any(image))
         .route("/stream", any(stream))
+        .route("/offline-file", get(offline_file).options(preflight))
         .route(
             "/fetch",
             any(fetch).layer(DefaultBodyLimit::max(MAX_FETCH_REQUEST_BYTES)),
@@ -399,7 +409,7 @@ fn apply_cors(h: &mut HeaderMap) {
     );
     h.insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static("Content-Length, Content-Range, Accept-Ranges, Content-Type"),
+        HeaderValue::from_static("Content-Length, Content-Range, Accept-Ranges, Content-Type, X-Kaniyomi-Cache"),
     );
     h.insert(
         HeaderName::from_static("cross-origin-resource-policy"),
@@ -537,7 +547,16 @@ async fn image(
         .find(|(k, _)| k.eq_ignore_ascii_case("accept"))
         .map(|(_, v)| v.clone())
         .unwrap_or_else(|| "image/avif,image/webp,image/apng,image/*,*/*;q=0.8".into());
-    let mut req_headers = q.headers.clone();
+    let mut req_headers: BTreeMap<_, _> = q
+        .headers
+        .into_iter()
+        .map(|(name, value)| (name.to_ascii_lowercase(), value))
+        .collect();
+    let xor_key = req_headers.remove("x-kaniyomi-xor-key");
+    let xor_mask = match xor_key.as_deref().map(parse_xor_key).transpose() {
+        Ok(key) => key,
+        Err(error) => return json_error(StatusCode::BAD_REQUEST, &error),
+    };
     if let Ok(parsed) = Url::parse(&q.target) {
         if let Some(host) = parsed.host_str() {
             let h = host.to_ascii_lowercase();
@@ -548,20 +567,31 @@ async fn image(
                     || h.ends_with(".mangadex.network"))
             {
                 req_headers.insert(
-                    "User-Agent".into(),
-                    "Kaniyomi/0.1.0 (desktop manga reader; MangaDex API v5 client)".into(),
+                    "user-agent".into(),
+                    "Kaniyomi/0.3.0 (desktop manga reader; MangaDex API v5 client)".into(),
                 );
             }
         }
     }
     // Covers and pages served through an authenticated Suwayomi bridge need the session token.
     if let Some(auth) = crate::suwayomi::bridge_authorization(&q.target) {
-        req_headers.insert("Authorization".into(), auth);
+        req_headers.insert("authorization".into(), auth);
+    }
+    let cache_path = st.data_dir.as_ref().map(|data_dir| {
+        let input = serde_json::to_vec(&(&q.target, &req_headers, &xor_key)).expect("serializable image key");
+        let digest = format!("{:x}", Sha256::digest(input));
+        data_dir.join("cache").join(format!("{digest}.cache"))
+    });
+    if let Some(path) = &cache_path {
+        if let Some(hit) = cached_image(path, &method).await {
+            return hit;
+        }
     }
     let req = st
         .client
         .get(&q.target)
         .headers(upstream_headers(&req_headers, &accept))
+        .header(header::ACCEPT_ENCODING, "identity")
         .timeout(Duration::from_secs(45));
     let upstream = match req.send().await {
         Ok(r) => r,
@@ -575,45 +605,387 @@ async fn image(
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
     {
-        if ct.to_ascii_lowercase().starts_with("text/html") {
+        if matches!(mime_of(ct).as_str(), "text/html" | "application/xhtml+xml") {
             return json_error(
                 StatusCode::BAD_GATEWAY,
                 "Upstream returned HTML instead of an image",
             );
         }
     }
-    let mut out = HeaderMap::new();
-    apply_cors(&mut out);
     let content_type = upstream
         .headers()
         .get(header::CONTENT_TYPE)
         .cloned()
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| HeaderValue::from_static(guess_image_type(&q.target)));
-    out.insert(header::CONTENT_TYPE, content_type);
-    out.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=604800, immutable"),
-    );
-    if upstream.headers().get(header::CONTENT_ENCODING).is_none() {
-        if let Some(len) = upstream.headers().get(header::CONTENT_LENGTH) {
-            out.insert(header::CONTENT_LENGTH, len.clone());
-        }
-    } else if let Some(enc) = upstream.headers().get(header::CONTENT_ENCODING) {
-        out.insert(header::CONTENT_ENCODING, enc.clone());
+    let mut out = image_headers(content_type.clone());
+    if upstream
+        .headers()
+        .get_all(header::CONTENT_ENCODING)
+        .iter()
+        .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
+    {
+        return json_error(StatusCode::BAD_GATEWAY, "Upstream returned an unsupported image encoding");
+    }
+    if let Some(len) = upstream.headers().get(header::CONTENT_LENGTH) {
+        out.insert(header::CONTENT_LENGTH, len.clone());
     }
     if let Some(lm) = upstream.headers().get(header::LAST_MODIFIED) {
         out.insert(header::LAST_MODIFIED, lm.clone());
     }
+    let cache_path = cache_path.filter(|_| upstream.status() == StatusCode::OK);
     let body = if method == Method::HEAD {
         Body::empty()
     } else {
-        Body::from_stream(upstream.bytes_stream())
+        let mut stream = upstream.bytes_stream();
+        let mut bytes = BytesMut::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(err) => return upstream_error(&err),
+            };
+            if bytes.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
+                return json_error(StatusCode::BAD_GATEWAY, "Upstream image exceeds the size limit");
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if let Some(key) = xor_mask {
+            apply_xor_mask(&mut bytes, &key);
+        }
+        if looks_like_html(&bytes) {
+            return json_error(StatusCode::BAD_GATEWAY, "Upstream returned HTML instead of an image");
+        }
+        if let Some(path) = cache_path {
+            if let Err(err) = store_cached_image(&path, &bytes, &content_type).await {
+                log::debug!("[proxy] Could not cache image: {err}");
+            }
+        }
+        set_length(&mut out, bytes.len() as u64);
+        Body::from(bytes.freeze())
     };
     let mut res = Response::new(body);
     *res.status_mut() = StatusCode::OK;
     *res.headers_mut() = out;
     res
+}
+
+pub(crate) const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+
+fn parse_xor_key(hex_key: &str) -> Result<Vec<u8>, String> {
+    if hex_key.is_empty() || hex_key.len() % 2 != 0 || !hex_key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid image XOR key".into());
+    }
+    hex_key
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let digits = std::str::from_utf8(pair).map_err(|err| err.to_string())?;
+            u8::from_str_radix(digits, 16).map_err(|err| err.to_string())
+        })
+        .collect()
+}
+
+pub fn xor_decode_bytes(data: &mut [u8], hex_key: &str) -> Result<(), String> {
+    apply_xor_mask(data, &parse_xor_key(hex_key)?);
+    Ok(())
+}
+
+fn apply_xor_mask(data: &mut [u8], key: &[u8]) {
+    for (byte, mask) in data.iter_mut().zip(key.iter().copied().cycle()) {
+        *byte ^= mask;
+    }
+}
+
+fn image_headers(content_type: HeaderValue) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    apply_cors(&mut headers);
+    headers.insert(header::CONTENT_TYPE, content_type);
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=604800, immutable"),
+    );
+    headers
+}
+
+fn set_length(headers: &mut HeaderMap, size: u64) {
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(size));
+}
+
+pub(crate) fn looks_like_html(body: &[u8]) -> bool {
+    let prefix = &body[..body.len().min(512)];
+    let prefix = String::from_utf8_lossy(prefix).to_ascii_lowercase();
+    let prefix = prefix.trim_start_matches('\u{feff}').trim_start();
+    ["<!doctype html", "<html", "<head", "<body"]
+        .iter()
+        .any(|tag| prefix.starts_with(tag))
+}
+
+fn file_body(reader: impl AsyncRead + Unpin + Send + 'static, len: u64) -> Body {
+    Body::from_stream(futures_util::stream::try_unfold(
+        reader.take(len),
+        |mut reader| async move {
+            let mut buf = BytesMut::with_capacity(64 * 1024);
+            let size = reader.read_buf(&mut buf).await?;
+            Ok::<_, std::io::Error>((size != 0).then(|| (buf.freeze(), reader)))
+        },
+    ))
+}
+
+const MAX_CACHED_MIME_BYTES: usize = 8 * 1024;
+
+async fn cached_image(path: &Path, method: &Method) -> Option<Response> {
+    let mut file = tokio::fs::File::open(path).await.ok()?;
+    let file_len = file.metadata().await.ok()?.len();
+    let mime_len = file.read_u32().await.ok()? as usize;
+    if !(1..=MAX_CACHED_MIME_BYTES).contains(&mime_len) {
+        return None;
+    }
+    let len = file_len.checked_sub(4 + mime_len as u64)?;
+    let mut mime = vec![0; mime_len];
+    file.read_exact(&mut mime).await.ok()?;
+    let content_type = HeaderValue::from_str(std::str::from_utf8(&mime).ok()?).ok()?;
+    let mut headers = image_headers(content_type);
+    set_length(&mut headers, len);
+    headers.insert("x-kaniyomi-cache", HeaderValue::from_static("HIT"));
+    let body = if method == Method::HEAD {
+        Body::empty()
+    } else {
+        file_body(file, len)
+    };
+    Some((headers, body).into_response())
+}
+
+async fn store_cached_image(path: &Path, image: &[u8], content_type: &HeaderValue) -> std::io::Result<()> {
+    static NEXT_PART: AtomicU64 = AtomicU64::new(0);
+
+    let mime = content_type.to_str().map_err(std::io::Error::other)?;
+    if !(1..=MAX_CACHED_MIME_BYTES).contains(&mime.len()) {
+        return Err(std::io::Error::other("Invalid cached image MIME length"));
+    }
+    let parent = path.parent().expect("cache file has parent");
+    tokio::fs::create_dir_all(parent).await?;
+    let part = path.with_extension(format!(
+        "part.{}.{}",
+        std::process::id(),
+        NEXT_PART.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = tokio::fs::File::create_new(&part).await?;
+    let result = async {
+        file.write_u32(mime.len() as u32).await?;
+        file.write_all(mime.as_bytes()).await?;
+        file.write_all(image).await?;
+        file.flush().await?;
+        drop(file);
+        tokio::fs::rename(&part, path).await
+    }
+    .await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&part).await;
+    }
+    result
+}
+
+// ----------------------------------------------------------------------------- /offline-file
+
+fn valid_download_path(path: &str) -> bool {
+    !path.contains(['\\', ':', '\0'])
+        && path.split('/').all(|component| {
+            !matches!(component, "" | "." | "..")
+                && !["queue.json", "manifest.json"]
+                    .iter()
+                    .any(|reserved| component.eq_ignore_ascii_case(reserved))
+                && !component.ends_with(".partial")
+                && !component.ends_with(".removed")
+        })
+}
+
+fn is_offline_media(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "jpg" | "jpeg" | "png" | "webp" | "gif" | "avif" | "bmp"
+            | "mp4" | "m4v" | "webm" | "mkv" | "ts" | "m4s" | "m3u8" | "m3u"
+            | "vtt" | "srt" | "ass" | "ssa" | "key"
+    )
+}
+
+pub fn offline_file_url(base_url: &str, relpath: &str) -> String {
+    format!("{base_url}/offline-file?path={}", urlencode(relpath))
+}
+
+fn rewrite_offline_playlist(playlist: &str, relpath: &str) -> String {
+    let dir = relpath.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let rewrite = |uri: &str| {
+        let uri = uri.strip_prefix("./").unwrap_or(uri);
+        let path = if dir.is_empty() {
+            uri.to_owned()
+        } else {
+            format!("{dir}/{uri}")
+        };
+        if valid_download_path(&path) {
+            offline_file_url("", &path)
+        } else {
+            uri.to_string()
+        }
+    };
+    playlist
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') {
+                uri_attr_regex()
+                    .replace_all(line, |caps: &regex::Captures| {
+                        let uri = caps.get(1).or_else(|| caps.get(2)).map_or("", |m| m.as_str());
+                        format!("URI=\"{}\"", rewrite(uri))
+                    })
+                    .into_owned()
+            } else if trimmed.is_empty() {
+                line.to_owned()
+            } else {
+                rewrite(trimmed)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
+}
+
+fn byte_range(range: &HeaderValue, len: u64) -> Option<(u64, u64)> {
+    let (unit, value) = range.to_str().ok()?.split_once('=')?;
+    if !unit.eq_ignore_ascii_case("bytes") || len == 0 {
+        return None;
+    }
+    let (start, end) = value.split_once('-')?;
+    if start.is_empty() {
+        let suffix: u64 = end.parse().ok()?;
+        return (suffix > 0).then(|| (len.saturating_sub(suffix), len - 1));
+    }
+    let start: u64 = start.parse().ok()?;
+    let end = if end.is_empty() {
+        len - 1
+    } else {
+        end.parse::<u64>().ok()?.min(len - 1)
+    };
+    (start <= end).then_some((start, end))
+}
+
+async fn offline_file(
+    State(st): State<Arc<ProxyState>>,
+    method: Method,
+    request_headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let Some(data_dir) = &st.data_dir else {
+        return json_error(StatusCode::NOT_FOUND, "Offline storage is unavailable");
+    };
+    let Some(relpath) = url::form_urlencoded::parse(query.as_deref().unwrap_or("").as_bytes())
+        .find_map(|(key, val)| (key == "path").then(|| val.into_owned()))
+    else {
+        return json_error(StatusCode::BAD_REQUEST, "Missing download path");
+    };
+    let forbidden = || json_error(StatusCode::FORBIDDEN, "Download type is not allowed");
+    if !is_offline_media(Path::new(&relpath)) {
+        return forbidden();
+    }
+    if !valid_download_path(&relpath) {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid download path");
+    }
+    let not_found = || json_error(StatusCode::NOT_FOUND, "Download not found");
+    let Ok(data_root) = tokio::fs::canonicalize(data_dir).await else {
+        return not_found();
+    };
+    let root = data_root.join("downloads");
+    let Ok(path) = tokio::fs::canonicalize(root.join(&relpath)).await else {
+        return not_found();
+    };
+    let Ok(canonical_relpath) = path.strip_prefix(&root) else {
+        return not_found();
+    };
+    if !is_offline_media(canonical_relpath) {
+        return forbidden();
+    }
+    if !canonical_relpath
+        .to_str()
+        .is_some_and(|p| valid_download_path(&p.replace('\\', "/")))
+    {
+        return not_found();
+    }
+    let Ok(meta) = tokio::fs::metadata(&path).await else {
+        return not_found();
+    };
+    if !meta.is_file() {
+        return not_found();
+    }
+    let Ok(mut file) = tokio::fs::File::open(&path).await else {
+        return not_found();
+    };
+    let lower = relpath.to_ascii_lowercase();
+    let hls = lower.ends_with(".m3u8") || lower.ends_with(".m3u");
+    let mut headers = HeaderMap::new();
+    apply_cors(&mut headers);
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+
+    let (len, mime, playlist) = if hls {
+        let mut playlist = String::new();
+        if (&mut file)
+            .take(MAX_PLAYLIST_BYTES as u64 + 1)
+            .read_to_string(&mut playlist)
+            .await
+            .is_err()
+            || playlist.len() > MAX_PLAYLIST_BYTES
+        {
+            return json_error(StatusCode::BAD_REQUEST, "Invalid downloaded playlist");
+        }
+        let rewritten = rewrite_offline_playlist(&playlist, &relpath);
+        (rewritten.len() as u64, "application/vnd.apple.mpegurl", Some(rewritten))
+    } else {
+        let mime_url = format!("http://localhost/{}", urlencode(&relpath));
+        (
+            meta.len(),
+            guess_media_type(&mime_url).unwrap_or_else(|| guess_image_type(&mime_url)),
+            None,
+        )
+    };
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+
+    let range = request_headers.get(header::RANGE);
+    let (start, length, status) = match range {
+        Some(range) => match byte_range(range, len) {
+            Some((start, end)) => {
+                headers.insert(
+                    header::CONTENT_RANGE,
+                    HeaderValue::from_str(&format!("bytes {start}-{end}/{len}")).unwrap(),
+                );
+                (start, end - start + 1, StatusCode::PARTIAL_CONTENT)
+            }
+            None => {
+                headers.insert(
+                    header::CONTENT_RANGE,
+                    HeaderValue::from_str(&format!("bytes */{len}")).unwrap(),
+                );
+                set_length(&mut headers, 0);
+                return (StatusCode::RANGE_NOT_SATISFIABLE, headers, Body::empty()).into_response();
+            }
+        },
+        None => (0, len, StatusCode::OK),
+    };
+    set_length(&mut headers, length);
+    let body = if method == Method::HEAD {
+        Body::empty()
+    } else if let Some(playlist) = playlist {
+        Body::from(Bytes::from(playlist).slice(start as usize..(start + length) as usize))
+    } else {
+        if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+            return not_found();
+        }
+        file_body(file, length)
+    };
+    (status, headers, body).into_response()
 }
 
 // ----------------------------------------------------------------------------- /stream
@@ -660,6 +1032,13 @@ async fn stream(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
+    if matches!(
+        mime_of(&content_type).as_str(),
+        "text/html" | "application/xhtml+xml" | "image/svg+xml"
+            | "application/javascript" | "text/javascript"
+    ) {
+        return json_error(StatusCode::BAD_GATEWAY, "Upstream returned an active document instead of media");
+    }
     let meta_hls = is_hls_by_meta(final_url.as_str(), &content_type)
         || is_hls_by_meta(&q.target, &content_type);
 
@@ -1172,6 +1551,234 @@ fn too_large_message() -> String {
 mod tests {
     use super::*;
     use axum::routing::get;
+
+    #[test]
+    fn xor_repeats_and_rejects_invalid_keys_without_mutation() {
+        let mut bytes = [0, 1, 2, 3, 4];
+        for invalid in ["", "1", "gg", "é"] {
+            assert!(xor_decode_bytes(&mut bytes, invalid).is_err());
+            assert_eq!(bytes, [0, 1, 2, 3, 4]);
+        }
+        xor_decode_bytes(&mut bytes, "fF01").unwrap();
+        assert_eq!(bytes, [255, 0, 253, 2, 251]);
+        xor_decode_bytes(&mut bytes, "ff01").unwrap();
+        assert_eq!(bytes, [0, 1, 2, 3, 4]);
+    }
+
+    #[tokio::test]
+    async fn image_cache_serves_decrypted_bytes_and_isolates_headers() {
+        let requests = Arc::new(AtomicU64::new(0));
+        let cdn = Router::new()
+            .route(
+                "/page.webp",
+                get({
+                    let requests = requests.clone();
+                    move |headers: HeaderMap| async move {
+                        assert!(!headers.contains_key("x-kaniyomi-xor-key"));
+                        requests.fetch_add(1, Ordering::Relaxed);
+                        let mut bytes = b"RIFF..........WEBP".to_vec();
+                        xor_decode_bytes(&mut bytes, "f0f1").unwrap();
+                        ([(header::CONTENT_TYPE, "image/webp")], bytes)
+                    }
+                }),
+            )
+            .route(
+                "/fake.webp",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "application/octet-stream")],
+                        b"<!DOCTYPE html>".as_slice(),
+                    )
+                }),
+            )
+            .route(
+                "/encoded.webp",
+                get(|| async {
+                    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                    std::io::Write::write_all(&mut gzip, b"<!DOCTYPE html>").unwrap();
+                    (
+                        [(header::CONTENT_TYPE, "application/octet-stream"), (header::CONTENT_ENCODING, "gzip")],
+                        gzip.finish().unwrap(),
+                    )
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, cdn).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let proxy = start_with_data_dir(0, Some(dir.path().into())).await.unwrap();
+        let client = reqwest::Client::new();
+        let image_url =
+            |headers: &str| build_proxy_url(&proxy.base_url, "image", &format!("http://{addr}/page.webp"), headers);
+        let first = client
+            .get(image_url(&hdrs(&[("X-Kaniyomi-Xor-Key", "f0f1")])))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(first.bytes().await.unwrap().as_ref(), b"RIFF..........WEBP");
+        let cached = client
+            .get(image_url(&hdrs(&[("x-kaniyomi-xor-key", "f0f1")])))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cached.headers()["x-kaniyomi-cache"], "HIT");
+        assert_eq!(cached.headers()[header::CONTENT_TYPE], "image/webp");
+        assert_eq!(cached.bytes().await.unwrap().as_ref(), b"RIFF..........WEBP");
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+
+        for bad_key in ["", "f", "g0"] {
+            let response = client
+                .get(image_url(&hdrs(&[("X-Kaniyomi-Xor-Key", bad_key)])))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+
+        let other = client
+            .get(image_url(&hdrs(&[("X-Kaniyomi-Xor-Key", "0000")])))
+            .send()
+            .await
+            .unwrap();
+        assert_ne!(other.bytes().await.unwrap().as_ref(), b"RIFF..........WEBP");
+        assert_eq!(requests.load(Ordering::Relaxed), 2);
+        let uncached = start(0).await.unwrap();
+        for base in [&proxy.base_url, &uncached.base_url] {
+            for path in ["fake.webp", "encoded.webp"] {
+                let response = client
+                    .get(build_proxy_url(base, "image", &format!("http://{addr}/{path}"), ""))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            }
+        }
+        let files: Vec<_> = std::fs::read_dir(dir.path().join("cache"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 2);
+        for path in files {
+            assert_eq!(path.extension().unwrap(), "cache");
+            let contents = std::fs::read(path).unwrap();
+            assert_eq!(u32::from_be_bytes(contents[..4].try_into().unwrap()), 10);
+            assert_eq!(&contents[4..14], b"image/webp");
+            assert_eq!(contents.len(), 14 + b"RIFF..........WEBP".len());
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_rejects_active_documents() {
+        let documents = [
+            "text/html; charset=UTF-8",
+            "Application/XHTML+XML",
+            "image/svg+xml",
+            "application/javascript",
+            "text/javascript",
+        ];
+        let cdn = Router::new().route(
+            "/{index}",
+            get(move |axum::extract::Path(index): axum::extract::Path<usize>| async move {
+                ([(header::CONTENT_TYPE, documents[index])], "active document")
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, cdn).await.unwrap() });
+        let proxy = start(0).await.unwrap();
+        let client = reqwest::Client::new();
+        for index in 0..documents.len() {
+            let url = build_proxy_url(&proxy.base_url, "stream", &format!("http://{addr}/{index}"), "");
+            for method in [Method::GET, Method::HEAD] {
+                let response = client.request(method, &url).send().await.unwrap();
+                assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_files_support_ranges_head_and_jailed_hls() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("downloads");
+        std::fs::create_dir_all(root.join("anime/id")).unwrap();
+        std::fs::write(root.join("anime/id/video.mp4"), b"0123456789").unwrap();
+        std::fs::write(root.join("queue.json"), b"private").unwrap();
+        std::fs::write(root.join("anime/id/manifest.json"), b"private").unwrap();
+        std::fs::write(dir.path().join("outside.mp4"), b"private").unwrap();
+        std::fs::write(
+            root.join("anime/id/video.m3u8"),
+            "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.key\"\n./segment.ts\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path().join("outside.mp4"), root.join("escape.mp4")).unwrap();
+            std::os::unix::fs::symlink(root.join("queue.json"), root.join("alias.mp4")).unwrap();
+        }
+        let proxy = start_with_data_dir(0, Some(dir.path().into())).await.unwrap();
+        let client = reqwest::Client::new();
+        let path = |relative: &str| offline_file_url(&proxy.base_url, relative);
+        let url = path("anime/id/video.mp4");
+
+        let range = client
+            .get(&url)
+            .header(header::RANGE, "bytes=2-5")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(range.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(range.headers()[header::CONTENT_RANGE], "bytes 2-5/10");
+        assert_eq!(range.bytes().await.unwrap().as_ref(), b"2345");
+        let suffix = client.get(&url).header(header::RANGE, "bytes=-2").send().await.unwrap();
+        assert_eq!(suffix.bytes().await.unwrap().as_ref(), b"89");
+        let bad = client
+            .get(&url)
+            .header(header::RANGE, "bytes=10-")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(bad.headers()[header::CONTENT_RANGE], "bytes */10");
+        let head = client.head(url).send().await.unwrap();
+        assert_eq!(head.headers()[header::CONTENT_TYPE], "video/mp4");
+        assert_eq!(head.headers()[header::CONTENT_LENGTH], "10");
+        assert!(head.bytes().await.unwrap().is_empty());
+
+        for invalid in [
+            "../outside.mp4",
+            "/outside.mp4",
+            "escape.mp4",
+        ] {
+            assert!(!client.get(path(invalid)).send().await.unwrap().status().is_success());
+        }
+
+        for forbidden in [
+            "queue.json", "anime/id/manifest.json", "file.tmp", "file.part",
+            "file.html", "file.js", "file.svg",
+        ] {
+            assert_eq!(client.get(path(forbidden)).send().await.unwrap().status(), StatusCode::FORBIDDEN);
+        }
+        #[cfg(unix)]
+        assert_eq!(
+            client.get(path("alias.mp4")).send().await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let playlist = client
+            .get(path("anime/id/video.m3u8"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(playlist.contains(&format!("URI=\"{}\"", offline_file_url("", "anime/id/key.key"))));
+        assert!(playlist.contains(&offline_file_url("", "anime/id/segment.ts")));
+    }
 
     #[test]
     fn header_codec_roundtrip_and_variants() {

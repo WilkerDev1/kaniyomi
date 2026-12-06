@@ -4,8 +4,11 @@ import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
+import android.os.SystemClock
 import android.provider.Settings
+import androidx.activity.result.ActivityResult
 import androidx.core.content.FileProvider
+import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
@@ -19,11 +22,19 @@ class InstallApkArgs {
     var filePath: String? = null
 }
 
+/** Keep in sync with `media3` in build.gradle.kts. */
+private const val MEDIA3_VERSION = "1.5.1"
+
+/** Time the player activity gets to start before a pending `playVideo` is considered lost. */
+private const val PLAYER_LAUNCH_GRACE_MS = 5_000L
+
 /**
  * In-app APK self-update (Android 8–16):
  *  1. `REQUEST_INSTALL_PACKAGES` + per-app "install unknown apps" consent (API 26+).
  *  2. `FileProvider` content:// URI (file:// URIs throw FileUriExposedException on API 24+).
  *  3. `ACTION_VIEW` with the APK MIME type → system package installer.
+ *
+ * Native video: `playVideo` opens [KaniyomiPlayerActivity] and resolves when it is closed.
  */
 @TauriPlugin
 class ApkInstallerPlugin(private val activity: Activity) : Plugin(activity) {
@@ -103,6 +114,76 @@ class ApkInstallerPlugin(private val activity: Activity) : Plugin(activity) {
         val ret = JSObject()
         ret.put("launched", true)
         ret.put("needsPermission", false)
+        invoke.resolve(ret)
+    }
+
+    /** Only touched on the UI thread, where Tauri runs commands and activity callbacks. */
+    private var pendingPlay: Invoke? = null
+    private var pendingPlaySince = 0L
+
+    @Command
+    fun playerCapabilities(invoke: Invoke) {
+        val ret = JSObject()
+        ret.put("available", true)
+        ret.put("backend", KaniyomiPlayerActivity.BACKEND)
+        ret.put("version", "media3-$MEDIA3_VERSION")
+        invoke.resolve(ret)
+    }
+
+    @Command
+    fun playVideo(invoke: Invoke) {
+        val request = try {
+            PlaybackRequest.parse(invoke.getRawArgs())
+        } catch (e: Exception) {
+            invoke.reject("Argumentos inválidos: ${e.message}")
+            return
+        }
+        if (request.url.isEmpty()) {
+            invoke.reject("url es obligatorio")
+            return
+        }
+
+        // Tauri keeps a single activity callback: a second launch would orphan the first promise.
+        pendingPlay?.let { previous ->
+            val launching = SystemClock.elapsedRealtime() - pendingPlaySince < PLAYER_LAUNCH_GRACE_MS
+            if (launching || KaniyomiPlayerActivity.isAlive) {
+                invoke.reject("Ya hay un vídeo en reproducción")
+                return
+            }
+            pendingPlay = null
+            previous.reject("El reproductor se cerró sin devolver un resultado")
+        }
+
+        val intent = Intent(activity, KaniyomiPlayerActivity::class.java)
+            .putExtra(KaniyomiPlayerActivity.EXTRA_REQUEST, invoke.getRawArgs())
+        pendingPlay = invoke
+        pendingPlaySince = SystemClock.elapsedRealtime()
+        try {
+            startActivityForResult(invoke, intent, "onPlayVideoResult")
+        } catch (e: Exception) {
+            pendingPlay = null
+            invoke.reject("No se pudo abrir el reproductor: ${e.message}")
+        }
+    }
+
+    @ActivityCallback
+    fun onPlayVideoResult(invoke: Invoke, result: ActivityResult) {
+        if (pendingPlay !== invoke) return // Already rejected as lost.
+        pendingPlay = null
+
+        val data = result.data
+        if (data == null) {
+            invoke.reject("El reproductor se cerró sin devolver un resultado")
+            return
+        }
+        val error = data.getStringExtra(KaniyomiPlayerActivity.EXTRA_ERROR)
+        val ret = JSObject()
+        ret.put("ok", error == null)
+        ret.put("positionSec", data.getDoubleExtra(KaniyomiPlayerActivity.EXTRA_POSITION_SEC, 0.0))
+        ret.put("durationSec", data.getDoubleExtra(KaniyomiPlayerActivity.EXTRA_DURATION_SEC, 0.0))
+        ret.put("completed", data.getBooleanExtra(KaniyomiPlayerActivity.EXTRA_COMPLETED, false))
+        ret.put("backend", KaniyomiPlayerActivity.BACKEND)
+        if (error != null) ret.put("error", error)
         invoke.resolve(ret)
     }
 

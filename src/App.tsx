@@ -1,5 +1,6 @@
-import { lazy, Suspense, useEffect, useState, type ComponentType } from 'react';
-import { AppProvider, useApp, type ViewKey } from '@/context/AppContext';
+import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react';
+import type { MediaType } from '@shared/types';
+import { AppProvider, useApp, type ModeFilter, type ViewKey } from '@/context/AppContext';
 import { NavRail } from '@/components/NavRail';
 import { TopBar } from '@/components/TopBar';
 import { Toasts } from '@/components/Toasts';
@@ -9,36 +10,101 @@ import { UpdateModal } from '@/components/UpdateModal';
 import { Spinner } from '@/components/ui';
 import { cn } from '@/lib/cn';
 import { LibraryView } from '@/views/LibraryView';
+import { UpdatesView, useScheduledLibraryRefresh } from '@/views/UpdatesView';
 import { BrowseView } from '@/views/BrowseView';
 import { DetailView } from '@/views/DetailView';
 import { ExtensionsView } from '@/views/ExtensionsView';
 import { ExtensionStudioView } from '@/views/ExtensionStudioView';
 import { HistoryView } from '@/views/HistoryView';
+import { DownloadsView } from '@/views/DownloadsView';
+import { CategoriesView } from '@/views/CategoriesView';
+import { StatisticsView } from '@/views/StatisticsView';
 import { SettingsView } from '@/views/SettingsView';
 import { SocialView } from '@/views/SocialView';
-import { MoreMobileView } from '@/views/MoreMobileView';
+import { MoreMobileView, useMoreFlags, type MoreDestination } from '@/views/MoreMobileView';
 
 const MangaReader = lazy(() => import('@/player/MangaReader'));
 const AnimePlayer = lazy(() => import('@/player/AnimePlayer'));
 
-const VIEWS: Record<ViewKey, ComponentType<{ active: boolean }>> = {
-  library: LibraryView,
-  browse: BrowseView,
-  extensions: ExtensionsView,
-  studio: ExtensionStudioView,
-  history: HistoryView,
-  social: SocialView,
-  settings: SettingsView,
-  more: MoreMobileView,
-};
+/** Every other view draws its own heading (Comunidad included), so the shared bar would repeat it. */
+const USES_APP_BAR: ReadonlySet<ViewKey> = new Set(['studio']);
 
 function Shell() {
-  const { view, detail, reader, player, isDesktop, isMobile } = useApp();
+  const app = useApp();
+  const { view, detail, reader, player, isDesktop, isMobile, navigate, goBack, openSettings, openMigration, setMode, toast } = app;
+  const { downloadedOnly } = useMoreFlags();
+  useScheduledLibraryRefresh();
+
   // Keep visited views mounted so Explorar / Taller keep their state between hops.
   const [visited, setVisited] = useState<Set<ViewKey>>(() => new Set([view]));
   useEffect(() => {
     setVisited((prev) => (prev.has(view) ? prev : new Set(prev).add(view)));
   }, [view]);
+
+  const manageCategories = (type: ModeFilter) => {
+    setMode(type); // Categorías opens on the tab of the current type
+    navigate('categories');
+  };
+  const migrate = (item: { type: MediaType; title: string }) => {
+    openMigration(item.type);
+    toast(`Para migrar «${item.title}», elige su fuente de origen`);
+  };
+  const openFromMore = (dest: string) => {
+    switch (dest as MoreDestination) {
+      case 'storage':
+        return openSettings('data');
+      case 'settings':
+        return openSettings('main');
+      case 'player-settings':
+        return openSettings('player');
+      case 'about':
+        return openSettings('about');
+      default:
+        return navigate(dest as Exclude<MoreDestination, 'storage' | 'player-settings' | 'about'>);
+    }
+  };
+
+  const renderView = (key: ViewKey, active: boolean): ReactNode => {
+    switch (key) {
+      case 'anime':
+      case 'manga':
+        return (
+          <LibraryView
+            active={active}
+            mediaType={key}
+            downloadedOnly={downloadedOnly}
+            onManageCategories={manageCategories}
+            onMigrate={migrate}
+            onRestoreBackup={() => openSettings('data')}
+          />
+        );
+      case 'updates':
+        return <UpdatesView active={active} />;
+      case 'browse':
+        return <BrowseView key={app.browseKey} active={active} />;
+      case 'more':
+        return <MoreMobileView active={active} onNavigate={openFromMore} />;
+      case 'social':
+        return <SocialView active={active} />;
+      case 'history':
+        // On desktop Historial is a destination of the rail, not a screen opened from «Más».
+        return <HistoryView active={active} onBack={isMobile ? goBack : undefined} />;
+      case 'downloads':
+        return <DownloadsView active={active} onBack={goBack} />;
+      case 'categories':
+        return <CategoriesView active={active} onBack={goBack} />;
+      case 'statistics':
+        return <StatisticsView active={active} onBack={goBack} />;
+      case 'settings':
+        return <SettingsView active={active} onBack={goBack} />;
+      case 'extensions':
+        return <ExtensionsView active={active} />;
+      case 'studio':
+        return <ExtensionStudioView active={active} />;
+      default:
+        return null; // `library` is resolved by `navigate`
+    }
+  };
 
   return (
     <div className={cn('flex h-full overflow-hidden bg-canvas text-bone', isMobile && 'flex-col')}>
@@ -50,11 +116,10 @@ function Shell() {
         )}
       >
         {!isDesktop && <PreviewBanner />}
-        {/* Mobile: «Más» and the detail screen carry their own headers (Mihon-style). */}
-        {!(isMobile && (view === 'more' || detail)) && <TopBar />}
+        {/* Always mounted: it owns the global shortcuts. */}
+        <TopBar hidden={Boolean(detail) || !USES_APP_BAR.has(view)} />
         <main className="relative min-h-0 flex-1">
           {[...visited].map((key) => {
-            const View = VIEWS[key];
             const active = key === view && !detail;
             return (
               <section
@@ -62,18 +127,24 @@ function Shell() {
                 className={cn('absolute inset-0 bg-canvas', key === view ? 'block' : 'hidden')}
                 aria-hidden={!active}
               >
-                <View active={active} />
+                {renderView(key, active)}
               </section>
             );
           })}
           {detail && (
             <section className="absolute inset-0 z-10 bg-canvas">
-              <DetailView key={`${detail.sourceId}::${detail.url}`} target={detail} />
+              <DetailView
+                key={`${detail.sourceId}::${detail.url}`}
+                target={detail}
+                downloadedOnly={downloadedOnly}
+                onMigrate={migrate}
+                onManageCategories={manageCategories}
+              />
             </section>
           )}
         </main>
       </div>
-      {isMobile && !detail && <MobileNavBar />}
+      {isMobile && !detail && !reader && !player && <MobileNavBar />}
 
       <Suspense
         fallback={

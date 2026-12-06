@@ -1,7 +1,7 @@
 [package]
 name = "kaniyomi-android-installer"
 version = "0.1.0"
-description = "Kaniyomi Tauri v2 plugin: native Android in-app APK self-update (FileProvider + REQUEST_INSTALL_PACKAGES)."
+description = "Kaniyomi Tauri v2 plugin: native Android in-app APK self-update (FileProvider + REQUEST_INSTALL_PACKAGES) and Media3 ExoPlayer video player."
 authors = ["WilkerDev1"]
 license = "Apache-2.0"
 edition = "2021"

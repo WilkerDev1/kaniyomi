@@ -1,38 +1,214 @@
 @import "tailwindcss";
 
 /* ──────────────────────────────────────────────────────────────
-   Kaniyomi · Warm Obsidian Ink design tokens
+   Kaniyomi · Material 3
+   Color roles are ported from Aniyomi (src/theme/m3Palettes.ts).
+   The values below are Naranja Kaniyomi · Dark, so the first paint is right;
+   applyM3Theme() overrides them on <html> for any other theme or mode.
    ────────────────────────────────────────────────────────────── */
+
+/* Android and many Linux desktops ship Roboto; this copy loads only when it is missing. */
+@font-face {
+  font-family: "Kaniyomi Roboto";
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  src: url("https://fonts.gstatic.com/s/roboto/v51/KFO7CnqEu92Fr1ME7kSn66aGLdTylUAMa3KUBGEe.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: "Kaniyomi Roboto";
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  src: url("https://fonts.gstatic.com/s/roboto/v51/KFO7CnqEu92Fr1ME7kSn66aGLdTylUAMa3yUBA.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+:root {
+  color-scheme: dark;
+
+  --md-primary: #ffb59d;
+  --md-on-primary: #5f1600;
+  --md-primary-container: #862200;
+  --md-on-primary-container: #ffdbcf;
+  --md-inverse-primary: #ae3200;
+  --md-secondary: #ffb59d;
+  --md-on-secondary: #5f1600;
+  --md-secondary-container: #862200;
+  --md-on-secondary-container: #ffdbcf;
+  --md-tertiary: #d7c68d;
+  --md-on-tertiary: #3a2f05;
+  --md-tertiary-container: #524619;
+  --md-on-tertiary-container: #f5e2a7;
+  --md-background: #211a18;
+  --md-on-background: #ede0dd;
+  --md-surface: #211a18;
+  --md-on-surface: #ede0dd;
+  --md-surface-variant: #332723;
+  --md-on-surface-variant: #d8c2bc;
+  --md-surface-tint: #ffb59d;
+  --md-inverse-surface: #ede0dd;
+  --md-inverse-on-surface: #211a18;
+  --md-error: #f2b8b5;
+  --md-on-error: #601410;
+  --md-error-container: #8c1d18;
+  --md-on-error-container: #f9dedc;
+  --md-outline: #a08c87;
+  --md-outline-variant: #49454f;
+  --md-scrim: #000000;
+  --md-surface-container-lowest: #2e221f;
+  --md-surface-container-low: #312521;
+  --md-surface-container: #332723;
+  --md-surface-container-high: #413531;
+  --md-surface-container-highest: #4c403d;
+
+  /* System bar insets. Read these, never env() directly, so a parent that already
+     padded for an inset can zero it for its children (see "inset consumption" below).
+     --native-inset-* lets the Android host inject values on WebViews without env() support. */
+  --m3-safe-top: max(env(safe-area-inset-top, 0px), var(--native-inset-top, 0px));
+  --m3-safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--native-inset-bottom, 0px));
+  --m3-safe-left: env(safe-area-inset-left, 0px);
+  --m3-safe-right: env(safe-area-inset-right, 0px);
+
+  /* Height of the bottom navigation bar while one is mounted (excluding the inset). */
+  --m3-nav-height: 0px;
+
+  /* Syntax colors (code viewer, JSON tree) */
+  --tok-kw: #ff9a66;
+  --tok-str: #c9d68f;
+  --tok-num: #f0b44c;
+  --tok-fn: #ffd2b3;
+  --tok-type: #8fc7c0;
+  --tok-null: #c792ea;
+}
+:root[data-m3-mode="light"] {
+  --tok-kw: #a83a00;
+  --tok-str: #4b6300;
+  --tok-num: #7a5200;
+  --tok-fn: #7a3512;
+  --tok-type: #00695f;
+  --tok-null: #7b3fa8;
+}
+:root:has(.m3-nav-bar) {
+  --m3-nav-height: 80px;
+}
+
+/* md-* utilities reference the live --md-* role, so they also follow scoped overrides. */
+@theme inline {
+  --color-md-primary: var(--md-primary);
+  --color-md-on-primary: var(--md-on-primary);
+  --color-md-primary-container: var(--md-primary-container);
+  --color-md-on-primary-container: var(--md-on-primary-container);
+  --color-md-inverse-primary: var(--md-inverse-primary);
+  --color-md-secondary: var(--md-secondary);
+  --color-md-on-secondary: var(--md-on-secondary);
+  --color-md-secondary-container: var(--md-secondary-container);
+  --color-md-on-secondary-container: var(--md-on-secondary-container);
+  --color-md-tertiary: var(--md-tertiary);
+  --color-md-on-tertiary: var(--md-on-tertiary);
+  --color-md-tertiary-container: var(--md-tertiary-container);
+  --color-md-on-tertiary-container: var(--md-on-tertiary-container);
+  --color-md-background: var(--md-background);
+  --color-md-on-background: var(--md-on-background);
+  --color-md-surface: var(--md-surface);
+  --color-md-on-surface: var(--md-on-surface);
+  --color-md-surface-variant: var(--md-surface-variant);
+  --color-md-on-surface-variant: var(--md-on-surface-variant);
+  --color-md-surface-tint: var(--md-surface-tint);
+  --color-md-inverse-surface: var(--md-inverse-surface);
+  --color-md-inverse-on-surface: var(--md-inverse-on-surface);
+  --color-md-error: var(--md-error);
+  --color-md-on-error: var(--md-on-error);
+  --color-md-error-container: var(--md-error-container);
+  --color-md-on-error-container: var(--md-on-error-container);
+  --color-md-outline: var(--md-outline);
+  --color-md-outline-variant: var(--md-outline-variant);
+  --color-md-scrim: var(--md-scrim);
+  --color-md-surface-container-lowest: var(--md-surface-container-lowest);
+  --color-md-surface-container-low: var(--md-surface-container-low);
+  --color-md-surface-container: var(--md-surface-container);
+  --color-md-surface-container-high: var(--md-surface-container-high);
+  --color-md-surface-container-highest: var(--md-surface-container-highest);
+}
+
 @theme {
-  --font-display: "Space Grotesk", ui-sans-serif, system-ui, sans-serif;
-  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-sans: Roboto, "Kaniyomi Roboto", "Noto Sans", "Noto Sans JP", "Noto Sans CJK JP", system-ui, sans-serif;
+  --font-display: var(--font-sans);
+  --font-mono: "JetBrains Mono", "Roboto Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 
-  --color-canvas: #0f0d0c;
-  --color-panel: #171412;
-  --color-card: #211c19;
-  --color-raised: #29221e;
-  --color-line: #2c2520;
-  --color-line-strong: #3e342d;
-  --color-crab: #ff6a1a;
-  --color-crab-deep: #d4520c;
-  --color-glow: #ff9b5e;
-  --color-bone: #f5efe9;
-  --color-muted: #9e9289;
-  --color-faint: #6c625b;
-  --color-jade: #63c493;
-  --color-amber: #f0b44c;
-  --color-danger: #f0604d;
+  /* M3 type scale → text-title-large, text-body-medium, … */
+  --text-headline-small: 24px;
+  --text-headline-small--line-height: 32px;
+  --text-headline-small--font-weight: 400;
+  --text-title-large: 22px;
+  --text-title-large--line-height: 28px;
+  --text-title-large--font-weight: 400;
+  --text-title-medium: 16px;
+  --text-title-medium--line-height: 24px;
+  --text-title-medium--letter-spacing: 0.15px;
+  --text-title-medium--font-weight: 500;
+  --text-title-small: 14px;
+  --text-title-small--line-height: 20px;
+  --text-title-small--letter-spacing: 0.1px;
+  --text-title-small--font-weight: 500;
+  --text-body-large: 16px;
+  --text-body-large--line-height: 24px;
+  --text-body-large--letter-spacing: 0.15px;
+  --text-body-large--font-weight: 400;
+  --text-body-medium: 14px;
+  --text-body-medium--line-height: 20px;
+  --text-body-medium--letter-spacing: 0.25px;
+  --text-body-medium--font-weight: 400;
+  --text-body-small: 12px;
+  --text-body-small--line-height: 16px;
+  --text-body-small--letter-spacing: 0.4px;
+  --text-body-small--font-weight: 400;
+  --text-label-large: 14px;
+  --text-label-large--line-height: 20px;
+  --text-label-large--letter-spacing: 0.1px;
+  --text-label-large--font-weight: 500;
+  --text-label-medium: 12px;
+  --text-label-medium--line-height: 16px;
+  --text-label-medium--letter-spacing: 0.5px;
+  --text-label-medium--font-weight: 500;
+  --text-label-small: 11px;
+  --text-label-small--line-height: 16px;
+  --text-label-small--letter-spacing: 0.5px;
+  --text-label-small--font-weight: 500;
 
-  --shadow-poster: 0 18px 40px -18px rgb(0 0 0 / 0.85), 0 0 0 1px rgb(255 106 26 / 0.35);
-  --shadow-float: 0 24px 60px -20px rgb(0 0 0 / 0.9);
+  /* Legacy tokens, derived from the active roles. Prefer md-* in new code. */
+  --color-ink: var(--md-background);
+  --color-canvas: var(--md-background);
+  --color-panel: var(--md-surface-container-low);
+  --color-card: var(--md-surface-container);
+  --color-raised: var(--md-surface-container-high);
+  --color-line: var(--md-outline-variant);
+  --color-line-strong: var(--md-outline);
+  --color-crab: var(--md-primary);
+  --color-crab-deep: color-mix(in srgb, var(--md-primary) 88%, var(--md-on-primary));
+  --color-glow: var(--md-primary);
+  --color-bone: var(--md-on-surface);
+  --color-muted: var(--md-on-surface-variant);
+  --color-faint: color-mix(in srgb, var(--md-on-surface-variant) 78%, var(--md-surface));
+  --color-jade: #7fd6a6;
+  --color-amber: #f2bf62;
+  --color-danger: var(--md-error);
 
-  --animate-fade-up: fade-up 0.38s cubic-bezier(0.2, 0.8, 0.2, 1) both;
-  --animate-fade-in: fade-in 0.25s ease-out both;
+  --shadow-poster: 0 1px 3px rgb(0 0 0 / 0.3), 0 4px 8px 3px rgb(0 0 0 / 0.15);
+  --shadow-float: 0 2px 3px rgb(0 0 0 / 0.3), 0 6px 10px 4px rgb(0 0 0 / 0.15);
+
+  --ease-m3-standard: cubic-bezier(0.2, 0, 0, 1);
+  --ease-m3-decelerate: cubic-bezier(0.05, 0.7, 0.1, 1);
+
+  --animate-fade-up: fade-up 0.3s cubic-bezier(0.05, 0.7, 0.1, 1) both;
+  --animate-fade-in: fade-in 0.2s ease-out both;
   --animate-shimmer: shimmer 1.6s linear infinite;
-  --animate-slide-in-right: slide-in-right 0.28s cubic-bezier(0.2, 0.8, 0.2, 1) both;
-  --animate-drawer-in: drawer-in 0.28s cubic-bezier(0.2, 0.8, 0.2, 1) both;
-  --animate-sheet-up: sheet-up 0.32s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  --animate-slide-in-right: slide-in-right 0.28s cubic-bezier(0.05, 0.7, 0.1, 1) both;
+  --animate-drawer-in: drawer-in 0.3s cubic-bezier(0.05, 0.7, 0.1, 1) both;
+  --animate-sheet-up: sheet-up 0.35s cubic-bezier(0.05, 0.7, 0.1, 1) both;
+  --animate-m3-dialog: m3-dialog 0.3s cubic-bezier(0.05, 0.7, 0.1, 1) both;
+  --animate-m3-menu: m3-menu 0.16s cubic-bezier(0.2, 0, 0, 1) both;
 
   @keyframes fade-up {
     from { opacity: 0; transform: translateY(8px); }
@@ -58,6 +234,14 @@
     from { opacity: 0; transform: translateX(24px); }
     to { opacity: 1; transform: translateX(0); }
   }
+  @keyframes m3-dialog {
+    from { opacity: 0; transform: scale(0.92); }
+    to { opacity: 1; transform: scale(1); }
+  }
+  @keyframes m3-menu {
+    from { opacity: 0; transform: scale(0.9); }
+    to { opacity: 1; transform: scale(1); }
+  }
 }
 
 @layer base {
@@ -69,15 +253,12 @@
   body {
     margin: 0;
     overflow: hidden;
-    background: var(--color-canvas);
-    color: var(--color-bone);
     font-family: var(--font-sans);
-    font-feature-settings: "ss01", "cv11";
     -webkit-font-smoothing: antialiased;
+    -webkit-tap-highlight-color: transparent;
   }
   h1, h2, h3, h4 {
-    font-family: var(--font-display);
-    letter-spacing: -0.01em;
+    font-family: var(--font-sans);
   }
   button {
     cursor: pointer;
@@ -86,13 +267,11 @@
     cursor: not-allowed;
   }
   :focus-visible {
-    outline: 2px solid var(--color-crab);
+    outline: 2px solid var(--md-primary);
     outline-offset: 2px;
-    border-radius: 6px;
   }
   ::selection {
-    background: rgb(255 106 26 / 0.3);
-    color: #ffc9a6;
+    background: color-mix(in srgb, var(--md-primary) 32%, transparent);
   }
   img {
     user-select: none;
@@ -100,28 +279,58 @@
 }
 
 @layer components {
-  /* thin warm scrollbars */
-  .k-scroll {
-    scrollbar-width: thin;
-    scrollbar-color: var(--color-line-strong) transparent;
+  /* ───── Material state layer + ripple ─────
+     Tints the element with its own text color: 8% hover, 10% focus / press.
+     The ripple starts at --m3-ripple-x/y, written by m3Ripple() on pointerdown. */
+  :where(.m3-state-layer) {
+    position: relative;
   }
-  .k-scroll::-webkit-scrollbar {
-    width: 10px;
-    height: 10px;
+  .m3-state-layer::before,
+  .m3-state-layer::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    background: currentColor;
+    opacity: 0;
+    pointer-events: none;
   }
-  .k-scroll::-webkit-scrollbar-thumb {
-    background: var(--color-line-strong);
-    border-radius: 999px;
-    border: 3px solid transparent;
-    background-clip: content-box;
+  .m3-state-layer::before {
+    transition: opacity 0.15s linear;
   }
-  .k-scroll::-webkit-scrollbar-thumb:hover {
-    background-color: #5a4b41;
+  .m3-state-layer::after {
+    clip-path: circle(0% at var(--m3-ripple-x, 50%) var(--m3-ripple-y, 50%));
+    transition: opacity 0.35s linear, clip-path 0s linear 0.35s;
   }
-  .k-scroll::-webkit-scrollbar-track {
-    background: transparent;
+  @media (hover: hover) {
+    .m3-state-layer:not(:disabled, [aria-disabled="true"]):hover::before {
+      opacity: 0.08;
+    }
+  }
+  .m3-state-layer:focus-visible::before {
+    opacity: 0.1;
+  }
+  .m3-state-layer:not(:disabled, [aria-disabled="true"]):active::after {
+    opacity: 0.12;
+    clip-path: circle(150% at var(--m3-ripple-x, 50%) var(--m3-ripple-y, 50%));
+    transition: opacity 0s, clip-path 0.4s cubic-bezier(0.2, 0, 0, 1);
   }
 
+  /* ───── System bar insets ───── */
+  .m3-safe-top { padding-top: var(--m3-safe-top); }
+  .m3-safe-bottom { padding-bottom: var(--m3-safe-bottom); }
+  .m3-safe-x {
+    padding-left: var(--m3-safe-left);
+    padding-right: var(--m3-safe-right);
+  }
+  /* Scroll padding so the last row clears an M3ExtendedFab (56px + 16px margins). */
+  .m3-fab-clearance { padding-bottom: calc(88px + var(--m3-safe-bottom)); }
+
+  /* ───── Scrollbars ───── */
+  .k-scroll {
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in srgb, var(--md-on-surface-variant) 45%, transparent) transparent;
+  }
   .k-noscroll {
     scrollbar-width: none;
   }
@@ -132,17 +341,18 @@
   .k-skeleton {
     background: linear-gradient(
       90deg,
-      var(--color-card) 0%,
-      #2b241f 45%,
-      var(--color-card) 90%
+      var(--md-surface-container) 0%,
+      var(--md-surface-container-highest) 45%,
+      var(--md-surface-container) 90%
     );
     background-size: 200% 100%;
     animation: var(--animate-shimmer);
   }
 
-  /* Seigaiha wave pattern used as a whisper-quiet texture */
+  /* Seigaiha wave texture (legacy screens) */
   .k-seigaiha {
-    background-image: radial-gradient(circle at 50% 100%, transparent 38%, rgb(255 106 26 / 0.06) 39%, rgb(255 106 26 / 0.06) 41%, transparent 42%, transparent 54%, rgb(255 106 26 / 0.045) 55%, rgb(255 106 26 / 0.045) 57%, transparent 58%);
+    --k-wave: color-mix(in srgb, var(--md-primary) 5%, transparent);
+    background-image: radial-gradient(circle at 50% 100%, transparent 38%, var(--k-wave) 39%, var(--k-wave) 41%, transparent 42%, transparent 54%, var(--k-wave) 55%, var(--k-wave) 57%, transparent 58%);
     background-size: 44px 22px;
   }
 
@@ -161,48 +371,101 @@
     appearance: none;
     height: 4px;
     border-radius: 999px;
-    background: linear-gradient(to right, var(--color-crab) var(--fill, 0%), rgb(255 255 255 / 0.14) var(--fill, 0%));
+    background: linear-gradient(to right, var(--md-primary) var(--fill, 0%), color-mix(in srgb, var(--md-on-surface) 22%, transparent) var(--fill, 0%));
     outline: none;
     cursor: pointer;
   }
   .k-range::-webkit-slider-thumb {
     -webkit-appearance: none;
-    width: 14px;
-    height: 14px;
+    width: 16px;
+    height: 16px;
     border-radius: 999px;
-    background: var(--color-bone);
-    border: 3px solid var(--color-crab);
-    box-shadow: 0 0 0 4px rgb(255 106 26 / 0.18);
-    transition: transform 0.15s;
+    background: var(--md-primary);
+    transition: box-shadow 0.15s;
   }
   .k-range::-webkit-slider-thumb:hover {
-    transform: scale(1.15);
+    box-shadow: 0 0 0 8px color-mix(in srgb, var(--md-primary) 12%, transparent);
   }
   .k-range::-moz-range-thumb {
-    width: 10px;
-    height: 10px;
+    width: 16px;
+    height: 16px;
+    border: 0;
     border-radius: 999px;
-    background: var(--color-bone);
-    border: 3px solid var(--color-crab);
+    background: var(--md-primary);
+  }
+  .k-range:focus-visible::-webkit-slider-thumb {
+    box-shadow: 0 0 0 8px color-mix(in srgb, var(--md-primary) 20%, transparent);
   }
 
   .k-code-line:hover {
-    background: rgb(255 106 26 / 0.05);
+    background: color-mix(in srgb, var(--md-on-surface) 5%, transparent);
   }
 
   /* lightweight TS syntax palette */
-  .tok-kw { color: #ff8a4c; }
-  .tok-str { color: #c9d68f; }
-  .tok-num { color: #f0b44c; }
-  .tok-com { color: #6c625b; font-style: italic; }
-  .tok-fn { color: #ffd2b3; }
-  .tok-type { color: #8fc7c0; }
-  .tok-punct { color: #9e9289; }
+  .tok-kw { color: var(--tok-kw); }
+  .tok-str { color: var(--tok-str); }
+  .tok-num { color: var(--tok-num); }
+  .tok-com { color: var(--color-faint); font-style: italic; }
+  .tok-fn { color: var(--tok-fn); }
+  .tok-type { color: var(--tok-type); }
+  .tok-punct { color: var(--md-on-surface-variant); }
+}
+
+/* ──────────────────────────────────────────────────────────────
+   Legacy bridge (unlayered, so it wins over utilities)
+   Screens that predate the M3 system hard-code a few dark-only colors.
+   Remap them to roles so those screens also work in light and in every theme.
+   Each rule can go once no screen uses that class.
+   ────────────────────────────────────────────────────────────── */
+body {
+  background: var(--md-background);
+  color: var(--md-on-background);
+}
+
+/* Inset consumption: a shell that already padded for a system bar zeroes it for its children. */
+.pt-\[env\(safe-area-inset-top\)\] { --m3-safe-top: 0px; }
+.pb-\[env\(safe-area-inset-bottom\)\] { --m3-safe-bottom: 0px; }
+.pl-\[env\(safe-area-inset-left\)\] { --m3-safe-left: 0px; }
+.pr-\[env\(safe-area-inset-right\)\] { --m3-safe-right: 0px; }
+
+/* Text and thumbs drawn on the accent */
+.text-\[\#1a0d05\] { color: var(--md-on-primary); }
+.bg-\[\#1a0d05\] { background-color: var(--md-on-primary); }
+.hover\:bg-\[\#ff7a30\]:hover { background-color: color-mix(in srgb, var(--md-primary) 92%, var(--md-on-primary)); }
+
+/* Hard-coded dark surfaces */
+.bg-\[\#0c0a09\] { background-color: var(--md-surface-container-lowest); }
+.bg-\[\#1c1613\] { background-color: var(--md-surface-container-high); }
+.from-\[\#2a1a10\] { --tw-gradient-from: var(--md-surface-container-high); }
+.to-\[\#160f0b\] { --tw-gradient-to: var(--md-surface-container); }
+
+/* --color-white flips with the mode for overlays; solid white and text on artwork must not. */
+.text-white, .hover\:text-white:hover { color: #fff; }
+.bg-white { background-color: #fff; }
+.bg-\[\#120f0d\]\/85.text-bone { color: #f5efe9; }
+
+/* JSON tree literals */
+.text-\[\#8fc7c0\] { color: var(--tok-type); }
+.text-\[\#c9d68f\] { color: var(--tok-str); }
+.text-\[\#ff8a4c\] { color: var(--tok-kw); }
+.text-\[\#c792ea\] { color: var(--tok-null); }
+
+/* Orange glows → none (M3 has no colored glow); orange selection rings → the active primary. */
+[class*="px_rgb(255_106_26"][class*="shadow-[0_"]:not([class*="shadow-[0_0_0_"]) { box-shadow: none; }
+.shadow-\[0_0_0_3px_rgb\(255_106_26\/0\.12\)\],
+.shadow-\[0_0_0_3px_rgb\(255_106_26\/0\.25\)\],
+.shadow-\[0_0_0_4px_rgb\(255_106_26\/0\.25\)\] {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--md-primary) 25%, transparent);
+}
+
+/* Toasts sit 12px above the navigation bar, like a snackbar */
+.bottom-\[calc\(env\(safe-area-inset-bottom\)\+80px\)\] {
+  bottom: calc(var(--m3-nav-height) + var(--m3-safe-bottom) + 12px);
 }
 
 video::cue {
-  background: rgb(10 9 8 / 0.72);
-  color: #f5efe9;
+  background: rgb(0 0 0 / 0.72);
+  color: #fff;
   font-family: var(--font-sans);
   font-size: 1.35rem;
   line-height: 1.4;
@@ -231,3 +494,113 @@ video::cue {
 .k-subs-small video::cue { font-size: 1.05rem; }
 .k-subs-normal video::cue { font-size: 1.35rem; }
 .k-subs-large video::cue { font-size: 1.85rem; }
+
+/* ──────────────────────────────────────────────────────────────
+   Material 3 Expressive · springs and shape morphing
+   Unlayered, so it re-times the transitions the components already declare.
+   Both reduced-motion rules above use !important and still win.
+   ────────────────────────────────────────────────────────────── */
+:root {
+  --md-spring-fast: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --md-spring-standard: cubic-bezier(0.2, 0, 0, 1);
+}
+
+/* Utilities for new code */
+.m3-spring { transition-timing-function: var(--md-spring-fast); transition-duration: 0.35s; }
+.m3-press { transition: scale 0.3s var(--md-spring-fast), border-radius 0.3s var(--md-spring-fast), background-color 0.2s linear, color 0.2s linear; }
+.m3-press:active:not(:disabled) { scale: 0.97; }
+/* Squircle at rest, pill while selected or pressed. Half the height keeps the morph linear to the eye. */
+.m3-morph { border-radius: var(--m3-morph-rest, 0.5rem); }
+.m3-morph:is([aria-pressed="true"], [aria-checked="true"], [data-selected="true"], :active) { border-radius: var(--m3-morph-full, 1.5rem); }
+.m3-pop { animation: m3-pop 0.35s var(--md-spring-fast) both; }
+@keyframes m3-pop {
+  from { opacity: 0; scale: 0.85; }
+  to { opacity: 1; scale: 1; }
+}
+
+/* Navigation pill (bottom bar and rail): springs open from the center of the active tab */
+nav[aria-label="Navegación principal"] button[aria-current="page"] > span:first-child > span:first-child {
+  transition-duration: 0.4s;
+  transition-timing-function: var(--md-spring-fast);
+}
+
+/* Switch thumb: small bounce at the end of its travel */
+[role="switch"] .rounded-full > .rounded-full,
+[role="switch"].rounded-full > .rounded-full {
+  transition-duration: 0.35s;
+  transition-timing-function: var(--md-spring-fast);
+}
+
+/* Selectable chips: rounded-lg → pill */
+button.rounded-lg.border:is([aria-pressed], [aria-checked]) {
+  transition: border-radius 0.3s var(--md-spring-fast), background-color 0.2s linear, border-color 0.2s linear, color 0.2s linear;
+}
+button.rounded-lg.border:is([aria-pressed="true"], [aria-checked="true"]) { border-radius: 1.25rem; }
+
+/* Press feedback: Extended FABs and cover cards */
+button.h-14.rounded-2xl,
+button.m3-state-layer.rounded-lg {
+  transition: scale 0.3s var(--md-spring-fast), filter 0.2s linear;
+}
+button.h-14.rounded-2xl:active:not(:disabled),
+button.m3-state-layer.rounded-lg:active:not(:disabled) {
+  scale: 0.97;
+}
+
+/* ───── Reader & player chrome ─────
+   Always dark, over artwork, whatever the app theme. Re-declares the roles the M3 primitives read. */
+.k-media {
+  color-scheme: dark;
+  --color-white: #fff;
+  --md-on-surface: #f3eff4;
+  --md-on-surface-variant: #d6d0d8;
+  --md-surface-container: #1d1b20;
+  --md-surface-container-high: #2b2930;
+  --md-outline-variant: rgb(255 255 255 / 0.16);
+  color: var(--md-on-surface);
+}
+:root[data-m3-mode="light"] .k-media {
+  --md-primary: var(--md-inverse-primary);
+  --md-on-primary: #1d1b20;
+}
+.k-media-bar { background: rgb(22 20 24 / 0.82); }
+@media (hover: hover) {
+  /* Blur only where it is cheap: phones repaint the whole page under the bar on every scroll. */
+  .k-media-bar { background: rgb(22 20 24 / 0.72); backdrop-filter: blur(16px); }
+}
+
+/* Expressive slider: thick track, thin handle, gap between both */
+.m3-slider {
+  --m3-track: 14px;
+  -webkit-appearance: none;
+  appearance: none;
+  height: 40px;
+  min-width: 0;
+  background: transparent;
+  cursor: pointer;
+  touch-action: none;
+}
+.m3-slider::-webkit-slider-runnable-track {
+  height: var(--m3-track);
+  border-radius: 8px;
+  background: linear-gradient(to right, var(--md-primary) var(--fill, 0%), color-mix(in srgb, var(--md-primary) 28%, transparent) var(--fill, 0%));
+}
+.m3-slider[dir="rtl"]::-webkit-slider-runnable-track {
+  background: linear-gradient(to left, var(--md-primary) var(--fill, 0%), color-mix(in srgb, var(--md-primary) 28%, transparent) var(--fill, 0%));
+}
+.m3-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 4px;
+  height: 34px;
+  margin-top: calc((var(--m3-track) - 34px) / 2);
+  border-radius: 4px;
+  background: var(--md-primary);
+  box-shadow: 0 0 0 4px var(--md-surface-container);
+  transition: height 0.3s var(--md-spring-fast), margin-top 0.3s var(--md-spring-fast);
+}
+.m3-slider:active::-webkit-slider-thumb {
+  height: 26px;
+  margin-top: calc((var(--m3-track) - 26px) / 2);
+}
+.m3-slider:focus-visible { outline: 2px solid var(--md-primary); outline-offset: 2px; border-radius: 12px; }
+.k-subs-bold video::cue { font-weight: 700; }

@@ -12,7 +12,7 @@
  *                     src-tauri/src/bridge.js, src/lib/mockApi.ts, and its snake_case command is
  *                     registered in `generate_handler![…]` (src-tauri/src/lib.rs) with a
  *                     `#[tauri::command]` fn somewhere in src-tauri/src.
- *   2. Extensions     the 9 built-in sources (extensions/{manga,anime}/index.ts) have unique ids,
+ *   2. Extensions     the 13 built-in sources (extensions/{manga,anime}/index.ts) have unique ids,
  *                     valid https baseUrls, valid langs, and *_EXTENSION_FILES paths that exist.
  *   3. URL defaults   user-facing defaults point at https://kaniyomi.ishiroart.com, and no stale
  *                     http://127.0.0.1:4567 / http://naski:8787 production default remains.
@@ -32,7 +32,12 @@ const waitSecs = Number(args.find((a) => a.startsWith('--wait='))?.slice(7) ?? 0
 const PROD_URL = 'https://kaniyomi.ishiroart.com';
 const PROD_SUWAYOMI_URL = `${PROD_URL}/suwayomi`;
 const STALE_URLS = ['http://127.0.0.1:4567', 'http://localhost:4567', 'http://naski:8787'];
-const EXPECTED_BUILTIN = { manga: 5, anime: 4 } as const;
+const EXPECTED_BUILTIN = {
+  manga: ['mangadex-es', 'mangaplus-es', 'manhwaweb-es', 'mangadex-en', 'mangaplus-en', 'mangapill-en', 'mangakatana-en', 'webtoon-en'],
+  anime: ['animeav1-es', 'jkanime-es', 'tioanime-es', 'miruro-en', 'animeheaven-en'],
+} as const;
+/** Methods every implementation must have. Raise it when `KaniyomiApi` grows; never lower it to pass. */
+const MIN_API_METHODS = 53;
 /** A file touched this recently is probably still being edited by a sibling agent. */
 const RECENT_EDIT_SECS = 180;
 
@@ -95,8 +100,8 @@ function checkApiParity(): void {
   const body = types.split('export interface KaniyomiApi {')[1]?.split(/\n}\n/)[0];
   if (!body) return add(S, 'fail', `could not locate \`export interface KaniyomiApi { … }\` in ${P.types}`);
   const methods = [...body.matchAll(/^ {2}([a-zA-Z]\w*)\??\(/gm)].map((m) => m[1]);
-  if (methods.length < 30) add(S, 'warn', `only parsed ${methods.length} KaniyomiApi methods — parser may be out of date`);
-  add(S, 'pass', `KaniyomiApi declares ${methods.length} methods`);
+  if (methods.length < MIN_API_METHODS) add(S, 'fail', `parsed ${methods.length} KaniyomiApi methods, expected at least ${MIN_API_METHODS}`);
+  else add(S, 'pass', `KaniyomiApi declares ${methods.length} methods`);
 
   const bridge = read(P.bridge);
   const mock = read(P.mock);
@@ -204,9 +209,12 @@ async function checkExtensions(): Promise<void> {
     const sources = (factory as () => SourceLike[])();
     total += sources.length;
     const ids = sources.map((s) => s.id);
-    const exp = EXPECTED_BUILTIN[reg.type];
-    if (sources.length === exp) add(S, 'pass', `${reg.type}: ${sources.length} built-in sources (${ids.join(', ')})`);
-    else add(S, 'fail', `${reg.type}: expected ${exp} built-in sources, found ${sources.length} (${ids.join(', ')})`);
+    const expected: readonly string[] = EXPECTED_BUILTIN[reg.type];
+    const absent = expected.filter((id) => !ids.includes(id));
+    const unexpected = ids.filter((id) => !expected.includes(id));
+    if (!absent.length && !unexpected.length) add(S, 'pass', `${reg.type}: ${sources.length} built-in sources (${ids.join(', ')})`);
+    if (absent.length) add(S, 'fail', `${reg.type}: missing built-in sources: ${absent.join(', ')}`);
+    if (unexpected.length) add(S, 'fail', `${reg.type}: sources not in EXPECTED_BUILTIN: ${unexpected.join(', ')}`);
 
     for (const s of sources) {
       const where = `${reg.type}/${s.id || '<no id>'}`;
@@ -251,7 +259,7 @@ async function checkExtensions(): Promise<void> {
     if (shared) add(S, 'pass', `${reg.shared}: ${Object.keys(shared).length} shared file(s) checked`);
   }
 
-  const expTotal = EXPECTED_BUILTIN.manga + EXPECTED_BUILTIN.anime;
+  const expTotal = EXPECTED_BUILTIN.manga.length + EXPECTED_BUILTIN.anime.length;
   if (total === expTotal) add(S, 'pass', `${total} built-in extensions total, ${allIds.size} unique ids`);
   else add(S, 'fail', `expected ${expTotal} built-in extensions total, found ${total}`);
 }

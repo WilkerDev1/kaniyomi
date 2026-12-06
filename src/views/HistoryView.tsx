@@ -1,159 +1,488 @@
-import { useMemo, useState } from 'react';
-import { CircleCheck, Compass, Play, Search } from 'lucide-react';
-import type { ProgressEntry } from '@shared/types';
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
+import { ArrowLeft, Heart, Search, Trash, X, type LucideIcon } from 'lucide-react';
+import type { MediaType, ProgressEntry } from '@shared/types';
 import { useApp } from '@/context/AppContext';
-import { api } from '@/lib/api';
+import { api, errorMessage } from '@/lib/api';
 import { useAsync } from '@/lib/hooks';
+import { formatPreferredDate, usePreferences, type Preferences } from '@/lib/preferences';
 import { cn } from '@/lib/cn';
-import { dayBucket, formatClock, formatNumber, formatTime, itemShort } from '@/lib/format';
+import { formatNumber, itemShort, normalizeTs } from '@/lib/format';
 import { Cover } from '@/components/Cover';
-import { Button, EmptyState, ErrorState, PageHeader, ProgressBar, Skeleton, TextInput, TypePill } from '@/components/ui';
 
-export function HistoryView({ active }: { active: boolean }) {
-  const { mode, dataVersion, navigate, isMobile } = useApp();
-  const [query, setQuery] = useState('');
-  const history = useAsync(() => api().getHistory(300), [dataVersion], active);
+/* ───────────── Material 3 pieces shared by the «Más» sub-screens ───────────── */
 
-  const groups = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    const list = (history.data ?? []).filter(
-      (h) => (mode === 'all' || h.type === mode) && (!q || h.mediaTitle.toLowerCase().includes(q) || h.itemName.toLowerCase().includes(q)),
-    );
-    const out: Array<{ day: string; items: ProgressEntry[] }> = [];
-    list.forEach((h) => {
-      const day = dayBucket(h.updatedAt);
-      const last = out[out.length - 1];
-      if (last && last.day === day) last.items.push(h);
-      else out.push({ day, items: [h] });
-    });
-    return out;
-  }, [history.data, mode, query]);
+export interface SubScreenProps {
+  active?: boolean;
+  /** Shows the ← button in the top app bar when provided. */
+  onBack?: () => void;
+}
 
-  const total = history.data?.length ?? 0;
-
+/** Full-height column: fixed top app bar (+ tabs) over a scrolling body. */
+export function M3Screen({ header, children, floating }: { header: ReactNode; children: ReactNode; floating?: ReactNode }) {
   return (
-    <div className="k-scroll h-full overflow-y-auto">
-      <div className={cn('mx-auto flex max-w-[1100px] flex-col', isMobile ? 'px-4 pt-4 pb-8 [&_[role=tablist]]:max-w-full [&_[role=tablist]]:overflow-x-auto [&_[role=tablist]]:[scrollbar-width:none]' : 'px-8 pt-8 pb-16')}>
-        <PageHeader
-          compact={isMobile}
-          title="Historial"
-          kanji="履歴"
-          subtitle={total ? `${total} sesiones de lectura y visionado` : 'Tu actividad reciente aparecerá aquí'}
-          actions={
-            <TextInput icon={Search} value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Buscar en el historial…" className={isMobile ? 'h-10 w-full rounded-xl' : 'w-[280px]'} />
-          }
-        />
-
-        {history.error ? (
-          <ErrorState message={history.error} onRetry={history.reload} />
-        ) : history.loading && !history.data ? (
-          <div className="flex flex-col gap-3">
-            {Array.from({ length: 6 }).map((_, i) => (
-              <Skeleton key={i} className="h-[92px] rounded-2xl" />
-            ))}
-          </div>
-        ) : groups.length === 0 ? (
-          <EmptyState
-            kanji="無"
-            title={total ? 'Nada coincide' : 'Sin historial todavía'}
-            description={
-              total
-                ? 'Prueba con otro término o cambia el modo Manga / Anime.'
-                : 'Lee un capítulo o mira un episodio y Kaniyomi recordará exactamente dónde lo dejaste.'
-            }
-            action={
-              !total ? (
-                <Button variant="primary" icon={Compass} onClick={() => navigate('browse')}>
-                  Ir a Explorar
-                </Button>
-              ) : undefined
-            }
-          />
-        ) : (
-          <div className="flex flex-col gap-8">
-            {groups.map((g) => (
-              <section key={g.day} className="flex flex-col gap-2">
-                <div className="flex items-center gap-3 pb-1">
-                  <h2 className="font-display text-[15px] font-semibold capitalize text-bone">{g.day}</h2>
-                  <div className="h-px flex-1 bg-line" />
-                  <span className="font-mono text-[11px] text-faint">{g.items.length}</span>
-                </div>
-                {g.items.map((h, i) => (
-                  <HistoryRow key={`${h.mediaId}|${h.itemUrl}`} entry={h} index={i} />
-                ))}
-              </section>
-            ))}
-          </div>
-        )}
+    <div className="relative flex h-full flex-col bg-[var(--md-surface)] text-[var(--md-on-surface)]">
+      {header}
+      <div className="k-scroll min-h-0 flex-1 overflow-y-auto">
+        <div className="mx-auto flex min-h-full w-full max-w-[840px] flex-col">{children}</div>
       </div>
+      {floating}
     </div>
   );
 }
 
-function HistoryRow({ entry, index }: { entry: ProgressEntry; index: number }) {
-  const { resumeProgress, openDetail, extensionById } = useApp();
-  const [busy, setBusy] = useState(false);
-  const ratio = entry.total > 0 ? entry.position / entry.total : 0;
-  const where =
-    entry.type === 'manga'
-      ? `Página ${Math.min(entry.position + 1, entry.total || 1)} / ${entry.total || '?'}`
-      : `${formatTime(entry.position)} / ${formatTime(entry.total)}`;
+export function M3TopAppBar({
+  title,
+  onBack,
+  actions,
+  children,
+}: {
+  title: string;
+  onBack?: () => void;
+  actions?: ReactNode;
+  /** Replaces the title (e.g. the inline search field). */
+  children?: ReactNode;
+}) {
+  return (
+    <header className={cn('flex h-16 shrink-0 items-center gap-1 pr-1', onBack ? 'pl-1' : 'pl-4')}>
+      {onBack && <M3IconButton icon={ArrowLeft} label="Atrás" onClick={onBack} />}
+      <div className="flex min-w-0 flex-1 items-center px-1">
+        {children || <h1 className="truncate font-sans text-[22px] leading-7 font-normal tracking-normal">{title}</h1>}
+      </div>
+      {actions}
+    </header>
+  );
+}
+
+export function M3IconButton({
+  icon: Icon,
+  label,
+  onClick,
+  disabled,
+  className,
+  expanded,
+}: {
+  icon: LucideIcon;
+  label: string;
+  onClick: () => void;
+  disabled?: boolean;
+  className?: string;
+  /** Set on buttons that open a menu. */
+  expanded?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      title={label}
+      aria-haspopup={expanded === undefined ? undefined : 'menu'}
+      aria-expanded={expanded}
+      disabled={disabled}
+      onClick={onClick}
+      className={cn(
+        'flex size-12 shrink-0 items-center justify-center rounded-full text-[var(--md-on-surface)] transition-colors hover:bg-[var(--md-on-surface)]/8 active:bg-[var(--md-on-surface)]/12 disabled:opacity-38',
+        className,
+      )}
+    >
+      <Icon size={24} strokeWidth={1.9} />
+    </button>
+  );
+}
+
+const MEDIA_TABS: Array<{ value: MediaType; label: string }> = [
+  { value: 'anime', label: 'Anime' },
+  { value: 'manga', label: 'Manga' },
+];
+
+/** `Anime | Manga` primary tabs; `counts` adds the pill shown in the download queue. */
+export function M3MediaTabs({
+  value,
+  onChange,
+  counts,
+}: {
+  value: MediaType;
+  onChange: (v: MediaType) => void;
+  counts?: Record<MediaType, number>;
+}) {
+  const refs = useRef<Partial<Record<MediaType, HTMLButtonElement | null>>>({});
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    const next: MediaType = value === 'anime' ? 'manga' : 'anime';
+    onChange(next);
+    refs.current[next]?.focus();
+  };
+  return (
+    <div role="tablist" onKeyDown={onKeyDown} className="grid h-12 shrink-0 grid-cols-2 border-b border-[var(--md-outline-variant)]">
+      {MEDIA_TABS.map((t) => {
+        const selected = t.value === value;
+        return (
+          <button
+            key={t.value}
+            ref={(el) => {
+              refs.current[t.value] = el;
+            }}
+            type="button"
+            role="tab"
+            aria-selected={selected}
+            tabIndex={selected ? 0 : -1}
+            onClick={() => onChange(t.value)}
+            className={cn(
+              'flex justify-center text-[14px] font-medium transition-colors hover:bg-[var(--md-on-surface)]/5',
+              selected ? 'text-[var(--md-primary)]' : 'text-[var(--md-on-surface)]',
+            )}
+          >
+            <span className="relative flex h-full items-center gap-1.5">
+              {t.label}
+              {counts && (
+                <span className="flex h-5 min-w-5 items-center justify-center rounded-full bg-[var(--md-surface-container-high)] px-1.5 text-[11px] text-[var(--md-on-surface)] tabular-nums">
+                  {counts[t.value]}
+                </span>
+              )}
+              {selected && <span className="absolute inset-x-0 -bottom-px h-[3px] rounded-t-full bg-[var(--md-primary)]" />}
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+/** Tab state that starts on — and follows — the global Manga / Anime mode. */
+export function useMediaTab(): [MediaType, (v: MediaType) => void] {
+  const { mode } = useApp();
+  const [tab, setTab] = useState<MediaType>(mode === 'manga' ? 'manga' : 'anime');
+  useEffect(() => {
+    if (mode !== 'all') setTab(mode);
+  }, [mode]);
+  return [tab, setTab];
+}
+
+/** Aniyomi's kaomoji empty screen. */
+export function M3Empty({ face, message, action }: { face: string; message: string; action?: ReactNode }) {
+  return (
+    <div className="flex flex-1 flex-col items-center justify-center gap-4 px-8 py-16 text-center text-[var(--md-on-surface-variant)]">
+      <span aria-hidden className="font-sans text-[44px] leading-none whitespace-nowrap">
+        {face}
+      </span>
+      <p className="max-w-[340px] text-[14px] leading-5">{message}</p>
+      {action}
+    </div>
+  );
+}
+
+export function M3Error({ message, onRetry }: { message: string; onRetry: () => void }) {
+  return <M3Empty face="Σ(っ°Д°;)っ" message={message} action={<M3TextButton onClick={onRetry}>Reintentar</M3TextButton>} />;
+}
+
+export function M3Loading() {
+  return (
+    <div role="status" aria-label="Cargando" className="flex flex-1 items-center justify-center py-16">
+      <span className="size-10 animate-spin rounded-full border-4 border-[var(--md-primary)] border-t-transparent" />
+    </div>
+  );
+}
+
+export function M3TextButton({
+  children,
+  onClick,
+  disabled,
+  type = 'button',
+  autoFocus,
+}: {
+  children: ReactNode;
+  onClick?: () => void;
+  disabled?: boolean;
+  type?: 'button' | 'submit';
+  autoFocus?: boolean;
+}) {
+  return (
+    <button
+      type={type}
+      onClick={onClick}
+      disabled={disabled}
+      autoFocus={autoFocus}
+      className="h-10 rounded-full px-3 text-[14px] font-medium text-[var(--md-primary)] transition-colors hover:bg-[var(--md-primary)]/8 active:bg-[var(--md-primary)]/12 disabled:text-[var(--md-on-surface)] disabled:opacity-38"
+    >
+      {children}
+    </button>
+  );
+}
+
+/** Basic M3 dialog. Submitting the form (Enter or the confirm button) runs `onConfirm`. */
+export function M3Dialog({
+  title,
+  confirmLabel,
+  confirmDisabled,
+  onConfirm,
+  onClose,
+  children,
+  focusCancel,
+}: {
+  title: string;
+  confirmLabel: string;
+  confirmDisabled?: boolean;
+  onConfirm: () => void;
+  onClose: () => void;
+  children: ReactNode;
+  /** Destructive confirmations start on «Cancelar». */
+  focusCancel?: boolean;
+}) {
+  const titleId = useId();
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  useEffect(() => {
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.stopPropagation();
+      closeRef.current();
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, []);
+
+  return createPortal(
+    <div className="fixed inset-0 z-[70] flex items-center justify-center p-6">
+      <div className="absolute inset-0 animate-fade-in bg-black/60" onClick={onClose} />
+      <form
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!confirmDisabled) onConfirm();
+        }}
+        className="relative flex w-full max-w-[400px] animate-fade-up flex-col gap-4 rounded-[28px] bg-[var(--md-surface-container-high)] p-6 text-[var(--md-on-surface)] shadow-float"
+      >
+        <h2 id={titleId} className="font-sans text-[24px] leading-8 font-normal tracking-normal">
+          {title}
+        </h2>
+        <div className="text-[14px] leading-5 text-[var(--md-on-surface-variant)]">{children}</div>
+        <div className="flex justify-end gap-2 pt-2">
+          <M3TextButton onClick={onClose} autoFocus={focusCancel}>
+            Cancelar
+          </M3TextButton>
+          <M3TextButton type="submit" disabled={confirmDisabled}>
+            {confirmLabel}
+          </M3TextButton>
+        </div>
+      </form>
+    </div>,
+    document.body,
+  );
+}
+
+/* ───────────── Historial ───────────── */
+
+const HISTORY_LIMIT = 500;
+const clockFmt = new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit' });
+
+/** «Hoy», «Ayer», then dd/MM/yy — or the format picked in Ajustes → Apariencia. */
+function dayLabel(ts: number, { dateFormat, relativeTimestamps }: Pick<Preferences, 'dateFormat' | 'relativeTimestamps'>): string {
+  if (relativeTimestamps) {
+    const day = new Date(normalizeTs(ts)).toDateString();
+    const now = new Date();
+    if (day === now.toDateString()) return 'Hoy';
+    if (day === new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).toDateString()) return 'Ayer';
+  }
+  return formatPreferredDate(ts, { relativeTimestamps: false, dateFormat: dateFormat === 'relative' ? 'dd/MM/yy' : dateFormat });
+}
+
+function entrySubtitle(entry: ProgressEntry): string {
+  const time = clockFmt.format(new Date(normalizeTs(entry.updatedAt)));
+  const hasNumber = Number.isFinite(entry.itemNumber) && entry.itemNumber >= 0;
+  return hasNumber ? `${itemShort(entry.type)} ${formatNumber(entry.itemNumber)} - ${time}` : time;
+}
+
+export function HistoryView({ active = true, onBack }: SubScreenProps) {
+  const { dataVersion, bumpData, toast, openDetail } = useApp();
+  const [prefs] = usePreferences();
+  const [tab, setTab] = useMediaTab();
+  const [query, setQuery] = useState<string | null>(null);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [adding, setAdding] = useState<ReadonlySet<string>>(() => new Set());
+  const history = useAsync(async () => api().getHistory(HISTORY_LIMIT), [dataVersion], active);
+  const library = useAsync(async () => new Set((await api().getLibrary()).map((e) => e.mediaId)), [dataVersion], active);
+
+  const inTab = useMemo(() => (history.data ?? []).filter((h) => h.type === tab), [history.data, tab]);
+  const q = (query ?? '').trim().toLowerCase();
+  // Recomputed on every render so «Hoy» / «Ayer» stay right in a view that remains mounted.
+  const groups: Array<{ day: string; items: ProgressEntry[] }> = [];
+  for (const h of inTab) {
+    if (q && !h.mediaTitle.toLowerCase().includes(q) && !h.itemName.toLowerCase().includes(q)) continue;
+    const day = dayLabel(h.updatedAt, prefs);
+    const last = groups[groups.length - 1];
+    if (last?.day === day) last.items.push(h);
+    else groups.push({ day, items: [h] });
+  }
+
+  const remove = async (entry: ProgressEntry) => {
+    history.setData((prev) => (prev ?? []).filter((h) => h.mediaId !== entry.mediaId || h.itemUrl !== entry.itemUrl));
+    try {
+      await api().deleteHistoryEntry(entry.mediaId, entry.itemUrl);
+    } catch (err) {
+      toast(`No se pudo borrar la entrada: ${errorMessage(err)}`, 'error');
+    }
+    bumpData();
+  };
+
+  const clear = async () => {
+    setConfirmClear(false);
+    try {
+      await api().clearHistory(tab);
+      toast(`Historial de ${tab} borrado`, 'success');
+    } catch (err) {
+      toast(`No se pudo borrar el historial: ${errorMessage(err)}`, 'error');
+    }
+    bumpData();
+  };
+
+  const addToLibrary = async (entry: ProgressEntry) => {
+    setAdding((prev) => new Set(prev).add(entry.mediaId));
+    try {
+      const category = prefs.defaultCategory;
+      await api().addToLibrary(
+        {
+          id: entry.mediaId,
+          sourceId: entry.sourceId,
+          type: entry.type,
+          url: entry.mediaUrl,
+          title: entry.mediaTitle,
+          thumbnailUrl: entry.thumbnailUrl,
+          headers: entry.headers,
+        },
+        category === 'Por defecto' ? undefined : category,
+      );
+      library.setData((prev) => new Set(prev).add(entry.mediaId));
+      toast(`«${entry.mediaTitle}» añadido a tu biblioteca`, 'success');
+      bumpData();
+    } catch (err) {
+      toast(`No se pudo añadir: ${errorMessage(err)}`, 'error');
+    } finally {
+      setAdding((prev) => {
+        const next = new Set(prev);
+        next.delete(entry.mediaId);
+        return next;
+      });
+    }
+  };
+
+  const searching = query !== null;
 
   return (
-    <div
-      className="group flex animate-fade-up items-center gap-4 rounded-2xl border border-transparent bg-panel p-3 transition-all hover:border-line-strong hover:bg-card"
-      style={{ animationDelay: `${Math.min(index, 10) * 25}ms` }}
-    >
-      <button
-        onClick={() =>
-          openDetail({
-            sourceId: entry.sourceId,
-            url: entry.mediaUrl,
-            seed: { id: entry.mediaId, title: entry.mediaTitle, thumbnailUrl: entry.thumbnailUrl, headers: entry.headers, type: entry.type },
-          })
-        }
-        className="shrink-0"
-        title="Ver detalle"
-      >
-        <Cover url={entry.thumbnailUrl} headers={entry.headers} sourceId={entry.sourceId} title={entry.mediaTitle} className="h-[68px] w-[46px] rounded-lg" />
-      </button>
-      <div className="flex min-w-0 flex-1 flex-col gap-1">
-        <div className="flex items-center gap-2">
-          <span className="truncate font-display text-[15px] font-semibold text-bone">{entry.mediaTitle}</span>
-          <TypePill type={entry.type} />
-        </div>
-        <span className="truncate text-[13px] text-muted">
-          {entry.itemName || `${itemShort(entry.type)} ${formatNumber(entry.itemNumber)}`}
-          <span className="text-faint"> · {extensionById(entry.sourceId)?.name ?? entry.sourceId}</span>
-        </span>
-        <div className="flex items-center gap-3">
-          <ProgressBar value={entry.completed ? 1 : ratio} tone={entry.completed ? 'jade' : 'crab'} className="w-40" />
-          <span className={cn('text-[11.5px]', entry.completed ? 'text-jade' : 'text-faint')}>
-            {entry.completed ? (
-              <span className="flex items-center gap-1">
-                <CircleCheck size={12} /> Completado
-              </span>
-            ) : (
-              where
+    <M3Screen
+      header={
+        <>
+          <M3TopAppBar
+            title="Historial"
+            onBack={searching ? () => setQuery(null) : onBack}
+            actions={
+              searching ? (
+                query && <M3IconButton icon={X} label="Borrar búsqueda" onClick={() => setQuery('')} />
+              ) : (
+                <>
+                  <M3IconButton icon={Search} label="Buscar" onClick={() => setQuery('')} />
+                  <M3IconButton icon={Trash} label="Borrar historial" disabled={inTab.length === 0} onClick={() => setConfirmClear(true)} />
+                </>
+              )
+            }
+          >
+            {searching && (
+              <input
+                autoFocus
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') setQuery(null);
+                }}
+                placeholder="Buscar…"
+                aria-label="Buscar en el historial"
+                className="h-12 w-full bg-transparent text-[18px] text-[var(--md-on-surface)] placeholder:text-[var(--md-on-surface-variant)] focus:outline-none"
+              />
             )}
-          </span>
+          </M3TopAppBar>
+          <M3MediaTabs value={tab} onChange={setTab} />
+        </>
+      }
+    >
+      {history.error && !history.data ? (
+        <M3Error message={history.error} onRetry={history.reload} />
+      ) : !history.data ? (
+        <M3Loading />
+      ) : groups.length === 0 ? (
+        q ? (
+          <M3Empty face="(>_<)" message="No se encontraron resultados" />
+        ) : (
+          <M3Empty face="(╥﹏╥)" message={tab === 'manga' ? 'No has leído nada recientemente' : 'No has visto nada recientemente'} />
+        )
+      ) : (
+        <div className="pb-6">
+          {groups.map((g) => (
+            <section key={g.day}>
+              <h2 className="px-4 pt-4 pb-2 font-sans text-[14px] leading-5 font-bold tracking-normal text-[var(--md-on-surface-variant)]">{g.day}</h2>
+              {g.items.map((h) => (
+                <HistoryRow
+                  key={`${h.mediaId}|${h.itemUrl}`}
+                  entry={h}
+                  canAdd={library.data !== undefined && !library.data.has(h.mediaId)}
+                  adding={adding.has(h.mediaId)}
+                  onOpen={() =>
+                    openDetail({
+                      sourceId: h.sourceId,
+                      url: h.mediaUrl,
+                      seed: { id: h.mediaId, title: h.mediaTitle, thumbnailUrl: h.thumbnailUrl, headers: h.headers, type: h.type },
+                    })
+                  }
+                  onAdd={() => void addToLibrary(h)}
+                  onRemove={() => void remove(h)}
+                />
+              ))}
+            </section>
+          ))}
         </div>
-      </div>
-      <span className="shrink-0 font-mono text-[11.5px] text-faint">{formatClock(entry.updatedAt)}</span>
-      <Button
-        size="sm"
-        variant="outline"
-        icon={busy ? undefined : Play}
-        loading={busy}
-        onClick={async () => {
-          setBusy(true);
-          await resumeProgress(entry);
-          setBusy(false);
-        }}
-        className="opacity-70 group-hover:opacity-100"
-      >
-        {entry.completed ? 'Siguiente' : 'Reanudar'}
-      </Button>
+      )}
+
+      {confirmClear && (
+        <M3Dialog title="Borrar historial" confirmLabel="Borrar" focusCancel onConfirm={() => void clear()} onClose={() => setConfirmClear(false)}>
+          ¿Seguro? Se perderá todo el historial de {tab}.
+        </M3Dialog>
+      )}
+    </M3Screen>
+  );
+}
+
+function HistoryRow({
+  entry,
+  canAdd,
+  adding,
+  onOpen,
+  onAdd,
+  onRemove,
+}: {
+  entry: ProgressEntry;
+  canAdd: boolean;
+  adding: boolean;
+  onOpen: () => void;
+  onAdd: () => void;
+  onRemove: () => void;
+}) {
+  return (
+    <div className="flex items-center pr-2 transition-colors hover:bg-[var(--md-on-surface)]/5">
+      <button type="button" onClick={onOpen} className="flex min-w-0 flex-1 items-center gap-4 py-2 pl-4 text-left">
+        <Cover
+          url={entry.thumbnailUrl}
+          headers={entry.headers}
+          sourceId={entry.sourceId}
+          title={entry.mediaTitle}
+          className="h-[68px] w-12 shrink-0 rounded-[4px]"
+        />
+        <span className="flex min-w-0 flex-1 flex-col gap-1">
+          <span className="line-clamp-2 text-[14px] leading-5 font-semibold">{entry.mediaTitle}</span>
+          <span className="truncate text-[14px] leading-5 text-[var(--md-on-surface-variant)]">{entrySubtitle(entry)}</span>
+        </span>
+      </button>
+      {canAdd && <M3IconButton icon={Heart} label={`Añadir «${entry.mediaTitle}» a la biblioteca`} disabled={adding} onClick={onAdd} />}
+      <M3IconButton icon={Trash} label={`Borrar «${entry.mediaTitle}» del historial`} onClick={onRemove} />
     </div>
   );
 }

@@ -1,73 +1,100 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type ReactNode, type TouchEvent as ReactTouchEvent } from 'react';
 import {
-  ArrowLeftRight,
-  BookOpenText,
-  ChevronLeft,
+  Bookmark,
+  BookmarkCheck,
   ChevronRight,
-  Columns2,
+  DownloadCloud,
+  Glasses,
   Maximize,
   Minimize,
-  MoveHorizontal,
-  MoveVertical,
-  Scan,
   Minus,
   Plus,
   RotateCcw,
-  Rows3,
-  Square,
-  X,
+  Settings2,
+  SkipBack,
+  SkipForward,
 } from 'lucide-react';
-import type { AppSettings, MangaPageImage } from '@shared/types';
-import { useApp, type PlaybackSession } from '@/context/AppContext';
+import type { MangaPageImage } from '@shared/types';
+import { useApp, useImmersive, type PlaybackSession } from '@/context/AppContext';
 import { api, errorMessage } from '@/lib/api';
+import { toggleChapterBookmark, useBookmarks } from '@/lib/bookmarks';
 import { isTypingTarget, useStoredState } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
 import { formatNumber } from '@/lib/format';
-import { usePreferences, type ReaderFit } from '@/lib/preferences';
-import { Button, CrabMark, IconButton, Kbd, Segmented, Spinner } from '@/components/ui';
-
-type ReaderMode = AppSettings['readerMode'];
-type ReaderDir = AppSettings['readerDirection'];
+import {
+  READER_BACKGROUNDS,
+  resolveReaderBackground,
+  usePreferences,
+  type Preferences,
+  type ReaderDirectionPref,
+  type ReaderModePref,
+  type ReaderScale,
+  type TapZones,
+} from '@/lib/preferences';
+import { isOfflineFileUrl } from '@/lib/proxy';
+import { CrabMark, Spinner } from '@/components/ui';
+import { IconArrowBack, IconCheck, M3BottomSheet, M3Button, M3IconButton, M3ListItem, M3SectionHeader } from '@/components/m3';
+import { M3Chip } from '@/views/ExtensionsView';
 
 interface Snapshot {
   page: number;
   total: number;
   chapterIdx: number;
+  completed: boolean;
 }
 
 const ZOOM_MIN = 60;
 const ZOOM_MAX = 150;
+/** Height / width from which a page is a strip: fitting it whole would make it unreadable. */
+const STRIP_RATIO = 2.4;
+const SWIPE_DISTANCE = 56;
 
-const FIT_META: Record<ReaderFit, { label: string; next: ReaderFit; icon: typeof Scan }> = {
-  width: { label: 'Ajustar ancho', next: 'height', icon: MoveHorizontal },
-  height: { label: 'Ajustar alto', next: 'original', icon: MoveVertical },
-  original: { label: 'Tamaño original', next: 'width', icon: Scan },
-};
-
-/** Inline style for a page image according to the fit mode (live from Ajustes → Lector). */
-function fitStyle(fit: ReaderFit, zoom: number, mode: ReaderMode, spreadCount = 1): CSSProperties {
+/** Inline style for a page image according to «Método de ampliación». */
+function fitStyle(scale: ReaderScale, zoom: number, mode: ReaderModePref, strip: boolean, spreadCount = 1): CSSProperties {
   const z = zoom / 100;
-  if (fit === 'original') return { width: 'auto', height: 'auto', maxWidth: 'none', zoom: z };
+  if (scale === 'original') return { width: 'auto', height: 'auto', maxWidth: 'none', zoom: z };
   if (mode === 'vertical') {
-    if (fit === 'height') return { height: `calc(${z} * (100vh - 16px))`, width: 'auto', maxWidth: '100%' };
+    if (scale === 'fit-height') return { height: `calc(${z} * 100dvh)`, width: 'auto', maxWidth: '100%' };
     return { width: '100%', height: 'auto' };
   }
   const vw = spreadCount === 1 ? 100 : 50;
-  if (fit === 'width') return { width: `calc(${z} * (${vw}vw - ${spreadCount === 1 ? 16 : 8}px))`, height: 'auto', maxWidth: 'none' };
-  return {
-    height: `calc(${z} * (100vh - 16px))`,
-    maxWidth: zoom <= 100 ? `calc(${vw}vw - ${spreadCount === 1 ? 16 : 8}px)` : 'none',
-    width: 'auto',
-  };
+  if (scale === 'fit-width' || (scale === 'smart' && strip)) return { width: `calc(${z} * ${vw}vw)`, height: 'auto', maxWidth: 'none' };
+  return { height: `calc(${z} * 100dvh)`, maxWidth: zoom <= 100 || scale === 'smart' ? `calc(${Math.max(z, 1)} * ${vw}vw)` : 'none', width: 'auto' };
+}
+
+/* ───────────── Tap zones (same regions as Mihon / Aniyomi) ───────────── */
+
+type TapAction = 'prev' | 'next' | 'left' | 'right' | 'menu';
+
+/** `x` and `y` are 0–1 inside the stage. `left` / `right` depend on the reading direction. */
+function tapAction(zones: TapZones, x: number, y: number, vertical: boolean): TapAction {
+  const col = x < 1 / 3 ? 0 : x > 2 / 3 ? 2 : 1;
+  const row = y < 1 / 3 ? 0 : y > 2 / 3 ? 2 : 1;
+  const shape = zones === 'default' ? (vertical ? 'l-shaped' : 'sides') : zones;
+  switch (shape) {
+    case 'sides':
+      return col === 0 ? 'left' : col === 2 ? 'right' : 'menu';
+    case 'l-shaped':
+      if (row === 0 || (row === 1 && col === 0)) return 'prev';
+      return row === 2 || col === 2 ? 'next' : 'menu';
+    case 'kindle':
+      if (row === 0) return 'menu';
+      return col === 0 ? 'prev' : 'next';
+    case 'edge':
+      if (col !== 1) return 'next';
+      return row === 2 ? 'prev' : 'menu';
+    default:
+      return 'menu';
+  }
 }
 
 export default function MangaReader({ session }: { session: PlaybackSession }) {
-  const { closePlayback, settings, imageUrl, toast, isMobile } = useApp();
+  const { closePlayback, imageUrl, toast, isMobile } = useApp();
   const { media, items } = session;
   const [prefs, setPrefs] = usePreferences();
-  const fit = prefs.readerFit;
-  const readerBg = prefs.readerBackground;
-  const paperBg = readerBg.toLowerCase() === '#f5efe9';
+  const scale = prefs.readerScale;
+  const background = resolveReaderBackground(prefs.readerBackground);
+  const onLight = isLightColor(background);
 
   const [chapterIdx, setChapterIdx] = useState(session.index);
   const chapter = items[chapterIdx];
@@ -77,14 +104,21 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
   const [reloadKey, setReloadKey] = useState(0);
   const [page, setPage] = useState(0);
   const [hud, setHud] = useState(() => !prefs.readerHideHudOnOpen);
-  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [sheet, setSheet] = useState<'settings' | 'chapters' | null>(null);
+  const bookmarks = useBookmarks()[media.id];
+  const bookmarked = Boolean(chapter && bookmarks?.includes(chapter.url));
+  // Going fullscreen by itself is a phone gesture (hides the system bars); on desktop it is F or the button.
+  const { isFullscreen, toggleFullscreen, exitFullscreen } = useImmersive({
+    keepAwake: prefs.keepScreenOn,
+    fullscreenOnOpen: isMobile && prefs.fullscreenReader,
+  });
 
-  const [mode, setMode] = useStoredState<ReaderMode>(`reader.mode.${media.id}`, settings?.readerMode ?? 'vertical');
-  const [dir, setDir] = useStoredState<ReaderDir>(`reader.dir.${media.id}`, settings?.readerDirection ?? 'rtl');
+  // Each title remembers its own mode and direction once changed here.
+  const [mode, setMode] = useStoredState<ReaderModePref>(`reader.mode.${media.id}`, prefs.readerMode);
+  const [dir, setDir] = useStoredState<ReaderDirectionPref>(`reader.dir.${media.id}`, prefs.readerDirection);
   const [zoom, setZoomState] = useStoredState<number>('reader.zoom', 100);
   const setZoom = (z: number) => setZoomState(Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, Math.round(z / 5) * 5)));
 
-  const rootRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const pageRefs = useRef<Array<HTMLDivElement | null>>([]);
   const startRef = useRef<number>(session.startPosition ?? 0);
@@ -94,7 +128,11 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
 
   const srcOf = useCallback((p: MangaPageImage) => imageUrl(p.imageUrl, p.headers, media.sourceId), [imageUrl, media.sourceId]);
 
-  /* ───── Load pages for current chapter ───── */
+  const toggleBookmark = () => {
+    if (chapter && !toggleChapterBookmark(media.id, chapter.url)) toast('No se pudo guardar el marcador', 'error');
+  };
+
+  /* ───── Load pages for current chapter (`api()` answers with the downloaded copy when there is one) ───── */
   useEffect(() => {
     if (!chapter) return;
     let alive = true;
@@ -120,6 +158,18 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
     };
   }, [chapter, media.sourceId, reloadKey]);
 
+  /* ───── Double-page spreads (cover alone, then pairs) ───── */
+  const spreads = useMemo(() => {
+    const out: number[][] = [];
+    if (!pages.length) return out;
+    out.push([0]);
+    for (let i = 1; i < pages.length; i += 2) out.push(i + 1 < pages.length ? [i, i + 1] : [i]);
+    return out;
+  }, [pages.length]);
+  const spreadIdx = Math.max(0, spreads.findIndex((s) => s.includes(page)));
+  /** Last page on screen: the second one of a spread counts as read. */
+  const lastVisible = mode === 'double' ? (spreads[spreadIdx]?.at(-1) ?? page) : page;
+
   /* ───── Progress persistence (debounced + flush on chapter change / close) ───── */
   const persist = useCallback(
     (s: Snapshot) => {
@@ -139,7 +189,7 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
           itemNumber: ch.number,
           position: s.page,
           total: s.total,
-          completed: s.page >= s.total - 1,
+          completed: s.completed,
         })
         .catch(() => undefined);
     },
@@ -148,13 +198,13 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
 
   useEffect(() => {
     if (!pages.length) return;
-    snapRef.current = { page, total: pages.length, chapterIdx };
+    snapRef.current = { page, total: pages.length, chapterIdx, completed: lastVisible >= pages.length - 1 };
     const t = window.setTimeout(() => {
       if (snapRef.current) persist(snapRef.current);
       snapRef.current = null;
     }, 800);
     return () => window.clearTimeout(t);
-  }, [page, pages, chapterIdx, persist]);
+  }, [page, pages, chapterIdx, lastVisible, persist]);
 
   useEffect(
     () => () => {
@@ -178,16 +228,6 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
       }
     }
   }, [page, pages, srcOf, preloadCount]);
-
-  /* ───── Double-page spreads (cover alone, then pairs) ───── */
-  const spreads = useMemo(() => {
-    const out: number[][] = [];
-    if (!pages.length) return out;
-    out.push([0]);
-    for (let i = 1; i < pages.length; i += 2) out.push(i + 1 < pages.length ? [i, i + 1] : [i]);
-    return out;
-  }, [pages.length]);
-  const spreadIdx = Math.max(0, spreads.findIndex((s) => s.includes(page)));
 
   /* ───── Vertical scroll sync ───── */
   const scrollToPage = useCallback((i: number, smooth = true) => {
@@ -278,26 +318,37 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
     else goChapter(-1, true);
   }, [pages.length, mode, spreadIdx, spreads, page, goTo, goChapter]);
 
-  const toggleFullscreen = useCallback(() => {
-    if (document.fullscreenElement) void document.exitFullscreen();
-    else void rootRef.current?.requestFullscreen?.();
-  }, []);
-
-  useEffect(() => {
-    const onFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
-    document.addEventListener('fullscreenchange', onFs);
-    return () => document.removeEventListener('fullscreenchange', onFs);
-  }, []);
+  /** One screenful in a strip, one page otherwise. Past either end it changes chapter. */
+  const step = useCallback(
+    (forward: boolean) => {
+      const stage = stageRef.current;
+      if (mode !== 'vertical' || !stage) {
+        (forward ? next : prev)();
+        return;
+      }
+      if (forward && stage.scrollTop + stage.clientHeight >= stage.scrollHeight - 6) goChapter(1);
+      else if (!forward && stage.scrollTop <= 0) goChapter(-1, true);
+      else stage.scrollBy({ top: (forward ? 0.8 : -0.8) * stage.clientHeight, behavior: 'smooth' });
+    },
+    [mode, next, prev, goChapter],
+  );
 
   const close = useCallback(() => {
-    if (document.fullscreenElement) void document.exitFullscreen();
+    exitFullscreen();
     closePlayback();
-  }, [closePlayback]);
+  }, [closePlayback, exitFullscreen]);
 
   /* ───── Keyboard ───── */
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (isTypingTarget(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (prefs.volumeKeysNav && !sheet && (e.key === 'AudioVolumeDown' || e.key === 'AudioVolumeUp')) {
+        e.preventDefault();
+        step(e.key === 'AudioVolumeDown');
+        return;
+      }
+      // The page slider is an input too, but it must not swallow the reader's keys.
+      const typing = isTypingTarget(e.target) && (e.target as HTMLInputElement).type !== 'range';
+      if (sheet || typing || e.ctrlKey || e.metaKey || e.altKey) return;
       const stage = stageRef.current;
       const rtlPaged = mode !== 'vertical' && dir === 'rtl';
       switch (e.key) {
@@ -314,17 +365,11 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
         case ' ':
         case 'PageDown':
           e.preventDefault();
-          if (mode === 'vertical' && stage) {
-            if (e.shiftKey) stage.scrollBy({ top: -stage.clientHeight * 0.85, behavior: 'smooth' });
-            else if (stage.scrollTop + stage.clientHeight >= stage.scrollHeight - 6) goChapter(1);
-            else stage.scrollBy({ top: stage.clientHeight * 0.85, behavior: 'smooth' });
-          } else if (e.shiftKey) prev();
-          else next();
+          step(!e.shiftKey);
           break;
         case 'PageUp':
           e.preventDefault();
-          if (mode === 'vertical' && stage) stage.scrollBy({ top: -stage.clientHeight * 0.85, behavior: 'smooth' });
-          else prev();
+          step(false);
           break;
         case 'ArrowDown':
           if (mode === 'vertical' && stage) {
@@ -368,7 +413,7 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
           setZoom(zoom - 10);
           break;
         case 'Escape':
-          if (document.fullscreenElement) void document.exitFullscreen();
+          if (document.fullscreenElement) exitFullscreen();
           else close();
           break;
       }
@@ -376,135 +421,105 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, dir, next, prev, goTo, goChapter, toggleFullscreen, close, pages.length, zoom]);
+  }, [mode, dir, next, prev, step, goTo, goChapter, toggleFullscreen, exitFullscreen, close, pages.length, zoom, sheet, prefs.volumeKeysNav]);
 
-  /* ───── Click zones (paged) / tap toggles HUD ───── */
+  /* ───── Tap zones and swipes ───── */
+  const rtl = mode !== 'vertical' && dir === 'rtl';
+
   const onStageClick = (e: ReactMouseEvent<HTMLDivElement>) => {
-    if ((e.target as HTMLElement).closest('button, input, select, a')) return;
-    if (mode === 'vertical') {
-      // Mobile: Mihon-style webtoon zones — top / bottom quarter scroll, center toggles the HUD.
-      if (isMobile) {
-        const r = e.currentTarget.getBoundingClientRect();
-        const y = (e.clientY - r.top) / r.height;
-        if (y < 0.25) {
-          e.currentTarget.scrollBy({ top: -r.height * 0.8, behavior: 'smooth' });
-          return;
-        }
-        if (y > 0.75) {
-          e.currentTarget.scrollBy({ top: r.height * 0.8, behavior: 'smooth' });
-          return;
-        }
-      }
-      setHud((h) => !h);
-      return;
-    }
+    if ((e.target as HTMLElement).closest('button, input, a')) return;
     const rect = e.currentTarget.getBoundingClientRect();
     const x = (e.clientX - rect.left) / rect.width;
-    if (x < 0.3) (dir === 'rtl' ? next : prev)();
-    else if (x > 0.7) (dir === 'rtl' ? prev : next)();
-    else setHud((h) => !h);
+    const y = (e.clientY - rect.top) / rect.height;
+    // With a mouse the wheel moves a strip, so by default a click there only toggles the controls.
+    const zones = prefs.tapZones === 'default' && mode === 'vertical' && !isMobile ? 'disabled' : prefs.tapZones;
+    switch (tapAction(zones, x, y, mode === 'vertical')) {
+      case 'left':
+        return step(rtl);
+      case 'right':
+        return step(!rtl);
+      case 'prev':
+        return step(false);
+      case 'next':
+        return step(true);
+      default:
+        setHud((h) => !h);
+    }
+  };
+
+  const touchStart = useRef<{ x: number; y: number; left: number } | null>(null);
+  const onTouchStart = (e: ReactTouchEvent<HTMLDivElement>) => {
+    const t = e.touches[0];
+    touchStart.current = e.touches.length === 1 ? { x: t.clientX, y: t.clientY, left: e.currentTarget.scrollLeft } : null;
+  };
+  const onTouchEnd = (e: ReactTouchEvent<HTMLDivElement>) => {
+    const from = touchStart.current;
+    touchStart.current = null;
+    if (!from || mode === 'vertical') return;
+    const dx = e.changedTouches[0].clientX - from.x;
+    const dy = e.changedTouches[0].clientY - from.y;
+    // A zoomed page pans first; it only turns once it cannot move further.
+    const panned = Math.abs(e.currentTarget.scrollLeft - from.left) > 4;
+    if (panned || Math.abs(dx) < SWIPE_DISTANCE || Math.abs(dx) < Math.abs(dy) * 1.5) return;
+    step(dx < 0 !== rtl);
   };
 
   const total = pages.length;
-  const displayPage = mode === 'double' && spreads[spreadIdx] ? spreads[spreadIdx][spreads[spreadIdx].length - 1] : page;
-  const fill = total > 1 ? (displayPage / (total - 1)) * 100 : 100;
+  const fill = total > 1 ? (lastVisible / (total - 1)) * 100 : 100;
   const hasPrevChapter = chapterIdx > 0;
   const hasNextChapter = chapterIdx < items.length - 1;
+  const offline = pages.length > 0 && isOfflineFileUrl(pages[0].imageUrl);
+  const chapterLabel = !chapter ? '' : chapter.number >= 0 ? `Cap. ${formatNumber(chapter.number)}` : chapter.name;
 
-  const hudControls = (
-    <>
-    <Segmented<ReaderMode>
-      tone="onMedia"
-      size="sm"
-      value={mode}
-      onChange={setMode}
-      options={[
-        { value: 'vertical', label: 'Cascada', icon: Rows3, title: 'Webtoon / scroll continuo' },
-        { value: 'single', label: 'Página única', icon: Square },
-        { value: 'double', label: 'Doble página', icon: Columns2 },
-      ]}
+  const chapterButton = (delta: -1 | 1) => (
+    <M3IconButton
+      // Right to left, the next chapter sits on the left like the next page.
+      icon={(delta > 0) !== rtl ? SkipForward : SkipBack}
+      label={delta > 0 ? 'Capítulo siguiente' : 'Capítulo anterior'}
+      disabled={delta > 0 ? !hasNextChapter : !hasPrevChapter}
+      onClick={() => goChapter(delta)}
+      className="k-media-bar m3-press size-14 rounded-full text-md-on-surface! before:inset-0! after:inset-0!"
     />
-
-    <button
-      onClick={() => setDir(dir === 'rtl' ? 'ltr' : 'rtl')}
-      disabled={mode === 'vertical'}
-      title={mode === 'vertical' ? 'La dirección aplica a los modos paginados' : 'Cambiar dirección de lectura'}
-      className="flex h-8 items-center gap-1.5 rounded-lg border border-white/10 bg-black/40 px-2.5 font-mono text-[11px] font-semibold text-bone/90 backdrop-blur-md transition-colors hover:border-crab/50 hover:text-glow disabled:opacity-35"
-    >
-      <ArrowLeftRight size={13} />
-      {dir === 'rtl' ? 'RTL 右→左' : 'LTR 左→右'}
-    </button>
-
-    {(() => {
-      const meta = FIT_META[fit];
-      const FitIcon = meta.icon;
-      return (
-        <button
-          onClick={() => setPrefs({ readerFit: meta.next })}
-          title={`Ajuste de imagen: ${meta.label} (clic para cambiar)`}
-          className="flex h-8 items-center gap-1.5 rounded-lg border border-white/10 bg-black/60 px-2.5 text-[11.5px] font-semibold text-bone/90 transition-colors hover:border-crab/50 hover:text-glow"
-        >
-          <FitIcon size={13} />
-          {meta.label}
-        </button>
-      );
-    })()}
-
-    <div className="flex h-8 items-center gap-0.5 rounded-lg border border-white/10 bg-black/40 px-1 backdrop-blur-md">
-      <IconButton icon={Minus} label="Alejar (-)" tone="onMedia" size={14} className={isMobile ? 'size-8' : 'size-6.5'} onClick={() => setZoom(zoom - 10)} disabled={zoom <= ZOOM_MIN} />
-      <button
-        onClick={() => setZoom(100)}
-        title="Restablecer zoom"
-        className="w-12 text-center font-mono text-[11.5px] text-bone/90 hover:text-glow"
-      >
-        {zoom}%
-      </button>
-      <IconButton icon={Plus} label="Acercar (+)" tone="onMedia" size={14} className={isMobile ? 'size-8' : 'size-6.5'} onClick={() => setZoom(zoom + 10)} disabled={zoom >= ZOOM_MAX} />
-    </div>
-    </>
   );
 
   return (
     <div
-      ref={rootRef}
       onPointerUp={() => {
         const a = document.activeElement;
         if (a instanceof HTMLButtonElement) a.blur();
       }}
-      className="fixed inset-0 z-50 flex animate-fade-in flex-col text-bone select-none"
-      style={{ background: readerBg }}
+      className="k-media fixed inset-0 z-50 flex animate-fade-in flex-col select-none"
+      style={{ background }}
     >
       {/* Stage */}
       <div
         ref={stageRef}
         onScroll={onStageScroll}
         onClick={onStageClick}
-        className={cn('k-scroll relative flex-1 overflow-auto', mode !== 'vertical' && 'flex')}
+        onTouchStart={onTouchStart}
+        onTouchEnd={onTouchEnd}
+        className={cn('k-noscroll relative flex-1 overflow-auto', mode !== 'vertical' && 'flex')}
         style={{ cursor: hud ? 'default' : 'none' }}
       >
         {loading ? (
-          <div className="m-auto flex flex-col items-center gap-4 py-40">
-            <div className="relative">
-              <div className="absolute inset-0 animate-pulse rounded-full bg-crab/30 blur-2xl" />
-              <CrabMark className="relative size-16 animate-bounce" />
-            </div>
-            <span className={cn('text-sm', paperBg ? 'text-[#5b4f47]' : 'text-muted')}>Cargando {chapter?.name ?? 'capítulo'}…</span>
+          <div className={cn('m-auto flex flex-col items-center gap-4 py-40 text-body-medium', onLight && 'text-[#49454f]')}>
+            <Spinner size={32} />
+            Cargando {chapter?.name ?? 'capítulo'}…
           </div>
         ) : error ? (
-          <div className="m-auto flex max-w-md flex-col items-center gap-4 py-32 text-center">
-            <CrabMark className="size-14 opacity-70 grayscale" />
-            <p className="font-display text-lg font-semibold">No se pudieron cargar las páginas</p>
-            <p className="font-mono text-xs text-muted">{error}</p>
-            <Button icon={RotateCcw} onClick={() => setReloadKey((k) => k + 1)}>
+          <div className={cn('m-auto flex max-w-md flex-col items-center gap-4 px-6 py-32 text-center', onLight && 'text-[#1d1b20]')}>
+            <p className="text-title-large">No se pudieron cargar las páginas</p>
+            <p className="text-body-medium break-words opacity-80">{error}</p>
+            <M3Button icon={RotateCcw} onClick={() => setReloadKey((k) => k + 1)}>
               Reintentar
-            </Button>
+            </M3Button>
           </div>
         ) : total === 0 ? (
-          <div className="m-auto py-32 text-center text-muted">Este capítulo no tiene páginas.</div>
+          <div className={cn('m-auto py-32 text-center text-body-large', onLight && 'text-[#1d1b20]')}>Este capítulo no tiene páginas.</div>
         ) : mode === 'vertical' ? (
           <div
             className="relative mx-auto flex w-full flex-col items-center"
-            style={{ maxWidth: fit === 'width' ? `${(zoom / 100) * 820}px` : undefined }}
+            style={{ maxWidth: scale === 'fit-width' || scale === 'smart' ? `${(zoom / 100) * 820}px` : undefined }}
           >
             {pages.map((p, i) => (
               <div
@@ -512,14 +527,14 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
                 ref={(el) => {
                   pageRefs.current[i] = el;
                 }}
-                className={cn('w-full', fit === 'original' && 'flex justify-center')}
+                className={cn('w-full', scale === 'original' && 'flex justify-center')}
               >
                 <PageImage
                   src={srcOf(p)}
                   index={i}
                   eager={i < 3 || Math.abs(i - page) <= preloadCount}
                   className="mx-auto block"
-                  style={fitStyle(fit, zoom, 'vertical')}
+                  styleFor={(strip) => fitStyle(scale, zoom, 'vertical', strip)}
                 />
               </div>
             ))}
@@ -529,175 +544,226 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
               onNext={hasNextChapter ? () => goChapter(1) : undefined}
             />
           </div>
-        ) : mode === 'single' ? (
-          <div className="m-auto flex items-center justify-center p-2">
-            <PageImage
-              key={page}
-              src={srcOf(pages[page])}
-              index={page}
-              eager
-              className="object-contain"
-              style={fitStyle(fit, zoom, 'single')}
-            />
-          </div>
         ) : (
-          <div className={cn('m-auto flex items-center justify-center gap-0 p-2', dir === 'rtl' && 'flex-row-reverse')}>
-            {(spreads[spreadIdx] ?? []).map((i) => (
+          <div className={cn('m-auto flex items-center justify-center', rtl && 'flex-row-reverse')}>
+            {(mode === 'single' ? [page] : (spreads[spreadIdx] ?? [])).map((i, _, shown) => (
               <PageImage
                 key={i}
                 src={srcOf(pages[i])}
                 index={i}
                 eager
                 className="object-contain"
-                style={fitStyle(fit, zoom, 'double', spreads[spreadIdx]?.length ?? 1)}
+                styleFor={(strip) => fitStyle(scale, zoom, mode, strip, shown.length)}
               />
             ))}
           </div>
         )}
       </div>
 
-      {/* Top HUD */}
-      <div
+      {prefs.showPageNumber && !hud && total > 0 && (
+        <span className="pointer-events-none absolute inset-x-0 bottom-[calc(env(safe-area-inset-bottom)+6px)] text-center text-label-medium text-white tabular-nums [text-shadow:0_0_3px_#000,0_0_3px_#000,0_1px_2px_#000]">
+          {lastVisible + 1} / {total}
+        </span>
+      )}
+
+      {/* Top bar */}
+      <header
+        inert={!hud}
         className={cn(
-          'pointer-events-none absolute inset-x-0 top-0 transition-all duration-300',
-          hud ? 'translate-y-0 opacity-100' : '-translate-y-4 opacity-0',
+          'k-media-bar absolute inset-x-0 top-0 pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)] transition-[translate,opacity] duration-300 ease-m3-standard',
+          !hud && '-translate-y-full opacity-0',
         )}
       >
-        <div
-          className={cn(
-            'flex bg-gradient-to-b to-transparent',
-            isMobile ? 'from-black/95 via-black/85' : 'from-black/90 via-black/65',
-            isMobile
-              ? 'flex-wrap items-center gap-x-1 gap-y-2 pt-[calc(env(safe-area-inset-top)+6px)] pr-[max(8px,env(safe-area-inset-right))] pb-6 pl-[max(4px,env(safe-area-inset-left))]'
-              : 'items-center gap-3 px-4 pt-3 pb-8',
-            hud ? 'pointer-events-auto' : 'pointer-events-none',
-          )}
-        >
-          <IconButton icon={X} label="Cerrar lector (Esc)" tone="onMedia" onClick={close} className={isMobile ? 'size-11 rounded-full!' : undefined} size={isMobile ? 21 : 17} />
-          <div className="flex min-w-0 flex-1 flex-col">
-            <span className="truncate font-display text-[15px] font-semibold">{media.title}</span>
-            <select
-              value={chapterIdx}
-              onChange={(e) => {
-                startRef.current = 0;
-                setChapterIdx(Number(e.target.value));
-              }}
-              className={cn('truncate bg-transparent text-muted hover:text-bone focus:outline-none', isMobile ? 'max-w-full py-1 text-[13px]' : 'max-w-[380px] text-[12.5px]')}
-            >
-              {items.map((c, i) => (
-                <option key={c.id || c.url} value={i} className="bg-panel text-bone">
-                  {c.name}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          {!isMobile && hudControls}
-
-          <IconButton
-            icon={isFullscreen ? Minimize : Maximize}
-            label="Pantalla completa (F)"
-            tone="onMedia"
-            onClick={toggleFullscreen}
-            className={isMobile ? 'size-11 rounded-full!' : undefined}
+        <div className="flex h-16 items-center px-1">
+          <M3IconButton icon={IconArrowBack} label="Cerrar lector (Esc)" onClick={close} className="text-md-on-surface!" />
+          <button type="button" onClick={() => setSheet('chapters')} title="Elegir capítulo" className="flex min-w-0 flex-1 flex-col rounded-lg px-2 py-1 text-left">
+            <span className="flex min-w-0 text-title-medium">
+              <span className="truncate">{media.title}</span>
+              {chapterLabel && <span className="shrink-0 whitespace-pre"> • {chapter.number >= 0 ? chapterLabel : `${chapterIdx + 1} de ${items.length}`}</span>}
+            </span>
+            <span className="flex min-w-0 items-center gap-1.5 text-body-small text-md-on-surface-variant">
+              {prefs.incognitoMode && <Glasses size={14} aria-label="Modo incógnito: no se guarda el progreso" className="shrink-0 text-md-primary" />}
+              {offline && <DownloadCloud size={14} aria-label="Leyendo la copia descargada" className="shrink-0 text-md-primary" />}
+              <span className="truncate">{chapter?.name}</span>
+            </span>
+          </button>
+          <M3IconButton
+            icon={bookmarked ? BookmarkCheck : Bookmark}
+            label={bookmarked ? 'Quitar marcador' : 'Marcar capítulo'}
+            aria-pressed={bookmarked}
+            active={bookmarked}
+            onClick={toggleBookmark}
+            className={bookmarked ? undefined : 'text-md-on-surface!'}
           />
-          {isMobile && (
-            <div className="k-noscroll flex basis-full items-center gap-2 overflow-x-auto px-2 [&>*]:shrink-0 [&_button]:whitespace-nowrap">{hudControls}</div>
+          {!isMobile && (
+            <M3IconButton icon={isFullscreen ? Minimize : Maximize} label="Pantalla completa (F)" onClick={toggleFullscreen} className="text-md-on-surface!" />
           )}
+          <M3IconButton icon={Settings2} label="Ajustes del lector" onClick={() => setSheet('settings')} className="text-md-on-surface!" />
         </div>
-      </div>
+      </header>
 
-      {/* Bottom HUD */}
+      {/* Floating bottom bar */}
       <div
+        inert={!hud}
         className={cn(
-          'pointer-events-none absolute inset-x-0 bottom-0 transition-all duration-300',
-          hud ? 'translate-y-0 opacity-100' : 'translate-y-4 opacity-0',
+          'pointer-events-none absolute inset-x-0 bottom-0 flex justify-center px-3 pb-[calc(env(safe-area-inset-bottom)+16px)] transition-[translate,opacity] duration-300 ease-m3-standard',
+          !hud && 'translate-y-full opacity-0',
         )}
       >
-        <div
-          className={cn(
-            'flex flex-col gap-2 bg-gradient-to-t from-black/90 via-black/65 to-transparent',
-            isMobile ? 'px-2 pt-10 pb-[calc(env(safe-area-inset-bottom)+10px)]' : 'px-5 pt-10 pb-4',
-            hud ? 'pointer-events-auto' : 'pointer-events-none',
-          )}
-        >
-          <div className={cn('flex items-center', isMobile ? 'gap-1' : 'gap-4', dir === 'rtl' && mode !== 'vertical' && 'flex-row-reverse')}>
-            {isMobile ? (
-              <IconButton
-                icon={dir === 'rtl' && mode !== 'vertical' ? ChevronRight : ChevronLeft}
-                label="Capítulo anterior"
-                tone="onMedia"
-                size={22}
-                className="size-11 rounded-full! bg-black/40"
-                disabled={!hasPrevChapter}
-                onClick={() => goChapter(-1)}
-              />
-            ) : (
-            <Button
-              size="sm"
-              variant="ghost"
-              icon={dir === 'rtl' && mode !== 'vertical' ? ChevronRight : ChevronLeft}
-              disabled={!hasPrevChapter}
-              onClick={() => goChapter(-1)}
-              className="text-bone/80"
-            >
-              Anterior
-            </Button>
-            )}
-            <div className={cn('flex flex-1 items-center', isMobile ? 'gap-2 rounded-full bg-black/40 px-3 py-2.5' : 'gap-3')}>
-              <span className={cn('text-right font-mono text-xs text-bone/80', isMobile ? 'w-7' : 'w-10')}>{total ? displayPage + 1 : 0}</span>
-              <input
-                type="range"
-                min={0}
-                max={Math.max(0, total - 1)}
-                value={displayPage}
-                dir={dir === 'rtl' && mode !== 'vertical' ? 'rtl' : 'ltr'}
-                onChange={(e) => goTo(Number(e.target.value))}
-                className="k-range flex-1"
-                style={{ '--fill': `${fill}%` } as CSSProperties}
-                aria-label="Página"
-              />
-              <span className={cn('font-mono text-xs text-muted', isMobile ? 'w-7' : 'w-10')}>{total}</span>
-            </div>
-            {isMobile ? (
-              <IconButton
-                icon={dir === 'rtl' && mode !== 'vertical' ? ChevronLeft : ChevronRight}
-                label="Capítulo siguiente"
-                tone="onMedia"
-                size={22}
-                className="size-11 rounded-full! bg-black/40"
-                disabled={!hasNextChapter}
-                onClick={() => goChapter(1)}
-              />
-            ) : (
-            <Button
-              size="sm"
-              variant="ghost"
-              iconRight={dir === 'rtl' && mode !== 'vertical' ? ChevronLeft : ChevronRight}
-              disabled={!hasNextChapter}
-              onClick={() => goChapter(1)}
-              className="text-bone/80"
-            >
-              Siguiente
-            </Button>
-            )}
-          </div>
-          <div className={cn('flex items-center text-[11px] text-faint', isMobile ? 'justify-center' : 'justify-between')}>
-            <span className="flex items-center gap-1.5">
-              <BookOpenText size={12} />
-              Cap. {chapter ? formatNumber(chapter.number) : '?'} · {chapterIdx + 1} de {items.length}
+        <div className={cn('flex w-full max-w-[720px] items-center gap-2', hud && 'pointer-events-auto', rtl && 'flex-row-reverse')}>
+          {chapterButton(-1)}
+          <div className={cn('k-media-bar flex h-14 min-w-0 flex-1 items-center gap-3 rounded-full px-5', rtl && 'flex-row-reverse')}>
+            <span className="min-w-14 shrink-0 text-center text-label-large whitespace-nowrap tabular-nums">
+              {total ? lastVisible + 1 : 0} / {total}
             </span>
-            <span className={cn('flex items-center gap-2', isMobile && 'hidden')}>
-              <Kbd>←</Kbd>
-              <Kbd>→</Kbd> páginas · <Kbd>H</Kbd> HUD · <Kbd>F</Kbd> pantalla completa · <Kbd>Esc</Kbd> salir
-            </span>
+            <input
+              type="range"
+              min={0}
+              max={Math.max(0, total - 1)}
+              value={lastVisible}
+              disabled={total < 2}
+              dir={rtl ? 'rtl' : 'ltr'}
+              onChange={(e) => goTo(Number(e.target.value))}
+              className="m3-slider flex-1"
+              style={{ '--fill': `${fill}%` } as CSSProperties}
+              aria-label="Página"
+              aria-valuetext={`Página ${lastVisible + 1} de ${total}`}
+            />
           </div>
+          {chapterButton(1)}
         </div>
       </div>
 
-      {/* RTL fill direction for slider */}
-      <style>{`.k-range[dir='rtl']{background:linear-gradient(to left,var(--color-crab) var(--fill,0%),rgb(255 255 255/.14) var(--fill,0%));}`}</style>
+      <M3BottomSheet open={sheet === 'chapters'} onClose={() => setSheet(null)} title="Capítulos">
+        <ChapterList
+          items={items}
+          current={chapterIdx}
+          onPick={(i) => {
+            setSheet(null);
+            if (i !== chapterIdx) goChapter(i - chapterIdx);
+          }}
+        />
+      </M3BottomSheet>
+      <M3BottomSheet open={sheet === 'settings'} onClose={() => setSheet(null)} title="Ajustes del lector">
+        <ReaderSettings prefs={prefs} setPrefs={setPrefs} mode={mode} setMode={setMode} dir={dir} setDir={setDir} zoom={zoom} setZoom={setZoom} />
+      </M3BottomSheet>
     </div>
+  );
+}
+
+function isLightColor(hex: string): boolean {
+  const n = Number.parseInt(hex.slice(1), 16);
+  return ((n >> 16) & 255) * 0.299 + ((n >> 8) & 255) * 0.587 + (n & 255) * 0.114 > 150;
+}
+
+function ChapterList({ items, current, onPick }: { items: PlaybackSession['items']; current: number; onPick: (index: number) => void }) {
+  const currentRef = useRef<HTMLLIElement>(null);
+  useEffect(() => currentRef.current?.scrollIntoView({ block: 'center' }), []);
+  return (
+    <ul>
+      {items.map((c, i) => (
+        <li key={c.id || c.url} ref={i === current ? currentRef : undefined} className="[contain-intrinsic-size:auto_56px] [content-visibility:auto]">
+          <M3ListItem
+            title={c.name}
+            subtitle={c.scanlator}
+            selected={i === current}
+            trailing={i === current ? <IconCheck size={20} className="text-md-primary" /> : undefined}
+            onClick={() => onPick(i)}
+          />
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+const MODE_OPTIONS: Array<{ value: ReaderModePref; label: string }> = [
+  { value: 'vertical', label: 'Tira larga' },
+  { value: 'single', label: 'Página única' },
+  { value: 'double', label: 'Doble página' },
+];
+const DIR_OPTIONS: Array<{ value: ReaderDirectionPref; label: string }> = [
+  { value: 'rtl', label: 'Derecha a izquierda' },
+  { value: 'ltr', label: 'Izquierda a derecha' },
+];
+const SCALE_OPTIONS: Array<{ value: ReaderScale; label: string }> = [
+  { value: 'fit-width', label: 'Anchura' },
+  { value: 'fit-height', label: 'Altura' },
+  { value: 'original', label: 'Original' },
+  { value: 'smart', label: 'Inteligente' },
+];
+const TAP_OPTIONS: Array<{ value: TapZones; label: string }> = [
+  { value: 'default', label: 'Predeterminado' },
+  { value: 'l-shaped', label: 'En forma de L' },
+  { value: 'kindle', label: 'Estilo Kindle' },
+  { value: 'edge', label: 'Borde' },
+  { value: 'disabled', label: 'Desactivado' },
+];
+
+function ChipRow<T extends string>({ title, options, value, onPick }: { title: string; options: ReadonlyArray<{ value: T; label: string }>; value: T; onPick: (v: T) => void }): ReactNode {
+  return (
+    <div role="group" aria-label={title}>
+      <p className="px-6 pt-3 pb-2 text-body-medium text-md-on-surface-variant">{title}</p>
+      <div className="flex flex-wrap gap-2 px-6 pb-1">
+        {options.map((o) => (
+          <M3Chip key={o.value} selected={o.value === value} onClick={() => onPick(o.value)}>
+            {o.label}
+          </M3Chip>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** Applies live: the page behind the sheet changes with every tap. */
+function ReaderSettings({
+  prefs,
+  setPrefs,
+  mode,
+  setMode,
+  dir,
+  setDir,
+  zoom,
+  setZoom,
+}: {
+  prefs: Preferences;
+  setPrefs: (patch: Partial<Preferences>) => void;
+  mode: ReaderModePref;
+  setMode: (m: ReaderModePref) => void;
+  dir: ReaderDirectionPref;
+  setDir: (d: ReaderDirectionPref) => void;
+  zoom: number;
+  setZoom: (z: number) => void;
+}) {
+  return (
+    <>
+      <M3SectionHeader>Para esta serie</M3SectionHeader>
+      <ChipRow title="Modo de lectura" options={MODE_OPTIONS} value={mode} onPick={setMode} />
+      {mode !== 'vertical' && <ChipRow title="Sentido de lectura" options={DIR_OPTIONS} value={dir} onPick={setDir} />}
+
+      <M3SectionHeader>General</M3SectionHeader>
+      <ChipRow title="Ampliación" options={SCALE_OPTIONS} value={prefs.readerScale} onPick={(readerScale) => setPrefs({ readerScale })} />
+      <div className="flex items-center px-6 pt-2">
+        <span className="flex-1 text-body-large">Zoom</span>
+        <M3IconButton icon={Minus} label="Alejar (-)" onClick={() => setZoom(zoom - 10)} disabled={zoom <= ZOOM_MIN} />
+        <button type="button" onClick={() => setZoom(100)} title="Restablecer zoom" className="h-12 w-14 rounded-full text-label-large tabular-nums">
+          {zoom} %
+        </button>
+        <M3IconButton icon={Plus} label="Acercar (+)" onClick={() => setZoom(zoom + 10)} disabled={zoom >= ZOOM_MAX} />
+      </div>
+      <ChipRow title="Color de fondo" options={READER_BACKGROUNDS} value={prefs.readerBackground} onPick={(readerBackground) => setPrefs({ readerBackground })} />
+      <ChipRow title="Zonas de toque" options={TAP_OPTIONS} value={prefs.tapZones} onPick={(tapZones) => setPrefs({ tapZones })} />
+      <div className="px-2 pt-3">
+        <M3ListItem title="Mostrar el número de página" checked={prefs.showPageNumber} onCheckedChange={(showPageNumber) => setPrefs({ showPageNumber })} />
+        <M3ListItem title="Pasar página con las teclas de volumen" checked={prefs.volumeKeysNav} onCheckedChange={(volumeKeysNav) => setPrefs({ volumeKeysNav })} />
+        <M3ListItem title="Mantener la pantalla encendida" checked={prefs.keepScreenOn} onCheckedChange={(keepScreenOn) => setPrefs({ keepScreenOn })} />
+        <M3ListItem
+          title="Modo incógnito"
+          subtitle="No guarda el progreso ni avisa a los trackers"
+          checked={prefs.incognitoMode}
+          onCheckedChange={(incognitoMode) => setPrefs({ incognitoMode })}
+        />
+      </div>
+    </>
   );
 }
 
@@ -706,14 +772,21 @@ function PageImage({
   index,
   eager,
   className,
-  style,
+  styleFor,
 }: {
   src: string;
   index: number;
   eager?: boolean;
   className?: string;
-  style?: CSSProperties;
+  /** Receives whether the loaded image is a long strip. */
+  styleFor: (strip: boolean) => CSSProperties;
 }) {
+  const [strip, setStrip] = useState(false);
+  const style = styleFor(strip);
+  const loaded = (img: HTMLImageElement) => {
+    setStrip(img.naturalHeight > img.naturalWidth * STRIP_RATIO);
+    setState('ok');
+  };
   const [attempt, setAttempt] = useState(0);
   const [state, setState] = useState<'loading' | 'ok' | 'error'>('loading');
   const url = attempt && /^https?:/.test(src) ? `${src}${src.includes('?') ? '&' : '?'}retry=${attempt}` : src;
@@ -726,20 +799,13 @@ function PageImage({
   if (state === 'error') {
     return (
       <div
-        className="flex min-h-[50vh] w-full flex-col items-center justify-center gap-3 border-y border-white/5 bg-white/[0.02] text-center"
-        style={style?.height ? { height: style.height, aspectRatio: '2 / 3' } : undefined}
+        className="flex min-h-[50vh] w-full flex-col items-center justify-center gap-3 bg-md-surface-container px-6 text-center"
+        style={style.height ? { height: style.height, aspectRatio: '2 / 3' } : undefined}
       >
-        <span className="font-mono text-xs text-muted">Página {index + 1} no se pudo cargar</span>
-        <Button
-          size="xs"
-          icon={RotateCcw}
-          onClick={(e) => {
-            e.stopPropagation();
-            setAttempt((a) => a + 1);
-          }}
-        >
+        <span className="text-body-medium">No se pudo cargar la página {index + 1}</span>
+        <M3Button icon={RotateCcw} onClick={() => setAttempt((a) => a + 1)}>
           Reintentar
-        </Button>
+        </M3Button>
       </div>
     );
   }
@@ -749,7 +815,7 @@ function PageImage({
       {state === 'loading' && (
         <div
           className="absolute inset-0 flex min-h-[60vh] items-center justify-center"
-          style={style?.height ? { height: style.height, aspectRatio: '2 / 3' } : undefined}
+          style={style.height ? { height: style.height, aspectRatio: '2 / 3' } : undefined}
         >
           <Spinner size={22} />
         </div>
@@ -761,9 +827,9 @@ function PageImage({
         decoding="async"
         draggable={false}
         ref={(el) => {
-          if (el?.complete && el.naturalWidth > 0 && state === 'loading') setState('ok');
+          if (el?.complete && el.naturalWidth > 0 && state === 'loading') loaded(el);
         }}
-        onLoad={() => setState('ok')}
+        onLoad={(e) => loaded(e.currentTarget)}
         onError={() => setState('error')}
         className={cn(className, state === 'loading' && 'min-h-[60vh] opacity-0', 'transition-opacity duration-300')}
         style={style}
@@ -774,17 +840,14 @@ function PageImage({
 
 function ChapterEnd({ chapterName, label, onNext }: { chapterName: string; label: string; onNext?: () => void }) {
   return (
-    <div className="my-16 flex w-full max-w-md flex-col items-center gap-4 rounded-2xl border border-white/10 bg-white/[0.03] px-8 py-10 text-center">
+    <div className="mx-4 mt-16 mb-32 flex max-w-md flex-col items-center gap-4 rounded-[28px] bg-md-surface-container px-8 py-8 text-center">
       <CrabMark className="size-14" />
-      <div className="flex flex-col gap-1">
-        <span className="text-xs uppercase tracking-[0.16em] text-faint">Fin de</span>
-        <span className="font-display text-lg font-semibold text-bone">{chapterName}</span>
-      </div>
-      <span className="text-sm text-muted">{label}</span>
+      <p className="text-title-medium">Fin de {chapterName}</p>
+      <p className="text-body-medium text-md-on-surface-variant">{label}</p>
       {onNext && (
-        <Button variant="primary" iconRight={ChevronRight} onClick={onNext}>
+        <M3Button icon={ChevronRight} onClick={onNext}>
           Siguiente capítulo
-        </Button>
+        </M3Button>
       )}
     </div>
   );

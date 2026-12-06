@@ -1,321 +1,622 @@
-import { useMemo, useState } from 'react';
-import { ArrowRight, BookOpen, Clapperboard, Compass, Layers, Play, Search } from 'lucide-react';
-import type { LibraryEntry, ProgressEntry } from '@shared/types';
-import { useApp, type ModeFilter } from '@/context/AppContext';
-import { api } from '@/lib/api';
+/**
+ * Biblioteca (Aniyomi / Mangayomi). One screen per media type: `<LibraryView mediaType="anime" />`
+ * and `<LibraryView mediaType="manga" />`; without the prop it follows the app-wide mode.
+ */
+import { memo, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArchiveRestore,
+  ArrowLeft,
+  ArrowLeftRight,
+  Compass,
+  EllipsisVertical,
+  LayoutGrid,
+  LayoutList,
+  ListFilter,
+  RotateCw,
+  Rows3,
+  Search,
+  Tag,
+  Trash2,
+  X,
+  type LucideIcon,
+} from 'lucide-react';
+import type { LibraryEntry, MediaType } from '@shared/types';
+import { useApp } from '@/context/AppContext';
+import { api, errorMessage } from '@/lib/api';
 import { useAsync } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
-import { formatNumber, formatRelative, itemShort } from '@/lib/format';
-import { getPreferences, usePreference } from '@/lib/preferences';
+import { usePreference, usePreferences, type LibraryDisplayMode, type LibrarySort } from '@/lib/preferences';
 import { Cover } from '@/components/Cover';
-import { PosterCard, PosterGrid, PosterSkeleton } from '@/components/PosterCard';
 import {
-  Button,
-  EmptyState,
-  ErrorState,
-  PageHeader,
-  ProgressBar,
-  Segmented,
-  SelectInput,
-  Skeleton,
-  Spinner,
-  TextInput,
-  TypePill,
-} from '@/components/ui';
+  BarButton,
+  CategoryPicker,
+  DEFAULT_CATEGORY,
+  KaomojiEmpty,
+  M3Button,
+  M3_VARS,
+  Menu,
+  MenuRow,
+  PrimaryTabs,
+  RefreshSnackbar,
+  Sheet,
+  SheetHeading,
+  SortRow,
+  TriStateRow,
+  anchorBelow,
+  categoryName,
+  categoryValue,
+  countUnread,
+  createStoredStore,
+  loadCategories,
+  matchesTri,
+  refreshLibrary,
+  seedOf,
+  useDownloadedOnly,
+  useDownloads,
+  useKnownItems,
+  useLibraryRefresh,
+  useLongPress,
+  useProgressMap,
+  useStable,
+  type MenuAnchor,
+  type MenuItem,
+  type TriState,
+} from './UpdatesView';
 
-type SortKey = 'recent' | 'added' | 'title';
+export type LibraryMediaType = MediaType | 'all';
 
-export function LibraryView({ active }: { active: boolean }) {
-  const { mode, setMode, dataVersion, openDetail, navigate, extensionById, isMobile } = useApp();
-  const [query, setQuery] = useState('');
-  const [sort, setSort] = useState<SortKey>(() => getPreferences().librarySort);
+export interface LibraryViewProps {
+  active: boolean;
+  /** Defaults to the app-wide mode (Todo / Manga / Anime). */
+  mediaType?: LibraryMediaType;
+  /** Defaults to the live «Solo descargados» switch of Más. */
+  downloadedOnly?: boolean;
+  /** Falls back to Ajustes → Biblioteca. */
+  onManageCategories?: (type: LibraryMediaType) => void;
+  /** Falls back to searching the title in Explorar. */
+  onMigrate?: (entry: LibraryEntry) => void;
+  /** Falls back to Ajustes → copia de seguridad. */
+  onRestoreBackup?: () => void;
+}
+
+interface LibraryFilters {
+  downloaded: TriState;
+  unread: TriState;
+  completed: TriState;
+}
+type SortKey = LibrarySort | 'unread';
+
+const NO_FILTERS: LibraryFilters = { downloaded: 0, unread: 0, completed: 0 };
+const ALL_TAB = '\u0000all';
+
+const filterStore = createStoredStore<LibraryFilters>('library.filters', NO_FILTERS);
+/** `librarySort` is a shared preference; «sin leer» and the direction only exist here. */
+const sortStore = createStoredStore<{ byUnread: boolean; reversed: boolean }>('library.sort', { byUnread: false, reversed: false });
+const categoryStore = createStoredStore<Partial<Record<LibraryMediaType, string>>>('library.category', {});
+
+const TITLES: Record<LibraryMediaType, string> = { all: 'Biblioteca', anime: 'Anime', manga: 'Manga' };
+
+export function LibraryView({ active, mediaType, downloadedOnly, onManageCategories, onMigrate, onRestoreBackup }: LibraryViewProps) {
+  const app = useApp();
+  const { dataVersion, bumpData, extensionById, extensions, extensionsLoading, isMobile, mode, navigate, openDetail, openSettings, searchInBrowse, toast } = app;
+  const type = mediaType ?? mode;
+  const onlyDownloaded = useDownloadedOnly(downloadedOnly);
+  const [prefs] = usePreferences();
   const showNsfw = usePreference('showNsfw');
-  const [category, setCategory] = useState<string>('__all');
+  const filters = filterStore.use();
+  const sort = sortStore.use();
+  const sortKey: SortKey = sort.byUnread ? 'unread' : prefs.librarySort;
+  const selectedTab = categoryStore.use()[type] ?? ALL_TAB;
+  const refresh = useLibraryRefresh();
 
-  // `active` is part of the loader deps → data refreshes every time the view becomes visible.
-  const library = useAsync(() => api().getLibrary(), [dataVersion], active);
-  const history = useAsync(() => api().getHistory(10), [dataVersion], active);
+  const [query, setQuery] = useState<string | null>(null);
+  const search = useDeferredValue(query ?? '');
+  const [sheetOpen, setSheetOpen] = useState(false);
+  const [overflow, setOverflow] = useState<MenuAnchor | null>(null);
+  const [pressed, setPressed] = useState<{ entry: LibraryEntry; at: MenuAnchor } | null>(null);
+  const [categoryFor, setCategoryFor] = useState<LibraryEntry | null>(null);
+  const [removing, setRemoving] = useState<LibraryEntry | null>(null);
 
-  // Global +18 filter (Ajustes → Biblioteca): hide titles from NSFW sources unless enabled.
-  const entries = useMemo(
-    () => (library.data ?? []).filter((e) => showNsfw || !extensionById(e.sourceId)?.nsfw),
-    [library.data, showNsfw, extensionById],
-  );
-  const categories = useMemo(() => [...new Set(entries.map((e) => e.category).filter(Boolean))], [entries]);
+  const library = useAsync(async () => api().getLibrary(), [dataVersion], active);
+  const categories = useAsync(async () => loadCategories(type === 'all' ? undefined : type), [type, dataVersion], active);
+  const { tasks, error: downloadsError } = useDownloads(active);
+  const known = useKnownItems();
 
-  const counts = useMemo(
-    () => ({
-      all: entries.length,
-      manga: entries.filter((e) => e.type === 'manga').length,
-      anime: entries.filter((e) => e.type === 'anime').length,
-    }),
-    [entries],
-  );
-
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    const list = entries.filter(
+  /* ───── data ───── */
+  const entries = useMemo(() => {
+    const hidden = new Set((categories.data ?? []).filter((c) => c.hidden).map((c) => `${c.type}|${c.name}`));
+    return (library.data ?? []).filter(
       (e) =>
-        (mode === 'all' || e.type === mode) &&
-        (category === '__all' || e.category === category) &&
-        (!q || e.title.toLowerCase().includes(q) || e.author?.toLowerCase().includes(q)),
+        (type === 'all' || e.type === type) &&
+        (showNsfw || !extensionById(e.sourceId)?.nsfw) &&
+        !hidden.has(`${e.type}|${categoryName(e.category)}`),
     );
-    return [...list].sort((a, b) => {
-      if (sort === 'title') return a.title.localeCompare(b.title, 'es');
-      if (sort === 'added') return b.addedAt - a.addedAt;
+  }, [library.data, categories.data, type, showNsfw, extensionById]);
+
+  const checkedIds = useMemo(() => entries.filter((e) => known[e.mediaId]).map((e) => e.mediaId), [entries, known]);
+  const progress = useProgressMap(checkedIds, dataVersion, active);
+
+  const unreadOf = useMemo(
+    () => new Map(entries.map((e) => [e.mediaId, countUnread(known[e.mediaId], progress?.get(e.mediaId)) ?? e.unreadCount ?? 0])),
+    [entries, known, progress],
+  );
+  const downloadedOf = useMemo(() => {
+    const out = new Map<string, number>();
+    (tasks ?? []).forEach((t) => t.status === 'completed' && out.set(t.mediaId, (out.get(t.mediaId) ?? 0) + 1));
+    return out;
+  }, [tasks]);
+
+  const matching = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const list = entries.filter((e) => {
+      const downloaded = (downloadedOf.get(e.mediaId) ?? 0) > 0;
+      return (
+        (!onlyDownloaded || downloaded) &&
+        matchesTri(filters.downloaded, downloaded) &&
+        matchesTri(filters.unread, (unreadOf.get(e.mediaId) ?? 0) > 0) &&
+        matchesTri(filters.completed, e.status === 'COMPLETED') &&
+        (!q || e.title.toLowerCase().includes(q) || Boolean(e.author?.toLowerCase().includes(q)))
+      );
+    });
+    const byTitle = (a: LibraryEntry, b: LibraryEntry) => a.title.localeCompare(b.title, 'es', { numeric: true });
+    const compare = (a: LibraryEntry, b: LibraryEntry) => {
+      if (sortKey === 'title') return byTitle(a, b);
+      if (sortKey === 'added') return b.addedAt - a.addedAt;
+      if (sortKey === 'unread') return (unreadOf.get(b.mediaId) ?? 0) - (unreadOf.get(a.mediaId) ?? 0);
       return b.lastUpdatedAt - a.lastUpdatedAt;
-    });
-  }, [entries, mode, category, query, sort]);
+    };
+    return list.sort((a, b) => (sort.reversed ? -compare(a, b) : compare(a, b)) || byTitle(a, b));
+  }, [entries, search, filters, onlyDownloaded, sortKey, sort.reversed, unreadOf, downloadedOf]);
 
-  const resume = useMemo(() => {
-    const seen = new Set<string>();
-    return (history.data ?? []).filter((h) => {
-      if (seen.has(h.mediaId) || (mode !== 'all' && h.type !== mode)) return false;
-      seen.add(h.mediaId);
-      return true;
-    });
-  }, [history.data, mode]);
+  /* ───── category tabs ───── */
+  const tabs = useMemo(() => {
+    const used = new Set(entries.map((e) => categoryName(e.category)));
+    const own = (categories.data ?? []).filter((c) => !c.hidden).map((c) => c.name);
+    // Rows saved before categories existed may carry a name the list does not know.
+    const names = [...new Set([...own, ...[...used].filter((n) => n !== DEFAULT_CATEGORY)])];
+    if (!names.length) return [];
+    return [
+      { value: ALL_TAB, label: 'Todos' },
+      ...(used.has(DEFAULT_CATEGORY) ? [{ value: DEFAULT_CATEGORY, label: DEFAULT_CATEGORY }] : []),
+      ...names.map((n) => ({ value: n, label: n })),
+    ].map((t) => ({
+      ...t,
+      count: prefs.showItemCount ? matching.filter((e) => t.value === ALL_TAB || categoryName(e.category) === t.value).length : undefined,
+    }));
+  }, [entries, categories.data, matching, prefs.showItemCount]);
 
-  const progressByMedia = useMemo(() => {
-    const m = new Map<string, ProgressEntry>();
-    (history.data ?? []).forEach((h) => {
-      if (!m.has(h.mediaId)) m.set(h.mediaId, h);
-    });
-    return m;
-  }, [history.data]);
+  const showTabs = prefs.showCategoryTabs && tabs.length > 0;
+  const tab = showTabs && tabs.some((t) => t.value === selectedTab) ? selectedTab : ALL_TAB;
+  const visible = useMemo(() => (tab === ALL_TAB ? matching : matching.filter((e) => categoryName(e.category) === tab)), [matching, tab]);
 
-  const openEntry = (e: LibraryEntry) =>
-    openDetail({
-      sourceId: e.sourceId,
-      url: e.url,
-      seed: { id: e.mediaId, title: e.title, thumbnailUrl: e.thumbnailUrl, headers: e.headers, author: e.author, type: e.type, status: e.status },
-    });
+  const scroller = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    // Braces matter: newer Chromium returns a Promise from scrollTo, which React would take as a cleanup.
+    scroller.current?.scrollTo({ top: 0 });
+  }, [tab, type]);
+
+  /* ───── actions ───── */
+  const open = useStable((e: LibraryEntry) => openDetail({ sourceId: e.sourceId, url: e.url, seed: seedOf(e) }));
+  const press = useStable((entry: LibraryEntry, at: MenuAnchor) => setPressed({ entry, at }));
+  const update = () => void refreshLibrary(type, (id) => Boolean(extensionById(id)));
+  const manageCategories = () => (onManageCategories ? onManageCategories(type) : openSettings('library'));
+  const migrate = (e: LibraryEntry) => (onMigrate ? onMigrate(e) : searchInBrowse(e.title));
+
+  const run = async (action: () => Promise<unknown>, done: string) => {
+    try {
+      await action();
+      bumpData();
+      toast(done, 'success');
+    } catch (err) {
+      toast(errorMessage(err), 'error');
+    }
+  };
+
+  const itemActions = (e: LibraryEntry): MenuItem[] => [
+    { label: 'Cambiar categoría', icon: Tag, onClick: () => setCategoryFor(e) },
+    { label: 'Migrar', icon: ArrowLeftRight, onClick: () => migrate(e) },
+    { label: 'Quitar de la biblioteca', icon: Trash2, danger: true, onClick: () => setRemoving(e) },
+  ];
+
+  const filtering = filters.downloaded !== 0 || filters.unread !== 0 || filters.completed !== 0;
+  const noSources = extensionsLoading && extensions.length === 0;
+  const loading = !library.data && !library.error;
+  const face = type === 'anime' ? '(╥﹏╥)' : '(·Д·。)';
+  const columns = isMobile ? prefs.gridColumnsMobile : prefs.gridColumnsDesktop;
+  const gridClass = columns > 0 ? 'grid' : 'grid grid-cols-2 min-[360px]:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7';
+  const gridStyle = columns > 0 ? { gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))` } : undefined;
 
   return (
-    <div className="k-scroll h-full overflow-y-auto">
-      <div className={cn('mx-auto flex max-w-[1500px] flex-col', isMobile ? 'px-4 pt-3 pb-8' : 'px-8 pt-8 pb-16')}>
-        {isMobile ? (
-          <p className="pb-3 font-mono text-[11px] text-faint">
-            {library.loading && !library.data
-              ? 'Cargando tu colección…'
-              : `${counts.all} ${counts.all === 1 ? 'obra' : 'obras'} · ${counts.manga} manga · ${counts.anime} anime`}
-          </p>
-        ) : (
-        <PageHeader
-          title="Biblioteca"
-          kanji="書庫"
-          subtitle={
-            library.loading && !library.data
-              ? 'Cargando tu colección…'
-              : `${counts.all} ${counts.all === 1 ? 'obra guardada' : 'obras guardadas'} · ${counts.manga} manga · ${counts.anime} anime`
-          }
-          actions={
-            <Button variant="outline" icon={Compass} onClick={() => navigate('browse')}>
-              Descubrir más
-            </Button>
-          }
-        />
-        )}
-
-        {/* Continue row */}
-        {(history.loading && !history.data) || resume.length > 0 ? (
-          <section className={cn('flex flex-col', isMobile ? 'mb-5 gap-3' : 'mb-10 gap-4')}>
-            <div className="flex items-baseline justify-between gap-3">
-              <h2 className={cn('font-display font-semibold text-bone', isMobile ? 'text-[15px]' : 'text-lg')}>
-                {mode === 'anime' ? 'Continuar viendo' : mode === 'manga' ? 'Continuar leyendo' : isMobile ? 'Continuar' : 'Continuar leyendo / viendo'}
-              </h2>
-              <button onClick={() => navigate('history')} className="flex shrink-0 items-center gap-1 text-[13px] text-muted hover:text-glow">
-                {isMobile ? 'Historial' : 'Historial completo'} <ArrowRight size={13} />
-              </button>
-            </div>
-            <div className={cn('k-noscroll flex overflow-x-auto pb-2', isMobile ? '-mx-4 snap-x snap-mandatory gap-3 scroll-px-4 px-4' : '-mx-8 gap-4 px-8')}>
-              {history.loading && !history.data
-                ? Array.from({ length: 4 }).map((_, i) => (
-                    <Skeleton key={i} className={cn('h-[132px] shrink-0 rounded-2xl', isMobile ? 'w-[min(340px,84vw)]' : 'w-[340px]')} />
-                  ))
-                : resume.map((h, i) => <ResumeCard key={h.mediaId} entry={h} index={i} sourceName={extensionById(h.sourceId)?.name} />)}
-            </div>
-          </section>
-        ) : null}
-
-        {/* Filters */}
-        {isMobile ? (
-          <div className="sticky top-0 z-10 -mx-4 mb-4 flex items-center gap-2 border-b border-line/60 bg-canvas/95 px-4 py-2.5">
-            <TextInput
-              icon={Search}
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Filtrar biblioteca…"
-              className="h-10 min-w-0 flex-1 rounded-xl"
-            />
-            {categories.length > 1 && (
-              <SelectInput value={category} onChange={(e) => setCategory(e.target.value)} className="h-10 w-[38%] max-w-[140px] min-w-0 rounded-xl text-[13px]" aria-label="Categoría">
-                <option value="__all">Todas</option>
-                {categories.map((c) => (
-                  <option key={c} value={c}>
-                    {c}
-                  </option>
-                ))}
-              </SelectInput>
+    <div style={M3_VARS} className="relative flex h-full flex-col bg-(--m-surface) font-sans text-(--m-on-surface)">
+      {onlyDownloaded && (
+        <p className="shrink-0 bg-(--m-tertiary) px-4 py-1 text-center text-[12px] leading-4 font-medium text-(--m-on-tertiary)">Solo descargados</p>
+      )}
+      <header className={cn('flex h-16 shrink-0 items-center pr-1', query === null ? 'pl-4' : 'pl-1')}>
+        {query === null ? (
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <h1 className="truncate font-sans text-[22px] font-normal tracking-normal">{TITLES[type]}</h1>
+            {entries.length > 0 && (
+              <span className="rounded-full bg-(--m-container-high) px-2 text-[12px] leading-5 text-(--m-on-variant)" title="Obras en la biblioteca">
+                {entries.length}
+              </span>
             )}
-            <SelectInput value={sort} onChange={(e) => setSort(e.target.value as SortKey)} className="h-10 w-[30%] max-w-[120px] min-w-0 rounded-xl text-[13px]" aria-label="Orden">
-              <option value="recent">Reciente</option>
-              <option value="added">Añadidos</option>
-              <option value="title">A–Z</option>
-            </SelectInput>
           </div>
         ) : (
-        <div className="sticky top-0 z-10 -mx-8 mb-6 flex flex-wrap items-center gap-3 border-b border-line/60 bg-canvas/90 px-8 py-3 backdrop-blur-xl">
-          <Segmented<ModeFilter>
-            value={mode}
-            onChange={setMode}
-            options={[
-              { value: 'all', label: 'Todo', icon: Layers, count: counts.all },
-              { value: 'manga', label: 'Manga', icon: BookOpen, count: counts.manga },
-              { value: 'anime', label: 'Anime', icon: Clapperboard, count: counts.anime },
-            ]}
-          />
-          {categories.length > 1 && (
-            <SelectInput value={category} onChange={(e) => setCategory(e.target.value)} className="h-8.5">
-              <option value="__all">Todas las categorías</option>
-              {categories.map((c) => (
-                <option key={c} value={c}>
-                  {c}
-                </option>
-              ))}
-            </SelectInput>
-          )}
-          <TextInput
-            icon={Search}
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Filtrar por título o autor…"
-            className="h-8.5 w-[280px]"
-          />
-          <div className="flex-1" />
-          <SelectInput value={sort} onChange={(e) => setSort(e.target.value as SortKey)} className="h-8.5 text-[13px]">
-            <option value="recent">Actividad reciente</option>
-            <option value="added">Añadidos recientemente</option>
-            <option value="title">Título (A–Z)</option>
-          </SelectInput>
-        </div>
+          <>
+            <BarButton icon={ArrowLeft} label="Cerrar búsqueda" onClick={() => setQuery(null)} />
+            <input
+              autoFocus
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') setQuery(null);
+                if (e.key === 'Enter') e.currentTarget.blur();
+              }}
+              enterKeyHint="search"
+              aria-label="Buscar en la biblioteca"
+              placeholder="Buscar…"
+              className="h-12 min-w-0 flex-1 bg-transparent px-2 text-[16px] caret-(--m-primary) outline-none placeholder:text-(--m-on-variant)"
+            />
+          </>
         )}
-
-        {library.error ? (
-          <ErrorState message={library.error} onRetry={library.reload} />
-        ) : library.loading && !library.data ? (
-          <PosterGrid>
-            {Array.from({ length: 12 }).map((_, i) => (
-              <PosterSkeleton key={i} />
-            ))}
-          </PosterGrid>
-        ) : entries.length === 0 ? (
-          <EmptyState
-            kanji="空"
-            title="Tu biblioteca está vacía… por ahora"
-            description="Explora tus fuentes de manga y anime, abre una obra y pulsa «Añadir a Biblioteca». Tu cangrejo la guardará aquí con tu progreso."
-            action={
-              <Button variant="primary" icon={Compass} onClick={() => navigate('browse')}>
-                Ir a Explorar
-              </Button>
-            }
-          />
-        ) : filtered.length === 0 ? (
-          <EmptyState
-            compact
-            title="Sin coincidencias"
-            description={query ? `Nada en tu biblioteca coincide con «${query}».` : 'No hay obras para este filtro.'}
-            action={
-              query ? (
-                <Button size="sm" onClick={() => setQuery('')}>
-                  Limpiar búsqueda
-                </Button>
-              ) : undefined
-            }
-          />
+        {query === null ? (
+          <BarButton icon={Search} label="Buscar" onClick={() => setQuery('')} />
         ) : (
-          <PosterGrid>
-            {filtered.map((e, i) => {
-              const p = progressByMedia.get(e.mediaId);
-              return (
-                <PosterCard
-                  key={e.mediaId}
-                  index={i}
-                  title={e.title}
-                  type={e.type}
-                  thumbnailUrl={e.thumbnailUrl}
-                  headers={e.headers}
-                  sourceId={e.sourceId}
-                  sourceLabel={extensionById(e.sourceId)?.name ?? e.sourceId}
-                  subtitle={
-                    p ? `${itemShort(p.type)} ${formatNumber(p.itemNumber)} · ${formatRelative(p.updatedAt)}` : e.author || 'Sin empezar'
-                  }
-                  progress={p && p.total > 0 ? (p.completed ? 1 : p.position / p.total) : undefined}
-                  unreadCount={e.unreadCount}
-                  onClick={() => openEntry(e)}
-                />
-              );
-            })}
-          </PosterGrid>
+          query && <BarButton icon={X} label="Borrar búsqueda" onClick={() => setQuery('')} />
+        )}
+        <BarButton icon={ListFilter} label="Filtrar, ordenar y vista" active={filtering} onClick={() => setSheetOpen(true)} />
+        {query === null && (
+          <BarButton icon={RotateCw} label="Actualizar biblioteca" spin={refresh.running} disabled={refresh.running || noSources} onClick={update} />
+        )}
+        <BarButton icon={EllipsisVertical} label="Más opciones" onClick={(e) => setOverflow(anchorBelow(e))} />
+      </header>
+
+      {showTabs && (
+        <PrimaryTabs
+          scrollable
+          label="Categorías"
+          value={tab}
+          options={tabs}
+          onChange={(v) => categoryStore.set({ ...categoryStore.get(), [type]: v })}
+        />
+      )}
+
+      <div ref={scroller} className="k-scroll min-h-0 flex-1 overflow-y-auto">
+        {library.error ? (
+          <KaomojiEmpty face="(>_<)" title={`No se pudo leer la biblioteca: ${library.error}`}>
+            <M3Button icon={RotateCw} onClick={library.reload}>
+              Reintentar
+            </M3Button>
+          </KaomojiEmpty>
+        ) : loading ? (
+          <div aria-label="Cargando biblioteca" className={cn(gridClass, 'p-1 md:p-2')} style={gridStyle}>
+            {Array.from({ length: 12 }, (_, i) => (
+              <div key={i} className="p-1">
+                <div className="aspect-[2/3] animate-pulse rounded-[4px] bg-(--m-container)" />
+              </div>
+            ))}
+          </div>
+        ) : entries.length === 0 ? (
+          <KaomojiEmpty face={face} title="Tu biblioteca está vacía">
+            <M3Button icon={Compass} onClick={() => navigate('browse')}>
+              Explorar
+            </M3Button>
+            <M3Button icon={ArchiveRestore} tone="text" onClick={() => (onRestoreBackup ? onRestoreBackup() : openSettings('backup'))}>
+              Restaurar copia
+            </M3Button>
+          </KaomojiEmpty>
+        ) : visible.length === 0 ? (
+          <KaomojiEmpty
+            face={face}
+            title={
+              search
+                ? `Nada coincide con «${search}»`
+                : onlyDownloaded && downloadsError
+                  ? `No se pudieron leer las descargas: ${downloadsError}`
+                  : onlyDownloaded
+                    ? 'No tienes nada descargado aquí'
+                    : filtering
+                      ? 'Ninguna obra cumple los filtros'
+                      : 'Esta categoría está vacía'
+            }
+          >
+            {search ? (
+              <M3Button icon={Compass} onClick={() => searchInBrowse(search.trim())}>
+                Buscar en Explorar
+              </M3Button>
+            ) : (
+              filtering && <M3Button onClick={() => filterStore.set(NO_FILTERS)}>Quitar filtros</M3Button>
+            )}
+          </KaomojiEmpty>
+        ) : (
+          <div
+            className={prefs.displayMode === 'list' ? 'py-1 pb-20' : cn(gridClass, 'p-1 pb-20 md:p-2 md:pb-20')}
+            style={prefs.displayMode === 'list' ? undefined : gridStyle}
+          >
+            {visible.map((e) => (
+              <LibraryItem
+                key={e.mediaId}
+                entry={e}
+                display={prefs.displayMode}
+                unread={prefs.showUnreadBadge ? (unreadOf.get(e.mediaId) ?? 0) : 0}
+                downloaded={prefs.showDownloadBadge ? (downloadedOf.get(e.mediaId) ?? 0) : 0}
+                onOpen={open}
+                onPress={press}
+              />
+            ))}
+          </div>
         )}
       </div>
+
+      <RefreshSnackbar />
+
+      {active && sheetOpen && <DisplaySheet sortKey={sortKey} lockDownloaded={onlyDownloaded} onClose={() => setSheetOpen(false)} />}
+      {active && overflow && (
+        <Menu
+          label="Más opciones"
+          anchor={overflow}
+          onClose={() => setOverflow(null)}
+          items={[
+            { label: 'Actualizar biblioteca', onClick: update },
+            {
+              label: 'Abrir aleatorio',
+              onClick: () => {
+                if (visible.length) open(visible[Math.floor(Math.random() * visible.length)]);
+                else toast('No hay obras que abrir');
+              },
+            },
+            { label: 'Gestionar categorías', onClick: manageCategories },
+          ]}
+        />
+      )}
+      {active &&
+        pressed &&
+        (isMobile ? (
+          <Sheet label={pressed.entry.title} title={<span className="line-clamp-2">{pressed.entry.title}</span>} onClose={() => setPressed(null)}>
+            <div className="px-2">
+              {itemActions(pressed.entry).map((item) => (
+                <MenuRow key={item.label} item={item} onClose={() => setPressed(null)} />
+              ))}
+            </div>
+          </Sheet>
+        ) : (
+          <Menu label={pressed.entry.title} anchor={pressed.at} items={itemActions(pressed.entry)} onClose={() => setPressed(null)} />
+        ))}
+      {active && categoryFor && (
+        <CategoryPicker
+          type={categoryFor.type}
+          value={categoryName(categoryFor.category)}
+          onClose={() => setCategoryFor(null)}
+          onManage={manageCategories}
+          onPick={(name) => {
+            const target = categoryFor;
+            if (name !== categoryName(target.category)) {
+              void run(() => api().setLibraryCategory(target.mediaId, categoryValue(name)), `«${target.title}» movido a ${name}`);
+            }
+          }}
+        />
+      )}
+      {active && removing && (
+        <Sheet
+          label="Quitar de la biblioteca"
+          title="¿Quitar de la biblioteca?"
+          onClose={() => setRemoving(null)}
+          footer={
+            <>
+              <M3Button tone="text" onClick={() => setRemoving(null)}>
+                Cancelar
+              </M3Button>
+              <M3Button
+                tone="danger"
+                onClick={() => {
+                  const target = removing;
+                  setRemoving(null);
+                  void run(() => api().removeFromLibrary(target.mediaId), `«${target.title}» quitado de la biblioteca`);
+                }}
+              >
+                Quitar
+              </M3Button>
+            </>
+          }
+        >
+          <p className="px-6 text-[14px] leading-5 text-(--m-on-variant)">Vas a quitar «{removing.title}» de tu biblioteca. Tu progreso se conserva.</p>
+        </Sheet>
+      )}
     </div>
   );
 }
 
-function ResumeCard({ entry, index, sourceName }: { entry: ProgressEntry; index: number; sourceName?: string }) {
-  const { resumeProgress, isMobile } = useApp();
-  const [busy, setBusy] = useState(false);
-  const ratio = entry.total > 0 ? entry.position / entry.total : 0;
-  const detail =
-    entry.type === 'manga'
-      ? `Página ${Math.min(entry.position + 1, entry.total || entry.position + 1)} de ${entry.total || '?'}`
-      : entry.total > 0
-        ? `${Math.round(ratio * 100)}% visto`
-        : 'En progreso';
+/* ───────────────────────── Items ───────────────────────── */
 
+function Badges({ unread, downloaded, type }: { unread: number; downloaded: number; type: MediaType }) {
+  if (!unread && !downloaded) return null;
   return (
-    <button
-      onClick={async () => {
-        setBusy(true);
-        await resumeProgress(entry);
-        setBusy(false);
-      }}
-      className={cn(
-        'group relative flex h-[132px] shrink-0 animate-fade-up overflow-hidden rounded-2xl border border-line bg-panel text-left transition-all duration-300',
-        isMobile ? 'w-[min(340px,84vw)] snap-start active:border-crab/40' : 'w-[340px] hover:-translate-y-1 hover:border-crab/40 hover:shadow-poster',
+    <span className="flex shrink-0 overflow-hidden rounded-[4px] text-[12px] leading-[18px] font-medium">
+      {downloaded > 0 && (
+        <span title={`${downloaded} descargados`} className="bg-(--m-tertiary) px-1 text-(--m-on-tertiary)">
+          {downloaded}
+        </span>
       )}
-      style={{ animationDelay: `${index * 40}ms` }}
-    >
-      <Cover url={entry.thumbnailUrl} headers={entry.headers} sourceId={entry.sourceId} title={entry.mediaTitle} className="h-full w-[88px] shrink-0" />
-      <div className="pointer-events-none absolute inset-0 bg-gradient-to-r from-transparent via-transparent to-crab/[0.06] opacity-0 transition-opacity group-hover:opacity-100" />
-      <div className="relative flex min-w-0 flex-1 flex-col justify-between p-3.5">
-        <div className="flex flex-col gap-1">
-          <div className="flex items-center gap-1.5">
-            <TypePill type={entry.type} />
-            {sourceName && <span className="truncate font-mono text-[10px] text-faint">{sourceName}</span>}
-          </div>
-          <span className="line-clamp-1 font-display text-[15px] font-semibold text-bone">{entry.mediaTitle}</span>
-          <span className="line-clamp-1 text-xs text-muted">
-            {entry.itemName || `${itemShort(entry.type)} ${formatNumber(entry.itemNumber)}`}
-          </span>
-        </div>
-        <div className="flex flex-col gap-1.5">
-          <div className="flex items-center justify-between text-[11px] text-faint">
-            <span>{entry.completed ? 'Completado · sigue el próximo' : detail}</span>
-            <span>{formatRelative(entry.updatedAt)}</span>
-          </div>
-          <ProgressBar value={entry.completed ? 1 : ratio} tone={entry.completed ? 'jade' : 'crab'} />
-        </div>
-      </div>
-      <span
-        className={cn(
-          'absolute top-3 right-3 flex size-8 items-center justify-center rounded-full bg-crab text-[#1a0d05] shadow-lg transition-all duration-200',
-          busy || isMobile ? 'scale-100 opacity-100' : 'scale-75 opacity-0 group-hover:scale-100 group-hover:opacity-100',
+      {unread > 0 && (
+        <span title={`${unread} sin ${type === 'manga' ? 'leer' : 'ver'}`} className="bg-(--m-primary) px-1 text-(--m-on-primary)">
+          {unread}
+        </span>
+      )}
+    </span>
+  );
+}
+
+const LibraryItem = memo(function LibraryItem({
+  entry,
+  display,
+  unread,
+  downloaded,
+  onOpen,
+  onPress,
+}: {
+  entry: LibraryEntry;
+  display: LibraryDisplayMode;
+  unread: number;
+  downloaded: number;
+  onOpen: (e: LibraryEntry) => void;
+  onPress: (e: LibraryEntry, at: MenuAnchor) => void;
+}) {
+  const longPress = useLongPress((at) => onPress(entry, at));
+  const badges = <Badges unread={unread} downloaded={downloaded} type={entry.type} />;
+  const cover = { url: entry.thumbnailUrl, headers: entry.headers, sourceId: entry.sourceId, title: entry.title };
+  const base = 'text-left select-none [-webkit-touch-callout:none] transition-colors hover:bg-(--m-on-surface)/8 active:bg-(--m-on-surface)/12';
+
+  if (display === 'list') {
+    return (
+      <button type="button" onClick={() => onOpen(entry)} {...longPress} className={cn('flex h-14 w-full items-center gap-4 px-4', base)}>
+        <Cover {...cover} className="relative size-11 shrink-0 rounded-[4px]" />
+        <span className="line-clamp-2 min-w-0 flex-1 text-[14px] leading-5">{entry.title}</span>
+        {badges}
+      </button>
+    );
+  }
+  return (
+    <button type="button" onClick={() => onOpen(entry)} {...longPress} className={cn('flex min-w-0 flex-col rounded-lg p-1', base)}>
+      <span className="relative block aspect-[2/3] w-full overflow-hidden rounded-[4px] bg-(--m-container)">
+        <Cover {...cover} className="absolute inset-0 h-full w-full" />
+        {display === 'compact' && (
+          <>
+            <span className="absolute inset-x-0 bottom-0 h-2/5 bg-gradient-to-t from-black/80 to-transparent" />
+            <span className="absolute inset-x-0 bottom-0 line-clamp-2 mx-2 mb-2 text-[12px] leading-[18px] font-medium text-white [text-shadow:0_0_4px_#000]">
+              {entry.title}
+            </span>
+          </>
         )}
-      >
-        {busy ? <Spinner size={15} className="text-[#1a0d05]" /> : <Play size={14} fill="currentColor" />}
+        <span className="absolute top-1 left-1">{badges}</span>
       </span>
+      {display === 'comfortable' && <span className="m-1 line-clamp-2 min-h-9 text-[12px] leading-[18px] font-medium">{entry.title}</span>}
     </button>
   );
+});
+
+/* ───────────────────────── Filter · sort · display sheet ───────────────────────── */
+
+type SheetTab = 'filter' | 'sort' | 'display';
+
+const SORTS: Array<{ key: SortKey; label: string; natural: 'asc' | 'desc' }> = [
+  { key: 'title', label: 'Alfabéticamente', natural: 'asc' },
+  { key: 'recent', label: 'Actividad reciente', natural: 'desc' },
+  { key: 'unread', label: 'Cantidad sin leer o sin ver', natural: 'desc' },
+  { key: 'added', label: 'Fecha de adición', natural: 'desc' },
+];
+
+const DISPLAYS: Array<{ value: LibraryDisplayMode; label: string; icon: LucideIcon }> = [
+  { value: 'compact', label: 'Compacta', icon: LayoutGrid },
+  { value: 'comfortable', label: 'Cómoda', icon: Rows3 },
+  { value: 'list', label: 'Lista', icon: LayoutList },
+];
+
+function DisplaySheet({ sortKey, lockDownloaded, onClose }: { sortKey: SortKey; lockDownloaded: boolean; onClose: () => void }) {
+  const { isMobile } = useApp();
+  const [tab, setTab] = useState<SheetTab>('filter');
+  const [prefs, setPrefs] = usePreferences();
+  const filters = filterStore.use();
+  const sort = sortStore.use();
+  const columnsKey = isMobile ? 'gridColumnsMobile' : 'gridColumnsDesktop';
+  const columns = prefs[columnsKey];
+
+  const setFilter = (patch: Partial<LibraryFilters>) => filterStore.set({ ...filters, ...patch });
+  const chooseSort = (key: SortKey) => {
+    if (key === sortKey) {
+      sortStore.set({ ...sort, reversed: !sort.reversed });
+      return;
+    }
+    sortStore.set({ byUnread: key === 'unread', reversed: false });
+    if (key !== 'unread') setPrefs({ librarySort: key });
+  };
+
+  return (
+    <Sheet label="Filtrar, ordenar y vista" onClose={onClose}>
+      <div className="sticky top-0 z-10 bg-(--m-container-low) pt-2">
+        <PrimaryTabs<SheetTab>
+          label="Opciones de la biblioteca"
+          value={tab}
+          onChange={setTab}
+          options={[
+            { value: 'filter', label: 'Filtrar' },
+            { value: 'sort', label: 'Ordenar' },
+            { value: 'display', label: 'Vista' },
+          ]}
+        />
+      </div>
+      <div className="min-h-[260px] pt-2">
+        {tab === 'filter' && (
+          <>
+            <TriStateRow label="Descargado" value={lockDownloaded ? 1 : filters.downloaded} locked={lockDownloaded} onChange={(downloaded) => setFilter({ downloaded })} />
+            <TriStateRow label="Sin leer o sin ver" value={filters.unread} onChange={(unread) => setFilter({ unread })} />
+            <TriStateRow label="Finalizado" value={filters.completed} onChange={(completed) => setFilter({ completed })} />
+          </>
+        )}
+        {tab === 'sort' &&
+          SORTS.map((s) => (
+            <SortRow
+              key={s.key}
+              label={s.label}
+              direction={s.key !== sortKey ? null : sort.reversed ? (s.natural === 'asc' ? 'desc' : 'asc') : s.natural}
+              onClick={() => chooseSort(s.key)}
+            />
+          ))}
+        {tab === 'display' && (
+          <>
+            <SheetHeading>Modo de vista</SheetHeading>
+            <div role="radiogroup" aria-label="Modo de vista" className="flex flex-wrap gap-2 px-6">
+              {DISPLAYS.map(({ value, label, icon: Icon }) => {
+                const on = prefs.displayMode === value;
+                return (
+                  <button
+                    key={value}
+                    type="button"
+                    role="radio"
+                    aria-checked={on}
+                    onClick={() => setPrefs({ displayMode: value })}
+                    className={cn(
+                      'flex h-8 items-center gap-2 rounded-lg border px-3 text-[14px] transition-colors',
+                      on
+                        ? 'border-transparent bg-(--m-secondary-container) text-(--m-on-secondary-container)'
+                        : 'border-(--m-outline) text-(--m-on-variant) hover:bg-(--m-on-surface)/8',
+                    )}
+                  >
+                    <Icon size={16} />
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+            {prefs.displayMode !== 'list' && (
+              <label className="flex flex-col gap-3 px-6 pt-6 pb-4 text-[14px]">
+                <span className="flex justify-between">
+                  Columnas
+                  <span className="text-(--m-on-variant)">{columns === 0 ? 'Automático' : columns}</span>
+                </span>
+                <input
+                  type="range"
+                  min={0}
+                  max={isMobile ? 6 : 12}
+                  value={columns}
+                  aria-valuetext={columns === 0 ? 'Automático' : `${columns}`}
+                  onChange={(e) => setPrefs({ [columnsKey]: Number(e.target.value) })}
+                  className="h-6 w-full accent-(--m-primary)"
+                />
+              </label>
+            )}
+            <SheetHeading>Mostrar</SheetHeading>
+            <CheckRow label="Insignia de descargas" on={prefs.showDownloadBadge} onChange={(showDownloadBadge) => setPrefs({ showDownloadBadge })} />
+            <CheckRow label="Insignia de pendientes" on={prefs.showUnreadBadge} onChange={(showUnreadBadge) => setPrefs({ showUnreadBadge })} />
+            <CheckRow label="Pestañas de categorías" on={prefs.showCategoryTabs} onChange={(showCategoryTabs) => setPrefs({ showCategoryTabs })} />
+            <CheckRow label="Cantidad de obras por categoría" on={prefs.showItemCount} onChange={(showItemCount) => setPrefs({ showItemCount })} />
+          </>
+        )}
+      </div>
+    </Sheet>
+  );
+}
+
+/** On / off row with the same checkbox as the filters. */
+function CheckRow({ label, on, onChange }: { label: string; on: boolean; onChange: (on: boolean) => void }) {
+  return <TriStateRow label={label} value={on ? 1 : 0} onChange={() => onChange(!on)} />;
 }

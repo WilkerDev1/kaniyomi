@@ -1,10 +1,14 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App';
+import { startSettingsRuntime } from './views/settings/runtime';
 import './index.css';
 
 const root = document.getElementById('root');
 if (!root) throw new Error('Kaniyomi: #root no encontrado');
+
+// Before the first render: theme, PIN lock, clear-cache-on-launch and automatic backups.
+startSettingsRuntime();
 
 createRoot(root).render(
   <StrictMode>
