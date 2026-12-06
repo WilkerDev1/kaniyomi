@@ -9,10 +9,10 @@ process, built-in module, or polyfill.
 
 During source calls, the runtime forwards external HTTP(S) requests to Rust's
 `POST /fetch` bridge as JSON, including headers such as `Referer`, `User-Agent`,
-and `Cookie`. The bridge returns upstream status, headers, body, and final URL,
-which the runtime exposes through a Web `Response`. YourUpload also needs the
-bridge to honor `redirect: "manual"` and return the upstream 3xx with its
-`Location` header so it can probe the chosen CDN node.
+`Cookie`, and `redirect` (`"follow"` | `"manual"` | `"error"`). The bridge returns
+upstream status, headers, body, and final URL, which the runtime exposes through a
+Web `Response`. YourUpload uses `redirect: "manual"` to read the upstream 3xx
+`Location` header and probe the chosen CDN node.
 
 Overlapping calls share one fetch wrapper for the current proxy URL. The last
 call to settle restores native fetch. Loopback and `kaniyomi.ishiroart.com`

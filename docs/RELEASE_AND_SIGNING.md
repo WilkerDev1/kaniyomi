@@ -24,11 +24,11 @@ Anota la huella SHA-256 que imprime el generador y conserva las claves originale
 
 ## Compilar y publicar
 
-Alinea las versiones de `package.json` y `src-tauri/Cargo.toml` antes de crear la etiqueta. Por ejemplo, para un commit con la versión `0.1.0`:
+Alinea las versiones de `package.json` y `src-tauri/Cargo.toml` antes de crear la etiqueta. Por ejemplo, para un commit con la versión `0.2.0`:
 
 ```bash
-git tag -a v0.1.0 -m 'Kaniyomi v0.1.0'
-git push origin v0.1.0
+git tag -a v0.2.0 -m 'Kaniyomi v0.2.0'
+git push origin v0.2.0
 ```
 
 También puedes iniciar el workflow manualmente. La entrada opcional `version` valida la versión de `package.json` del ref elegido. Para firmar los artefactos de una ejecución manual, publica la etiqueta de esa versión apuntando al mismo commit.
@@ -42,13 +42,13 @@ También puedes iniciar el workflow manualmente. La entrada opcional `version` v
 Al finalizar los tres builds, el resumen de Actions muestra el comando con la etiqueta y el ID de ejecución. Ejecútalo desde la laptop con una cuenta que pueda publicar releases en `WilkerDev1/kaniyomi`.
 
 ```bash
-./scripts/sign-and-publish-release.sh v0.1.0 --run-id 123456789 --notes notas.md
+./scripts/sign-and-publish-release.sh v0.2.0 --run-id 123456789 --notes packaging/RELEASE_NOTES_v0.2.0.md
 ```
 
 Sin `--run-id`, el script selecciona la ejecución exitosa más reciente de `release.yml` para el commit de la etiqueta. Si ya compilaste los paquetes en la laptop, reúne los archivos que quieres publicar en un directorio dedicado y usa `--local-dir`. Para conservar el manifiesto de un release existente, incluye un paquete para cada plataforma que ya figura en él.
 
 ```bash
-./scripts/sign-and-publish-release.sh v0.1.0 --local-dir ./release-local --draft
+./scripts/sign-and-publish-release.sh v0.2.0 --local-dir ./release-local --draft
 ```
 
 `--draft` permite revisar el release antes de publicarlo. Repite el comando sin esa opción para publicar el borrador. Al actualizar un release existente, GitHub reemplaza los archivos del mismo nombre con `--clobber`. Interrumpir esa carga puede dejar archivos pendientes. Repite el mismo comando con el conjunto completo para terminarla. En Android, usa un APK de release sin firma y conserva el mismo identificador, el mismo certificado y un código de versión creciente para cada actualización.
@@ -56,6 +56,8 @@ Sin `--run-id`, el script selecciona la ejecución exitosa más reciente de `rel
 ## Verificar descargas
 
 El script alinea el APK con `zipalign` cuando está disponible y verifica su firma con `apksigner`. Los paquetes y `SHA256SUMS.txt` tienen firmas Ed25519 en archivos `.sig` con base64 estándar. Si GPG tiene una clave secreta disponible, el script agrega firmas ASCII `.asc`. `latest.json` contiene la versión, las notas, la fecha UTC, la clave pública en formato DER/SPKI codificado en base64 y una entrada por plataforma disponible. `latest.json.sig` firma los bytes exactos del manifiesto.
+
+La clave pública Ed25519 oficial está embebida directamente en `src-tauri/src/updater.rs` (`DEFAULT_PUBLIC_KEY`) para que todas las compilaciones verifiquen automáticamente las firmas locales (huella SHA-256 DER: `d8ec6da7fe0cefcda74f6572b721723a769715030223b0d6d9d7d52406665128`). Puede sobrescribirse en compilación mediante `KANIYOMI_UPDATE_PUBKEY`.
 
 Para verificar un release, usa una copia autenticada de `kaniyomi-ed25519.pub` y comprueba su huella con la que registraste al generar las claves. Por ejemplo, en un directorio con las descargas:
 
