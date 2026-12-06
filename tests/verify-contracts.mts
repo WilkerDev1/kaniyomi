@@ -37,7 +37,7 @@ const EXPECTED_BUILTIN = {
   anime: ['animeav1-es', 'jkanime-es', 'tioanime-es', 'miruro-en', 'animeheaven-en'],
 } as const;
 /** Methods every implementation must have. Raise it when `KaniyomiApi` grows; never lower it to pass. */
-const MIN_API_METHODS = 53;
+const MIN_API_METHODS = 59;
 /** A file touched this recently is probably still being edited by a sibling agent. */
 const RECENT_EDIT_SECS = 180;
 

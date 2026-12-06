@@ -6,7 +6,11 @@ import android.content.Intent
 import android.net.Uri
 import android.os.SystemClock
 import android.provider.Settings
+import android.webkit.WebView
+import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.ActivityResult
+import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
 import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
@@ -15,7 +19,11 @@ import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
+import com.ishiroart.kaniyomi.installer.extensions.ApkExtensionHost
+import org.json.JSONObject
+import org.json.JSONTokener
 import java.io.File
+import java.lang.ref.WeakReference
 
 @InvokeArg
 class InstallApkArgs {
@@ -29,15 +37,119 @@ private const val MEDIA3_VERSION = "1.5.1"
 private const val PLAYER_LAUNCH_GRACE_MS = 5_000L
 
 /**
+ * `__kaniyomiHandleBack` is set by the frontend. The event covers the time before that, and a
+ * handler that throws.
+ */
+private const val HANDLE_BACK_JS = """
+(function () {
+  try {
+    if (typeof window.__kaniyomiHandleBack === 'function') return window.__kaniyomiHandleBack();
+  } catch (e) {
+    console.error('[kaniyomi] back handler failed', e);
+  }
+  window.dispatchEvent(new CustomEvent('kaniyomi:android-back'));
+  return 'unhandled';
+})()
+"""
+
+/**
  * In-app APK self-update (Android 8–16):
  *  1. `REQUEST_INSTALL_PACKAGES` + per-app "install unknown apps" consent (API 26+).
  *  2. `FileProvider` content:// URI (file:// URIs throw FileUriExposedException on API 24+).
  *  3. `ACTION_VIEW` with the APK MIME type → system package installer.
  *
  * Native video: `playVideo` opens [KaniyomiPlayerActivity] and resolves when it is closed.
+ *
+ * Back button and gesture: always handed to the page, which may call `minimizeApp`. The plugin
+ * never closes the activity.
+ *
+ * Extensions: `*ApkExtension*` and `apkSourceCall` run Aniyomi / Mihon APKs, see [ApkExtensionHost].
  */
 @TauriPlugin
 class ApkInstallerPlugin(private val activity: Activity) : Plugin(activity) {
+
+    private var webView = WeakReference<WebView>(null)
+
+    private val backCallback = object : OnBackPressedCallback(true) {
+        override fun handleOnBackPressed() {
+            val view = webView.get()?.takeIf { it.isAttachedToWindow } ?: return
+            // The activity may be destroyed, and its WebView with it, before this runs.
+            view.post { if (view.isAttachedToWindow) view.evaluateJavascript(HANDLE_BACK_JS, null) }
+        }
+    }
+
+    override fun load(webView: WebView) {
+        super.load(webView)
+        this.webView = WeakReference(webView)
+        interceptBack(activity)
+    }
+
+    override fun onResume(activity: AppCompatActivity) {
+        super.onResume(activity)
+        interceptBack(activity)
+    }
+
+    /** The back callback needs nothing here: it is removed with the lifecycle it was added to. */
+    override fun onDestroy(activity: AppCompatActivity) {
+        super.onDestroy(activity)
+        // With several activities, the WebView may belong to one that is still open.
+        if (webView.get()?.context === activity) webView.clear()
+    }
+
+    /**
+     * The dispatcher only calls the last enabled callback added, and Tauri's own (which goes back
+     * in the WebView history or closes the app) may be added after ours. So it is added again every
+     * time the activity comes to the foreground. It is tied to that activity's lifecycle: active
+     * while started, and gone once destroyed.
+     */
+    private fun interceptBack(activity: Activity) {
+        if (activity !is ComponentActivity) return
+        activity.runOnUiThread {
+            backCallback.remove()
+            activity.onBackPressedDispatcher.addCallback(activity, backCallback)
+        }
+    }
+
+    /** Sends the app to the background, as the Home button does. */
+    @Command
+    fun minimizeApp(invoke: Invoke) {
+        activity.runOnUiThread {
+            activity.moveTaskToBack(true)
+            invoke.resolve()
+        }
+    }
+
+    @Command
+    fun installApkExtension(invoke: Invoke) = withExtensions(invoke) { args -> install(args) }
+
+    @Command
+    fun uninstallApkExtension(invoke: Invoke) = withExtensions(invoke) { args ->
+        uninstall(args.optString("pkg"))
+        JSONObject()
+    }
+
+    @Command
+    fun listApkExtensions(invoke: Invoke) = withExtensions(invoke) { JSONObject().put("sources", list()) }
+
+    @Command
+    fun apkSourceCall(invoke: Invoke) = withExtensions(invoke) { args ->
+        val params = args.optJSONObject("params") ?: JSONObject()
+        JSONObject().put("result", callSource(args.optString("sourceId"), args.optString("action"), params))
+    }
+
+    /** Answers [invoke] with what [block] returns, or with a message for the user if it fails. */
+    private fun withExtensions(invoke: Invoke, block: suspend ApkExtensionHost.(JSONObject) -> JSONObject) {
+        try {
+            // Commands without arguments receive `null`.
+            val args = JSONTokener(invoke.getRawArgs()).nextValue() as? JSONObject ?: JSONObject()
+            ApkExtensionHost.get(activity.application).run<JSONObject>(
+                onSuccess = { invoke.resolveObject(it) },
+                onError = { invoke.reject(it) },
+            ) { block(args) }
+        } catch (e: Throwable) {
+            invoke.reject("No se pudo iniciar el motor de extensiones: ${e.message}")
+        }
+    }
 
     private val authority: String
         get() = "${activity.packageName}.kaniyomi.fileprovider"

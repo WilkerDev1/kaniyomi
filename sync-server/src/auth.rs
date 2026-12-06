@@ -1,6 +1,7 @@
 //! Authentication: per-user Bearer sessions + the legacy single server token.
 //!
-//! Every protected request resolves to an [`AuthUser`]:
+//! Sync routes resolve an [`AuthUser`] using the following credentials. The anime
+//! bridge requires a per-user session (2).
 //!  1. `Authorization: Bearer <KANIYOMI_SYNC_TOKEN>` (legacy single-token mode) →
 //!     the built-in `legacy-default` user, so pre-multi-user clients keep working.
 //!  2. `Authorization: Bearer <session token>` issued by `/api/auth/register|login`
@@ -233,6 +234,20 @@ fn bearer(req: &Request) -> Option<&str> {
 }
 
 impl Authenticator {
+    async fn resolve_session(&self, token: &str) -> Option<AuthUser> {
+        if token.is_empty() || token.len() > 512 {
+            return None;
+        }
+        let db = self.db.clone();
+        let digest = sha256_hex(token);
+        match tokio::task::spawn_blocking(move || db.with_conn(|c| crate::social::session_user(c, &digest))).await {
+            Ok(Ok(user)) => return user,
+            Ok(Err(e)) => tracing::error!(error = %format!("{e:#}"), "session lookup failed"),
+            Err(e) => tracing::error!(error = %e, "session lookup task failed"),
+        }
+        None
+    }
+
     pub async fn resolve(&self, token: Option<&str>) -> Option<AuthUser> {
         if let Some(t) = token.filter(|t| !t.is_empty() && t.len() <= 512) {
             if let AuthMode::Token(expected) = &self.mode {
@@ -240,13 +255,8 @@ impl Authenticator {
                     return Some(AuthUser::legacy());
                 }
             }
-            let db = self.db.clone();
-            let digest = sha256_hex(t);
-            match tokio::task::spawn_blocking(move || db.with_conn(|c| crate::social::session_user(c, &digest))).await {
-                Ok(Ok(Some(user))) => return Some(user),
-                Ok(Ok(None)) => {}
-                Ok(Err(e)) => tracing::error!(error = %format!("{e:#}"), "session lookup failed"),
-                Err(e) => tracing::error!(error = %e, "session lookup task failed"),
+            if let Some(user) = self.resolve_session(t).await {
+                return Some(user);
             }
         }
         (self.mode == AuthMode::Anonymous).then(AuthUser::legacy)
@@ -254,9 +264,22 @@ impl Authenticator {
 }
 
 /// axum middleware: `route_layer(from_fn_with_state(Arc<Authenticator>, require_user))`.
-pub async fn require_user(State(auth): State<Arc<Authenticator>>, mut req: Request, next: Next) -> Response {
-    let token = bearer(&req).map(str::to_owned);
-    if let Some(user) = auth.resolve(token.as_deref()).await {
+pub async fn require_user(State(auth): State<Arc<Authenticator>>, req: Request, next: Next) -> Response {
+    let user = auth.resolve(bearer(&req)).await;
+    authorize(req, next, user, "Missing or invalid 'Authorization: Bearer <token>' header (session token or KANIYOMI_SYNC_TOKEN)").await
+}
+
+/// Requires a registered account's session regardless of the server's sync auth mode.
+pub async fn require_session(State(auth): State<Arc<Authenticator>>, req: Request, next: Next) -> Response {
+    let user = match bearer(&req) {
+        Some(token) => auth.resolve_session(token).await,
+        None => None,
+    };
+    authorize(req, next, user, "Missing or invalid 'Authorization: Bearer <token>' header (session token required)").await
+}
+
+async fn authorize(mut req: Request, next: Next, user: Option<AuthUser>, message: &str) -> Response {
+    if let Some(user) = user {
         req.extensions_mut().insert(user);
         return next.run(req).await;
     }
@@ -266,7 +289,7 @@ pub async fn require_user(State(auth): State<Arc<Authenticator>>, mut req: Reque
         Json(serde_json::json!({
             "ok": false,
             "error": "unauthorized",
-            "message": "Missing or invalid 'Authorization: Bearer <token>' header (session token or KANIYOMI_SYNC_TOKEN)"
+            "message": message
         })),
     )
         .into_response()

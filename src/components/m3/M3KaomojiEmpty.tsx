@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from 'react';
 import { cn } from '@/lib/cn';
 import { KAOMOJIS } from '@/theme/m3Themes';
-import { M3Button } from './M3Button';
+import { M3Button, type M3ButtonVariant } from './M3Button';
 import type { M3Icon } from './icons';
 
 export interface M3KaomojiEmptyProps {
@@ -9,7 +9,8 @@ export interface M3KaomojiEmptyProps {
   message: ReactNode;
   /** A fixed face; random per mount otherwise, like Aniyomi. */
   kaomoji?: string;
-  action?: { label: string; onClick: () => void; icon?: M3Icon };
+  /** `variant` defaults to `tonal`. */
+  action?: { label: string; onClick: () => void; icon?: M3Icon; variant?: M3ButtonVariant };
   className?: string;
 }
 
@@ -23,7 +24,7 @@ export function M3KaomojiEmpty({ message, kaomoji, action, className }: M3Kaomoj
       </span>
       <p className="mt-3 max-w-80 text-body-medium text-balance text-md-on-surface-variant">{message}</p>
       {action && (
-        <M3Button variant="text" icon={action.icon} onClick={action.onClick} className="mt-4">
+        <M3Button variant={action.variant ?? 'tonal'} icon={action.icon} onClick={action.onClick} className="mt-4">
           {action.label}
         </M3Button>
       )}

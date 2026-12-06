@@ -8,6 +8,7 @@ import {
 } from 'react';
 import { BookOpen, Clapperboard, LoaderCircle, RotateCcw, TriangleAlert, X, type LucideIcon } from 'lucide-react';
 import type { LangCode, MediaType } from '@shared/types';
+import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { cn } from '@/lib/cn';
 import { langLabel, typeLabel } from '@/lib/format';
 import crabUrl from '../../assets/kaniyomi-crab.svg';
@@ -454,6 +455,10 @@ export function Modal({
   footer?: ReactNode;
   width?: string;
 }) {
+  useBackHandler(open, BACK_PRIORITY.MODAL, () => {
+    onClose();
+    return true;
+  });
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {

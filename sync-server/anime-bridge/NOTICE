@@ -1,0 +1,22 @@
+kaniyomi-anime-bridge
+
+The Kotlin code under src/main/kotlin/eu, /mihon and /tachiyomi, and the extension loader, class
+loader and episode number recognition under src/main/kotlin/com/ishiroart/kaniyomi/bridge, are
+adapted from:
+
+  Aniyomi  https://github.com/aniyomiorg/aniyomi
+  Mihon    https://github.com/mihonapp/mihon
+
+  Copyright © 2015 Javier Tomás
+  Copyright © 2024 Mihon Open Source Project
+  Copyright © 2024 Aniyomi Open Source Project
+
+  Licensed under the Apache License, Version 2.0 (the "License"). You may obtain a copy of the
+  License at http://www.apache.org/licenses/LICENSE-2.0
+
+The files were modified for Kaniyomi: reduced to what extension APKs call, and detached from the
+rest of those apps. Kaniyomi is not affiliated with either project.
+
+src/main/kotlin/uy/kohesive/injekt implements the part of the API of Injekt
+(https://github.com/kohesive/injekt) that extension APKs call. src/main/java/android and /androidx
+implement, from scratch, the part of the Android and AndroidX APIs that they call.

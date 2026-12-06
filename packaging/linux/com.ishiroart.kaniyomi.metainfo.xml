@@ -81,6 +81,19 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.4.0" date="2026-12-06" type="stable">
+      <url type="details">https://github.com/WilkerDev1/kaniyomi/releases/tag/v0.4.0</url>
+      <description>
+        <ul>
+          <li>Safer sync between devices: the latest progress wins, finished items stay finished and removed titles do not come back</li>
+          <li>Titles saved on another device open with an equivalent source, or explain how to get one</li>
+          <li>Account, sync server and Suwayomi bridge together in Settings, under Sync</li>
+          <li>Redesigned community with Home, Friends and Clubs tabs</li>
+          <li>Android: Aniyomi and Mihon extension APKs run without a server</li>
+          <li>Android: the Back button closes one thing at a time and asks before leaving</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.3.0" date="2026-12-06" type="stable">
       <url type="details">https://github.com/WilkerDev1/kaniyomi/releases/tag/v0.3.0</url>
       <description>

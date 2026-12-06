@@ -22,6 +22,7 @@ import {
 import { createPortal } from 'react-dom';
 import {
   ArrowDown,
+  ArrowLeft,
   ArrowUp,
   CalendarDays,
   Check,
@@ -45,6 +46,7 @@ import type {
 } from '@shared/types';
 import { useApp } from '@/context/AppContext';
 import { api, errorMessage } from '@/lib/api';
+import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { useAsync } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
 import { formatNumber, formatRelative, formatTime, itemShort, normalizeTs, sortItemsAsc } from '@/lib/format';
@@ -826,11 +828,15 @@ function trapTab(e: KeyboardEvent, overlay: HTMLElement): void {
   (e.shiftKey ? nodes.at(-1) : nodes[0])?.focus();
 }
 
-/** Escape closes the overlay and Tab stays in it; focus moves in and returns to the opener afterwards. */
+/** Escape or the system Back closes the overlay and Tab stays in it; focus moves in and returns to the opener afterwards. */
 function useOverlay(onClose: () => void) {
   const ref = useRef<HTMLDivElement>(null);
   const close = useRef(onClose);
   close.current = onClose;
+  useBackHandler(true, BACK_PRIORITY.MODAL, () => {
+    onClose();
+    return true;
+  });
   useEffect(() => {
     const opener = document.activeElement as HTMLElement | null;
     ref.current?.focus({ preventScroll: true });
@@ -1177,9 +1183,11 @@ const tabStore = createStoredStore<MediaType>('updates.tab', 'anime');
 
 export interface UpdatesViewProps {
   active: boolean;
+  /** Shows the ← button, when it is opened on top of another screen. */
+  onBack?: () => void;
 }
 
-export function UpdatesView({ active }: UpdatesViewProps) {
+export function UpdatesView({ active, onBack }: UpdatesViewProps) {
   const { dataVersion, extensionById, extensions, extensionsLoading, openDetail, openPlayback, toast } = useApp();
   const tab = tabStore.use();
   const feed = feedStore.use();
@@ -1221,6 +1229,8 @@ export function UpdatesView({ active }: UpdatesViewProps) {
   const play = async (entry: LibraryEntry, item: FeedItem, saved?: ProgressEntry) => {
     const key = downloadKey(entry.mediaId, item.url);
     if (opening) return;
+    // Saved on another device with a source this one lacks: the detail finds an equivalent.
+    if (extensions.length > 0 && !extensionById(entry.sourceId)) return toDetail(entry);
     setOpening(key);
     try {
       const items = sortItemsAsc(await api().getChaptersOrEpisodes(entry.sourceId, entry.url));
@@ -1239,8 +1249,9 @@ export function UpdatesView({ active }: UpdatesViewProps) {
 
   return (
     <div style={M3_VARS} className="relative flex h-full flex-col bg-(--m-surface) font-sans text-(--m-on-surface)">
-      <header className="flex h-16 shrink-0 items-center pr-1 pl-4">
-        <h1 className="min-w-0 flex-1 truncate font-sans text-[22px] font-normal tracking-normal">Novedades</h1>
+      <header className={cn('flex h-16 shrink-0 items-center pr-1', onBack ? 'pl-1' : 'pl-4')}>
+        {onBack && <BarButton icon={ArrowLeft} label="Volver" onClick={onBack} />}
+        <h1 className={cn('min-w-0 flex-1 truncate font-sans text-[22px] font-normal tracking-normal', onBack && 'pl-1')}>Novedades</h1>
         <BarButton icon={CalendarDays} label="Calendario de estrenos" onClick={() => setScheduleOpen(true)} />
         <BarButton
           icon={RotateCw}

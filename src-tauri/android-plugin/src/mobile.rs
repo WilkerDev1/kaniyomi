@@ -59,4 +59,65 @@ impl<R: Runtime> AndroidInstaller<R> {
             .run_mobile_plugin("playerCapabilities", ())
             .map_err(Into::into)
     }
+
+    /// Sends the app to the background, as the Home button does. It keeps running.
+    pub fn minimize_app(&self) -> crate::Result<()> {
+        self.0
+            .run_mobile_plugin("minimizeApp", ())
+            .map_err(Into::into)
+    }
+
+    /// Adds an Aniyomi or Mihon extension APK to Kaniyomi and returns its sources. If the APK cannot
+    /// run it fails with a message for the user, and a version installed before is kept.
+    ///
+    /// This and the other extension calls are async because they run third-party code, which gets up
+    /// to two minutes to answer.
+    pub async fn install_apk_extension(
+        &self,
+        req: InstallApkExtensionRequest,
+    ) -> crate::Result<InstallApkExtensionResponse> {
+        req.validate()?;
+        self.0
+            .run_mobile_plugin_async("installApkExtension", req)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Deletes an extension added with [`Self::install_apk_extension`]. Fails for one that is only
+    /// installed as an Android app.
+    pub async fn uninstall_apk_extension(&self, pkg: String) -> crate::Result<()> {
+        if pkg.trim().is_empty() {
+            return Err(crate::Error::EmptyPackage);
+        }
+        self.0
+            .run_mobile_plugin_async::<serde_json::Value>(
+                "uninstallApkExtension",
+                UninstallApkExtensionRequest { pkg },
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Sources of every extension added to Kaniyomi, and of the trusted ones installed as Android apps.
+    pub async fn list_apk_extensions(&self) -> crate::Result<Vec<ApkSourceMeta>> {
+        let list: ApkSourceList = self
+            .0
+            .run_mobile_plugin_async("listApkExtensions", ())
+            .await?;
+        Ok(list.sources)
+    }
+
+    /// Runs one action of a source. The result has the shape of the matching type in
+    /// `shared/types.ts`; see the README for each action.
+    pub async fn apk_source_call(
+        &self,
+        req: ApkSourceCallRequest,
+    ) -> crate::Result<serde_json::Value> {
+        req.validate()?;
+        let res: ApkSourceCallResponse = self
+            .0
+            .run_mobile_plugin_async("apkSourceCall", req)
+            .await?;
+        Ok(res.result)
+    }
 }

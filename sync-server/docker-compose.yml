@@ -2,12 +2,14 @@
 #
 #   docker compose up -d --build
 #
-# brings up BOTH services:
+# brings up the three services:
 #   kaniyomi-sync → http://naski:8787  multi-user sync + social (friends, groups,
 #                                      watch party) + extension repo mirror
 #   suwayomi      → http://naski:4567  runs real Mihon/Tachiyomi .apk extensions
+#   kaniyomi-anime-bridge → no port    runs real Aniyomi (anime) .apk extensions; only
+#                                      reachable as http://naski:8787/aniyomi, with a login
 #
-# Only one of them:  docker compose up -d --build kaniyomi-sync   (or `suwayomi`)
+# Only one of them:  docker compose up -d --build kaniyomi-sync   (or `suwayomi`…)
 #
 name: kaniyomi
 
@@ -36,12 +38,17 @@ services:
       # Authenticated bridge: https://<server>/suwayomi → the suwayomi service below.
       # Only Kaniyomi accounts can use it. Empty value disables it.
       KANIYOMI_SUWAYOMI_URL: ${KANIYOMI_SUWAYOMI_URL-http://suwayomi:4567}
+      # Same for anime: https://<server>/aniyomi → the kaniyomi-anime-bridge service below.
+      ANIYOMI_BRIDGE_URL: ${ANIYOMI_BRIDGE_URL-http://kaniyomi-anime-bridge:4568}
       KANIYOMI_MAX_BODY_MB: ${KANIYOMI_MAX_BODY_MB:-32}
       KANIYOMI_WORKER_THREADS: ${KANIYOMI_WORKER_THREADS:-2}
       RUST_LOG: ${RUST_LOG:-info}
       TZ: ${TZ:-UTC}
     volumes:
       - ./data:/data
+    networks:
+      - default
+      - anime-bridge
     healthcheck:
       test: ["CMD", "/usr/local/bin/kaniyomi-sync", "healthcheck"]
       interval: 30s
@@ -88,5 +95,45 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # Runs real Aniyomi (anime) .apk extensions for PC clients, like Suwayomi does for manga.
+  # It has no login of its own and runs third-party code, so it must never get `ports:`.
+  # kaniyomi-sync is the only service in its network, and asks for a Kaniyomi session.
+  kaniyomi-anime-bridge:
+    build: ./anime-bridge
+    image: kaniyomi-anime-bridge:0.1.0
+    container_name: kaniyomi-anime-bridge
+    restart: unless-stopped
+    environment:
+      JAVA_OPTS: ${ANIME_BRIDGE_JAVA_OPTS:--Xmx256m}
+      ANIME_BRIDGE_TRUSTED_SIGNERS: ${ANIME_BRIDGE_TRUSTED_SIGNERS-cbec121aa82ebb02aaa73806992e0368a97d47b5451ed6524816d03084c45905}
+      ANIME_BRIDGE_DEBUG: ${ANIME_BRIDGE_DEBUG:-false}
+      TZ: ${TZ:-UTC}
+    volumes:
+      - anime_bridge_data:/data
+    networks:
+      - anime-bridge
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          pids: 512
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  # Not `internal: true`: extensions need to reach their sites.
+  anime-bridge:
+
 volumes:
   suwayomi-data:
+  anime_bridge_data:

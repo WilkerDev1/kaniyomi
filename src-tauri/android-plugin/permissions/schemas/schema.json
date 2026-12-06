@@ -295,6 +295,18 @@
       "type": "string",
       "oneOf": [
         {
+          "description": "Enables the apk_source_call command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-apk-source-call",
+          "markdownDescription": "Enables the apk_source_call command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the apk_source_call command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-apk-source-call",
+          "markdownDescription": "Denies the apk_source_call command without any pre-configured scope."
+        },
+        {
           "description": "Enables the can_request_package_installs command without any pre-configured scope.",
           "type": "string",
           "const": "allow-can-request-package-installs",
@@ -317,6 +329,42 @@
           "type": "string",
           "const": "deny-install-apk",
           "markdownDescription": "Denies the install_apk command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the install_apk_extension command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-install-apk-extension",
+          "markdownDescription": "Enables the install_apk_extension command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the install_apk_extension command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-install-apk-extension",
+          "markdownDescription": "Denies the install_apk_extension command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the list_apk_extensions command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-list-apk-extensions",
+          "markdownDescription": "Enables the list_apk_extensions command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the list_apk_extensions command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-list-apk-extensions",
+          "markdownDescription": "Denies the list_apk_extensions command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the minimize_app command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-minimize-app",
+          "markdownDescription": "Enables the minimize_app command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the minimize_app command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-minimize-app",
+          "markdownDescription": "Denies the minimize_app command without any pre-configured scope."
         },
         {
           "description": "Enables the play_video command without any pre-configured scope.",
@@ -343,10 +391,22 @@
           "markdownDescription": "Denies the player_capabilities command without any pre-configured scope."
         },
         {
-          "description": "Allows checking the unknown-sources permission and launching the system APK installer for in-app updates, and playing videos in the native player.\n#### This default permission set includes:\n\n- `allow-install-apk`\n- `allow-can-request-package-installs`\n- `allow-play-video`\n- `allow-player-capabilities`",
+          "description": "Enables the uninstall_apk_extension command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-uninstall-apk-extension",
+          "markdownDescription": "Enables the uninstall_apk_extension command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the uninstall_apk_extension command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-uninstall-apk-extension",
+          "markdownDescription": "Denies the uninstall_apk_extension command without any pre-configured scope."
+        },
+        {
+          "description": "Allows checking the unknown-sources permission and launching the system APK installer for in-app updates, playing videos in the native player, minimizing the app, and installing and running Aniyomi / Mihon extensions.\n#### This default permission set includes:\n\n- `allow-install-apk`\n- `allow-can-request-package-installs`\n- `allow-play-video`\n- `allow-player-capabilities`\n- `allow-minimize-app`\n- `allow-install-apk-extension`\n- `allow-uninstall-apk-extension`\n- `allow-list-apk-extensions`\n- `allow-apk-source-call`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Allows checking the unknown-sources permission and launching the system APK installer for in-app updates, and playing videos in the native player.\n#### This default permission set includes:\n\n- `allow-install-apk`\n- `allow-can-request-package-installs`\n- `allow-play-video`\n- `allow-player-capabilities`"
+          "markdownDescription": "Allows checking the unknown-sources permission and launching the system APK installer for in-app updates, playing videos in the native player, minimizing the app, and installing and running Aniyomi / Mihon extensions.\n#### This default permission set includes:\n\n- `allow-install-apk`\n- `allow-can-request-package-installs`\n- `allow-play-video`\n- `allow-player-capabilities`\n- `allow-minimize-app`\n- `allow-install-apk-extension`\n- `allow-uninstall-apk-extension`\n- `allow-list-apk-extensions`\n- `allow-apk-source-call`"
         }
       ]
     }

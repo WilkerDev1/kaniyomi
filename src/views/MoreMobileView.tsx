@@ -18,8 +18,10 @@ import {
 import type { UpdateInfo } from '@shared/types';
 import { useApp } from '@/context/AppContext';
 import { api, errorMessage } from '@/lib/api';
+import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { cn } from '@/lib/cn';
 import { getPreferences, setPreferences, subscribePreferences } from '@/lib/preferences';
+import { IconUpdatesOutlined } from '@/components/m3';
 import { CrabMark } from '@/components/ui';
 import { CategoriesView } from './CategoriesView';
 import { DownloadsView, isPendingDownload, useDownloads } from './DownloadsView';
@@ -90,6 +92,7 @@ export function useMoreFlags(): MoreFlags {
 /* ───────────── Screen ───────────── */
 
 export type MoreDestination =
+  | 'updates'
   | 'history'
   | 'downloads'
   | 'categories'
@@ -127,6 +130,10 @@ export function MoreMobileView({ active = true, onNavigate, onOpenUpdate, update
   const downloads = useDownloads(active && !sub);
   const pending = (downloads.data ?? []).filter(isPendingDownload).length;
   const updateInfo = updateInfoProp === undefined ? app.updateInfo : updateInfoProp;
+  useBackHandler(active && sub !== null && !onNavigate, BACK_PRIORITY.SUBVIEW, () => {
+    setSub(null);
+    return true;
+  });
 
   const go = (dest: MoreDestination) => {
     if (onNavigate) return onNavigate(dest);
@@ -184,6 +191,12 @@ export function MoreMobileView({ active = true, onNavigate, onOpenUpdate, update
         />
         <Divider />
 
+        <Row
+          icon={IconUpdatesOutlined}
+          label="Novedades"
+          description="Últimos capítulos y episodios de tu biblioteca"
+          onClick={() => go('updates')}
+        />
         <Row icon={History} label="Historial" onClick={() => go('history')} />
         <Row
           icon={Download}
@@ -201,7 +214,8 @@ export function MoreMobileView({ active = true, onNavigate, onOpenUpdate, update
           }
         />
         <Row icon={Tag} label="Categorías" onClick={() => go('categories')} />
-        <Row icon={Users} label="Comunidad" onClick={() => go('social')} />
+        {/* On mobile the navigation bar already has it. */}
+        {!app.isMobile && <Row icon={Users} label="Comunidad" onClick={() => go('social')} />}
         <Row icon={ChartLine} label="Estadísticas" onClick={() => go('statistics')} />
         <Row icon={Server} label="Datos y almacenamiento" onClick={() => go('storage')} />
         <Divider />
@@ -237,12 +251,14 @@ const rowClass =
 function Row({
   icon: Icon,
   label,
+  description,
   onClick,
   badge,
   dot,
 }: {
-  icon: LucideIcon;
+  icon: LucideIcon | typeof IconUpdatesOutlined;
   label: string;
+  description?: string;
   onClick: () => void;
   badge?: ReactNode;
   dot?: boolean;
@@ -259,7 +275,10 @@ function Row({
           />
         )}
       </span>
-      <span className="min-w-0 flex-1 truncate text-[16px] leading-6">{label}</span>
+      <span className="flex min-w-0 flex-1 flex-col">
+        <span className="truncate text-[16px] leading-6">{label}</span>
+        {description && <span className="text-[13px] leading-[18px] text-[var(--md-on-surface-variant)]">{description}</span>}
+      </span>
       {badge}
     </button>
   );

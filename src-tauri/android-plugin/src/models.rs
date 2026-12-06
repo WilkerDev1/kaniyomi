@@ -98,3 +98,133 @@ pub struct PlayerCapabilitiesResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
 }
+
+/// Payload sent to the Kotlin `installApkExtension` command. Only `pkg` or `apk_path` is required.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallApkExtensionRequest {
+    /// Absolute path to the downloaded APK, in any directory the app can read. It is copied, so it
+    /// can be deleted afterwards. Empty: use the extension `pkg` already installed as an Android app.
+    #[serde(default)]
+    pub apk_path: String,
+    /// When not empty, the install fails if the APK contains another package.
+    #[serde(default)]
+    pub pkg: String,
+    #[serde(default)]
+    pub name: String,
+    /// `anime` or `manga`. When not empty, the install fails if the APK is of the other type.
+    #[serde(default, alias = "type")]
+    pub media_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
+}
+
+impl InstallApkExtensionRequest {
+    pub(crate) fn validate(&self) -> crate::Result<()> {
+        if self.apk_path.trim().is_empty() && self.pkg.trim().is_empty() {
+            return Err(crate::Error::EmptyPath);
+        }
+        Ok(())
+    }
+}
+
+/// One source of an extension APK. Mirrors `ExtensionMeta` in `shared/types.ts`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApkSourceMeta {
+    /// `apk-anime::<pkg>::<source id>` or `apk-manga::<pkg>::<source id>`.
+    pub id: String,
+    pub name: String,
+    /// `anime` or `manga`; `type` in JSON.
+    #[serde(rename = "type")]
+    pub media_type: String,
+    pub lang: String,
+    pub version: String,
+    pub base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
+    pub supports_latest: bool,
+    pub nsfw: bool,
+    /// Always `apk`.
+    pub source_origin: String,
+    pub apk_pkg: String,
+    /// Set when the extension is installed but cannot run. It is then its only entry, and its `id`
+    /// cannot be used in [`ApkSourceCallRequest`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Result of installing an extension. A failed install is an error, not `installed: false`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallApkExtensionResponse {
+    pub installed: bool,
+    pub sources: Vec<ApkSourceMeta>,
+}
+
+/// Payload sent to the Kotlin `apkSourceCall` command.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApkSourceCallRequest {
+    /// An [`ApkSourceMeta::id`].
+    pub source_id: String,
+    /// `popular`, `latest`, `search`, `details`, `chapters`, `pages` or `videos`.
+    pub action: String,
+    #[serde(default)]
+    pub params: ApkSourceCallParams,
+}
+
+impl ApkSourceCallRequest {
+    pub(crate) fn validate(&self) -> crate::Result<()> {
+        if self.source_id.trim().is_empty() || self.action.trim().is_empty() {
+            return Err(crate::Error::EmptySourceCall);
+        }
+        Ok(())
+    }
+}
+
+/// Arguments of a source call. Each action reads only its own.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApkSourceCallParams {
+    /// `popular`, `latest`, `search`. Starts at 1, the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<u32>,
+    /// `search`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    /// `details`, `chapters`: the `url` of a `MediaItem`, unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_url: Option<String>,
+    /// `pages`: the `url` of a `ChapterOrEpisode`, unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chapter_url: Option<String>,
+    /// `videos`: the `url` of a `ChapterOrEpisode`, unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode_url: Option<String>,
+}
+
+/// Wrapper the Kotlin side needs because it can only answer with an object.
+#[cfg(any(target_os = "android", test))]
+#[derive(Debug, Deserialize)]
+pub(crate) struct ApkSourceList {
+    pub sources: Vec<ApkSourceMeta>,
+}
+
+/// See [`ApkSourceList`].
+#[cfg(any(target_os = "android", test))]
+#[derive(Debug, Deserialize)]
+pub(crate) struct ApkSourceCallResponse {
+    pub result: serde_json::Value,
+}
+
+/// Payload sent to the Kotlin `uninstallApkExtension` command.
+#[cfg(target_os = "android")]
+#[derive(Debug, Serialize)]
+pub(crate) struct UninstallApkExtensionRequest {
+    pub pkg: String,
+}

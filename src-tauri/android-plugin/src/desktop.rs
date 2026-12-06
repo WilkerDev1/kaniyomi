@@ -47,4 +47,40 @@ impl<R: Runtime> AndroidInstaller<R> {
     pub fn player_capabilities(&self) -> crate::Result<PlayerCapabilitiesResponse> {
         Ok(PlayerCapabilitiesResponse { available: false, backend: "webview".into(), version: None })
     }
+
+    /// Does nothing: only Android hands the Back button to the page.
+    pub fn minimize_app(&self) -> crate::Result<()> {
+        Ok(())
+    }
+
+    /// Always fails with [`crate::Error::UnsupportedPlatform`] ("Android only").
+    pub async fn install_apk_extension(
+        &self,
+        req: InstallApkExtensionRequest,
+    ) -> crate::Result<InstallApkExtensionResponse> {
+        req.validate()?;
+        Err(crate::Error::UnsupportedPlatform)
+    }
+
+    /// Always fails with [`crate::Error::UnsupportedPlatform`] ("Android only").
+    pub async fn uninstall_apk_extension(&self, pkg: String) -> crate::Result<()> {
+        if pkg.trim().is_empty() {
+            return Err(crate::Error::EmptyPackage);
+        }
+        Err(crate::Error::UnsupportedPlatform)
+    }
+
+    /// Graceful fallback: no extensions.
+    pub async fn list_apk_extensions(&self) -> crate::Result<Vec<ApkSourceMeta>> {
+        Ok(Vec::new())
+    }
+
+    /// Always fails with [`crate::Error::UnsupportedPlatform`] ("Android only").
+    pub async fn apk_source_call(
+        &self,
+        req: ApkSourceCallRequest,
+    ) -> crate::Result<serde_json::Value> {
+        req.validate()?;
+        Err(crate::Error::UnsupportedPlatform)
+    }
 }

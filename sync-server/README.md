@@ -10,7 +10,8 @@ Servidor **self-hosted, 100 % Rust + Docker** para tu servidor doméstico **`nas
 3. **Hace de mirror y caché** de los repos de extensiones (Keiyoushi, Yuzono) y además
    publica tus **extensiones propias** desde una carpeta.
 
-`docker compose up -d` levanta **kaniyomi-sync (8787)** y **Suwayomi (4567)**.
+`docker compose up -d` levanta **kaniyomi-sync (8787)**, **Suwayomi (4567)** y el
+**puente de anime** (sin puerto propio, en `http://naski:8787/aniyomi`).
 
 Consumo típico: **~7–20 MB de RAM** (medido: 7 MiB en reposo), imagen de ~135 MB (binario de 5,5 MB), base de datos SQLite en un solo fichero.
 
@@ -64,6 +65,34 @@ Los datos de Suwayomi (extensiones instaladas, ajustes) persisten en el volumen 
 > `repo.json`). Su `index.min.json` es un stub con un aviso de "Outdated App". Si tu versión
 > de Suwayomi muestra ese aviso, actualiza la imagen (`docker compose pull suwayomi`) o
 > cambia `SUWAYOMI_EXTENSION_REPOS` en `.env`.
+
+### Puente de anime: extensiones `.apk` de Aniyomi en el PC
+
+`kaniyomi-anime-bridge` es a Aniyomi lo que Suwayomi a Mihon: convierte el código de las extensiones
+`.apk` de anime con dex2jar y las ejecuta en una JVM, sin Android. Está en [`anime-bridge/`](anime-bridge/README.md).
+
+- **No publica ningún puerto.** Solo `kaniyomi-sync` comparte red con él, y lo ofrece en `/aniyomi`
+  con la misma sesión (`Authorization: Bearer …`) que el resto de la API; sin ella responde `401`.
+  No le añadas `ports:`: no tiene usuarios y ejecuta código de terceros.
+- **Solo los administradores pueden instalar y desinstalar extensiones.** Todas las cuentas con
+  sesión pueden consultar fuentes y reproducir anime, incluso si la sincronización permite acceso
+  anónimo. Compose permite por defecto los APK firmados por Yuzono. Para autorizar otros
+  certificados, configura `ANIME_BRIDGE_TRUSTED_SIGNERS`. Un valor vacío desactiva la instalación.
+- Las extensiones y sus datos están en el volumen `anime_bridge_data`.
+- Memoria: unos 85 MB en reposo, con un límite de 512 MB.
+
+```bash
+T=<token de sesión>; S=http://naski:8787/aniyomi
+curl -H "Authorization: Bearer $T" $S/api/health
+curl -H "Authorization: Bearer $T" -H 'Content-Type: application/json' $S/api/extensions/install -d '{
+  "pkg": "eu.kanade.tachiyomi.animeextension.es.animeav1",
+  "apkUrl": "https://raw.githubusercontent.com/yuzono/anime-repo/repo/apk/aniyomi-es.animeav1-v16.8.apk"
+}'
+curl -H "Authorization: Bearer $T" $S/api/sources
+```
+
+Para no usarlo, deja `ANIYOMI_BRIDGE_URL=` vacío en `.env` y arranca solo los demás:
+`docker compose up -d kaniyomi-sync suwayomi`.
 
 ### Actualizar
 
@@ -132,6 +161,8 @@ Los JSON siguen exactamente `shared/types.ts` (`LibraryEntry`, `ProgressEntry`, 
 | POST | `/api/mirror/refresh` | sí | Fuerza el refresco del mirror (409 si ya hay uno en curso) |
 | GET | `/api/mirror/status` | sí | Estado de cada fichero del mirror |
 | GET | `/mirror/<repo>/<fichero>` | no* | Ficheros cacheados (`index.pb`, `index.min.json`, `repo.json`, `apk/…`, `icon/…`) |
+| * | `/suwayomi/api/graphql`, `/suwayomi/api/v1/*` | sí | Suwayomi |
+| * | `/aniyomi/api/*` | sí | Puente de anime ([rutas](anime-bridge/README.md#api)). `/aniyomi` a secas equivale a `/aniyomi/api/health` |
 
 Todas las rutas `sync`/`backup` operan **solo sobre los datos del usuario autenticado**.
 
@@ -306,6 +337,10 @@ El índice se genera en cada petición, así que no hace falta reiniciar nada. T
 | `KANIYOMI_DATA_DIR` | `/data` | Carpeta de datos (dentro del contenedor) |
 | `KANIYOMI_LISTEN` | `0.0.0.0:8787` | Dirección de escucha (dentro del contenedor) |
 | `RUST_LOG` | `info` | Nivel de log (`debug`, `warn`…) |
+| `ANIYOMI_BRIDGE_URL` | `http://kaniyomi-anime-bridge:4568` (compose) | Puente autenticado `https://<servidor>/aniyomi` → puente de anime (solo `/api/*`, exige sesión Kaniyomi). `true` = la URL por defecto. Vacío o `false` = desactivado |
+| `ANIME_BRIDGE_JAVA_OPTS` | `-Xmx256m` | Memoria de la JVM del puente de anime (el contenedor tiene 512 MB) |
+| `ANIME_BRIDGE_TRUSTED_SIGNERS` | Certificado de Yuzono (compose) | SHA-256 de los certificados permitidos, separados por comas. Vacío = instalación desactivada |
+| `ANIME_BRIDGE_DEBUG` | `false` | Registra también los mensajes de depuración de las extensiones |
 | `SUWAYOMI_PORT` | `4567` | Puerto de Suwayomi |
 | `SUWAYOMI_JAVA_OPTS` | `-Xmx1g` | Memoria máxima de la JVM de Suwayomi |
 | `SUWAYOMI_EXTENSION_REPOS` | Keiyoushi `repo.json` | Lista JSON de repos para Suwayomi |
@@ -333,4 +368,7 @@ src/social_api.rs rutas sociales + tests end-to-end (aislamiento, amigos, grupos
 src/error.rs      errores HTTP tipados (4xx) que atraviesan anyhow
 src/mirror.rs     mirror periódico, caché de apk/icon e indexador de extensiones propias
 src/models.rs     tipos JSON 1:1 con shared/types.ts
+src/suwayomi_proxy.rs  proxy autenticado a Suwayomi
+src/aniyomi_proxy.rs   proxy autenticado al puente de anime
+anime-bridge/     puente de anime (Kotlin/JVM, proyecto Gradle aparte)
 ```

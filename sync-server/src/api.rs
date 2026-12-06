@@ -13,7 +13,8 @@ use serde_json::json;
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
-use crate::auth::{require_user, AuthMode, AuthUser, Authenticator};
+use crate::aniyomi_proxy::{self, AniyomiProxy};
+use crate::auth::{require_session, require_user, AuthMode, AuthUser, Authenticator};
 use crate::db::{Db, ImportMode};
 use crate::error::HttpError;
 use crate::mirror::Mirror;
@@ -39,6 +40,8 @@ pub struct RouterOptions {
     pub max_body_bytes: usize,
     /// Authenticated bridge to a private Suwayomi-Server (`/suwayomi/api/*`); `None` = disabled.
     pub suwayomi: Option<SuwayomiProxy>,
+    /// Authenticated bridge to the private anime APK server (`/aniyomi/api/*`); `None` = disabled.
+    pub aniyomi: Option<AniyomiProxy>,
 }
 
 /// Permissive CORS so Kaniyomi Desktop (Tauri v2 WebView: `tauri://localhost`,
@@ -56,7 +59,7 @@ pub fn cors_layer() -> CorsLayer {
 
 pub fn router(state: AppState, opts: RouterOptions) -> Router {
     let authn = Arc::new(Authenticator { mode: (*opts.auth).clone(), db: state.db.clone() });
-    let auth_layer = middleware::from_fn_with_state(authn, require_user);
+    let auth_layer = middleware::from_fn_with_state(authn.clone(), require_user);
 
     let protected = Router::new()
         .route("/api/sync/snapshot", get(snapshot))
@@ -72,6 +75,9 @@ pub fn router(state: AppState, opts: RouterOptions) -> Router {
 
     // Always behind auth, whatever the mirror setting: Suwayomi has no login of its own.
     let suwayomi = opts.suwayomi.map(|p| suwayomi_proxy::routes(p).route_layer(auth_layer.clone()));
+    let aniyomi = opts.aniyomi.map(|p| {
+        aniyomi_proxy::routes(p).route_layer(middleware::from_fn_with_state(authn, require_session))
+    });
 
     let mut mirror = Router::new().route("/mirror/{name}/{*path}", get(mirror_file));
     if opts.mirror_requires_auth {
@@ -90,6 +96,7 @@ pub fn router(state: AppState, opts: RouterOptions) -> Router {
         .fallback(|| async { (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "not found" }))) })
         .with_state(state)
         .merge(suwayomi.unwrap_or_default())
+        .merge(aniyomi.unwrap_or_default())
         .layer(DefaultBodyLimit::max(opts.max_body_bytes))
         .layer(CompressionLayer::new())
         .layer(cors_layer())
@@ -294,6 +301,14 @@ pub mod tests {
     pub const INVITE: &str = "TEST-INVITE-CODE";
 
     pub fn app(dir: &std::path::Path) -> Router {
+        app_with_aniyomi(dir, None)
+    }
+
+    pub fn app_with_aniyomi(dir: &std::path::Path, aniyomi: Option<AniyomiProxy>) -> Router {
+        app_with_auth(dir, aniyomi, AuthMode::Token(TOKEN.into()))
+    }
+
+    pub fn app_with_auth(dir: &std::path::Path, aniyomi: Option<AniyomiProxy>, auth: AuthMode) -> Router {
         let mirror = Mirror::new(MirrorConfig {
             enabled: false,
             root: dir.join("mirror"),
@@ -312,10 +327,11 @@ pub mod tests {
         router(
             state,
             RouterOptions {
-                auth: Arc::new(AuthMode::Token(TOKEN.into())),
+                auth: Arc::new(auth),
                 mirror_requires_auth: false,
                 max_body_bytes: 1024 * 1024,
                 suwayomi: None,
+                aniyomi,
             },
         )
     }

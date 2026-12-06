@@ -9,8 +9,10 @@ import { CircleHelp, Search, X } from 'lucide-react';
 import type { AppSettings } from '@shared/types';
 import { useApp } from '@/context/AppContext';
 import { api } from '@/lib/api';
+import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { useAsync } from '@/lib/hooks';
 import { mirrorBackendSettings, usePreferences, type Preferences } from '@/lib/preferences';
+import { useSocial } from '@/lib/socialClient';
 import { ProfileStudio } from '@/components/social/ProfileStudio';
 import { CategoriesView } from './CategoriesView';
 import { DownloadsView } from './DownloadsView';
@@ -20,6 +22,7 @@ import { AppBar, BarButton, Row } from './settings/kit';
 import { Entries, searchSettings, type SearchHit, type SettingsCtx, type SettingsSection } from './settings/model';
 import { playerScreens } from './settings/player';
 import { startSettingsRuntime } from './settings/runtime';
+import { startAutoSync, useSyncState } from './settings/sync';
 
 export type { SettingsSection };
 
@@ -32,6 +35,7 @@ export interface SettingsViewProps {
 }
 
 startSettingsRuntime();
+startAutoSync();
 
 const WIDE = '(min-width: 940px)';
 const subscribeWide = (cb: () => void) => {
@@ -51,6 +55,9 @@ function useSettingsCtx(open: (s: SettingsSection) => void): SettingsCtx {
   const app = useApp();
   const { settings, updateSettings, toast, dataVersion } = app;
   const [prefs, setPrefs] = usePreferences();
+  // Read by Sincronización while it builds its list.
+  useSocial();
+  useSyncState();
 
   useEffect(() => {
     if (settings) mirrorBackendSettings(settings);
@@ -237,6 +244,14 @@ export function SettingsView({ active = true, initialSection, onBack }: Settings
   // With both panes visible a first-level section has nowhere to go back to.
   const firstLevel = parentOf(section) === 'main' && (stack.length === 1 || stack[stack.length - 2] === 'main');
   const sectionBack = twoPane && firstLevel ? undefined : back;
+
+  useBackHandler(active, BACK_PRIORITY.SUBVIEW, () => {
+    if (searching) closeSearch();
+    else if (section !== 'main' && sectionBack) sectionBack();
+    else if (leave) leave();
+    else return false;
+    return true;
+  });
 
   const renderSection = () => {
     if (section === 'categories') return <CategoriesView active={active} onBack={sectionBack} />;

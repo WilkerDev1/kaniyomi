@@ -44,15 +44,15 @@ export const NAV_DESTINATIONS: Record<NavDestinationId, NavDestination> = {
   studio: { id: 'studio', label: 'Taller Dev', icon: IconCode, activeIcon: IconCode },
 };
 
-/** Aniyomi bottom bar order. */
-export const NAV_BAR_IDS = ['anime', 'manga', 'updates', 'browse', 'more'] as const satisfies readonly NavDestinationId[];
-/** Mangayomi rail order. */
+/** Bottom bar order: five tabs, the M3 maximum. Novedades and Historial open from «Más». */
+export const NAV_BAR_IDS = ['anime', 'manga', 'social', 'browse', 'more'] as const satisfies readonly NavDestinationId[];
+/** Rail order; `Alt+1…7` follows it. Taller Dev sits apart, at the bottom of the rail. */
 export const NAV_RAIL_IDS = [
   'manga',
   'anime',
   'updates',
-  'browse',
   'social',
+  'browse',
   'history',
   'more',
 ] as const satisfies readonly NavDestinationId[];

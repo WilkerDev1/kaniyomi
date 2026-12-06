@@ -25,6 +25,7 @@ import {
 import type { NativePlayerCapabilities, NativePlayRequest, NativePlayResult, ProgressEntry, VideoSource } from '@shared/types';
 import { useApp, useImmersive, type PlaybackSession } from '@/context/AppContext';
 import { api, errorMessage } from '@/lib/api';
+import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { isTypingTarget, useStoredState } from '@/lib/hooks';
 import { looksLikeHls } from '@/lib/proxy';
 import { cn } from '@/lib/cn';
@@ -79,6 +80,7 @@ function pickPreferredSource(list: VideoSource[], prefs: Pick<Preferences, 'play
 export default function AnimePlayer({ session }: { session: PlaybackSession }) {
   const { closePlayback, streamUrl, toast, isMobile, appInfo, bumpData } = useApp();
   const { media, items } = session;
+  const servedBy = session.servedBy ?? media.sourceId;
   const [prefs] = usePreferences();
   const skipSecs = prefs.playerSkipIntroSec;
   const watchedPercent = prefs.playerMarkWatchedPercent;
@@ -190,7 +192,7 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
     setDuration(0);
     setBufferedEnd(0);
     api()
-      .getAnimeVideos(media.sourceId, episode.url)
+      .getAnimeVideos(servedBy, episode.url)
       .then((list) => {
         if (!alive) return;
         setSources(list);
@@ -431,6 +433,15 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
     exitFullscreen();
     closePlayback();
   }, [closePlayback, exitFullscreen, saveNow]);
+  useBackHandler(true, BACK_PRIORITY.PLAYER, () => {
+    close();
+    return true;
+  });
+  // On desktop the list sits beside the video instead of over it.
+  useBackHandler(drawer && isMobile, BACK_PRIORITY.MODAL, () => {
+    setDrawer(false);
+    return true;
+  });
 
   const switchSource = useCallback(
     (i: number) => {

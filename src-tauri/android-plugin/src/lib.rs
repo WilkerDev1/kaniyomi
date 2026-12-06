@@ -1,5 +1,6 @@
-//! Kaniyomi Tauri v2 plugin for native Android features: in-app APK self-updates and a
-//! fullscreen Media3 ExoPlayer video player (`KaniyomiPlayerActivity`).
+//! Kaniyomi Tauri v2 plugin for native Android features: in-app APK self-updates, a fullscreen
+//! Media3 ExoPlayer video player (`KaniyomiPlayerActivity`), the Back button, and running Aniyomi /
+//! Mihon extension APKs (`ApkExtensionHost`).
 //!
 //! Android: `FileProvider` content URI + `ACTION_VIEW` installer intent, gated by
 //! `REQUEST_INSTALL_PACKAGES` / "install unknown apps" (API 26+).
@@ -49,7 +50,12 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             commands::install_apk,
             commands::can_request_package_installs,
             commands::play_video,
-            commands::player_capabilities
+            commands::player_capabilities,
+            commands::minimize_app,
+            commands::install_apk_extension,
+            commands::uninstall_apk_extension,
+            commands::list_apk_extensions,
+            commands::apk_source_call
         ])
         .setup(|app, api| {
             #[cfg(target_os = "android")]
@@ -171,5 +177,110 @@ mod tests {
         .unwrap();
         assert!(res.ok && res.completed && res.error.is_none());
         assert_eq!((res.position_sec, res.duration_sec), (1300.0, 1440.5));
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn desktop_extension_fallback_is_graceful() {
+        use tauri::async_runtime::block_on;
+
+        let installer = AndroidInstaller::<tauri::test::MockRuntime>::new();
+        assert!(installer.minimize_app().is_ok());
+        assert!(block_on(installer.list_apk_extensions()).unwrap().is_empty());
+
+        let install = |apk_path: &str, pkg: &str| {
+            let req = InstallApkExtensionRequest {
+                apk_path: apk_path.into(),
+                pkg: pkg.into(),
+                ..Default::default()
+            };
+            block_on(installer.install_apk_extension(req))
+        };
+        assert!(matches!(install(" ", ""), Err(Error::EmptyPath)));
+        assert!(matches!(install("/tmp/a.apk", ""), Err(Error::UnsupportedPlatform)));
+        assert!(matches!(install("", "a.b"), Err(Error::UnsupportedPlatform)));
+
+        let uninstall = |pkg: &str| block_on(installer.uninstall_apk_extension(pkg.into()));
+        assert!(matches!(uninstall(" "), Err(Error::EmptyPackage)));
+        assert!(matches!(uninstall("a.b"), Err(Error::UnsupportedPlatform)));
+
+        let call = |source_id: &str, action: &str| {
+            let req = ApkSourceCallRequest {
+                source_id: source_id.into(),
+                action: action.into(),
+                ..Default::default()
+            };
+            block_on(installer.apk_source_call(req))
+        };
+        assert!(matches!(call("", "popular"), Err(Error::EmptySourceCall)));
+        assert!(matches!(call("apk-anime::a.b::1", ""), Err(Error::EmptySourceCall)));
+        assert!(matches!(call("apk-anime::a.b::1", "popular"), Err(Error::UnsupportedPlatform)));
+    }
+
+    #[test]
+    fn extension_requests_serialize_for_kotlin() {
+        let install = InstallApkExtensionRequest {
+            apk_path: "/data/user/0/app/cache/ext.apk".into(),
+            pkg: "eu.kanade.tachiyomi.animeextension.es.animemovil".into(),
+            name: "AnimeMovil".into(),
+            media_type: "anime".into(),
+            icon_url: Some("https://x/icon.png".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&install).unwrap(),
+            json!({
+                "apkPath": "/data/user/0/app/cache/ext.apk",
+                "pkg": "eu.kanade.tachiyomi.animeextension.es.animemovil",
+                "name": "AnimeMovil",
+                "mediaType": "anime",
+                "iconUrl": "https://x/icon.png",
+            })
+        );
+
+        let call = ApkSourceCallRequest {
+            source_id: "apk-manga::a.b::1".into(),
+            action: "search".into(),
+            params: ApkSourceCallParams {
+                page: Some(2),
+                query: Some("uno".into()),
+                ..Default::default()
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&call).unwrap(),
+            json!({
+                "sourceId": "apk-manga::a.b::1",
+                "action": "search",
+                "params": { "page": 2, "query": "uno" },
+            })
+        );
+    }
+
+    #[test]
+    fn extension_responses_deserialize_kotlin_payloads() {
+        let source = json!({
+            "id": "apk-anime::a.b::6969", "name": "Uno", "type": "anime", "lang": "es",
+            "version": "14.3", "baseUrl": "https://x", "supportsLatest": true, "nsfw": false,
+            "sourceOrigin": "apk", "apkPkg": "a.b"
+        });
+        let mut broken = source.clone();
+        broken["error"] = json!("La extensión no es compatible");
+
+        let res: InstallApkExtensionResponse =
+            serde_json::from_value(json!({ "installed": true, "sources": [source] })).unwrap();
+        assert!(res.installed);
+        assert_eq!(res.sources[0].media_type, "anime");
+        // The frontend receives the same shape.
+        assert_eq!(serde_json::to_value(&res.sources[0]).unwrap(), source);
+
+        let list: ApkSourceList =
+            serde_json::from_value(json!({ "sources": [source, broken] })).unwrap();
+        assert_eq!(list.sources.len(), 2);
+        assert!(list.sources[0].error.is_none() && list.sources[1].error.is_some());
+
+        let call: ApkSourceCallResponse =
+            serde_json::from_value(json!({ "result": [{ "url": "/1" }] })).unwrap();
+        assert_eq!(call.result, json!([{ "url": "/1" }]));
     }
 }

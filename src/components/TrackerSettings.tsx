@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { CloudUpload, ExternalLink, KeyRound, LogOut, PlugZap, RefreshCw, Server, UsersRound } from 'lucide-react';
+import { ExternalLink, KeyRound, LogOut, RefreshCw } from 'lucide-react';
 import type { TrackerProviderId, TrackerUser } from '../../packages/trackers';
 import { useApp } from '@/context/AppContext';
 import { api, errorMessage } from '@/lib/api';
@@ -16,19 +16,8 @@ import {
   updateTrackerConfig,
   useTrackers,
 } from '@/lib/trackerStore';
-import {
-  DEFAULT_SUWAYOMI_URL,
-  suwayomiTokenFor,
-  DEFAULT_SYNC_SERVER_URL,
-  LAN_SYNC_SERVER_URL,
-  checkServerHealth,
-  normalizeServerUrl,
-  setServerUrl,
-  syncNow,
-  useSocial,
-} from '@/lib/socialClient';
-import { formatCount, formatRelative } from '@/lib/format';
-import { cn } from '@/lib/cn';
+import { DEFAULT_SYNC_SERVER_URL, LAN_SYNC_SERVER_URL } from '@/lib/socialClient';
+import { formatCount } from '@/lib/format';
 import { Button, Pill, Switch, TextInput } from './ui';
 import { Avatar } from './social/SocialBits';
 
@@ -41,8 +30,8 @@ function SubHead({ provider, connected }: { provider: TrackerProviderId; connect
   return (
     <div className="flex items-center gap-2">
       <span
-        className="inline-flex size-6 items-center justify-center rounded-md font-display text-[10px] font-bold text-white"
-        style={{ background: provider === 'anilist' ? '#3db4f2' : '#2e51a2' }}
+        className="inline-flex size-6 items-center justify-center rounded-md font-display text-[10px] font-bold text-[#FFFFFF]"
+        style={{ background: provider === 'anilist' ? '#0277BD' : '#2e51a2' }}
       >
         {provider === 'anilist' ? 'AL' : 'MAL'}
       </span>
@@ -69,9 +58,9 @@ function ViewerCard({ viewer, onRefresh, onDisconnect }: { viewer: TrackerUser; 
   if (mean) items.push([mean.toFixed(1), 'nota media']);
   return (
     <div className="flex flex-col gap-3 rounded-xl border border-line bg-canvas/50 p-3.5">
-      <div className="flex items-center gap-3">
+      <div className="flex flex-wrap items-center gap-3">
         <Avatar url={viewer.avatarUrl} name={viewer.name} size={42} />
-        <div className="flex min-w-0 flex-1 flex-col">
+        <div className="flex min-w-0 flex-1 basis-40 flex-col">
           <span className="truncate font-semibold text-bone">{viewer.name}</span>
           <button onClick={() => openUrl(viewer.siteUrl)} className="flex items-center gap-1 truncate text-left font-mono text-[11px] text-faint hover:text-glow">
             {viewer.siteUrl.replace(/^https?:\/\//, '')} <ExternalLink size={10} />
@@ -122,8 +111,8 @@ export function TrackerSettings() {
 
   return (
     <>
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-col">
+      <div className="flex items-center justify-between gap-4">
+        <div className="flex min-w-0 flex-1 flex-col">
           <span className="text-[13.5px] font-medium text-bone">Sincronización automática</span>
           <span className="text-xs text-faint">Al completar un capítulo o episodio se actualiza el progreso en los trackers vinculados.</span>
         </div>
@@ -152,13 +141,13 @@ export function TrackerSettings() {
               con redirect <span className="font-mono text-muted">{ANILIST_PIN_REDIRECT}</span>. 2) Abre el enlace PIN y autoriza. 3) Pega el token (o la URL
               completa) aquí.
             </p>
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
               <TextInput
                 mono
                 value={t.anilistClientId}
                 onChange={(e) => updateTrackerConfig({ anilistClientId: e.target.value.trim() })}
                 placeholder="Client ID de AniList"
-                className="w-48"
+                className="min-w-0 flex-1 basis-48 sm:max-w-72"
               />
               <Button icon={ExternalLink} disabled={!alUrl} onClick={() => alUrl && openUrl(alUrl)}>
                 Abrir enlace PIN
@@ -248,8 +237,8 @@ export function TrackerSettings() {
               </Button>
               {t.malPkceVerifier && <Pill tone="amber">PKCE listo · esperando código</Pill>}
             </div>
-            <div className="flex gap-2">
-              <TextInput mono value={malCode} onChange={(e) => setMalCode(e.target.value)} placeholder="code=… o URL de retorno" className="flex-1" />
+            <div className="flex flex-wrap gap-2">
+              <TextInput mono value={malCode} onChange={(e) => setMalCode(e.target.value)} placeholder="code=… o URL de retorno" className="min-w-0 flex-1 basis-48" />
               <Button
                 variant="primary"
                 icon={KeyRound}
@@ -288,137 +277,6 @@ export function TrackerSettings() {
             placeholder="(directo)"
           />
         </div>
-      </div>
-    </>
-  );
-}
-
-/** Body of the "Servidor Kaniyomi Sync" settings card. */
-export function SyncServerSettings() {
-  const { toast, navigate, settings, updateSettings, refreshExtensions, bumpData } = useApp();
-  const { session, serverUrl, syncMeta } = useSocial();
-  const current = session?.serverUrl ?? serverUrl;
-  const [url, setUrl] = useState(current);
-  const [health, setHealth] = useState<{ ok: boolean; text: string } | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
-  const [suwa, setSuwa] = useState<{ ok: boolean; text: string } | null>(null);
-
-  const test = async () => {
-    setBusy('health');
-    const r = await checkServerHealth(url);
-    setHealth({ ok: r.ok, text: r.ok ? `En línea${r.version ? ` · v${r.version}` : ''}` : r.error ?? 'Inaccesible' });
-    setBusy(null);
-  };
-
-  const save = () => {
-    const willLogout = Boolean(session) && normalizeServerUrl(url) !== session?.serverUrl;
-    setServerUrl(url);
-    toast(willLogout ? 'Servidor cambiado · vuelve a iniciar sesión en Comunidad' : 'Servidor guardado', willLogout ? 'info' : 'success');
-  };
-
-  const sync = async () => {
-    setBusy('sync');
-    try {
-      const r = await syncNow();
-      toast(`Sincronizado · ${r.pushed.library} obras enviadas, ${r.pulled.library + r.pulled.progress} cambios recibidos`, 'success');
-      bumpData();
-    } catch (e) {
-      toast(`Error de sincronización: ${errorMessage(e)}`, 'error');
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  const useNaskiSuwayomi = async () => {
-    setBusy('suwa');
-    try {
-      await updateSettings({ suwayomiUrl: DEFAULT_SUWAYOMI_URL, suwayomiEnabled: true });
-      const r = await api().testSuwayomiConnection(DEFAULT_SUWAYOMI_URL, suwayomiTokenFor(DEFAULT_SUWAYOMI_URL));
-      setSuwa({ ok: r.ok, text: r.ok ? `Conectado${r.version ? ` · ${r.version}` : ''}${r.sourceCount !== undefined ? ` · ${r.sourceCount} fuentes` : ''}` : r.error ?? 'Sin respuesta' });
-      await refreshExtensions(true);
-      toast(r.ok ? 'Puente Suwayomi apuntando al servidor' : 'Guardado, pero Suwayomi no respondió', r.ok ? 'success' : 'error');
-    } catch (e) {
-      toast(errorMessage(e), 'error');
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  return (
-    <>
-      <div className="flex flex-col gap-2">
-        <div className="flex gap-2">
-          <TextInput icon={Server} mono value={url} onChange={(e) => setUrl(e.target.value)} placeholder={DEFAULT_SYNC_SERVER_URL} className="flex-1" />
-          <Button onClick={test} loading={busy === 'health'}>
-            Probar
-          </Button>
-          <Button variant="primary" disabled={normalizeServerUrl(url) === current} onClick={save}>
-            Guardar
-          </Button>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          {health && (
-            <span className={cn('flex items-center gap-2 text-xs', health.ok ? 'text-jade' : 'text-danger')}>
-              <span className={cn('size-1.5 rounded-full', health.ok ? 'bg-jade' : 'bg-danger')} />
-              {health.text}
-            </span>
-          )}
-          <span className="flex-1" />
-          {[
-            { u: DEFAULT_SYNC_SERVER_URL, label: 'Producción' },
-            { u: LAN_SYNC_SERVER_URL, label: 'LAN / Tailscale (opcional)' },
-          ].map(({ u, label }) => (
-            <button
-              key={u}
-              type="button"
-              onClick={() => setUrl(u)}
-              className={cn(
-                'rounded-md border px-2 py-0.5 font-mono text-[10.5px] transition-colors',
-                normalizeServerUrl(url) === u ? 'border-crab/45 bg-crab/10 text-glow' : 'border-line text-faint hover:text-bone',
-              )}
-            >
-              {label} · {u.replace(/^https?:\/\//, '')}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      <div className="flex flex-wrap items-center gap-3 rounded-xl border border-line bg-canvas/50 px-3.5 py-3">
-        {session ? (
-          <>
-            <Avatar url={session.user.avatarUrl} name={session.user.displayName} size={32} />
-            <div className="flex min-w-0 flex-1 flex-col">
-              <span className="text-[13px] font-semibold text-bone">{session.user.displayName}</span>
-              <span className="text-[11px] text-faint">
-                {syncMeta.lastSyncAt ? `Última sincronización ${formatRelative(syncMeta.lastSyncAt)}` : 'Sin sincronizar todavía'}
-              </span>
-            </div>
-            <Button icon={CloudUpload} loading={busy === 'sync'} onClick={sync}>
-              Sincronizar ahora
-            </Button>
-          </>
-        ) : (
-          <>
-            <span className="flex-1 text-[13px] text-muted">Sin sesión. Inicia sesión o regístrate con invitación en Ajustes → Mi Perfil o en Comunidad.</span>
-            <Button variant="outline" icon={UsersRound} onClick={() => navigate('social')}>
-              Ir a Comunidad
-            </Button>
-          </>
-        )}
-      </div>
-
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-col">
-          <span className="text-[13.5px] font-medium text-bone">Suwayomi del servidor</span>
-          <span className="text-xs text-faint">
-            Atajo para el puente APK: <span className="font-mono text-muted">{DEFAULT_SUWAYOMI_URL}</span>
-            {settings?.suwayomiUrl === DEFAULT_SUWAYOMI_URL && settings.suwayomiEnabled && <span className="text-jade"> · en uso</span>}
-          </span>
-          {suwa && <span className={cn('text-xs', suwa.ok ? 'text-jade' : 'text-danger')}>{suwa.text}</span>}
-        </div>
-        <Button icon={PlugZap} loading={busy === 'suwa'} onClick={useNaskiSuwayomi}>
-          Usar y probar
-        </Button>
       </div>
     </>
   );

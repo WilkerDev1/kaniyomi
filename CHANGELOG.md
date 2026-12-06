@@ -6,6 +6,37 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y e
 
 ## [Sin publicar]
 
+## [0.4.0] - 2026-12-06
+
+### Añadido
+
+- **Android: extensiones APK de Aniyomi y Mihon sin servidor.** Se instalan con un toque y sus fuentes funcionan dentro de Kaniyomi.
+- **Android: elige dónde instalar cada extensión de manga** si usas Suwayomi: en el teléfono (funciona sin el servidor) o en Suwayomi (disponible también en el PC).
+- **Sincronización que no pierde nada**: gana el avance más reciente, lo terminado sigue terminado y las obras eliminadas no reaparecen. Solo pregunta cuando ninguna regla puede decidir.
+- **Obras de otro dispositivo**: si su fuente no está instalada, Kaniyomi usa la equivalente. Si no hay ninguna, la ficha avisa y ofrece cómo resolverlo.
+- **Ajustes → Sincronización**: cuenta, servidor, puente Suwayomi, asuntos por revisar y registro de lo resuelto, en una sola pantalla.
+- **Token propio para Suwayomi**: se guarda junto a la dirección de tu servidor y nunca se envía a otro.
+- **Novedades a un toque** desde la campana de la biblioteca en el móvil.
+
+### Cambiado
+
+- **Android: el botón Atrás cierra una sola cosa cada vez** (diálogo, reproductor, ficha, pantalla y pestaña). En la pantalla inicial pide una segunda pulsación para salir.
+- **Comunidad rediseñada** con tres pestañas: Inicio, Amigos y Clubes.
+- La sincronización automática también trae los cambios de tus otros dispositivos.
+- Seguimiento se centra en AniList y MyAnimeList, y Explorar en fuentes y repositorios: la configuración del servidor y de Suwayomi está ahora en Sincronización.
+
+### Corregido
+
+- Las obras y los avances recibidos de otro dispositivo conservan su fecha en el historial.
+- «Marcar como no leído» ya no se deshace con la siguiente sincronización.
+- Las extensiones instaladas en Suwayomi ya no aparecen también en Disponibles.
+- Un dispositivo con la biblioteca recién perdida recupera sus obras de la nube aunque solo tuviera una.
+
+### Seguridad
+
+- **Android: solo se ejecutan extensiones APK firmadas por Keiyoushi o Yuzono**, y solo se descargan por HTTPS. Las de otros repositorios se rechazan con un aviso.
+- **Puente de anime del servidor**: exige iniciar sesión, y solo el administrador puede instalar o quitar extensiones.
+
 ## [0.3.0] - 2026-12-06
 
 ### Añadido
@@ -83,7 +114,8 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y e
 - SQLite integrado y TLS con rustls: no hacen falta libsqlite3 ni OpenSSL del sistema.
 - Guía de desarrollo de extensiones y auditoría de Aniyomi con la hoja de ruta hacia Rust.
 
-[Sin publicar]: https://github.com/WilkerDev1/kaniyomi/compare/v0.3.0...HEAD
+[Sin publicar]: https://github.com/WilkerDev1/kaniyomi/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/WilkerDev1/kaniyomi/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/WilkerDev1/kaniyomi/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/WilkerDev1/kaniyomi/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/WilkerDev1/kaniyomi/releases/tag/v0.1.0

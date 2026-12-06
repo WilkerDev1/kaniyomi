@@ -7,6 +7,7 @@ import {
   ArchiveRestore,
   ArrowLeft,
   ArrowLeftRight,
+  Bell,
   Compass,
   EllipsisVertical,
   LayoutGrid,
@@ -23,6 +24,7 @@ import {
 import type { LibraryEntry, MediaType } from '@shared/types';
 import { useApp } from '@/context/AppContext';
 import { api, errorMessage } from '@/lib/api';
+import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { useAsync } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
 import { usePreference, usePreferences, type LibraryDisplayMode, type LibrarySort } from '@/lib/preferences';
@@ -98,7 +100,7 @@ const TITLES: Record<LibraryMediaType, string> = { all: 'Biblioteca', anime: 'An
 
 export function LibraryView({ active, mediaType, downloadedOnly, onManageCategories, onMigrate, onRestoreBackup }: LibraryViewProps) {
   const app = useApp();
-  const { dataVersion, bumpData, extensionById, extensions, extensionsLoading, isMobile, mode, navigate, openDetail, openSettings, searchInBrowse, toast } = app;
+  const { dataVersion, bumpData, extensionById, extensions, extensionsLoading, isMobile, mode, navigate, openDetail, openSettings, openUpdates, searchInBrowse, toast } = app;
   const type = mediaType ?? mode;
   const onlyDownloaded = useDownloadedOnly(downloadedOnly);
   const [prefs] = usePreferences();
@@ -111,6 +113,10 @@ export function LibraryView({ active, mediaType, downloadedOnly, onManageCategor
 
   const [query, setQuery] = useState<string | null>(null);
   const search = useDeferredValue(query ?? '');
+  useBackHandler(active && query !== null, BACK_PRIORITY.SUBVIEW, () => {
+    setQuery(null);
+    return true;
+  });
   const [sheetOpen, setSheetOpen] = useState(false);
   const [overflow, setOverflow] = useState<MenuAnchor | null>(null);
   const [pressed, setPressed] = useState<{ entry: LibraryEntry; at: MenuAnchor } | null>(null);
@@ -259,6 +265,8 @@ export function LibraryView({ active, mediaType, downloadedOnly, onManageCategor
             />
           </>
         )}
+        {/* The bottom bar has no Novedades; on desktop it is in the rail. */}
+        {isMobile && query === null && <BarButton icon={Bell} label="Novedades" onClick={openUpdates} />}
         {query === null ? (
           <BarButton icon={Search} label="Buscar" onClick={() => setQuery('')} />
         ) : (

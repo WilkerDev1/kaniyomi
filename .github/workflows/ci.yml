@@ -1,0 +1,112 @@
+name: Kaniyomi CI — Quality & Cross-Platform Checks
+
+'on':
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  frontend-contracts-packaging:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build:ext-host
+      - run: npm run build:renderer
+      - run: npx tsx tests/verify-contracts.mts --strict
+      - run: npx tsx tests/sync.test.mts
+      - run: npm run test:trackers
+        env:
+          OFFLINE: '1'
+      - name: Bundle the mobile runtime for browsers
+        run: npx esbuild packages/mobile-runtime/index.ts --bundle --platform=browser --format=esm --outfile=/tmp/mobile-runtime-check.mjs
+      - name: Validate Linux packaging metadata
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y desktop-file-utils appstream libxml2-utils
+          desktop-file-validate packaging/linux/kaniyomi.desktop
+          appstreamcli validate --no-net --pedantic packaging/linux/com.ishiroart.kaniyomi.metainfo.xml
+          xmllint --noout packaging/linux/com.ishiroart.kaniyomi.metainfo.xml
+      - name: Check shell script syntax
+        run: |
+          for script in scripts/*.sh; do
+            bash -n "$script"
+          done
+
+  rust-quality:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Install Rust and Linux dependencies
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add clippy
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libsoup-3.0-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            src-tauri
+            src-tauri/android-plugin
+            sync-server
+      - run: npm ci
+      - run: npm run build:renderer
+      - run: npm run build:ext-host
+      - run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --manifest-path src-tauri/Cargo.toml
+        env:
+          KANIYOMI_OFFLINE: '1'
+      - run: cargo clippy --manifest-path src-tauri/android-plugin/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --manifest-path src-tauri/android-plugin/Cargo.toml
+      - run: cargo clippy --manifest-path sync-server/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --manifest-path sync-server/Cargo.toml
+
+  android-kotlin-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
+      - name: Install stable Rust and the Android target
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add aarch64-linux-android
+      # The plugin build script populates android/.tauri/tauri-api for the standalone Gradle project.
+      - run: cargo check --manifest-path src-tauri/android-plugin/Cargo.toml --target aarch64-linux-android
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.13'
+      - name: Compile the Android plugin
+        working-directory: src-tauri/android-plugin/android
+        run: gradle --no-daemon -Pandroid.useAndroidX=true compileDebugKotlin

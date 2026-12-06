@@ -127,6 +127,12 @@
     getInstalledCustomExtensions: function () { return invoke('get_installed_custom_extensions'); },
     uninstallExtension: function (id) { return invoke('uninstall_extension', { id: id }); },
 
+    // Android APK extensions & Back navigation
+    installApkExtension: function (input) { return invoke('install_apk_extension', { input: input }); },
+    uninstallApkExtension: function (pkg) { return invoke('uninstall_apk_extension', { pkg: pkg }); },
+    listApkExtensions: function () { return invoke('list_apk_extensions'); },
+    minimizeAndroidApp: function () { return invoke('minimize_android_app'); },
+
     // External Mihon (index.pb) & Aniyomi (index.min.json) Repositories
     listExternalRepos: function () { return invoke('list_external_repos'); },
     addExternalRepo: function (input) { return invoke('add_external_repo', { input: input }); },

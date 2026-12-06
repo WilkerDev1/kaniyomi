@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { useDismiss } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
 import { IconCheck, IconMoreVert, type M3Icon } from './icons';
@@ -29,6 +30,10 @@ export interface M3MenuProps {
 export function M3Menu({ items, icon = IconMoreVert, label = 'Más opciones', active, className }: M3MenuProps) {
   const [open, setOpen] = useState(false);
   const ref = useDismiss(open, () => setOpen(false));
+  useBackHandler(open, BACK_PRIORITY.MODAL, () => {
+    setOpen(false);
+    return true;
+  });
   const listRef = useRef<HTMLDivElement>(null);
   const checkable = items.some((i) => i.checked !== undefined);
 

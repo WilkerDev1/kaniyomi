@@ -3,6 +3,7 @@ import { EllipsisVertical, X } from 'lucide-react';
 import type { DownloadTask, MediaType } from '@shared/types';
 import { useApp } from '@/context/AppContext';
 import { api, errorMessage } from '@/lib/api';
+import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { useAsync, useDismiss, type AsyncState } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
 import {
@@ -93,6 +94,10 @@ export function DownloadsView({ active = true, onBack }: SubScreenProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
   const menuRef = useDismiss(menuOpen, () => setMenuOpen(false));
+  useBackHandler(active && menuOpen, BACK_PRIORITY.MODAL, () => {
+    setMenuOpen(false);
+    return true;
+  });
   const downloads = useDownloads(active);
   const tasks = (downloads.data ?? []).filter(isVisible);
   const inTab = tasks.filter((t) => t.type === tab);

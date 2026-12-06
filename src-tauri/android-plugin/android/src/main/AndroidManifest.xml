@@ -1,11 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- Lets the app hand APKs to the system installer (user still confirms). -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <!-- Streaming in the native player. -->
     <uses-permission android:name="android.permission.INTERNET" />
+
+    <!--
+        Finds Aniyomi / Mihon extensions installed as normal apps. Without it Android 11+ hides
+        them, and most declare no component that a <queries> element could match.
+    -->
+    <uses-permission
+        android:name="android.permission.QUERY_ALL_PACKAGES"
+        tools:ignore="QueryAllPackagesPermission" />
 
     <!--
         Release builds forbid cleartext HTTP. This config lifts that for loopback only, so the

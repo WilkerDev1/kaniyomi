@@ -20,6 +20,23 @@ use crate::models::{
     DEFAULT_SUWAYOMI_URL, LAN_SUWAYOMI_URL,
 };
 
+/// Progress from the bridge can carry its original timestamp and an explicit reset.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveProgressInput {
+    #[serde(flatten)]
+    pub progress: ProgressInput,
+    pub updated_at: Option<i64>,
+    #[serde(default)]
+    pub reset: bool,
+}
+
+impl From<ProgressInput> for SaveProgressInput {
+    fn from(progress: ProgressInput) -> Self {
+        Self { progress, updated_at: None, reset: false }
+    }
+}
+
 pub struct DefaultRepo {
     pub id: &'static str,
     pub name: &'static str,
@@ -470,13 +487,14 @@ impl Database {
         })
     }
 
-    pub fn save_progress(&self, entry: ProgressInput) -> DbResult<ProgressEntry> {
+    pub fn save_progress(&self, input: impl Into<SaveProgressInput>) -> DbResult<ProgressEntry> {
+        let SaveProgressInput { progress: entry, updated_at, reset } = input.into();
         if entry.media_id.is_empty() || entry.item_url.is_empty() {
             return Err("saveProgress: mediaId and itemUrl are required".into());
         }
         validate_media_type(&entry.media_type)?;
         let finite = |v: f64| if v.is_finite() { v } else { 0.0 };
-        let now = now_ms();
+        let updated_at = updated_at.filter(|&time| time > 0).unwrap_or_else(now_ms);
         let out = ProgressEntry {
             media_id: entry.media_id,
             source_id: entry.source_id,
@@ -490,13 +508,13 @@ impl Database {
             position: finite(entry.position),
             total: finite(entry.total),
             completed: entry.completed,
-            updated_at: now,
+            updated_at,
             headers: entry.headers,
         };
         let headers_json = out.headers.as_ref().and_then(|h| serde_json::to_string(h).ok());
         self.with(|c| {
             let tx = c.unchecked_transaction()?;
-            tx.execute(
+            let changed = tx.execute(
                 "INSERT INTO progress (media_id, item_url, source_id, type, media_title, media_url, thumbnail_url,
                                        item_name, item_number, position, total, completed, updated_at, headers)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
@@ -506,7 +524,8 @@ impl Database {
                    item_name = excluded.item_name, item_number = excluded.item_number,
                    position = excluded.position, total = excluded.total,
                    completed = excluded.completed, updated_at = excluded.updated_at,
-                   headers = COALESCE(excluded.headers, progress.headers)",
+                   headers = COALESCE(excluded.headers, progress.headers)
+                 WHERE excluded.updated_at >= progress.updated_at OR ?15",
                 params![
                     out.media_id,
                     out.item_url,
@@ -521,17 +540,25 @@ impl Database {
                     out.total,
                     out.completed as i64,
                     out.updated_at,
-                    headers_json
+                    headers_json,
+                    reset,
                 ],
             )?;
-            // Keep library ordering fresh when the user reads/watches something they follow.
-            tx.execute(
-                "UPDATE library SET last_updated_at = ?1 WHERE media_id = ?2",
-                params![now, out.media_id],
+            if changed > 0 {
+                // Synced progress should not move a library entry backwards.
+                tx.execute(
+                    "UPDATE library SET last_updated_at = MAX(last_updated_at, ?1) WHERE media_id = ?2",
+                    params![updated_at, out.media_id],
+                )?;
+            }
+            let saved = tx.query_row(
+                "SELECT * FROM progress WHERE media_id = ?1 AND item_url = ?2",
+                params![out.media_id, out.item_url],
+                Self::row_to_progress,
             )?;
-            tx.commit()
-        })?;
-        Ok(out)
+            tx.commit()?;
+            Ok(saved)
+        })
     }
 
     fn row_to_category(row: &Row) -> rusqlite::Result<CategoryEntry> {
@@ -1461,6 +1488,32 @@ mod tests {
             v["headers"] = h;
         }
         serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn progress_preserves_timestamps_and_ignores_stale_updates() {
+        let db = db();
+        let input = |updated_at: i64, position: f64, reset: bool| {
+            serde_json::from_value::<SaveProgressInput>(json!({
+                "mediaId": "src::/m/1", "itemUrl": "/c/1",
+                "updatedAt": updated_at, "position": position, "reset": reset,
+            }))
+            .unwrap()
+        };
+        let original = db.save_progress(input(200, 9.0, false)).unwrap();
+        assert_eq!(original.updated_at, 200);
+        assert_eq!(db.save_progress(input(100, 3.0, false)).unwrap(), original);
+
+        let tied = db.save_progress(input(200, 10.0, false)).unwrap();
+        assert_eq!(tied.updated_at, 200);
+        assert_eq!(tied.position, 10.0);
+
+        let reset = db.save_progress(input(150, 0.0, true)).unwrap();
+        assert_eq!(reset.updated_at, 150);
+        assert_eq!(reset.position, 0.0);
+        assert_eq!(db.get_progress_for_media("src::/m/1").unwrap(), vec![reset]);
+
+        assert!(db.save_progress(input(0, 1.0, false)).unwrap().updated_at >= 200);
     }
 
     #[test]

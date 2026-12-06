@@ -23,7 +23,9 @@ export interface ExtensionMeta {
   isBuiltIn?: boolean;
   enabled?: boolean;
   filePath?: string;
-  sourceOrigin?: 'native' | 'suwayomi';
+  sourceOrigin?: 'native' | 'suwayomi' | 'apk';
+  /** Android package name when loaded from an Aniyomi/Mihon extension APK. */
+  apkPkg?: string;
 }
 
 export interface MediaItem {
@@ -316,6 +318,24 @@ export interface CustomExtensionRecord {
   enabled: boolean;
 }
 
+export interface ApkExtensionInstallInput {
+  apkUrl: string;
+  pkg: string;
+  name: string;
+  type: MediaType;
+  lang?: string;
+  version?: string;
+  iconUrl?: string;
+}
+
+export interface ApkExtensionInstallResult {
+  ok: boolean;
+  installed: boolean;
+  sources: ExtensionMeta[];
+  message?: string;
+  error?: string;
+}
+
 export interface KaniyomiApi {
   // App & environment
   getAppInfo(): Promise<{
@@ -404,6 +424,14 @@ export interface KaniyomiApi {
   // Custom / User Extensions (desktop + mobile)
   getInstalledCustomExtensions(): Promise<CustomExtensionRecord[]>;
   uninstallExtension(id: string): Promise<void>;
+
+  // Android Native Aniyomi/Mihon APK Extension Loader (zero Suwayomi needed on Android!)
+  installApkExtension(input: ApkExtensionInstallInput): Promise<ApkExtensionInstallResult>;
+  uninstallApkExtension(pkg: string): Promise<void>;
+  listApkExtensions(): Promise<ExtensionMeta[]>;
+
+  // Android Back Navigation helper (minimizes instead of killing app on double-back at root)
+  minimizeAndroidApp(): Promise<void>;
 
   // External Mihon (index.pb) & Aniyomi (index.min.json) Repositories
   listExternalRepos(): Promise<ExternalRepoConfig[]>;

@@ -326,9 +326,12 @@ export function createMockApi(): KaniyomiApi {
     });
   };
 
+  /** Same id the repository lists for the package, so it stops showing as available. */
+  const numericIdOf = (pkg: string) => repos.flatMap(catalogFor).find((e) => e.pkg === pkg)?.sources[0]?.id ?? '1';
+
   const api: KaniyomiApi = {
     async getAppInfo() {
-      return { name: 'Kaniyomi', version: '0.3.0', platform: 'web-preview', proxyBaseUrl: '', userExtensionsDir: settings.userExtensionsDir };
+      return { name: 'Kaniyomi', version: '0.4.0', platform: 'web-preview', proxyBaseUrl: '', userExtensionsDir: settings.userExtensionsDir };
     },
     async getSettings() { return settings; },
     async updateSettings(patch) { settings = { ...settings, ...patch }; return settings; },
@@ -586,6 +589,40 @@ export function createMockApi(): KaniyomiApi {
       if (!repo) throw new Error('Repositorio no encontrado');
       return catalogFor(repo);
     },
+
+    // APK extensions: only a phone can load them. The preview acts as one so the flow can be seen.
+    async installApkExtension(input) {
+      await wait(900);
+      if (!input.apkUrl || !input.pkg) return { ok: false, installed: false, sources: [], error: 'Falta la dirección o el paquete del APK.' };
+      const source: ExtensionMeta = {
+        id: `apk-${input.type}::${input.pkg}::${numericIdOf(input.pkg)}`,
+        name: input.name,
+        type: input.type,
+        lang: input.lang ?? 'all',
+        version: input.version ?? '1.0.0',
+        baseUrl: `https://${input.pkg.split('.').at(-1)}.example`,
+        iconUrl: input.iconUrl,
+        supportsLatest: true,
+        isBuiltIn: false,
+        enabled: true,
+        sourceOrigin: 'apk',
+        apkPkg: input.pkg,
+      };
+      const at = extensions.findIndex((e) => e.id === source.id);
+      if (at >= 0) extensions[at] = source;
+      else extensions.push(source);
+      return { ok: true, installed: true, sources: [{ ...source }], message: 'Vista previa web: la instalación es simulada.' };
+    },
+    async uninstallApkExtension(pkg) {
+      await wait(200);
+      for (let i = extensions.length - 1; i >= 0; i--) if (extensions[i].apkPkg === pkg) extensions.splice(i, 1);
+    },
+    async listApkExtensions() {
+      await wait(90);
+      return extensions.filter((e) => e.sourceOrigin === 'apk').map((e) => ({ ...e }));
+    },
+    async minimizeAndroidApp() { /* a browser tab cannot minimize itself */ },
+
     async testSuwayomiConnection() {
       await wait(600);
       return { ok: false, error: 'Vista previa web: el puente Suwayomi solo funciona dentro de la app de escritorio.' };
@@ -608,20 +645,20 @@ export function createMockApi(): KaniyomiApi {
       }));
     },
 
-    // Built-in updater (preview): pretends a signed v0.4.0 exists so the dialog can be designed.
+    // Built-in updater (preview): pretends a signed v0.5.0 exists so the dialog can be designed.
     async checkForUpdates(): Promise<UpdateInfo> {
       await wait(700);
       const narrow = typeof window !== 'undefined' && window.matchMedia?.('(max-width: 839px)').matches;
       return {
         available: true,
-        currentVersion: '0.3.0',
-        latestVersion: '0.4.0',
-        releaseName: 'Kaniyomi v0.4.0 — Marea alta',
+        currentVersion: '0.4.0',
+        latestVersion: '0.5.0',
+        releaseName: 'Kaniyomi v0.5.0 — Marea alta',
         publishedAt: new Date(Date.now() - 2 * 86_400_000).toISOString(),
-        htmlUrl: 'https://github.com/WilkerDev1/kaniyomi/releases/tag/v0.4.0',
+        htmlUrl: 'https://github.com/WilkerDev1/kaniyomi/releases/tag/v0.5.0',
         platform: narrow ? 'android' : 'linux',
-        assetName: narrow ? 'kaniyomi-0.4.0-arm64-v8a.apk' : 'kaniyomi_0.4.0_amd64.AppImage',
-        assetUrl: 'https://github.com/WilkerDev1/kaniyomi/releases/download/v0.4.0/kaniyomi-preview.bin',
+        assetName: narrow ? 'kaniyomi-0.5.0-arm64-v8a.apk' : 'kaniyomi_0.5.0_amd64.AppImage',
+        assetUrl: 'https://github.com/WilkerDev1/kaniyomi/releases/download/v0.5.0/kaniyomi-preview.bin',
         sizeBytes: narrow ? 38_412_288 : 92_274_688,
         sha256: '9f2c4e7a1b3d5f60718293a4b5c6d7e8f9012a3b4c5d6e7f8091a2b3c4d5e6f7',
         signed: true,

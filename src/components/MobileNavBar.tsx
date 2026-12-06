@@ -8,7 +8,7 @@ export interface MobileNavBarProps extends NavControl {
 }
 
 /**
- * Aniyomi bottom navigation: Anime · Manga · Novedades · Explorar · Más.
+ * Bottom navigation: Anime · Manga · Comunidad · Explorar · Más.
  * 80px plus the gesture-pill inset. `.m3-nav-bar` is what sets `--m3-nav-height`,
  * so FABs and snackbars clear the bar exactly while it is mounted.
  */

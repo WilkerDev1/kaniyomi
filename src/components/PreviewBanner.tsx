@@ -9,12 +9,12 @@ export function PreviewBanner() {
   if (hidden) return null;
   if (isMobile) {
     return (
-      <div className="relative flex shrink-0 items-center gap-2.5 border-b border-amber/20 bg-amber/[0.07] px-4 py-1.5 text-[11.5px]">
+      <div className="relative flex shrink-0 items-center gap-2.5 border-b border-amber/20 bg-amber/[0.07] px-4 text-[11.5px]">
         <MonitorPlay size={13} className="shrink-0 text-amber" />
         <p className="min-w-0 flex-1 truncate text-muted">
           <span className="font-semibold text-bone">Vista previa web</span> · datos de demostración
         </p>
-        <button onClick={() => setHidden(true)} className="-mr-1 flex size-8 items-center justify-center text-faint" aria-label="Ocultar aviso">
+        <button onClick={() => setHidden(true)} className="-mr-3 flex size-11 shrink-0 items-center justify-center rounded-full text-faint sm:size-8" aria-label="Ocultar aviso">
           <X size={14} />
         </button>
       </div>
@@ -29,7 +29,7 @@ export function PreviewBanner() {
         usan datos de demostración en memoria. Ejecuta <code className="rounded bg-white/5 px-1 font-mono text-[11.5px] text-glow">npm run dev</code>{' '}
         para la app completa con extensiones reales.
       </p>
-      <button onClick={() => setHidden(true)} className="text-faint hover:text-bone" aria-label="Ocultar aviso">
+      <button onClick={() => setHidden(true)} className="-my-1 -mr-2 flex size-11 shrink-0 items-center justify-center rounded-full text-faint hover:text-bone sm:size-8" aria-label="Ocultar aviso">
         <X size={14} />
       </button>
     </div>

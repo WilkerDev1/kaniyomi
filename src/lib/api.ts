@@ -10,6 +10,8 @@ import type { MobileExtensionRuntime } from '../../packages/mobile-runtime';
 import { createMockApi } from './mockApi';
 import { getPreferences } from './preferences';
 import { bumpImageCacheGeneration } from './proxy';
+import { getSession } from './socialClient';
+import { parseSourceId, queuePendingOp, recordTombstone } from './syncResolver';
 
 let mockInstance: KaniyomiApi | null = null;
 let wrapped: { base: KaniyomiApi; api: KaniyomiApi } | null = null;
@@ -44,11 +46,15 @@ export function rawApi(): KaniyomiApi {
  * run in the desktop extension host (Bun/Node). Android has no such process, and on desktop it may
  * be missing: then `packages/mobile-runtime` runs them in the renderer through the Rust `/fetch`
  * proxy. The package is loaded lazily, so a desktop with a working host never pays for it.
+ * Extension APKs, Suwayomi and the Anime bridge always belong to the core, on every platform.
  */
 type AnyFn = (...args: unknown[]) => Promise<unknown>;
 
 /** Sources implemented in Rust. Whenever the core lists them they win, on every platform. */
 const RUST_SOURCE_IDS: ReadonlySet<string> = new Set(['mangadex-es', 'mangadex-en', 'mangaplus-es', 'mangaplus-en']);
+
+/** `apk-manga::…`, `apk-anime::…`, `suwayomi:…`, `aniyomi-bridge::…`: only the core can serve these. */
+const isCoreOnly = (id: string) => parseSourceId(id).family !== 'native';
 
 /** Calls routed to the runtime for the sources it owns. */
 const SOURCE_METHODS = [
@@ -184,7 +190,7 @@ function mergeRuntime(native: ExtensionMeta[], runtime: MobileExtensionRuntime):
   const nativeIds = new Set(native.map((e) => e.id));
   const own = runtime
     .listExtensions()
-    .filter((e) => !nativeIds.has(e.id) && !removedCustom.has(e.id))
+    .filter((e) => !nativeIds.has(e.id) && !removedCustom.has(e.id) && !isCoreOnly(e.id))
     .map((e) => ({ ...e, sourceOrigin: e.sourceOrigin ?? ('native' as const) }));
   runtimeIds = new Set(own.map((e) => e.id));
   return [...native, ...own];
@@ -238,10 +244,12 @@ function runtimeAware(base: KaniyomiApi): Partial<KaniyomiApi> {
       native = reload ? await base.reloadExtensions() : await base.listExtensions();
     } catch (err) {
       nativeError = err;
+      // The rest of the listing failing must not hide the APKs installed on the phone.
+      if (await probePlatform(base)) native = await base.listApkExtensions().catch(() => []);
     }
     let runtime = await activeRuntime(base);
-    // Desktop: only Rust (± Suwayomi) sources means the extension host is not running.
-    if (!runtime && hasDesktopBridge() && !native.some((e) => e.sourceOrigin !== 'suwayomi' && !RUST_SOURCE_IDS.has(e.id))) {
+    // Desktop: only Rust (± Suwayomi, APK) sources means the extension host is not running.
+    if (!runtime && hasDesktopBridge() && !native.some((e) => !isCoreOnly(e.id) && !RUST_SOURCE_IDS.has(e.id))) {
       runtime = await loadRuntime(base);
       if (runtime) runtimeEnabled = true;
     }
@@ -255,6 +263,7 @@ function runtimeAware(base: KaniyomiApi): Partial<KaniyomiApi> {
 
   /** The runtime, only when it is the one serving `id`. */
   const runtimeFor = async (id: string): Promise<MobileExtensionRuntime | null> => {
+    if (isCoreOnly(id)) return null;
     const runtime = await activeRuntime(base);
     if (!runtime) return null;
     if (!runtimeIds) await list(false).catch(() => []);
@@ -284,6 +293,8 @@ function runtimeAware(base: KaniyomiApi): Partial<KaniyomiApi> {
       return extension ? { ...result, extension } : result;
     },
     uninstallExtension: async (id) => {
+      const { family, pkg } = parseSourceId(id);
+      if (pkg && (family === 'apk-manga' || family === 'apk-anime')) return base.uninstallApkExtension(pkg);
       await base.uninstallExtension(id);
       const runtime = await activeRuntime(base);
       if (!runtime) return;
@@ -342,6 +353,32 @@ function runtimeAware(base: KaniyomiApi): Partial<KaniyomiApi> {
   return out;
 }
 
+/** `<server>|<user>`: whose library a deletion belongs to. Undefined without a session. */
+export function syncAccount(): string | undefined {
+  const s = getSession();
+  return s ? `${s.serverUrl}|${s.user.id}` : undefined;
+}
+
+/**
+ * Deletions leave no trace in the local database, so the next sync needs them written down or the
+ * cloud copy would come back. The sync itself works on `rawApi()` and never passes through here.
+ */
+function syncAware(base: KaniyomiApi): Partial<KaniyomiApi> {
+  return {
+    removeFromLibrary: async (mediaId) => {
+      await base.removeFromLibrary(mediaId);
+      recordTombstone(mediaId, syncAccount());
+    },
+    deleteHistoryEntry: async (mediaId, itemUrl) => {
+      const account = syncAccount();
+      const items = !account ? [] : itemUrl ? [itemUrl] : (await base.getProgressForMedia(mediaId).catch(() => [])).map((p) => p.itemUrl);
+      await base.deleteHistoryEntry(mediaId, itemUrl);
+      const at = Date.now();
+      for (const item of items) queuePendingOp({ kind: 'progress-reset', mediaId, itemUrl: item, at, account });
+    },
+  };
+}
+
 function wrap(base: KaniyomiApi): KaniyomiApi {
   const saveProgress: KaniyomiApi['saveProgress'] = async (entry) => {
     // Incognito («Más» and Ajustes share this preference): nothing is stored and trackers are not told.
@@ -357,7 +394,7 @@ function wrap(base: KaniyomiApi): KaniyomiApi {
     });
     return saved;
   };
-  const routed = runtimeAware(base);
+  const routed = { ...runtimeAware(base), ...syncAware(base) };
   // Empty proxy target: the bridge may be frozen (contextBridge), and Proxy
   // invariants forbid overriding non-configurable properties of the target.
   return new Proxy({} as KaniyomiApi, {

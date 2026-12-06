@@ -90,7 +90,7 @@ export function M3Tabs<T extends string>({ tabs, value, onChange, scrollable, ar
               className={cn(
                 'm3-state-layer flex h-12 items-center justify-center px-4 text-title-small transition-colors focus-visible:-outline-offset-2 disabled:opacity-38',
                 scrollable ? 'shrink-0' : 'min-w-0 flex-1',
-                selected ? 'text-md-primary' : 'text-md-on-surface',
+                selected ? 'text-md-primary' : 'text-md-on-surface-variant',
               )}
             >
               <span className="flex min-w-0 items-center gap-1">

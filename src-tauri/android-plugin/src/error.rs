@@ -11,6 +11,10 @@ pub enum Error {
     EmptyPath,
     #[error("Video URL must not be empty")]
     EmptyUrl,
+    #[error("Extension package must not be empty")]
+    EmptyPackage,
+    #[error("Source id and action must not be empty")]
+    EmptySourceCall,
     #[cfg(target_os = "android")]
     #[error(transparent)]
     PluginInvoke(#[from] tauri::plugin::mobile::PluginInvokeError),

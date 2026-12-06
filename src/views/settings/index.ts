@@ -1,5 +1,5 @@
 /** Every settings screen, in the order of the main list. */
-import { BookOpen, CodeXml, Compass, Download, Info, LibraryBig, MonitorPlay, Palette, RefreshCw, Server, ShieldHalf, type LucideIcon } from 'lucide-react';
+import { BookOpen, Cloud, CodeXml, Compass, Download, Info, LibraryBig, MonitorPlay, Palette, RefreshCw, Server, ShieldHalf, type LucideIcon } from 'lucide-react';
 import { aboutScreen, licensesScreen } from './about';
 import { advancedScreen } from './advanced';
 import { appearanceScreen } from './appearance';
@@ -11,6 +11,7 @@ import type { ScreenDef, SettingsSection } from './model';
 import { playerScreens } from './player';
 import { readerScreen } from './reader';
 import { securityScreen } from './security';
+import { syncScreen } from './sync';
 import { trackingScreen } from './tracking';
 
 export const SCREENS: readonly ScreenDef[] = [
@@ -20,6 +21,7 @@ export const SCREENS: readonly ScreenDef[] = [
   ...playerScreens,
   downloadsScreen,
   trackingScreen,
+  syncScreen,
   browseScreen,
   dataScreen,
   securityScreen,
@@ -35,7 +37,8 @@ export const MAIN_LIST: ReadonlyArray<{ id: SettingsSection; icon: LucideIcon; t
   { id: 'player', icon: MonitorPlay, title: 'Reproductor', subtitle: 'Reproductor interno, gestos, decodificadores, subtítulos' },
   { id: 'downloads', icon: Download, title: 'Descargas', subtitle: 'Descarga automática, descargar por adelantado' },
   { id: 'tracking', icon: RefreshCw, title: 'Seguimiento', subtitle: 'Sincronización de progreso, AniList y MyAnimeList' },
-  { id: 'browse', icon: Compass, title: 'Explorar', subtitle: 'Fuentes, extensiones, repositorios, puente Suwayomi, búsqueda global' },
+  { id: 'sync', icon: Cloud, title: 'Sincronización', subtitle: 'Servidor Kaniyomi, dispositivos y puente Suwayomi' },
+  { id: 'browse', icon: Compass, title: 'Explorar', subtitle: 'Fuentes, extensiones, repositorios y búsqueda global' },
   { id: 'data', icon: Server, title: 'Datos y almacenamiento', subtitle: 'Copias de seguridad manuales y automáticas, almacenamiento' },
   { id: 'security', icon: ShieldHalf, title: 'Seguridad y privacidad', subtitle: 'Bloqueo de aplicación con PIN, pantalla segura, modo incógnito' },
   { id: 'advanced', icon: CodeXml, title: 'Avanzado', subtitle: 'Registros de diagnóstico, User-Agent, DoH, puerto del proxy, carpeta de extensiones' },
@@ -46,7 +49,7 @@ export const MAIN_LIST: ReadonlyArray<{ id: SettingsSection; icon: LucideIcon; t
 export function parentOf(section: SettingsSection): SettingsSection {
   if (section === 'categories') return 'library';
   if (section === 'download-queue') return 'downloads';
-  if (section === 'profile') return 'tracking';
+  if (section === 'profile') return 'sync';
   return SCREENS.find((s) => s.id === section)?.parent ?? 'main';
 }
 

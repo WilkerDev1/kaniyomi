@@ -7,6 +7,7 @@ import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
 import type { LucideIcon } from 'lucide-react';
 import type { AppSettings } from '@shared/types';
 import type { useApp } from '@/context/AppContext';
+import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import type { Preferences } from '@/lib/preferences';
 import { ChoiceDialog, GroupHeader, InfoRow, Row, SliderRow, Spinner, SwitchRow, TextDialog } from './kit';
 
@@ -28,6 +29,7 @@ export type SettingsSection =
   | 'downloads'
   | 'download-queue'
   | 'tracking'
+  | 'sync'
   | 'profile'
   | 'browse'
   | 'data'
@@ -176,6 +178,10 @@ export const group = (title: string, items: Array<Item | null>): Group => ({ kin
 
 function ItemView({ item }: { item: Item }) {
   const [open, setOpen] = useState(false);
+  useBackHandler(open, BACK_PRIORITY.MODAL, () => {
+    setOpen(false);
+    return true;
+  });
   switch (item.kind) {
     case 'info':
       return <InfoRow>{item.text}</InfoRow>;

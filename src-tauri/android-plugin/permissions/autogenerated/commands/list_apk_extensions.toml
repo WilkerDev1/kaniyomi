@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-list-apk-extensions"
+description = "Enables the list_apk_extensions command without any pre-configured scope."
+commands.allow = ["list_apk_extensions"]
+
+[[permission]]
+identifier = "deny-list-apk-extensions"
+description = "Denies the list_apk_extensions command without any pre-configured scope."
+commands.deny = ["list_apk_extensions"]

@@ -1,5 +1,6 @@
 import { useId, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { cn } from '@/lib/cn';
 import { M3Button } from './M3Button';
 import type { M3Icon } from './icons';
@@ -29,6 +30,10 @@ export interface M3DialogProps {
 /** Basic dialog: 28px radius, `surface-container-high`, 280–560px wide. */
 export function M3Dialog({ open, onClose, title, icon: Icon, children, actions, flush, className }: M3DialogProps) {
   const ref = useModalLayer(open, onClose);
+  useBackHandler(open, BACK_PRIORITY.MODAL, () => {
+    onClose();
+    return true;
+  });
   const titleId = useId();
   if (!open) return null;
   return createPortal(

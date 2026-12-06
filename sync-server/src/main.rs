@@ -5,6 +5,7 @@
 //! `kaniyomi-sync healthcheck` → exit 0 if `/api/health` answers 200 (Docker HEALTHCHECK,
 //!                               no curl needed in the runtime image)
 
+mod aniyomi_proxy;
 mod api;
 mod auth;
 mod community;
@@ -212,6 +213,11 @@ async fn run() -> Result<()> {
             None
         }
     };
+    let aniyomi = aniyomi_proxy::AniyomiProxy::from_setting(env_str("ANIYOMI_BRIDGE_URL").as_deref())?;
+    match &aniyomi {
+        Some(p) => tracing::info!(upstream = p.upstream(), "anime APK bridge enabled at /aniyomi (requires a Kaniyomi login)"),
+        None => tracing::info!("anime APK bridge disabled (set ANIYOMI_BRIDGE_URL to enable /aniyomi)"),
+    }
     let state = api::AppState { db, mirror, started: Instant::now(), invite_code: invite_code.into() };
     let app = api::router(
         state,
@@ -220,6 +226,7 @@ async fn run() -> Result<()> {
             mirror_requires_auth: env_bool("KANIYOMI_MIRROR_REQUIRE_AUTH", false),
             max_body_bytes: (env_u64("KANIYOMI_MAX_BODY_MB", 32).max(1) * 1024 * 1024) as usize,
             suwayomi,
+            aniyomi,
         },
     );
 

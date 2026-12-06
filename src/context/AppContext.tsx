@@ -26,6 +26,7 @@ import { sortItemsAsc } from '@/lib/format';
 import { getPreferences, usePreference } from '@/lib/preferences';
 import { suwayomiTokenFor, useSocial } from '@/lib/socialClient';
 import type { SettingsSection } from '@/views/settings/model';
+import { customSuwayomiToken, onSyncApplied, setSyncWatching } from '@/views/settings/sync';
 
 /** Screens of the shell. The first five are the bottom bar; the rest hang from «Más» or the rail. */
 export type Screen =
@@ -62,6 +63,8 @@ export interface PlaybackSession {
   items: ChapterOrEpisode[];
   index: number;
   startPosition?: number;
+  /** Source that serves the pages/videos when it is not the one the title was saved with. */
+  servedBy?: string;
   nonce: number;
 }
 
@@ -80,7 +83,12 @@ const SKIPPED_UPDATE_KEY = 'kaniyomi:update.skippedVersion';
 /** Below the M3 «expanded» window class the bottom bar replaces the rail. */
 const MOBILE_QUERY = '(max-width: 839px)';
 /** Screens opened on top of another one: their back arrow returns to wherever they were opened from. */
-const SUB_SCREENS: ReadonlySet<Screen> = new Set(['downloads', 'categories', 'statistics', 'settings', 'extensions', 'history']);
+const SUB_SCREENS: ReadonlySet<Screen> = new Set(['downloads', 'categories', 'statistics', 'settings', 'extensions', 'history', 'studio']);
+/** The bottom bar has no Novedades, so on mobile it hangs from «Más» or the library bell. */
+export const isSubScreen = (view: ViewKey, isMobile: boolean): boolean =>
+  SUB_SCREENS.has(view as Screen) || (isMobile && view === 'updates');
+/** Screen the app starts on, and the last one Back goes through before leaving. */
+const homeScreen = (): MediaType => (getPreferences().libraryStartMode === 'anime' ? 'anime' : 'manga');
 
 export function getSkippedUpdateVersion(): string {
   try {
@@ -131,6 +139,8 @@ interface AppContextValue {
   navigate: (view: ViewKey) => void;
   /** Leaves a sub-screen (Ajustes, Descargas, Categorías…) towards the screen that opened it. */
   goBack: () => void;
+  /** Returns to the previous tab, or to the home library. False when already there. */
+  goBackTab: () => boolean;
   mode: ModeFilter;
   setMode: (mode: ModeFilter) => void;
 
@@ -140,7 +150,7 @@ interface AppContextValue {
 
   reader: PlaybackSession | null;
   player: PlaybackSession | null;
-  openPlayback: (media: MediaItem, items: ChapterOrEpisode[], index: number, startPosition?: number) => void;
+  openPlayback: (media: MediaItem, items: ChapterOrEpisode[], index: number, startPosition?: number, servedBy?: string) => void;
   closePlayback: () => void;
   resumeProgress: (entry: ProgressEntry) => Promise<void>;
 
@@ -154,6 +164,9 @@ interface AppContextValue {
   inspectExtension: (id: string) => void;
   settingsIntent: SettingsIntent | null;
   openSettings: (category?: SettingsCategoryKey) => void;
+  /** Ajustes → Sincronización: account, sync server and the Suwayomi bridge. */
+  openSyncSettings: () => void;
+  openUpdates: () => void;
 
   /* Built-in auto-updater */
   updateInfo: UpdateInfo | null;
@@ -189,10 +202,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [pingingHealth, setPingingHealth] = useState(false);
   const pingInFlight = useRef(false);
   // «Manga» unless Ajustes → Biblioteca says to start in Anime.
-  const [view, setView] = useState<Screen>(() => (getPreferences().libraryStartMode === 'anime' ? 'anime' : 'manga'));
+  const [view, setView] = useState<Screen>(homeScreen);
   const [mode, setModeState] = useState<ModeFilter>(() => getPreferences().libraryStartMode);
   const lastLibrary = useRef<MediaType>(view === 'anime' ? 'anime' : 'manga');
   const backStack = useRef<Screen[]>([]);
+  /** Tabs visited since the home library, most recent last. Each appears once. */
+  const tabTrail = useRef<Screen[]>([]);
   const pingInterval = usePreference('pingInterval');
   const reducedMotion = usePreference('reducedMotion');
   const [detail, setDetail] = useState<DetailTarget | null>(null);
@@ -306,13 +321,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   // The Suwayomi bridge of a sync server (`<server>/suwayomi`) only answers to a logged-in
   // account, so the backend needs the session token — and must lose it on logout or when the
-  // URL stops being that server's bridge.
+  // URL stops being that server's bridge. Any other server gets the token the user typed for it.
   const social = useSocial();
   const suwayomiUrl = settings?.suwayomiUrl;
   const storedSuwayomiToken = settings?.suwayomiToken;
   useEffect(() => {
     if (suwayomiUrl === undefined) return;
-    const wanted = suwayomiTokenFor(suwayomiUrl, social.session);
+    const wanted = suwayomiTokenFor(suwayomiUrl, social.session) || customSuwayomiToken(suwayomiUrl);
     if ((storedSuwayomiToken ?? '') === wanted) return;
     let cancelled = false;
     api()
@@ -353,25 +368,32 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const isMobile = appInfo?.platform?.toLowerCase() === 'android' || narrowViewport;
 
+  const enter = useCallback((next: Screen) => {
+    setDetail(null);
+    if (next === 'anime' || next === 'manga') {
+      lastLibrary.current = next;
+      setModeState(next);
+    }
+    setView(next);
+  }, []);
+
   /** Every change of screen goes through here: closes the detail and keeps the way back. */
   const show = useCallback(
     (next: Screen) => {
       setDetail(null);
       if (next === view) return;
-      if (SUB_SCREENS.has(next)) {
+      if (isSubScreen(next, isMobile)) {
         // Reopening a screen that is already on the way back returns to it instead of looping.
         const at = backStack.current.indexOf(next);
         backStack.current = at >= 0 ? backStack.current.slice(0, at) : [...backStack.current, view];
       } else {
+        const from = backStack.current[0] ?? view; // the tab under any sub-screen
+        tabTrail.current = next === homeScreen() ? [] : [...tabTrail.current.filter((t) => t !== next && t !== from), ...(from === next ? [] : [from])];
         backStack.current = [];
       }
-      if (next === 'anime' || next === 'manga') {
-        lastLibrary.current = next;
-        setModeState(next);
-      }
-      setView(next);
+      enter(next);
     },
-    [view],
+    [view, isMobile, enter],
   );
 
   const navigate = useCallback(
@@ -383,10 +405,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [isMobile, show],
   );
 
-  const goBack = useCallback(() => {
-    setDetail(null);
-    setView(backStack.current.pop() ?? 'more');
-  }, []);
+  const goBack = useCallback(() => enter(backStack.current.pop() ?? 'more'), [enter]);
+
+  const goBackTab = useCallback(() => {
+    const home = homeScreen();
+    if (view === home) return false;
+    const next = tabTrail.current.pop() ?? home;
+    if (next === home) tabTrail.current = [];
+    enter(next);
+    return true;
+  }, [view, enter]);
 
   /** In a library, choosing the other type also switches to the other library. */
   const setMode = useCallback(
@@ -409,6 +437,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
     },
     [show],
   );
+
+  const openSyncSettings = useCallback(() => openSettings('sync'), [openSettings]);
+  const openUpdates = useCallback(() => show('updates'), [show]);
 
   /* ───── Auto-updater ───── */
   const checkForUpdatesNow = useCallback(
@@ -469,10 +500,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const openDetail = useCallback((target: DetailTarget) => setDetail(target), []);
   const closeDetail = useCallback(() => setDetail(null), []);
   const bumpData = useCallback(() => setDataVersion((v) => v + 1), []);
+  // The automatic sync also writes what other devices did.
+  useEffect(() => onSyncApplied(bumpData), [bumpData]);
+  const watching = Boolean(reader || player);
+  useEffect(() => setSyncWatching(watching), [watching]);
 
   const openPlayback = useCallback(
-    (media: MediaItem, items: ChapterOrEpisode[], index: number, startPosition?: number) => {
-      const session: PlaybackSession = { media, items, index, startPosition, nonce: Date.now() };
+    (media: MediaItem, items: ChapterOrEpisode[], index: number, startPosition?: number, servedBy?: string) => {
+      const session: PlaybackSession = { media, items, index, startPosition, servedBy, nonce: Date.now() };
       if (media.type === 'manga') setReader(session);
       else setPlayer(session);
     },
@@ -496,6 +531,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
         thumbnailUrl: entry.thumbnailUrl,
         headers: entry.headers,
       };
+      // Saved on another device with a source this one lacks: the detail finds an equivalent.
+      if (extMap.size > 0 && !extMap.has(entry.sourceId)) {
+        setDetail({ sourceId: entry.sourceId, url: entry.mediaUrl, seed: media });
+        return;
+      }
       try {
         const items = sortItemsAsc(await api().getChaptersOrEpisodes(entry.sourceId, entry.mediaUrl));
         let idx = items.findIndex((i) => i.url === entry.itemUrl);
@@ -518,7 +558,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setDetail({ sourceId: entry.sourceId, url: entry.mediaUrl, seed: media });
       }
     },
-    [openPlayback, toast],
+    [openPlayback, toast, extMap],
   );
 
   const searchInBrowse = useCallback(
@@ -570,6 +610,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     view,
     navigate,
     goBack,
+    goBackTab,
     mode,
     setMode,
     detail,
@@ -588,6 +629,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
     inspectExtension,
     settingsIntent,
     openSettings,
+    openSyncSettings,
+    openUpdates,
     updateInfo,
     updateModalOpen,
     checkingUpdates,

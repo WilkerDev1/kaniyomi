@@ -28,19 +28,24 @@ import {
   X,
   type LucideIcon,
 } from 'lucide-react';
-import type { ChapterOrEpisode, DownloadTask, MediaItem, MediaStatus, MediaType, ProgressEntry } from '@shared/types';
+import type { ChapterOrEpisode, DownloadTask, ExtensionMeta, MediaItem, MediaStatus, MediaType, ProgressEntry } from '@shared/types';
 import { useApp, type DetailTarget } from '@/context/AppContext';
 import { api, errorMessage } from '@/lib/api';
+import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { toggleChapterBookmark, useBookmarks } from '@/lib/bookmarks';
 import { useAsync, useStoredState } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
 import { formatNumber, itemNoun, itemShort, normalizeTs, sortItemsAsc, statusLabel } from '@/lib/format';
 import { formatPreferredDate, getPreferences, usePreferences, type ChapterSwipeAction } from '@/lib/preferences';
 import { useSocial } from '@/lib/socialClient';
+import { normalizeTitle, resolveCrossDeviceSource, type MissingExtensionIntervention } from '@/lib/syncResolver';
 import { useTrackers } from '@/lib/trackerStore';
 import { Cover } from '@/components/Cover';
+import { requestSyncIntervention } from '@/components/SyncInterventionModal';
 import { TrackerBar } from '@/components/TrackerBar';
 import { RecommendModal } from '@/components/social/RecommendModal';
+import { knownSourceName, loadRepoEntries } from './ExtensionsView';
+import { sourceContextFor } from './settings/sync';
 import {
   BarButton,
   CategoryPicker,
@@ -98,6 +103,56 @@ const STATUS_ICON: Record<MediaStatus, LucideIcon> = {
   UNKNOWN: Ban,
 };
 
+/* ───────────── Titles saved with a source of another device ───────────── */
+
+type SourceLookup =
+  | { status: 'mapped'; sourceId: string; url: string }
+  /** There is an equivalent source, but it does not list this title. */
+  | { status: 'unmatched'; sourceName: string }
+  /** Suwayomi is down: its sources are unknown, not missing. */
+  | { status: 'deferred' }
+  | { status: 'missing'; intervention: MissingExtensionIntervention };
+
+/** URLs found by title, so reopening a title does not search again. */
+const foundUrls = new Map<string, string>();
+
+async function findEquivalent(target: DetailTarget, extensions: readonly ExtensionMeta[]): Promise<SourceLookup> {
+  const title = target.seed?.title ?? '';
+  const type = target.seed?.type ?? (/anime|aniyomi/.test(target.sourceId) ? 'anime' : 'manga');
+  const saved = { sourceId: target.sourceId, url: target.url, title, type };
+  const context = await sourceContextFor(extensions);
+  let found = resolveCrossDeviceSource(saved, extensions, context);
+  if (found.status === 'missing') found = resolveCrossDeviceSource(saved, extensions, { ...context, catalog: await loadRepoEntries(type).catch(() => []) });
+
+  if (found.status === 'ready') return { status: 'mapped', sourceId: found.resolvedSourceId, url: target.url };
+  if (found.status === 'deferred') return { status: 'deferred' };
+  if (found.status === 'missing') {
+    const { intervention } = found;
+    if (!target.sourceId.startsWith('backup:')) return { status: 'missing', intervention };
+    const name = knownSourceName(target.sourceId) ?? target.sourceId.replace(/^backup:/, '');
+    return { status: 'missing', intervention: { ...intervention, title: name, extensionName: name } };
+  }
+
+  const sourceId = found.resolvedSourceId;
+  if (found.lookup === 'url') return { status: 'mapped', sourceId, url: target.url };
+  const key = `${sourceId}|${target.sourceId}|${target.url}`;
+  let url = foundUrls.get(key);
+  if (!url && title) {
+    const wanted = normalizeTitle(title);
+    url = (await api().search(sourceId, title, 1)).items.find((m) => normalizeTitle(m.title) === wanted)?.url;
+    if (url) foundUrls.set(key, url);
+  }
+  if (url) return { status: 'mapped', sourceId, url };
+  return { status: 'unmatched', sourceName: extensions.find((e) => e.id === sourceId)?.name ?? sourceId };
+}
+
+/** Finished wins; otherwise the latest. */
+const furthest = (a: ProgressEntry | undefined, b: ProgressEntry | undefined): ProgressEntry | undefined => {
+  if (!a || !b) return a ?? b;
+  if (a.completed !== b.completed) return a.completed ? a : b;
+  return a.updatedAt >= b.updatedAt ? a : b;
+};
+
 export function DetailView({ target, downloadedOnly, onMigrate, onManageCategories }: DetailViewProps) {
   const {
     appInfo,
@@ -105,11 +160,13 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
     closeDetail,
     dataVersion,
     extensionById,
+    extensions,
     extensionsError,
     extensionsLoading,
     isMobile,
     openPlayback,
     openSettings,
+    refreshExtensions,
     searchInBrowse,
     toast,
   } = useApp();
@@ -118,12 +175,18 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
   const trackers = useTrackers();
 
   const ext = extensionById(target.sourceId);
-  /** Title restored from a backup, or shared by someone, whose source is not installed here. */
-  const missing = !ext && !extensionsLoading && !extensionsError;
-  const canFetch = Boolean(ext) || Boolean(extensionsError);
+  // Synced, shared or restored titles may come from a source this device lacks.
+  const lookup = useAsync(() => findEquivalent(target, extensions), [target, extensions], !ext && !extensionsError && extensions.length > 0);
+  const mapped = !ext && lookup.data?.status === 'mapped' ? lookup.data : null;
+  /** Who answers for this title. Library and progress keep the identity it was saved with. */
+  const sourceId = mapped?.sourceId ?? target.sourceId;
+  const sourceUrl = mapped?.url ?? target.url;
+  const servingExt = ext ?? extensionById(sourceId);
+  const canFetch = Boolean(ext || mapped || extensionsError);
+  const missing = !canFetch && !extensionsLoading && (extensions.length === 0 || Boolean(lookup.data ?? lookup.error));
 
-  const details = useAsync(async () => api().getDetails(target.sourceId, target.url), [target.sourceId, target.url], canFetch);
-  const chapters = useAsync(async () => api().getChaptersOrEpisodes(target.sourceId, target.url), [target.sourceId, target.url], canFetch);
+  const details = useAsync(async () => api().getDetails(sourceId, sourceUrl), [sourceId, sourceUrl], canFetch);
+  const chapters = useAsync(async () => api().getChaptersOrEpisodes(sourceId, sourceUrl), [sourceId, sourceUrl], canFetch);
 
   const media: MediaItem = useMemo(() => {
     const seed = target.seed ?? {};
@@ -133,16 +196,18 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
       ...seed,
       ...got,
       // Same id the library and progress rows use.
-      id: seed.id ?? got?.id ?? `${target.sourceId}::${target.url}`,
+      id: seed.id ?? (mapped ? undefined : got?.id) ?? `${target.sourceId}::${target.url}`,
       sourceId: target.sourceId,
       url: target.url,
-      title: got?.title || seed.title || '',
-      thumbnailUrl: got?.thumbnailUrl || seed.thumbnailUrl,
-      headers: got?.headers ?? seed.headers,
+      title: (mapped && seed.title) || got?.title || seed.title || '',
+      // These are saved with the progress: an equivalent source must not replace the original ones.
+      ...(mapped && seed.thumbnailUrl
+        ? { thumbnailUrl: seed.thumbnailUrl, headers: seed.headers }
+        : { thumbnailUrl: got?.thumbnailUrl || seed.thumbnailUrl, headers: got?.headers ?? seed.headers }),
       author: got?.author || seed.author,
       status: got?.status && got.status !== 'UNKNOWN' ? got.status : seed.status,
     };
-  }, [target, details.data, ext?.type]);
+  }, [target, details.data, ext?.type, mapped]);
   const { id: mediaId, type } = media;
 
   const progress = useAsync(async () => api().getProgressForMedia(mediaId), [mediaId, dataVersion]);
@@ -159,11 +224,13 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
   const [scrolled, setScrolled] = useState(false);
   const [query, setQuery] = useState<string | null>(null);
 
-  /* ───── «Fuente no encontrada» ───── */
+  useBackHandler(query !== null, BACK_PRIORITY.DETAIL, () => {
+    setQuery(null);
+    return true;
+  });
+
+  /* ───── «Fuente no encontrada»: the banner stays, this answers taps on a chapter ───── */
   const [missingNotice, setMissingNotice] = useState(0);
-  useEffect(() => {
-    if (missing) setMissingNotice((n) => n + 1);
-  }, [missing]);
   useEffect(() => {
     if (!missingNotice) return;
     const timer = window.setTimeout(() => setMissingNotice(0), 7000);
@@ -172,8 +239,6 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
   const warnMissing = () => setMissingNotice((n) => n + 1);
 
   /* ───── chapters / episodes ───── */
-  const progressByUrl = useMemo(() => new Map((progress.data ?? []).map((p) => [p.itemUrl, p])), [progress.data]);
-
   /** What this device already knows, for when the source is missing or down. */
   const savedItems = useMemo(() => {
     const out = new Map<string, ChapterOrEpisode>();
@@ -190,9 +255,32 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
   const offline = !chapters.data && (missing || Boolean(chapters.error));
   const ascending = useMemo(() => sortItemsAsc(chapters.data ?? (offline ? savedItems : [])), [chapters.data, offline, savedItems]);
 
+  /**
+   * Progress of each item, and every row behind it. The same chapter read from an equivalent source on
+   * another device has a different URL, so rows that match no URL here are matched by number.
+   */
+  const { progressByUrl, rowsByUrl } = useMemo(() => {
+    const rows = progress.data ?? [];
+    const own = new Map(rows.map((p) => [p.itemUrl, p]));
+    const urls = new Set(ascending.map((c) => c.url));
+    const byNumber = new Map<number, ProgressEntry[]>();
+    for (const p of rows) if (p.itemNumber >= 0 && !urls.has(p.itemUrl)) byNumber.set(p.itemNumber, [...(byNumber.get(p.itemNumber) ?? []), p]);
+    const best = new Map<string, ProgressEntry>();
+    const all = new Map<string, ProgressEntry[]>();
+    for (const c of ascending) {
+      const mine = own.get(c.url);
+      const list = [...(mine ? [mine] : []), ...(byNumber.get(c.number) ?? [])];
+      const top = list.reduce<ProgressEntry | undefined>(furthest, undefined);
+      if (top) best.set(c.url, top);
+      all.set(c.url, list);
+    }
+    return { progressByUrl: best, rowsByUrl: all };
+  }, [progress.data, ascending]);
+
   useEffect(() => {
-    if (entry && chapters.data) recordItems(entry, chapters.data);
-  }, [entry, chapters.data]);
+    // Novedades counts by URL: those of an equivalent source would never match.
+    if (entry && chapters.data && sourceUrl === target.url) recordItems(entry, chapters.data);
+  }, [entry, chapters.data, sourceUrl, target.url]);
 
   const bookmarks = useBookmarks()[mediaId];
   const bookmarked = useMemo(() => new Set(bookmarks ?? []), [bookmarks]);
@@ -222,7 +310,8 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
   const next = useMemo(() => {
     const unread = (c: ChapterOrEpisode) => !progressByUrl.get(c.url)?.completed;
     const latest = [...(progress.data ?? [])].sort((a, b) => b.updatedAt - a.updatedAt)[0];
-    const at = latest ? ascending.findIndex((c) => c.url === latest.itemUrl) : -1;
+    const exact = latest ? ascending.findIndex((c) => c.url === latest.itemUrl) : -1;
+    const at = exact < 0 && latest && latest.itemNumber >= 0 ? ascending.findIndex((c) => c.number === latest.itemNumber) : exact;
     if (at >= 0 && !latest.completed) return ascending[at];
     return (at >= 0 ? ascending.slice(at + 1).find(unread) : undefined) ?? ascending.find(unread) ?? null;
   }, [ascending, progress.data, progressByUrl]);
@@ -249,12 +338,14 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
   };
 
   const launch = useStable((chapter: ChapterOrEpisode) => {
-    if (missing && byItem.get(downloadKey(mediaId, chapter.url))?.status !== 'completed') {
+    const task = byItem.get(downloadKey(mediaId, chapter.url));
+    const offlineCopy = task?.status === 'completed' ? task : undefined;
+    if (missing && !offlineCopy) {
       warnMissing();
       return;
     }
     const saved = progressByUrl.get(chapter.url);
-    openPlayback(media, ascending, ascending.indexOf(chapter), saved && !saved.completed ? saved.position : 0);
+    openPlayback(media, ascending, ascending.indexOf(chapter), saved && !saved.completed ? saved.position : 0, offlineCopy?.sourceId ?? sourceId);
   });
 
   const download = useStable((chapter: ChapterOrEpisode) => {
@@ -262,7 +353,7 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
       warnMissing();
       return;
     }
-    toggleDownload(media, chapter).catch((err) => toast(`No se pudo descargar: ${errorMessage(err)}`, 'error'));
+    toggleDownload({ ...media, sourceId, url: sourceUrl }, chapter).catch((err) => toast(`No se pudo descargar: ${errorMessage(err)}`, 'error'));
   });
 
   const toggleBookmark = useStable((chapter: ChapterOrEpisode) => {
@@ -273,7 +364,7 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
     const saved = progressByUrl.get(chapter.url);
     void run(() =>
       saved?.completed
-        ? api().deleteHistoryEntry(mediaId, chapter.url)
+        ? Promise.all((rowsByUrl.get(chapter.url) ?? []).map((p) => api().deleteHistoryEntry(mediaId, p.itemUrl)))
         : api().saveProgress({
             mediaId,
             sourceId: media.sourceId,
@@ -282,7 +373,7 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
             mediaUrl: media.url,
             thumbnailUrl: media.thumbnailUrl,
             headers: media.headers,
-            itemUrl: chapter.url,
+            itemUrl: saved?.itemUrl ?? chapter.url,
             itemName: chapter.name,
             itemNumber: chapter.number,
             position: saved?.position ?? 0,
@@ -313,11 +404,11 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
 
   const webUrl = useMemo(() => {
     try {
-      return new URL(media.url, ext?.baseUrl || undefined).toString();
+      return new URL(sourceUrl, servingExt?.baseUrl || undefined).toString();
     } catch {
       return null;
     }
-  }, [media.url, ext?.baseUrl]);
+  }, [sourceUrl, servingExt?.baseUrl]);
 
   const openWeb = () => {
     if (webUrl) api().openExternalUrl(webUrl).catch((err) => toast(errorMessage(err), 'error'));
@@ -339,6 +430,11 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
   };
 
   const migrate = () => (onMigrate ? onMigrate(media) : searchInBrowse(media.title));
+  const retrySource = () => void refreshExtensions(true).then(lookup.reload);
+  const solveMissing = () => {
+    if (lookup.data?.status === 'missing') requestSyncIntervention({ ...lookup.data.intervention, mediaIds: [mediaId] });
+    else migrate();
+  };
   const manageCategories = () => (onManageCategories ? onManageCategories(type) : openSettings('library'));
   const reload = () => {
     details.reload();
@@ -428,8 +524,8 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
                   <span className="shrink-0">{status === 'UNKNOWN' ? 'Desconocido' : statusLabel(status, type)}</span>
                   <span className="mx-1.5 shrink-0">•</span>
                   {missing && <TriangleAlert size={16} className="mr-1 shrink-0 text-(--m-error)" aria-label="Fuente no instalada" />}
-                  <span className="truncate" title={ext?.name ?? target.sourceId}>
-                    {ext?.name ?? target.sourceId.replace(/^backup:/, '')}
+                  <span className="truncate" title={servingExt?.name ?? target.sourceId}>
+                    {servingExt?.name ?? (lookup.data?.status === 'missing' ? lookup.data.intervention.extensionName : target.sourceId.replace(/^backup:/, ''))}
                   </span>
                 </p>
               </div>
@@ -455,6 +551,8 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
               />
               <HeroAction icon={Share2} label="Compartir" disabled={!media.title} onClick={() => void share()} />
             </div>
+
+            {missing && <SourceBanner lookup={lookup.data} error={lookup.error} type={type} busy={lookup.loading} onSolve={solveMissing} onMigrate={migrate} onRetry={retrySource} />}
 
             <Synopsis
               text={media.description}
@@ -520,9 +618,8 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
                 {ascending.length > 0
                   ? 'Nada coincide con los filtros'
                   : missing
-                    ? 'La fuente de esta obra no está instalada. Migra a otra fuente para seguir con ella.'
+                    ? `Aquí verás los ${noun} cuando haya una fuente para esta obra.`
                     : `Sin ${noun}`}
-                {ascending.length === 0 && missing && <M3Button onClick={migrate}>Migrar fuente</M3Button>}
               </div>
             ) : (
               <ul>
@@ -565,8 +662,8 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
       )}
       {missing && missingNotice > 0 && (
         <Snackbar
-          message="Fuente no encontrada"
-          action={{ label: 'Migrar fuente', onClick: migrate }}
+          message={lookup.data?.status === 'deferred' ? 'Suwayomi no responde' : 'Fuente no encontrada'}
+          action={lookup.data?.status === 'deferred' ? { label: 'Reintentar', onClick: retrySource } : { label: 'Resolver', onClick: solveMissing }}
           className={showFab ? 'bottom-[calc(env(safe-area-inset-bottom)+84px)]' : 'bottom-[calc(env(safe-area-inset-bottom)+12px)]'}
         />
       )}
@@ -889,3 +986,53 @@ const ChapterRow = memo(function ChapterRow({
     </li>
   );
 });
+
+/** Why a title cannot be opened here, with the way out one tap away. */
+function SourceBanner({
+  lookup,
+  error,
+  type,
+  busy,
+  onSolve,
+  onMigrate,
+  onRetry,
+}: {
+  lookup: SourceLookup | undefined;
+  error: string | null;
+  type: MediaType;
+  busy: boolean;
+  onSolve: () => void;
+  onMigrate: () => void;
+  onRetry: () => void;
+}) {
+  const retry = { label: 'Reintentar', icon: RotateCw, onClick: onRetry };
+  const { title, text, action } = ((): { title: string; text: string; action: { label: string; icon?: LucideIcon; onClick: () => void } } => {
+    if (error) return { title: 'No se pudo buscar una fuente equivalente', text: error, action: retry };
+    if (lookup?.status === 'deferred') return { title: 'Suwayomi no responde', text: 'Esta obra usa una extensión de tu servidor. Volverá a abrirse en cuanto conteste.', action: retry };
+    if (lookup?.status === 'unmatched') {
+      return { title: `${lookup.sourceName} no tiene esta obra`, text: 'Es la fuente equivalente de este dispositivo, pero no encontró el título.', action: { label: 'Buscar alternativa', onClick: onMigrate } };
+    }
+    if (lookup?.status === 'missing') {
+      return {
+        title: `Falta la extensión ${lookup.intervention.extensionName}`,
+        text: lookup.intervention.hint ?? `Esta obra se guardó con una fuente que este dispositivo no tiene. Añádela para seguir ${type === 'manga' ? 'leyendo' : 'viendo'}.`,
+        action: { label: 'Resolver', onClick: onSolve },
+      };
+    }
+    return { title: 'Fuente no encontrada', text: 'No hay ninguna extensión instalada en este dispositivo.', action: { label: 'Buscar alternativa', onClick: onMigrate } };
+  })();
+  return (
+    <section role="status" className="mx-4 mt-4 flex flex-wrap items-center gap-x-4 gap-y-3 rounded-2xl bg-(--m-container-high) p-4 md:mx-6">
+      <TriangleAlert size={24} aria-hidden className="shrink-0 text-(--m-error)" />
+      <div className="min-w-[200px] flex-1">
+        <p className="text-[16px] leading-6 font-medium break-words">{title}</p>
+        <p className="text-[14px] leading-5 break-words text-(--m-on-variant)">{text}</p>
+      </div>
+      <span className="ml-auto">
+        <M3Button icon={action.icon} disabled={busy} onClick={action.onClick}>
+          {action.label}
+        </M3Button>
+      </span>
+    </section>
+  );
+}

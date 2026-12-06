@@ -13,7 +13,7 @@
  * `offline` / `unauthorized` flags so the UI can degrade gracefully.
  */
 import { useSyncExternalStore } from 'react';
-import type { ExternalRepoConfig, LibraryEntry, MediaItem, MediaType, ProgressEntry } from '@shared/types';
+import type { ExternalRepoConfig, LibraryEntry, MediaType, ProgressEntry } from '@shared/types';
 import type {
   ActivityEvent,
   AuthSession,
@@ -481,12 +481,6 @@ export interface SyncSnapshot {
   serverTime?: number;
 }
 
-export interface SyncReport {
-  pushed: { library: number; progress: number; repos: number };
-  pulled: { library: number; progress: number; repos: number; removed: number };
-  at: number;
-}
-
 export function getDeviceId(): string {
   let id = readJson<string>(DEVICE_KEY);
   if (!id) {
@@ -524,91 +518,6 @@ export async function collectLocalSyncData(): Promise<Pick<SyncSnapshot, 'librar
 export const fetchSnapshot = () => request<SyncSnapshot>('/api/sync/snapshot', { timeoutMs: 30_000 });
 export const pushSnapshot = (payload: Partial<SyncSnapshot> & { deviceId?: string }) =>
   request<unknown>('/api/sync/push', { method: 'POST', body: payload, timeoutMs: 30_000 });
-
-/**
- * Two-way sync: push local state (server merges by timestamp), pull the
- * canonical snapshot and apply what is missing/newer locally.
- */
-export async function syncNow(): Promise<SyncReport> {
-  const bridge = rawApi();
-  try {
-    const local = await collectLocalSyncData();
-    await pushSnapshot({ ...local, deviceId: getDeviceId() });
-    const remote = await fetchSnapshot();
-
-    const pulled = { library: 0, progress: 0, repos: 0, removed: 0 };
-    const localLib = new Map(local.library.map((l) => [l.mediaId, l]));
-    const tombstones = new Map((remote.deletedMediaIds ?? []).map((t) => [t.mediaId, t.deletedAt]));
-
-    for (const entry of remote.library ?? []) {
-      if (localLib.has(entry.mediaId) || tombstones.has(entry.mediaId)) continue;
-      const item: MediaItem = {
-        id: entry.mediaId,
-        sourceId: entry.sourceId,
-        type: entry.type,
-        url: entry.url,
-        title: entry.title,
-        thumbnailUrl: entry.thumbnailUrl,
-        author: entry.author,
-        status: entry.status,
-        headers: entry.headers,
-      };
-      try {
-        await bridge.addToLibrary(item, entry.category || undefined);
-        pulled.library++;
-      } catch {
-        /* skip entries the local DB refuses */
-      }
-    }
-    for (const [mediaId, deletedAt] of tombstones) {
-      const mine = localLib.get(mediaId);
-      if (mine && Math.max(mine.addedAt, mine.lastUpdatedAt) < deletedAt) {
-        try {
-          await bridge.removeFromLibrary(mediaId);
-          pulled.removed++;
-        } catch {
-          /* ignore */
-        }
-      }
-    }
-
-    const localProgress = new Map(local.progress.map((p) => [progressKey(p), p]));
-    for (const p of remote.progress ?? []) {
-      const mine = localProgress.get(progressKey(p));
-      if (mine && mine.updatedAt >= p.updatedAt) continue;
-      const { updatedAt: _ignored, ...rest } = p;
-      try {
-        await bridge.saveProgress(rest);
-        pulled.progress++;
-      } catch {
-        /* ignore */
-      }
-    }
-
-    const localRepoUrls = new Set(local.externalRepos.map((r) => r.url));
-    const deletedRepos = new Set((remote.deletedRepoIds ?? []).map((r) => r.id));
-    for (const repo of remote.externalRepos ?? []) {
-      if (localRepoUrls.has(repo.url) || deletedRepos.has(repo.id)) continue;
-      try {
-        await bridge.addExternalRepo({ name: repo.name, url: repo.url, type: repo.type });
-        pulled.repos++;
-      } catch {
-        /* ignore */
-      }
-    }
-
-    const at = Date.now();
-    setState({ syncMeta: { lastSyncAt: at, serverTime: remote.serverTime, lastError: undefined } });
-    return {
-      pushed: { library: local.library.length, progress: local.progress.length, repos: local.externalRepos.length },
-      pulled,
-      at,
-    };
-  } catch (err) {
-    setState({ syncMeta: { ...state.syncMeta, lastError: err instanceof Error ? err.message : String(err) } });
-    throw err;
-  }
-}
 
 /* ───────────────────────── avatars ───────────────────────── */
 

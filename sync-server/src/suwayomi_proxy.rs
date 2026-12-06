@@ -71,7 +71,7 @@ pub fn routes(proxy: SuwayomiProxy) -> Router {
         .with_state(proxy)
 }
 
-fn refuse(status: StatusCode, error: &str) -> Response {
+pub(crate) fn refuse(status: StatusCode, error: &str) -> Response {
     (status, Json(json!({ "ok": false, "error": error }))).into_response()
 }
 
@@ -80,28 +80,38 @@ fn refuse(status: StatusCode, error: &str) -> Response {
 fn upstream_path(public_path: &str) -> Option<&str> {
     let rest = public_path.strip_prefix(PREFIX)?;
     let allowed = rest == "/api/graphql" || rest.starts_with("/api/v1/");
-    // `..` (plain or percent-encoded) would let the URL parser normalise the
-    // path to somewhere outside `/api/`.
-    let lower = rest.to_ascii_lowercase();
-    let climbs = lower.contains("..") || lower.contains("%2e") || lower.contains("%2f") || lower.contains('\\');
-    (allowed && !climbs).then_some(rest)
+    (allowed && !climbs(rest)).then_some(rest)
+}
+
+/// Whether `path` has a `..` or an encoded separator, which would let the URL
+/// parser normalise it to somewhere outside the allowed prefix.
+pub(crate) fn climbs(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.contains("..") || lower.contains("%2e") || lower.contains("%2f") || lower.contains('\\')
 }
 
 async fn forward(State(proxy): State<SuwayomiProxy>, req: Request) -> Response {
-    let method = req.method().clone();
-    if !matches!(method, Method::GET | Method::HEAD | Method::POST) {
+    if !matches!(*req.method(), Method::GET | Method::HEAD | Method::POST) {
         return refuse(StatusCode::METHOD_NOT_ALLOWED, "only GET, HEAD and POST are proxied to Suwayomi");
     }
-    let Some(path) = upstream_path(req.uri().path()) else {
+    let Some(path) = upstream_path(req.uri().path()).map(str::to_owned) else {
         return refuse(StatusCode::NOT_FOUND, "only /suwayomi/api/graphql and /suwayomi/api/v1/* are available");
     };
-    let mut url = format!("{}{path}", proxy.upstream);
+    relay("Suwayomi", &proxy.client, &format!("{}{path}", proxy.upstream), req).await
+}
+
+/// Sends `req` to `url` (plus its query string) and streams the answer back.
+///
+/// Headers are allow-listed in both directions: the caller's Kaniyomi session
+/// token must never reach `service`, which runs third-party extension code.
+pub(crate) async fn relay(service: &str, client: &reqwest::Client, url: &str, req: Request) -> Response {
+    let mut url = url.to_owned();
     if let Some(q) = req.uri().query() {
         url.push('?');
         url.push_str(q);
     }
 
-    let mut upstream_req = proxy.client.request(method, &url);
+    let mut upstream_req = client.request(req.method().clone(), &url);
     for name in FORWARDED_REQUEST_HEADERS {
         if let Some(v) = req.headers().get(&name) {
             upstream_req = upstream_req.header(name, v);
@@ -109,7 +119,9 @@ async fn forward(State(proxy): State<SuwayomiProxy>, req: Request) -> Response {
     }
     let body = match axum::body::to_bytes(req.into_body(), MAX_REQUEST_BODY).await {
         Ok(b) => b,
-        Err(_) => return refuse(StatusCode::PAYLOAD_TOO_LARGE, "request body too large for the Suwayomi bridge"),
+        Err(_) => {
+            return refuse(StatusCode::PAYLOAD_TOO_LARGE, &format!("request body too large for the {service} bridge"))
+        }
     };
     if !body.is_empty() {
         upstream_req = upstream_req.body(body);
@@ -118,13 +130,12 @@ async fn forward(State(proxy): State<SuwayomiProxy>, req: Request) -> Response {
     let upstream = match upstream_req.send().await {
         Ok(r) => r,
         Err(e) => {
-            tracing::warn!(error = %e, "suwayomi proxy: upstream request failed");
-            let (status, msg) = if e.is_timeout() {
-                (StatusCode::GATEWAY_TIMEOUT, "Suwayomi did not answer in time")
+            tracing::warn!(error = %e, service, "proxy: upstream request failed");
+            return if e.is_timeout() {
+                refuse(StatusCode::GATEWAY_TIMEOUT, &format!("{service} did not answer in time"))
             } else {
-                (StatusCode::BAD_GATEWAY, "Suwayomi is not reachable from the sync server")
+                refuse(StatusCode::BAD_GATEWAY, &format!("{service} is not reachable from the sync server"))
             };
-            return refuse(status, msg);
         }
     };
 
@@ -136,7 +147,7 @@ async fn forward(State(proxy): State<SuwayomiProxy>, req: Request) -> Response {
     }
     // Streamed, never buffered: pages and covers can be several MB each.
     resp.body(Body::from_stream(upstream.bytes_stream()))
-        .unwrap_or_else(|_| refuse(StatusCode::BAD_GATEWAY, "invalid response from Suwayomi"))
+        .unwrap_or_else(|_| refuse(StatusCode::BAD_GATEWAY, &format!("invalid response from {service}")))
 }
 
 #[cfg(test)]

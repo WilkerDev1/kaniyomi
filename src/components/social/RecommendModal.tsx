@@ -1,239 +1,194 @@
-import { useEffect, useState } from 'react';
-import { Send, UserRound, UsersRound, X } from 'lucide-react';
+import { useState } from 'react';
 import type { MediaItem } from '@shared/types';
-import type { FriendRecord, SocialGroup } from '@shared/social-types';
 import { useApp } from '@/context/AppContext';
-import { errorMessage } from '@/lib/api';
-import { listFriends, listGroups, postRecommendation, shareMediaToFriend, useSocial } from '@/lib/socialClient';
 import { cn } from '@/lib/cn';
+import { listFriends, listGroups, postRecommendation, shareMediaToFriend, useSocial } from '@/lib/socialClient';
 import { Cover } from '@/components/Cover';
-import { Button, EmptyState, Modal, Segmented, Spinner, TypePill } from '@/components/ui';
-import { Avatar, RatingStars } from './SocialBits';
+import { IconCheck, M3BottomSheet, M3KaomojiEmpty, m3Ripple } from '@/components/m3';
+import { Avatar, ClubMark, OutlinedTextArea, SheetActions, WideButton } from './SocialBits';
+import { friendlyError, useCommunityData } from './useCommunity';
 
-type ShareTarget = 'friend' | 'group';
-
-const textareaCls =
-  'k-scroll resize-none rounded-lg border border-line bg-panel px-3 py-2 text-sm text-bone placeholder:text-faint focus:border-crab/60 focus:outline-none';
-
-/** «Compartir» from DetailView: send the title to a friend or recommend it to a club. */
+/** «Compartir» from a title's page: pick friends and clubs, add a note, send. */
 export function RecommendModal({ open, onClose, media }: { open: boolean; onClose: () => void; media: MediaItem }) {
-  const { toast, navigate } = useApp();
+  const { navigate } = useApp();
   const { session } = useSocial();
-  const [target, setTarget] = useState<ShareTarget>('friend');
-  const [friends, setFriends] = useState<FriendRecord[] | null>(null);
-  const [groups, setGroups] = useState<SocialGroup[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [friendId, setFriendId] = useState('');
-  const [groupId, setGroupId] = useState('');
-  const [note, setNote] = useState('');
-  const [rating, setRating] = useState<number | undefined>(undefined);
-  const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    if (!open || !session) return;
-    let alive = true;
-    setError(null);
-    setFriends(null);
-    setGroups(null);
-    Promise.all([listFriends(), listGroups()])
-      .then(([f, g]) => {
-        if (!alive) return;
-        const accepted = f.filter((x) => x.status === 'accepted');
-        setFriends(accepted);
-        setGroups(g);
-        setFriendId((cur) => cur || accepted[0]?.user.id || '');
-        setGroupId((cur) => cur || g[0]?.id || '');
-        if (!accepted.length && g.length) setTarget('group');
-      })
-      .catch((e) => alive && setError(errorMessage(e)));
-    return () => {
-      alive = false;
-    };
-  }, [open, session]);
-
-  const friend = friends?.find((f) => f.user.id === friendId);
-  const group = groups?.find((g) => g.id === groupId);
-  const canSubmit = target === 'friend' ? Boolean(friend) : Boolean(group);
-
-  const submit = async () => {
-    setBusy(true);
-    try {
-      if (target === 'friend' && friend) {
-        await shareMediaToFriend({
-          toUserId: friend.user.id,
-          toUsername: friend.user.username,
-          mediaType: media.type,
-          sourceId: media.sourceId,
-          mediaUrl: media.url,
-          title: media.title,
-          thumbnailUrl: media.thumbnailUrl,
-          note: note.trim(),
-          rating,
-        });
-        toast(`«${media.title}» compartido con ${friend.user.displayName}`, 'success');
-      } else if (group) {
-        await postRecommendation(group.id, {
-          mediaType: media.type,
-          sourceId: media.sourceId,
-          mediaUrl: media.url,
-          title: media.title,
-          thumbnailUrl: media.thumbnailUrl,
-          comment: note.trim(),
-          rating,
-        });
-        toast(`Recomendado en «${group.name}»`, 'success');
-      }
-      setNote('');
-      setRating(undefined);
-      onClose();
-    } catch (e) {
-      toast(errorMessage(e), 'error');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const goCommunity = () => {
+  const goToCommunity = () => {
     onClose();
     navigate('social');
   };
+  return (
+    <M3BottomSheet open={open} onClose={onClose} title="Compartir">
+      {session ? (
+        <ShareForm media={media} onClose={onClose} onGoToCommunity={goToCommunity} />
+      ) : (
+        <M3KaomojiEmpty
+          kaomoji="(·ω·)"
+          message="Inicia sesión en Comunidad para recomendar obras a tus amigos."
+          action={{ label: 'Ir a Comunidad', onClick: goToCommunity }}
+        />
+      )}
+    </M3BottomSheet>
+  );
+}
+
+interface Recipient {
+  key: string;
+  kind: 'friend' | 'club';
+  name: string;
+  avatarUrl?: string;
+  send: () => Promise<unknown>;
+}
+
+function ShareForm({ media, onClose, onGoToCommunity }: { media: MediaItem; onClose: () => void; onGoToCommunity: () => void }) {
+  const { toast } = useApp();
+  const audience = useCommunityData(() => Promise.all([listFriends(), listGroups()]), []);
+  const [picked, setPicked] = useState<ReadonlySet<string>>(() => new Set());
+  const [note, setNote] = useState('');
+  const [rating, setRating] = useState(0);
+  const [busy, setBusy] = useState(false);
+
+  const work = {
+    mediaType: media.type,
+    sourceId: media.sourceId,
+    mediaUrl: media.url,
+    title: media.title,
+    thumbnailUrl: media.thumbnailUrl,
+    rating: rating || undefined,
+  };
+  const [friends = [], clubs = []] = audience.data ?? [];
+  const recipients: Recipient[] = [
+    ...friends
+      .filter((f) => f.status === 'accepted')
+      .map(({ user }) => ({
+        key: `friend:${user.id}`,
+        kind: 'friend' as const,
+        name: user.displayName,
+        avatarUrl: user.avatarUrl,
+        send: () => shareMediaToFriend({ ...work, toUserId: user.id, toUsername: user.username, note: note.trim() }),
+      })),
+    ...clubs.map((g) => ({
+      key: `club:${g.id}`,
+      kind: 'club' as const,
+      name: g.name,
+      send: () => postRecommendation(g.id, { ...work, comment: note.trim() }),
+    })),
+  ];
+  const chosen = recipients.filter((r) => picked.has(r.key));
+
+  const toggle = (key: string) =>
+    setPicked((prev) => {
+      const next = new Set(prev);
+      if (!next.delete(key)) next.add(key);
+      return next;
+    });
+
+  const submit = async () => {
+    setBusy(true);
+    const results = await Promise.allSettled(chosen.map((r) => r.send()));
+    const failed = chosen.filter((_, i) => results[i].status === 'rejected');
+    if (failed.length === 0) {
+      toast(`«${media.title}» compartido con ${chosen.length === 1 ? chosen[0].name : `${chosen.length} destinos`}`, 'success');
+      onClose();
+      return;
+    }
+    // Keep only what is left to send, so a retry never repeats the ones that arrived.
+    const reason = results.find((r) => r.status === 'rejected') as PromiseRejectedResult;
+    setPicked(new Set(failed.map((r) => r.key)));
+    setBusy(false);
+    toast(`No llegó a ${failed.map((r) => r.name).join(', ')}: ${friendlyError(reason.reason)}`, 'error');
+  };
 
   return (
-    <Modal
-      open={open}
-      onClose={onClose}
-      title="Compartir"
-      subtitle="Envía esta obra a un amigo o recomiéndala en tu club."
-      footer={
-        session ? (
-          <>
-            <Button variant="ghost" onClick={onClose}>
-              Cancelar
-            </Button>
-            <Button variant="primary" icon={Send} loading={busy} disabled={!canSubmit} onClick={submit}>
-              {target === 'friend' ? `Enviar${friend ? ` a ${friend.user.displayName}` : ''}` : 'Recomendar al club'}
-            </Button>
-          </>
-        ) : undefined
-      }
-    >
-      <div className="flex gap-4 rounded-xl border border-line bg-canvas/50 p-3">
-        <Cover url={media.thumbnailUrl} headers={media.headers} sourceId={media.sourceId} title={media.title} className="aspect-[2/3] w-16 shrink-0 rounded-lg" />
-        <div className="flex min-w-0 flex-col justify-center gap-1.5">
-          <TypePill type={media.type} className="self-start" />
-          <span className="line-clamp-2 font-display text-[15px] font-semibold text-bone">{media.title}</span>
+    <div className="flex flex-col gap-6">
+      <div className="flex items-center gap-4 px-6">
+        <Cover url={media.thumbnailUrl} headers={media.headers} sourceId={media.sourceId} title={media.title} className="aspect-[2/3] w-14 shrink-0 rounded-lg" />
+        <div className="flex min-w-0 flex-col">
+          <span className="line-clamp-2 text-title-medium">{media.title}</span>
+          <span className="text-body-medium text-md-on-surface-variant">{media.type === 'manga' ? 'Manga' : 'Anime'}</span>
         </div>
       </div>
 
-      {!session ? (
-        <EmptyState
-          compact
-          className="mt-4"
-          title="Conéctate a Kaniyomi Sync"
-          description="Inicia sesión en kaniyomi.ishiroart.com (Ajustes → Mi Perfil) para compartir con amigos y clubes."
-          action={
-            <Button variant="primary" icon={UsersRound} onClick={goCommunity}>
-              Ir a Comunidad
-            </Button>
-          }
+      {audience.error ? (
+        <M3KaomojiEmpty kaomoji="(·Д·。)" message={audience.error} action={{ label: 'Reintentar', onClick: audience.reload }} />
+      ) : !audience.data ? (
+        <div role="status" aria-label="Cargando amigos" className="flex gap-4 overflow-hidden px-6 pb-8">
+          {Array.from({ length: 6 }, (_, i) => (
+            <span key={i} className="k-skeleton size-14 shrink-0 rounded-full" />
+          ))}
+        </div>
+      ) : recipients.length === 0 ? (
+        <M3KaomojiEmpty
+          kaomoji="(·ω·)"
+          message="Añade a un amigo o únete a un club para empezar a compartir."
+          action={{ label: 'Ir a Comunidad', onClick: onGoToCommunity }}
         />
-      ) : error ? (
-        <p className="mt-4 rounded-lg border border-danger/25 bg-danger/[0.06] px-3 py-2.5 text-[13px] text-danger">{error}</p>
-      ) : !friends || !groups ? (
-        <div className="flex justify-center py-8">
-          <Spinner />
-        </div>
       ) : (
-        <div className="mt-5 flex flex-col gap-4">
-          <Segmented<ShareTarget>
-            value={target}
-            onChange={setTarget}
-            className="self-start"
-            options={[
-              { value: 'friend', label: 'A un amigo', icon: UserRound, count: friends.length },
-              { value: 'group', label: 'A un grupo', icon: UsersRound, count: groups.length },
-            ]}
-          />
-
-          {target === 'friend' ? (
-            friends.length === 0 ? (
-              <EmptyState compact title="Aún no tienes amigos" description="Añade amigos por @usuario o código en Comunidad → Amigos." action={<Button onClick={goCommunity}>Abrir Comunidad</Button>} />
-            ) : (
-              <div className="flex flex-col gap-1.5">
-                <span className="text-[12px] font-semibold uppercase tracking-[0.08em] text-muted">Amigo</span>
-                <div className="k-scroll flex max-h-[168px] flex-wrap gap-2 overflow-y-auto">
-                  {friends.map((f) => (
-                    <button
-                      key={f.user.id}
-                      type="button"
-                      onClick={() => setFriendId(f.user.id)}
-                      className={cn(
-                        'flex items-center gap-2 rounded-full border py-1 pr-3 pl-1 text-[13px] transition-colors',
-                        f.user.id === friendId ? 'border-crab/50 bg-crab/10 text-bone' : 'border-line bg-panel text-muted hover:text-bone',
-                      )}
-                    >
-                      <Avatar url={f.user.avatarUrl} name={f.user.displayName} size={24} />
-                      {f.user.displayName}
-                      <span className="font-mono text-[10.5px] text-faint">@{f.user.username}</span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )
-          ) : groups.length === 0 ? (
-            <EmptyState compact title="Aún no tienes clubes" description="Crea uno o únete con un código en Comunidad → Grupos." action={<Button onClick={goCommunity}>Abrir Comunidad</Button>} />
-          ) : (
-            <div className="flex flex-col gap-1.5">
-              <span className="text-[12px] font-semibold uppercase tracking-[0.08em] text-muted">Club</span>
-              <div className="flex flex-wrap gap-2">
-                {groups.map((g) => (
-                  <button
-                    key={g.id}
-                    type="button"
-                    onClick={() => setGroupId(g.id)}
-                    className={cn(
-                      'rounded-lg border px-3 py-1.5 text-[13px] transition-colors',
-                      g.id === groupId ? 'border-crab/50 bg-crab/10 text-bone' : 'border-line bg-panel text-muted hover:text-bone',
+        <>
+          <div role="group" aria-label="Enviar a" className="k-noscroll flex gap-1 overflow-x-auto px-4">
+            {recipients.map((r) => {
+              const on = picked.has(r.key);
+              return (
+                <button
+                  key={r.key}
+                  type="button"
+                  aria-pressed={on}
+                  onPointerDown={m3Ripple}
+                  onClick={() => toggle(r.key)}
+                  className={cn('m3-state-layer flex w-20 shrink-0 flex-col items-center gap-2 rounded-2xl px-1 py-2 transition-colors', on && 'bg-md-secondary-container')}
+                >
+                  <span className="relative">
+                    {r.kind === 'friend' ? <Avatar url={r.avatarUrl} name={r.name} size={56} /> : <ClubMark name={r.name} size={56} />}
+                    {on && (
+                      <span className="m3-pop absolute -right-1 -bottom-1 flex size-6 items-center justify-center rounded-full bg-md-primary text-md-on-primary">
+                        <IconCheck size={16} />
+                      </span>
                     )}
-                  >
-                    {g.name}
-                    <span className="ml-1.5 font-mono text-[10.5px] text-faint">{g.memberCount}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
+                  </span>
+                  <span className={cn('line-clamp-2 w-full text-center text-label-medium break-words', on ? 'text-md-on-secondary-container' : 'text-md-on-surface')}>
+                    {r.name}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
 
-          {canSubmit && (
-            <>
-              <div className="flex flex-col gap-1.5">
-                <span className="flex items-center gap-2 text-[12px] font-semibold uppercase tracking-[0.08em] text-muted">
-                  Tu nota <span className="font-sans text-[11px] font-normal tracking-normal text-faint normal-case">(opcional · 1–10)</span>
-                </span>
-                <div className="flex items-center gap-3">
-                  <RatingStars value={rating} onChange={setRating} size={22} />
-                  {rating !== undefined && (
-                    <button type="button" onClick={() => setRating(undefined)} className="flex items-center gap-1 text-[11.5px] text-faint hover:text-bone">
-                      <X size={12} /> Sin nota
-                    </button>
-                  )}
-                </div>
-              </div>
-              <label className="flex flex-col gap-1.5">
-                <span className="text-[12px] font-semibold uppercase tracking-[0.08em] text-muted">{target === 'friend' ? 'Nota para tu amigo' : 'Comentario'}</span>
-                <textarea
-                  value={note}
-                  onChange={(e) => setNote(e.target.value)}
-                  rows={3}
-                  maxLength={500}
-                  placeholder={target === 'friend' ? '¡Tienes que leer esto, el capítulo 12 es una locura!' : '¿Por qué debería verlo / leerlo el club?'}
-                  className={textareaCls}
-                />
-              </label>
-            </>
-          )}
-        </div>
+          <div className="flex flex-col gap-5 px-6">
+            <OutlinedTextArea
+              label="Mensaje (opcional)"
+              value={note}
+              onChange={setNote}
+              rows={2}
+              maxLength={500}
+              placeholder={media.type === 'manga' ? '¿Por qué debería leerlo?' : '¿Por qué debería verlo?'}
+            />
+            <label className="flex flex-col">
+              <span className="flex items-baseline justify-between text-body-medium text-md-on-surface-variant">
+                Tu nota
+                <span className="text-title-medium text-md-on-surface tabular-nums">{rating ? `${rating} de 10` : 'Sin nota'}</span>
+              </span>
+              <input
+                type="range"
+                min={0}
+                max={10}
+                step={1}
+                value={rating}
+                aria-valuetext={rating ? `${rating} de 10` : 'Sin nota'}
+                onChange={(e) => setRating(Number(e.target.value))}
+                className="m3-slider w-full"
+                style={{ '--fill': `${rating * 10}%`, '--md-surface-container': 'var(--md-surface-container-low)' } as React.CSSProperties}
+              />
+            </label>
+          </div>
+
+          <SheetActions className="px-6">
+            <WideButton loading={busy} disabled={chosen.length === 0} onClick={submit}>
+              <span className="truncate">
+                {chosen.length === 0 ? 'Elige a quién enviarlo' : chosen.length === 1 ? `Enviar a ${chosen[0].name}` : `Enviar a ${chosen.length}`}
+              </span>
+            </WideButton>
+          </SheetActions>
+        </>
       )}
-    </Modal>
+    </div>
   );
 }

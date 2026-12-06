@@ -14,6 +14,7 @@ import {
 import type { UpdateInfo, UpdateInstallResult, UpdateProgressEvent } from '@shared/types';
 import { useApp } from '@/context/AppContext';
 import { api, errorMessage } from '@/lib/api';
+import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { cn } from '@/lib/cn';
 import { Button, CrabMark, IconButton, Pill } from './ui';
 
@@ -74,6 +75,11 @@ function UpdateDialog({
   const [result, setResult] = useState<UpdateInstallResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const busy = phase === 'working';
+  // Like Escape: a download in progress keeps the dialog, and the press goes no further.
+  useBackHandler(true, BACK_PRIORITY.MODAL, () => {
+    if (!busy) onClose();
+    return true;
+  });
 
   // Live progress from the Rust core (re-dispatched by the bridge as a DOM event).
   useEffect(() => {

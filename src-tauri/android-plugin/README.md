@@ -1,7 +1,8 @@
 # kaniyomi-android-installer
 
-Local Tauri v2 plugin for Kaniyomi's native Android features: **in-app APK self-updates** and a
-**fullscreen video player** (see [Native video player](#native-video-player)).
+Local Tauri v2 plugin for Kaniyomi's native Android features: **in-app APK self-updates**, a
+**fullscreen video player** (see [Native video player](#native-video-player)), the
+[**Back button**](#back-button) and [**Aniyomi / Mihon extensions**](#aniyomi--mihon-extensions).
 
 Self-updates (Android 8–16):
 `REQUEST_INSTALL_PACKAGES` + per-app "install unknown apps" consent → `FileProvider`
@@ -93,12 +94,67 @@ From the frontend the request is the `req` argument:
   only for `127.0.0.1` / `localhost` (Kaniyomi's proxy); debug builds allow it everywhere, for the
   dev server. Other `http://` videos must go through the proxy, otherwise `ok` is `false`.
 
+## Back button
+
+Back (button or gesture) never closes the app. It calls `window.__kaniyomiHandleBack()`, or
+dispatches `kaniyomi:android-back` on `window` when that function is missing or throws. To leave,
+the page calls `minimize_app`, which sends the app to the background. Outside Android
+`minimize_app` does nothing.
+
+## Aniyomi / Mihon extensions
+
+Runs the APKs of Aniyomi (anime) and Mihon (manga) repositories inside Kaniyomi.
+
+```rust
+let req = InstallApkExtensionRequest { apk_path, pkg, name, media_type: "anime".into(), ..Default::default() };
+let sources = app.android_installer().install_apk_extension(req).await?.sources; // Vec<ApkSourceMeta>
+let all = app.android_installer().list_apk_extensions().await?;
+let page = app.android_installer().apk_source_call(ApkSourceCallRequest {
+    source_id: sources[0].id.clone(), // apk-anime::<pkg>::<id> or apk-manga::<pkg>::<id>
+    action: "search".into(),
+    params: ApkSourceCallParams { query: Some("naruto".into()), page: Some(1), ..Default::default() },
+}).await?;
+app.android_installer().uninstall_apk_extension(pkg).await?;
+```
+
+| `action` | `params` | Result (types of `shared/types.ts`) |
+|---|---|---|
+| `popular`, `latest` | `page` | `{ items: MediaItem[], hasNextPage }` |
+| `search` | `query`, `page` | `{ items: MediaItem[], hasNextPage }` |
+| `details` | `media_url` | `MediaItem` |
+| `chapters` | `media_url` | `ChapterOrEpisode[]` |
+| `pages` (manga) | `chapter_url` | `MangaPageImage[]` |
+| `videos` (anime) | `episode_url` | `VideoSource[]` |
+
+- Pass each `url` back exactly as received: it only means something to its source, and is often
+  relative. Send the returned `headers` when fetching images and videos.
+- Errors are messages in Spanish for the user. A call fails after two minutes without an answer.
+- The APK is copied to `<filesDir>/apk-extensions/`, so `apk_path` can be a temporary file. With an
+  empty `apk_path`, the extension `pkg` already installed as an Android app is copied instead.
+- **Trust:** an extension runs with all of Kaniyomi's permissions, so only APKs signed by Keiyoushi or
+  Yuzono run, whether they are added here or installed as Android apps. To accept another repository,
+  add its `signingKeyFingerprint` to `TRUSTED_SIGNERS` in `ApkExtensionLoader.kt`. An update signed by
+  someone else than the installed version is rejected.
+- The previous version is kept until its update has loaded, and comes back if that fails or the app dies.
+- An extension that stops working stays in the list as one entry with `error`.
+- Finding extensions installed as apps needs `QUERY_ALL_PACKAGES`, which Google Play restricts.
+- Outside Android the list is empty and the other calls fail with "Android only".
+
+Not supported: solving Cloudflare challenges, changing an extension's preferences (defaults are
+used), torrents, separate audio tracks, images that the extension descrambles while downloading, and
+sites without HTTPS.
+
+The code extensions call is adapted from Aniyomi and Mihon, see [NOTICE](NOTICE). The library versions
+in `android/build.gradle.kts` are the minimum that current extensions need.
+
 ## Notes
 
 - The provider authority is `${applicationId}.kaniyomi.fileprovider`. It uses a tiny subclass
   (`KaniyomiUpdateFileProvider`) rather than `androidx.core.content.FileProvider` directly, so the
   manifest merger can't clash with another FileProvider from the app or other plugins.
 - Android library: `compileSdk 36`, `minSdk 26`, `androidx.core:core-ktx:1.13.1`,
-  `androidx.media3:*:1.5.1`.
+  `androidx.media3:*:1.5.1`, and the libraries extensions use.
+- The 64-bit native libraries support 16 KiB pages. For that, QuickJS comes from the fork Mihon uses,
+  which is only on JitPack; `build.gradle.kts` adds that repository for this module alone.
 - `cargo check` / `cargo test` run on Linux; `cargo check --target aarch64-linux-android` checks the
   mobile bridge.

@@ -1,0 +1,1208 @@
+/**
+ * Cross-device sync: merge rules, conflict detection and source mapping.
+ *
+ * Everything above «Storage» is pure: no I/O, no clock unless `now` is left out, inputs are never
+ * mutated and malformed rows are skipped instead of throwing. The rules are explained in
+ * `docs/SYNC_EDGE_CASES.md`.
+ *
+ * Expected order for a full sync: fetch the snapshot → `reconcileSyncState` → write `plan.local`
+ * → push `plan.push` → save tombstones, baseline and queue. Pushing before reconciling would let
+ * the server's plain last-write-wins decide first.
+ */
+import type {
+  ApkExtensionInstallInput,
+  CategoryEntry,
+  ChapterOrEpisode,
+  ExtensionMeta,
+  ExternalRepoExtension,
+  LibraryEntry,
+  MediaType,
+  ProgressEntry,
+} from '@shared/types';
+
+/* ───────────────────────── types ───────────────────────── */
+
+export interface SyncTombstone {
+  mediaId: string;
+  deletedAt: number;
+  /** Account the deletion belongs to; without it, it applies to any. */
+  account?: string;
+}
+
+/** The server stores and returns unknown fields, so these two travel without changing it. */
+export interface SyncProgressEntry extends ProgressEntry {
+  /** When the user explicitly marked the item as unread. Older progress cannot bring it back. */
+  resetAt?: number;
+  /** Device that pushed this version. */
+  deviceId?: string;
+}
+
+export interface LocalSyncState {
+  library: readonly LibraryEntry[];
+  progress: readonly SyncProgressEntry[];
+  categories?: readonly CategoryEntry[];
+  tombstones?: readonly SyncTombstone[];
+}
+
+/** A `SyncSnapshot` from `socialClient` fits as is. */
+export interface RemoteSyncState {
+  library?: readonly LibraryEntry[];
+  progress?: readonly SyncProgressEntry[];
+  categories?: readonly CategoryEntry[];
+  deletedMediaIds?: readonly SyncTombstone[];
+  serverTime?: number;
+}
+
+/** Library as this device last agreed it with the server. Same shape as `kaniyomi:sync.baseline`. */
+export type SyncBaseline = Readonly<Record<string, readonly [updatedAt: number, category: string]>>;
+
+/**
+ * Original dates of rows received from the server. The local database stamps them again when it
+ * saves them; without this, merely receiving a title would look like adding or reading it.
+ */
+export interface AppliedLedger {
+  library: Record<string, [localStamp: number, addedAt: number, lastUpdatedAt: number]>;
+  progress: Record<string, [localStamp: number, updatedAt: number]>;
+}
+
+export interface SourceContext {
+  isAndroid: boolean;
+  suwayomiEnabled: boolean;
+  animeBridgeEnabled?: boolean;
+  /** `false` while the Suwayomi server does not answer: its sources are unknown, not missing. */
+  suwayomiOnline?: boolean;
+  /** Entries of the user's repositories: names, APK links and the package behind a bare source id. */
+  catalog?: readonly ExternalRepoExtension[];
+}
+
+export interface SyncReconcileMeta {
+  now?: number;
+  /** Last completed sync **of this account**, local clock. Leave out on a fresh login. */
+  lastSyncAt?: number;
+  /** Defaults to `remote.serverTime`. */
+  serverTime?: number;
+  baseline?: SyncBaseline | null;
+  applied?: AppliedLedger | null;
+  pendingOps?: readonly PendingOp[];
+  deviceId?: string;
+  /** Without both of these, sources are not checked. */
+  installedExtensions?: readonly ExtensionMeta[];
+  context?: SourceContext;
+  /** Intervention ids the user postponed (`readSnoozedInterventions`). */
+  snoozed?: Iterable<string>;
+}
+
+export type SyncActionKind =
+  | 'install-apk'
+  | 'install-suwayomi'
+  | 'install-anime-bridge'
+  | 'migrate-search'
+  | 'keep-local'
+  | 'use-remote'
+  | 'merge'
+  | 'keep-both';
+
+export interface SyncInterventionAction {
+  kind: SyncActionKind;
+  label: string;
+  primary?: boolean;
+  pkg?: string;
+  /** Ready for `installApkExtension` or the Anime bridge; absent when no configured repository lists the package. */
+  apk?: ApkExtensionInstallInput;
+  /** Title to look for in other sources. */
+  query?: string;
+}
+
+interface InterventionBase {
+  /** Stable across syncs, so the same problem is never listed twice. */
+  id: string;
+  type: MediaType;
+  title: string;
+  thumbnailUrl?: string;
+  actions: SyncInterventionAction[];
+}
+
+export interface MissingExtensionIntervention extends InterventionBase {
+  kind: 'missing-extension';
+  sourceId: string;
+  extensionName: string;
+  pkg?: string;
+  numericId?: string;
+  /** Kind of device the source belongs to, worked out from its id. */
+  origin: 'android' | 'desktop' | 'suwayomi' | 'unknown';
+  titles: string[];
+  mediaIds: string[];
+  /** Why there is no direct install, when there is none. */
+  hint?: string;
+}
+
+export interface CategoryConflictIntervention extends InterventionBase {
+  kind: 'category-conflict';
+  mediaId: string;
+  local: { category: string; updatedAt: number };
+  remote: { category: string; updatedAt: number };
+}
+
+export interface ProgressConflictIntervention extends InterventionBase {
+  kind: 'progress-conflict';
+  mediaId: string;
+  itemName: string;
+  local: SyncProgressEntry;
+  remote: SyncProgressEntry;
+}
+
+export interface DuplicateTitleIntervention extends InterventionBase {
+  kind: 'duplicate-title';
+  local: LibraryEntry;
+  remote: LibraryEntry;
+}
+
+export type SyncInterventionItem =
+  | MissingExtensionIntervention
+  | CategoryConflictIntervention
+  | ProgressConflictIntervention
+  | DuplicateTitleIntervention;
+
+export type SourceResolution =
+  | { status: 'ready'; resolvedSourceId: string }
+  | {
+      status: 'auto-mapped';
+      resolvedSourceId: string;
+      reason: string;
+      /** `url`: same extension code, the saved URL works. `title`: other URLs, find it by title. */
+      lookup: 'url' | 'title';
+    }
+  /** Suwayomi is down: nothing to conclude until it answers. */
+  | { status: 'deferred'; reason: string }
+  | { status: 'missing'; intervention: MissingExtensionIntervention };
+
+export type AutoResolutionKind =
+  | 'clock-skew'
+  | 'progress'
+  | 'deletion'
+  | 'restored'
+  | 'wipe-protection'
+  | 'category'
+  | 'source-mapped'
+  | 'pending-ops';
+
+/** One line of the log in Ajustes → Sincronización. */
+export interface AutoResolution {
+  kind: AutoResolutionKind;
+  message: string;
+  at: number;
+  mediaId?: string;
+}
+
+export interface SyncPlan {
+  /** What to write in this device's database; everything else is already there. */
+  local: {
+    createCategories: Array<{ name: string; type: MediaType }>;
+    addToLibrary: LibraryEntry[];
+    removeFromLibrary: string[];
+    setCategory: Array<{ mediaId: string; category: string }>;
+    saveProgress: SyncProgressEntry[];
+    /** Items marked as unread on another device: `deleteHistoryEntry`. */
+    deleteProgress: Array<{ mediaId: string; itemUrl: string }>;
+  };
+  /** Body for `pushSnapshot`. Titles with an open category conflict are left out. */
+  push: {
+    library: LibraryEntry[];
+    progress: SyncProgressEntry[];
+    deletedMediaIds: Array<{ mediaId: string; deletedAt: number }>;
+  };
+}
+
+export interface SyncReconcileResult {
+  autoResolved: AutoResolution[];
+  interventions: SyncInterventionItem[];
+  mergedLibrary: LibraryEntry[];
+  mergedProgress: SyncProgressEntry[];
+  /** Categories this device lacks have a negative id until `createCategory` gives them a real one. */
+  mergedCategories: CategoryEntry[];
+  tombstones: SyncTombstone[];
+  /** Synced source id → source that serves it on this device. Saved ids are never rewritten. */
+  sourceMappings: Record<string, { resolvedSourceId: string; lookup: 'url' | 'title' }>;
+  /** Titles waiting for a category choice. */
+  unsettledMediaIds: string[];
+  plan: SyncPlan;
+}
+
+/* ───────────────────────── small helpers ───────────────────────── */
+
+const DEFAULT_CATEGORY = 'Default';
+/** Differences below this are network latency, not a wrong clock. */
+const CLOCK_TOLERANCE_MS = 2 * 60_000;
+const TOMBSTONE_TTL_MS = 180 * 24 * 60 * 60_000;
+/** Going back less than this share of an item is normal reading. */
+const REGRESSION_SHARE = 0.25;
+
+const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+const text = (v: unknown): v is string => typeof v === 'string' && v !== '';
+const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+
+export const progressKey = (p: { mediaId: string; itemUrl: string }): string => `${p.mediaId}|${p.itemUrl}`;
+
+const isMediaType = (v: unknown): v is MediaType => v === 'manga' || v === 'anime';
+
+const validEntries = (list: readonly LibraryEntry[] | undefined): LibraryEntry[] =>
+  (Array.isArray(list) ? (list as LibraryEntry[]) : [])
+    .filter((e) => e && text(e.mediaId) && text(e.sourceId) && text(e.title) && isMediaType(e.type))
+    .map((e) => ({ ...e, category: categoryName(e.category), addedAt: num(e.addedAt), lastUpdatedAt: num(e.lastUpdatedAt) }));
+
+const validProgress = (list: readonly SyncProgressEntry[] | undefined): SyncProgressEntry[] =>
+  (Array.isArray(list) ? (list as SyncProgressEntry[]) : [])
+    .filter((p) => p && text(p.mediaId) && text(p.itemUrl))
+    .map((p) => ({ ...p, position: num(p.position), total: num(p.total), completed: Boolean(p.completed), updatedAt: num(p.updatedAt) }));
+
+const validTombstones = (list: readonly SyncTombstone[] | undefined): SyncTombstone[] =>
+  (Array.isArray(list) ? (list as SyncTombstone[]) : []).filter((t) => t && text(t.mediaId) && num(t.deletedAt) > 0);
+
+/** `''`, `Por defecto` and `Default` are the same category. */
+export function categoryName(name: string | undefined | null): string {
+  const trimmed = (name ?? '').trim().normalize('NFC');
+  return !trimmed || /^(default|por defecto)$/i.test(trimmed) ? DEFAULT_CATEGORY : trimmed;
+}
+const categoryKey = (name: string | undefined | null) => categoryName(name).toLowerCase();
+const isDefault = (name: string) => categoryName(name) === DEFAULT_CATEGORY;
+const categoryLabel = (name: string) => (isDefault(name) ? 'Por defecto' : name);
+
+/** Comparable title: no case, accents, spaces or punctuation. Keeps kana, kanji and hangul. */
+export function normalizeTitle(title: string): string {
+  const key = title
+    .normalize('NFKD')
+    .replace(/[̀-ͯ]/g, '')
+    .normalize('NFC')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\p{M}]/gu, '');
+  return key || title.trim().toLowerCase();
+}
+
+/* ───────────────────────── 1 · clock ───────────────────────── */
+
+export interface SyncClock {
+  /** Server minus local clock, in ms. */
+  offset: number;
+  skewed: boolean;
+  /** Latest believable date; anything later is clamped to it. */
+  ceiling: number;
+  /** Date written by this device → server time. */
+  local(ts: number): number;
+  /** Date received from the server. */
+  remote(ts: number): number;
+}
+
+/**
+ * A slow local clock is corrected, or its new progress would look old. A fast one is only capped:
+ * shifting it back could put this device's latest progress behind what it uploaded earlier.
+ */
+export function createSyncClock(now: number, serverTime?: number): SyncClock {
+  const server = num(serverTime) || now;
+  const offset = server - now;
+  const skewed = Math.abs(offset) > CLOCK_TOLERANCE_MS;
+  const ceiling = skewed ? server : Math.max(server, now);
+  const shift = skewed && offset > 0 ? offset : 0;
+  return {
+    offset,
+    skewed,
+    ceiling,
+    local: (ts) => (num(ts) > 0 ? Math.min(num(ts) + shift, ceiling) : 0),
+    remote: (ts) => Math.min(num(ts), ceiling),
+  };
+}
+
+/* ───────────────────────── 1 · progress ───────────────────────── */
+
+const samePoint = (a: SyncProgressEntry, b: SyncProgressEntry) => a.completed === b.completed && a.position === b.position && a.total === b.total;
+const sameProgress = (a: SyncProgressEntry, b: SyncProgressEntry) => samePoint(a, b) && num(a.resetAt) === num(b.resetAt);
+
+/** Marked as unread: it must reach other devices, but it is not something the user has read. */
+const isCleared = (p: SyncProgressEntry) => num(p.resetAt) > 0 && !p.completed && p.position === 0;
+
+/**
+ * Merges two versions of one chapter or episode, with dates already on the same clock:
+ * an explicit reset discards what came before it, a finished item stays finished at its furthest
+ * point, and otherwise the newest wins (the furthest one on a tie).
+ */
+export function mergeProgressEntries(a: SyncProgressEntry, b: SyncProgressEntry): SyncProgressEntry {
+  const resetAt = Math.max(num(a.resetAt), num(b.resetAt));
+  const withReset = (p: SyncProgressEntry): SyncProgressEntry => (resetAt ? { ...p, resetAt } : p);
+  if (resetAt) {
+    const stale = (p: SyncProgressEntry) => num(p.resetAt) < resetAt && p.updatedAt <= resetAt;
+    if (stale(a) !== stale(b)) return withReset(stale(a) ? b : a);
+  }
+  const aFirst = a.updatedAt !== b.updatedAt ? a.updatedAt > b.updatedAt : a.position >= b.position;
+  const [newer, older] = aFirst ? [a, b] : [b, a];
+  const merged: SyncProgressEntry = {
+    ...newer,
+    thumbnailUrl: newer.thumbnailUrl ?? older.thumbnailUrl,
+    headers: newer.headers ?? older.headers,
+    total: newer.total || older.total,
+  };
+  if (a.completed || b.completed) {
+    merged.completed = true;
+    merged.position = Math.max(a.position, b.position);
+    merged.total = Math.max(a.total, b.total);
+  }
+  return withReset(merged);
+}
+
+/* ───────────────────────── 3 · sources ───────────────────────── */
+
+interface BuiltInSource {
+  id: string;
+  name: string;
+  type: MediaType;
+  lang: 'es' | 'en';
+  /** Last segment of the extension package, or plain source name. */
+  keys: string[];
+  /** Mihon / Aniyomi ids: md5(`name/lang/version`), checked against the Keiyoushi and Yuzono indexes. */
+  sourceIds: string[];
+}
+
+const BUILT_INS: readonly BuiltInSource[] = [
+  // Spanish has two ids: es and es-419.
+  { id: 'mangadex-es', name: 'MangaDex', type: 'manga', lang: 'es', keys: ['mangadex'], sourceIds: ['6400665728063187402', '4938773340256184018'] },
+  { id: 'mangadex-en', name: 'MangaDex', type: 'manga', lang: 'en', keys: ['mangadex'], sourceIds: ['2499283573021220255'] },
+  { id: 'mangaplus-es', name: 'MANGA Plus', type: 'manga', lang: 'es', keys: ['mangaplus', 'mangaplusbyshueisha'], sourceIds: ['1286073245950890830'] },
+  { id: 'mangaplus-en', name: 'MANGA Plus', type: 'manga', lang: 'en', keys: ['mangaplus', 'mangaplusbyshueisha'], sourceIds: ['1998944621602463790'] },
+  { id: 'manhwaweb-es', name: 'ManhwaWeb', type: 'manga', lang: 'es', keys: ['manhwaweb'], sourceIds: ['5943212552955476721'] },
+  { id: 'mangapill-en', name: 'Mangapill', type: 'manga', lang: 'en', keys: ['mangapill'], sourceIds: ['8448310129093543312'] },
+  { id: 'mangakatana-en', name: 'MangaKatana', type: 'manga', lang: 'en', keys: ['mangakatana'], sourceIds: ['3170561626848540385'] },
+  { id: 'webtoon-en', name: 'WEBTOON', type: 'manga', lang: 'en', keys: ['webtoon', 'webtoons', 'webtoonscom'], sourceIds: ['2522335540328470744'] },
+  { id: 'animeav1-es', name: 'AnimeAV1', type: 'anime', lang: 'es', keys: ['animeav1'], sourceIds: ['1563723619853520901'] },
+  { id: 'jkanime-es', name: 'JKAnime', type: 'anime', lang: 'es', keys: ['jkanime'], sourceIds: ['6007374093317538838'] },
+  // Its package (`tioanimeh`) also carries TioHentai, so there only the id tells them apart.
+  { id: 'tioanime-es', name: 'TioAnime', type: 'anime', lang: 'es', keys: ['tioanime'], sourceIds: ['3109175441268108091'] },
+  { id: 'miruro-en', name: 'Miruro', type: 'anime', lang: 'en', keys: ['miruro', 'mirurotv'], sourceIds: [] },
+  { id: 'animeheaven-en', name: 'AnimeHeaven', type: 'anime', lang: 'en', keys: ['animeheaven'], sourceIds: [] },
+];
+
+export interface ParsedSourceId {
+  family: 'apk-manga' | 'apk-anime' | 'suwayomi' | 'aniyomi-bridge' | 'native';
+  numericId?: string;
+  pkg?: string;
+}
+
+/** The Rust core writes `suwayomi:<id>` with one colon; both spellings are accepted everywhere. */
+export function parseSourceId(sourceId: string): ParsedSourceId {
+  const apk = /^(apk-manga|apk-anime)::(.+)::([^:]+)$/.exec(sourceId);
+  if (apk) return { family: apk[1] as 'apk-manga' | 'apk-anime', pkg: apk[2], numericId: apk[3] };
+  const bridged = /^(suwayomi|aniyomi-bridge)::?(?:(.+)::)?([^:]+)$/.exec(sourceId);
+  if (bridged) return { family: bridged[1] as 'suwayomi' | 'aniyomi-bridge', pkg: bridged[2], numericId: bridged[3] };
+  return { family: 'native' };
+}
+
+const nameKey = (name: string) =>
+  name
+    .toLowerCase()
+    .replace(/^(?:tachiyomi|mihon|aniyomi|keiyoushi|yuzono)\s*:\s*/, '')
+    .replace(/\s*\((?:en|es|english|español|spanish)\)\s*$/, '')
+    .replace(/[^a-z0-9]/g, '');
+const cleanName = (name: string) => name.replace(/^(?:tachiyomi|mihon|aniyomi|keiyoushi|yuzono)\s*:\s*/i, '').trim();
+const langOf = (lang: string | undefined) => (lang ?? '').toLowerCase().split(/[-_]/)[0];
+
+type CatalogHit = { ext: ExternalRepoExtension; source?: ExternalRepoExtension['sources'][number] };
+
+function findInCatalog(parsed: ParsedSourceId, type: MediaType, catalog: SourceContext['catalog']): CatalogHit | undefined {
+  let byPkg: CatalogHit | undefined;
+  for (const ext of catalog ?? []) {
+    if (ext?.type !== type) continue;
+    const source = parsed.numericId ? ext.sources?.find((s) => String(s.id) === parsed.numericId) : undefined;
+    if (source && (!parsed.pkg || parsed.pkg === ext.pkg)) return { ext, source };
+    if (source || (parsed.pkg && ext.pkg === parsed.pkg)) byPkg ??= { ext, source };
+  }
+  return byPkg;
+}
+
+/** Built-in source for the same site **and language**; another language is not an equivalent. */
+function findBuiltIn(parsed: ParsedSourceId, type: MediaType, hit: CatalogHit | undefined): BuiltInSource | undefined {
+  const candidates = BUILT_INS.filter((b) => b.type === type);
+  const byId = parsed.numericId && candidates.find((b) => b.sourceIds.includes(parsed.numericId as string));
+  if (byId) return byId;
+  if (hit?.source) {
+    const { name, lang } = hit.source;
+    return candidates.find((b) => b.lang === langOf(lang) && b.keys.includes(nameKey(name)));
+  }
+  const segments = (parsed.pkg ?? '').split('.');
+  const lang = segments.at(-2);
+  return candidates.find((b) => b.lang === lang && b.keys.includes(nameKey(segments.at(-1) ?? '')));
+}
+
+function extensionName(parsed: ParsedSourceId, sourceId: string, hit: CatalogHit | undefined): string {
+  if (hit) return cleanName(hit.source?.name || hit.ext.name);
+  const raw = parsed.pkg?.split('.').at(-1) ?? (parsed.family === 'native' ? sourceId.replace(/-[a-z]{2,3}$/, '') : '');
+  if (raw) return raw.charAt(0).toUpperCase() + raw.slice(1);
+  return `Fuente ${parsed.numericId}`;
+}
+
+/** What `installApkExtension` and the Anime bridge need from a repository entry. */
+export function apkInstallInput(ext: ExternalRepoExtension): ApkExtensionInstallInput | undefined {
+  const { apkUrl, pkg, name, type, lang, version, iconUrl } = ext;
+  return apkUrl ? { apkUrl, pkg, name: cleanName(name), type, lang, version, iconUrl } : undefined;
+}
+
+function missingExtension(
+  entry: { sourceId: string; type: MediaType; title: string },
+  parsed: ParsedSourceId,
+  hit: CatalogHit | undefined,
+  context: SourceContext,
+): MissingExtensionIntervention {
+  const { isAndroid, suwayomiEnabled, animeBridgeEnabled } = context;
+  const pkg = parsed.pkg ?? hit?.ext.pkg;
+  const name = extensionName(parsed, entry.sourceId, hit);
+  const actions: SyncInterventionAction[] = [];
+
+  const apk = hit && hit.ext.pkg === pkg ? apkInstallInput(hit.ext) : undefined;
+  if (pkg && isAndroid) actions.push({ kind: 'install-apk', label: 'Instalar APK en este dispositivo', pkg, apk });
+  if (pkg && entry.type === 'manga' && suwayomiEnabled) actions.push({ kind: 'install-suwayomi', label: 'Instalar en Suwayomi', pkg });
+  if (pkg && entry.type === 'anime' && !isAndroid && animeBridgeEnabled) {
+    actions.push({ kind: 'install-anime-bridge', label: 'Instalar en puente de Anime', pkg, apk });
+  }
+
+  let hint: string | undefined;
+  if (actions.length === 0) {
+    if (parsed.family === 'native') hint = 'Es una extensión propia: impórtala desde Extensiones o busca la obra en otra fuente.';
+    else if (!pkg) hint = 'Ningún repositorio configurado incluye esta fuente. Añade el suyo en Extensiones para poder instalarla.';
+    else if (entry.type === 'manga') hint = 'Para usar esta extensión en el ordenador, activa Suwayomi en Ajustes → Sincronización.';
+    else hint = 'Para usar esta extensión en el ordenador, activa el puente de Anime en Ajustes.';
+  }
+  actions.push({ kind: 'migrate-search', label: 'Buscar alternativa / Migrar', query: entry.title });
+  actions[0].primary = true;
+
+  return {
+    id: `missing:${entry.sourceId}`,
+    kind: 'missing-extension',
+    type: entry.type,
+    title: name,
+    thumbnailUrl: hit?.ext.iconUrl,
+    sourceId: entry.sourceId,
+    extensionName: name,
+    pkg,
+    numericId: parsed.numericId,
+    origin:
+      parsed.family === 'apk-manga' || parsed.family === 'apk-anime' ? 'android'
+      : parsed.family === 'aniyomi-bridge' ? 'desktop'
+      : parsed.family === 'suwayomi' ? 'suwayomi'
+      : 'unknown',
+    titles: [entry.title],
+    mediaIds: [],
+    hint,
+    actions,
+  };
+}
+
+/** Finds which installed source can open an entry that was saved on another device. */
+export function resolveCrossDeviceSource(
+  entry: { sourceId: string; type: MediaType; title: string; url: string },
+  installedExtensions: readonly ExtensionMeta[],
+  context: SourceContext,
+): SourceResolution {
+  if (installedExtensions.some((e) => e.id === entry.sourceId)) return { status: 'ready', resolvedSourceId: entry.sourceId };
+
+  const parsed = parseSourceId(entry.sourceId);
+  const { numericId } = parsed;
+  // Switched-off sources still work, but one that is on is the better target.
+  const installed = installedExtensions
+    .filter((e) => e.type === entry.type)
+    .sort((a, b) => Number(b.enabled !== false) - Number(a.enabled !== false));
+  const sibling = (family: ParsedSourceId['family']) =>
+    numericId === undefined
+      ? undefined
+      : installed.find((e) => {
+          const other = parseSourceId(e.id);
+          return other.family === family && other.numericId === numericId;
+        });
+
+  const apkFamily = entry.type === 'manga' ? 'apk-manga' : 'apk-anime';
+  const onApk = sibling(apkFamily);
+  if (onApk) {
+    const sameCode = parsed.family !== 'suwayomi';
+    return { status: 'auto-mapped', resolvedSourceId: onApk.id, reason: `${onApk.name} está instalada como APK en este dispositivo.`, lookup: sameCode ? 'url' : 'title' };
+  }
+  if (entry.type === 'manga') {
+    const onSuwayomi = sibling('suwayomi');
+    if (onSuwayomi) {
+      // `suwayomi:1` and `suwayomi::1` are the same source; otherwise Suwayomi numbers titles its own way.
+      const lookup = parsed.family === 'suwayomi' ? 'url' : 'title';
+      return { status: 'auto-mapped', resolvedSourceId: onSuwayomi.id, reason: `${onSuwayomi.name} está disponible a través de Suwayomi.`, lookup };
+    }
+  } else {
+    const onBridge = sibling('aniyomi-bridge');
+    if (onBridge) {
+      return { status: 'auto-mapped', resolvedSourceId: onBridge.id, reason: `${onBridge.name} está disponible a través del puente de Anime.`, lookup: 'url' };
+    }
+  }
+
+  const hit = findInCatalog(parsed, entry.type, context.catalog);
+  const builtIn = parsed.family === 'native' ? undefined : findBuiltIn(parsed, entry.type, hit);
+  if (builtIn && installed.some((e) => e.id === builtIn.id)) {
+    return { status: 'auto-mapped', resolvedSourceId: builtIn.id, reason: `Kaniyomi incluye ${builtIn.name} de serie.`, lookup: 'title' };
+  }
+
+  // With Suwayomi down its sources vanish from the list, which is not the same as uninstalled.
+  if (entry.type === 'manga' && context.suwayomiEnabled) {
+    const noneListed = !installed.some((e) => parseSourceId(e.id).family === 'suwayomi');
+    const down = context.suwayomiOnline === false || (context.suwayomiOnline === undefined && noneListed);
+    const dependsOnIt = parsed.family === 'suwayomi' || (context.suwayomiOnline === false && parsed.family === 'apk-manga' && !context.isAndroid);
+    if (down && dependsOnIt) return { status: 'deferred', reason: 'Suwayomi no responde: se comprobará en la próxima sincronización.' };
+  }
+  return { status: 'missing', intervention: missingExtension(entry, parsed, hit, context) };
+}
+
+/* ───────────────────────── 4 · categories ───────────────────────── */
+
+interface CategoryInput {
+  local: LibraryEntry;
+  remote: LibraryEntry;
+  /** Category both sides agreed on last time, when known. */
+  base?: string;
+  /** Last sync in server time; 0 when this account never synced here. */
+  since: number;
+}
+interface CategoryDecision {
+  winner: 'same' | 'local' | 'remote' | 'conflict';
+}
+
+function decideCategory({ local, remote, base, since }: CategoryInput): CategoryDecision {
+  if (categoryKey(local.category) === categoryKey(remote.category)) return { winner: 'same' };
+  const known = base !== undefined;
+  const changed = (e: LibraryEntry) => (known ? categoryKey(e.category) !== categoryKey(base) : since > 0 && e.lastUpdatedAt > since);
+  const mine = changed(local);
+  const theirs = changed(remote);
+  // Only one side moved it since they last agreed: an edit, not a conflict. This is also what lets
+  // the user take a title out of a category on purpose.
+  if (known && mine !== theirs) return { winner: mine ? 'local' : 'remote' };
+  if (isDefault(local.category)) return { winner: 'remote' };
+  if (isDefault(remote.category)) return { winner: 'local' };
+  if (mine && theirs) return { winner: 'conflict' };
+  if (mine !== theirs) return { winner: mine ? 'local' : 'remote' };
+  return { winner: local.lastUpdatedAt > remote.lastUpdatedAt ? 'local' : 'remote' };
+}
+
+function mergeCategories(local: LocalSyncState['categories'], remote: RemoteSyncState['categories'], library: LibraryEntry[]) {
+  const merged: CategoryEntry[] = [];
+  const known = new Map<string, CategoryEntry>();
+  const key = (type: MediaType, name: string) => `${type}|${categoryKey(name)}`;
+  const lastOrder: Record<MediaType, number> = { manga: -1, anime: -1 };
+  const keep = (c: CategoryEntry) => {
+    known.set(key(c.type, c.name), c);
+    merged.push(c);
+    lastOrder[c.type] = Math.max(lastOrder[c.type], num(c.sortOrder));
+  };
+  for (const c of local ?? []) if (c && text(c.name) && isMediaType(c.type) && !known.has(key(c.type, c.name))) keep(c);
+
+  const created: Array<{ name: string; type: MediaType }> = [];
+  const create = (type: MediaType, name: string, hidden: boolean) => {
+    if (isDefault(name) || known.has(key(type, name))) return;
+    created.push({ name: categoryName(name), type });
+    keep({ id: -created.length, name: categoryName(name), type, sortOrder: lastOrder[type] + 1, hidden });
+  };
+  for (const c of [...(remote ?? [])].sort((a, b) => num(a?.sortOrder) - num(b?.sortOrder))) {
+    if (c && text(c.name) && isMediaType(c.type)) create(c.type, c.name, Boolean(c.hidden));
+  }
+  for (const e of library) create(e.type, e.category, false);
+  return { merged, created, spelling: (e: LibraryEntry) => (isDefault(e.category) ? DEFAULT_CATEGORY : (known.get(key(e.type, e.category))?.name ?? e.category)) };
+}
+
+/* ───────────────────────── 6 · offline queue ───────────────────────── */
+
+interface PendingBase {
+  /** Local clock. */
+  at: number;
+  account?: string;
+  /** Result of a choice in the popup: wins over the other side without asking again. */
+  decided?: boolean;
+}
+
+export type PendingOp = PendingBase &
+  (
+    | { kind: 'library-upsert'; entry: LibraryEntry }
+    | { kind: 'library-delete'; mediaId: string }
+    | { kind: 'category-set'; mediaId: string; category: string }
+    | { kind: 'progress'; entry: SyncProgressEntry }
+    | { kind: 'progress-reset'; mediaId: string; itemUrl: string }
+  );
+
+const opMedia = (op: PendingOp) => (op.kind === 'library-upsert' || op.kind === 'progress' ? op.entry.mediaId : op.mediaId);
+const opTarget = (op: PendingOp) => {
+  if (op.kind === 'progress') return `progress|${progressKey(op.entry)}`;
+  if (op.kind === 'progress-reset') return `progress|${progressKey(op)}`;
+  return `${op.kind === 'category-set' ? 'category' : 'library'}|${opMedia(op)}`;
+};
+
+function isPendingOp(v: unknown): v is PendingOp {
+  const op = v as Partial<Record<string, unknown>> | null;
+  if (!op || typeof op !== 'object' || num(op.at) <= 0) return false;
+  const entry = op.entry as Partial<SyncProgressEntry> | undefined;
+  switch (op.kind) {
+    case 'library-upsert':
+      return text(entry?.mediaId);
+    case 'progress':
+      return text(entry?.mediaId) && text(entry?.itemUrl);
+    case 'progress-reset':
+      return text(op.mediaId) && text(op.itemUrl);
+    case 'category-set':
+      return text(op.mediaId) && typeof op.category === 'string';
+    case 'library-delete':
+      return text(op.mediaId);
+    default:
+      return false;
+  }
+}
+
+/** Adds `op`, dropping what it replaces. Adding the same one twice changes nothing. */
+export function enqueuePendingOp(queue: readonly PendingOp[], op: PendingOp): PendingOp[] {
+  const target = opTarget(op);
+  let next = op;
+  const rest = queue.filter((q) => {
+    if (q.account !== op.account) return true;
+    // Removing a title also cancels its queued category.
+    if (op.kind === 'library-delete' && q.kind === 'category-set' && q.mediaId === op.mediaId) return false;
+    if (opTarget(q) !== target) return true;
+    if (next.kind === 'progress') {
+      if (q.kind === 'progress') next = { ...next, entry: next.decided ? next.entry : mergeProgressEntries(next.entry, q.entry) };
+      else if (q.kind === 'progress-reset') next = { ...next, entry: { ...next.entry, resetAt: Math.max(num(next.entry.resetAt), q.at) } };
+    }
+    return false;
+  });
+  return [...rest, next];
+}
+
+/** Removes what the server confirmed. An item changed again while it was being sent stays queued. */
+export function acknowledgePendingOps(queue: readonly PendingOp[], sent: readonly PendingOp[]): PendingOp[] {
+  const done = new Set(sent.map((op) => `${op.account ?? ''}|${opTarget(op)}|${op.kind}|${op.at}`));
+  return queue.filter((op) => !done.has(`${op.account ?? ''}|${opTarget(op)}|${op.kind}|${op.at}`));
+}
+
+/** Local state with the queued changes on top. Applying them again gives the same result. */
+export function applyPendingOps(state: LocalSyncState, ops: readonly PendingOp[]): LocalSyncState {
+  const library = new Map(state.library.map((e) => [e.mediaId, e]));
+  const progress = new Map(state.progress.map((p) => [progressKey(p), p]));
+  const tombstones = new Map((state.tombstones ?? []).map((t) => [t.mediaId, t]));
+  for (const op of ops) {
+    if (!isPendingOp(op)) continue;
+    if (op.kind === 'library-upsert') {
+      const current = library.get(op.entry.mediaId);
+      // Queued means added by the user just now, even if a restored backup carries an older date.
+      library.set(op.entry.mediaId, { ...op.entry, ...current, addedAt: Math.max(num(op.entry.addedAt), num(current?.addedAt), op.at) });
+      if (num(tombstones.get(op.entry.mediaId)?.deletedAt) < op.at) tombstones.delete(op.entry.mediaId);
+    } else if (op.kind === 'library-delete') {
+      const current = library.get(op.mediaId);
+      if (current && num(current.addedAt) > op.at) continue;
+      library.delete(op.mediaId);
+      tombstones.set(op.mediaId, { mediaId: op.mediaId, deletedAt: Math.max(op.at, num(tombstones.get(op.mediaId)?.deletedAt)) });
+    } else if (op.kind === 'category-set') {
+      const current = library.get(op.mediaId);
+      if (current) library.set(op.mediaId, { ...current, category: categoryName(op.category), lastUpdatedAt: Math.max(num(current.lastUpdatedAt), op.at) });
+    } else if (op.kind === 'progress') {
+      const current = progress.get(progressKey(op.entry));
+      progress.set(progressKey(op.entry), current && !op.decided ? mergeProgressEntries(current, op.entry) : op.entry);
+    } else {
+      const current = progress.get(progressKey(op));
+      if (current && current.updatedAt <= op.at) {
+        progress.set(progressKey(op), { ...current, position: 0, completed: false, updatedAt: op.at, resetAt: op.at });
+      }
+    }
+  }
+  return { ...state, library: [...library.values()], progress: [...progress.values()], tombstones: [...tombstones.values()] };
+}
+
+/* ───────────────────────── 7 · reconcile ───────────────────────── */
+
+const pickNewer = (a: LibraryEntry, b: LibraryEntry): LibraryEntry => {
+  const [newer, older] = a.lastUpdatedAt >= b.lastUpdatedAt ? [a, b] : [b, a];
+  return {
+    ...newer,
+    thumbnailUrl: newer.thumbnailUrl ?? older.thumbnailUrl,
+    author: newer.author ?? older.author,
+    status: newer.status ?? older.status,
+    headers: newer.headers ?? older.headers,
+    // The later of the two, so a deletion older than a re-add cannot win afterwards.
+    addedAt: Math.max(a.addedAt, b.addedAt),
+    lastUpdatedAt: newer.lastUpdatedAt,
+  };
+};
+
+const latest = <T>(list: readonly T[], key: (v: T) => string, merge: (a: T, b: T) => T) => {
+  const map = new Map<string, T>();
+  for (const v of list) {
+    const before = map.get(key(v));
+    map.set(key(v), before ? merge(before, v) : v);
+  }
+  return map;
+};
+
+/** Merges this device with the server snapshot. See the file header for what to do with the result. */
+export function reconcileSyncState(local: LocalSyncState, remote: RemoteSyncState, meta: SyncReconcileMeta = {}): SyncReconcileResult {
+  const now = num(meta.now) || Date.now();
+  const clock = createSyncClock(now, meta.serverTime ?? remote.serverTime);
+  const firstSync = !num(meta.lastSyncAt);
+  const since = firstSync ? 0 : clock.local(num(meta.lastSyncAt));
+  const baseline = firstSync ? null : (meta.baseline ?? null);
+  const ops = (meta.pendingOps ?? []).filter(isPendingOp);
+
+  const autoResolved: AutoResolution[] = [];
+  const log = (kind: AutoResolutionKind, message: string, mediaId?: string) => void autoResolved.push({ kind, message, at: now, mediaId });
+  const interventions: SyncInterventionItem[] = [];
+  const plan: SyncPlan = {
+    local: { createCategories: [], addToLibrary: [], removeFromLibrary: [], setCategory: [], saveProgress: [], deleteProgress: [] },
+    push: { library: [], progress: [], deletedMediaIds: [] },
+  };
+
+  if (clock.skewed) {
+    const minutes = Math.round(Math.abs(clock.offset) / 60_000);
+    log('clock-skew', `El reloj de este dispositivo va ${plural(minutes, 'minuto', 'minutos')} ${clock.offset > 0 ? 'atrasado' : 'adelantado'}; las fechas se ajustaron a la hora del servidor.`);
+  }
+  if (ops.length) log('pending-ops', `Se ${ops.length === 1 ? 'recuperó' : 'recuperaron'} ${plural(ops.length, 'cambio hecho', 'cambios hechos')} sin conexión.`);
+
+  /* Everything on the server's clock. `rawLibrary` / `rawProgress` say what the database holds. */
+  const rawLibrary = new Map(validEntries(local.library).map((e) => [e.mediaId, e]));
+  const rawProgress = new Map(validProgress(local.progress).map((p) => [progressKey(p), p]));
+  const opState = applyPendingOps(
+    { library: [...rawLibrary.values()], progress: [...rawProgress.values()], tombstones: validTombstones(local.tombstones) },
+    ops,
+  );
+  const mine = new Map(
+    validEntries(opState.library).map((e) => {
+      const seen = meta.applied?.library?.[e.mediaId];
+      const restored = (ts: number, original: number) => (seen && ts === seen[0] ? clock.remote(original) : clock.local(ts));
+      return [e.mediaId, { ...e, addedAt: restored(e.addedAt, seen?.[1] ?? 0), lastUpdatedAt: restored(e.lastUpdatedAt, seen?.[2] ?? 0) }];
+    }),
+  );
+  const myProgress = new Map(
+    validProgress(opState.progress).map((p) => {
+      const seen = meta.applied?.progress?.[progressKey(p)];
+      const updatedAt = seen && p.updatedAt === seen[0] ? clock.remote(seen[1]) : clock.local(p.updatedAt);
+      return [progressKey(p), { ...p, updatedAt, ...(p.resetAt ? { resetAt: clock.local(p.resetAt) } : null) }];
+    }),
+  );
+  const theirs = latest(
+    validEntries(remote.library).map((e) => ({ ...e, addedAt: clock.remote(e.addedAt), lastUpdatedAt: clock.remote(e.lastUpdatedAt) })),
+    (e) => e.mediaId,
+    pickNewer,
+  );
+  const theirProgress = latest(
+    validProgress(remote.progress).map((p) => ({ ...p, updatedAt: clock.remote(p.updatedAt), ...(p.resetAt ? { resetAt: clock.remote(p.resetAt) } : null) })),
+    progressKey,
+    mergeProgressEntries,
+  );
+  const remoteStamp = new Map(validProgress(remote.progress).map((p) => [progressKey(p), p.updatedAt]));
+  const remoteLibraryStamp = new Map(validEntries(remote.library).map((e) => [e.mediaId, e.lastUpdatedAt]));
+
+  /* ── 2 · deletions ── */
+  const localDeleted = new Map<string, number>();
+  const bury = (id: string, at: number) => localDeleted.set(id, Math.max(at, localDeleted.get(id) ?? 0));
+  for (const t of opState.tombstones ?? []) bury(t.mediaId, clock.local(t.deletedAt));
+  // Gone since the last sync without a tombstone. The exact moment is unknown, so the earliest
+  // possible one is used: anything added elsewhere after that sync survives.
+  const gone = Object.keys(baseline ?? {}).filter((id) => !mine.has(id) && !localDeleted.has(id));
+  // Nothing left of what was synced, and nothing says the user removed it: a new or lost database,
+  // even if it held a single title. Titles the user did remove have a tombstone and are not in `gone`.
+  const lost = gone.length > 0 && !Object.keys(baseline ?? {}).some((id) => mine.has(id));
+  const protectedIds = new Set<string>();
+  if (lost) gone.forEach((id) => protectedIds.add(id));
+  else gone.forEach((id) => bury(id, since));
+  if (firstSync) {
+    // The first sync with an account only adds: these deletions were never about its library.
+    for (const id of localDeleted.keys()) if (theirs.has(id)) protectedIds.add(id);
+    localDeleted.clear();
+  }
+  const restoredCount = [...protectedIds].filter((id) => theirs.has(id)).length;
+  if (restoredCount) {
+    log('wipe-protection', lost
+      ? `Este dispositivo había perdido su biblioteca: se ${restoredCount === 1 ? 'recuperó' : 'recuperaron'} ${plural(restoredCount, 'obra', 'obras')} de la nube en lugar de borrar${restoredCount === 1 ? 'la' : 'las'}.`
+      : `Primera sincronización con esta cuenta: se ${restoredCount === 1 ? 'conservó' : 'conservaron'} ${plural(restoredCount, 'obra', 'obras')} de la nube que aquí se habían quitado.`);
+  }
+  const remoteDeleted = new Map<string, number>();
+  for (const t of validTombstones(remote.deletedMediaIds)) remoteDeleted.set(t.mediaId, Math.max(clock.remote(t.deletedAt), remoteDeleted.get(t.mediaId) ?? 0));
+
+  const tombstones = new Map<string, number>();
+  const addedAt = (e: LibraryEntry | undefined) => (e ? e.addedAt || e.lastUpdatedAt : 0);
+
+  /* ── library ── */
+  const merged = new Map<string, LibraryEntry>();
+  const unsettled = new Set<string>();
+  const decidedCategories = new Set(ops.flatMap((op) => (op.kind === 'category-set' && op.decided ? [op.mediaId] : [])));
+
+  for (const id of new Set([...mine.keys(), ...theirs.keys(), ...localDeleted.keys(), ...remoteDeleted.keys()])) {
+    const l = mine.get(id);
+    const r = theirs.get(id);
+    // A title that is in this library was not deleted here, whatever an old local tombstone says.
+    const deletedHere = l ? 0 : (localDeleted.get(id) ?? 0);
+    const deletedThere = remoteDeleted.get(id) ?? 0;
+    const deletedAt = Math.max(deletedHere, deletedThere);
+    const title = l?.title ?? r?.title ?? '';
+
+    if (deletedAt && Math.max(addedAt(l), addedAt(r)) <= deletedAt) {
+      if (!r && deletedThere >= deletedHere && !l && now - deletedAt > TOMBSTONE_TTL_MS) continue;
+      tombstones.set(id, deletedAt);
+      if (rawLibrary.has(id)) plan.local.removeFromLibrary.push(id);
+      // The server compares with the last update, and reading elsewhere moves that past the deletion.
+      if (r || deletedHere > deletedThere) plan.push.deletedMediaIds.push({ mediaId: id, deletedAt: Math.max(deletedAt, remoteLibraryStamp.get(id) ?? 0) });
+      if (l) log('deletion', `«${title}» se quitó en otro dispositivo y también se quitó aquí.`, id);
+      else if (r) log('deletion', `«${title}» sigue eliminada: la quitaste en este dispositivo.`, id);
+      continue;
+    }
+    if (!l && !r) continue;
+    if (deletedAt) log('restored', `«${title}» se volvió a añadir después de eliminarla, así que se conserva.`, id);
+
+    if (!l || !r) {
+      const only = (l ?? r) as LibraryEntry;
+      // The server only revives a deleted title when its last update is later than the deletion.
+      const entry = l && deletedThere ? { ...only, lastUpdatedAt: Math.max(only.lastUpdatedAt, only.addedAt, deletedThere + 1) } : only;
+      merged.set(id, entry);
+      if (l) plan.push.library.push(entry);
+      continue;
+    }
+
+    const entry: LibraryEntry = { ...pickNewer(l, r), unreadCount: l.unreadCount ?? r.unreadCount };
+    const decision: CategoryDecision = decidedCategories.has(id) ? { winner: 'local' } : decideCategory({ local: l, remote: r, base: baseline?.[id]?.[1], since });
+    entry.category = decision.winner === 'remote' ? r.category : l.category;
+    const differs = categoryKey(l.category) !== categoryKey(r.category);
+    if (decision.winner === 'conflict') {
+      unsettled.add(id);
+      interventions.push({
+        id: `category:${id}`,
+        kind: 'category-conflict',
+        type: l.type,
+        title,
+        thumbnailUrl: entry.thumbnailUrl,
+        mediaId: id,
+        local: { category: l.category, updatedAt: l.lastUpdatedAt },
+        remote: { category: r.category, updatedAt: r.lastUpdatedAt },
+        // A title belongs to exactly one category, so there is nothing to combine.
+        actions: [
+          { kind: 'keep-local', label: 'Mantener este dispositivo', primary: true },
+          { kind: 'use-remote', label: 'Usar la nube' },
+        ],
+      });
+    } else if (differs) {
+      // Changing category does not touch the local date; other devices need one to notice it.
+      if (decision.winner === 'local') entry.lastUpdatedAt = Math.max(entry.lastUpdatedAt, clock.ceiling);
+      log('category', `«${title}» queda en «${categoryLabel(entry.category)}» (${decision.winner === 'local' ? 'la nube' : 'este dispositivo'} tenía «${categoryLabel(decision.winner === 'local' ? r.category : l.category)}»).`, id);
+    }
+    merged.set(id, entry);
+    const pushes = (decision.winner === 'local' && differs) || entry.lastUpdatedAt > r.lastUpdatedAt || entry.addedAt > r.addedAt;
+    if (pushes && !unsettled.has(id)) plan.push.library.push({ ...entry, lastUpdatedAt: Math.max(entry.lastUpdatedAt, remoteLibraryStamp.get(id) ?? 0) });
+  }
+
+  const categories = mergeCategories(local.categories, remote.categories, [...merged.values()]);
+  // Without the local list there is no telling which ones are missing.
+  if (local.categories) plan.local.createCategories = categories.created;
+  for (const [id, entry] of merged) {
+    entry.category = categories.spelling(entry);
+    const here = rawLibrary.get(id);
+    if (!here) plan.local.addToLibrary.push(entry);
+    else if (categoryKey(here.category) !== categoryKey(entry.category)) plan.local.setCategory.push({ mediaId: id, category: entry.category });
+  }
+
+  /* ── 1 · progress ── */
+  const mergedProgress: SyncProgressEntry[] = [];
+  const decidedProgress = new Set(ops.flatMap((op) => (op.kind === 'progress' && op.decided ? [progressKey(op.entry)] : [])));
+  // Marking as unread deletes the local row, so the reset may have nothing local to sit on.
+  const resets = new Map(ops.flatMap((op) => (op.kind === 'progress-reset' ? [[progressKey(op), clock.local(op.at)] as const] : [])));
+  const kept = new Map<string, { title: string; items: number }>();
+
+  for (const key of new Set([...myProgress.keys(), ...theirProgress.keys()])) {
+    let l = myProgress.get(key);
+    const r = theirProgress.get(key);
+    const resetAt = resets.get(key) ?? 0;
+    if (!l && r && resetAt && r.updatedAt <= resetAt) l = { ...r, position: 0, completed: false, updatedAt: resetAt, resetAt };
+    else if (l && resetAt && !l.resetAt) l = { ...l, resetAt }; // started again after marking it as unread
+    const decided = decidedProgress.has(key);
+    const entry = l && r ? (decided ? { ...l, updatedAt: Math.max(l.updatedAt, r.updatedAt) } : mergeProgressEntries(l, r)) : ((l ?? r) as SyncProgressEntry);
+
+    if (l && (!r || !sameProgress(entry, r))) {
+      plan.push.progress.push({ ...entry, updatedAt: Math.max(entry.updatedAt, remoteStamp.get(key) ?? 0), ...(meta.deviceId ? { deviceId: meta.deviceId } : null) });
+    }
+    const here = rawProgress.get(key);
+    if (isCleared(entry)) {
+      if (here) plan.local.deleteProgress.push({ mediaId: entry.mediaId, itemUrl: entry.itemUrl });
+      continue;
+    }
+    mergedProgress.push(entry);
+    if (!here || !samePoint(here, entry)) plan.local.saveProgress.push(entry);
+    if (!l || !r || samePoint(l, r)) continue;
+
+    const summary = kept.get(entry.mediaId) ?? { title: entry.mediaTitle, items: 0 };
+    kept.set(entry.mediaId, { ...summary, items: summary.items + 1 });
+
+    // Worth asking only when *another* device got clearly further and this would silently undo it.
+    const [newer, older] = l.updatedAt >= r.updatedAt ? [l, r] : [r, l];
+    const otherDevice = Boolean(meta.deviceId && r.deviceId && r.deviceId !== meta.deviceId);
+    const concurrent = since > 0 && l.updatedAt > since && r.updatedAt > since;
+    if (decided || entry.completed || entry.resetAt || !otherDevice || !concurrent) continue;
+    if (older.position - newer.position <= Math.max(l.total, r.total) * REGRESSION_SHARE) continue;
+    interventions.push({
+      id: `progress:${key}`,
+      kind: 'progress-conflict',
+      type: entry.type,
+      title: entry.mediaTitle,
+      thumbnailUrl: entry.thumbnailUrl,
+      mediaId: entry.mediaId,
+      itemName: entry.itemName,
+      local: l,
+      remote: r,
+      actions: [
+        { kind: 'merge', label: 'Combinar', primary: true },
+        { kind: 'keep-local', label: 'Mantener este dispositivo' },
+        { kind: 'use-remote', label: 'Usar la nube' },
+      ],
+    });
+  }
+  for (const [mediaId, { title, items }] of kept) {
+    log('progress', `«${title}»: se combinó el avance de ${plural(items, 'capítulo o episodio', 'capítulos o episodios')} sin perder lo ya terminado.`, mediaId);
+  }
+
+  /* ── 5 · the same title from two sources ── */
+  const titleKey = (e: LibraryEntry) => `${e.type}|${normalizeTitle(e.title)}`;
+  const byTitle = new Map<string, LibraryEntry>();
+  for (const [id, e] of merged) if (mine.has(id) && !byTitle.has(titleKey(e))) byTitle.set(titleKey(e), e);
+  for (const [id, incoming] of merged) {
+    if (mine.has(id)) continue; // two that were already here are the user's own choice
+    const here = byTitle.get(titleKey(incoming));
+    if (!here || here.sourceId === incoming.sourceId) continue;
+    interventions.push({
+      id: `duplicate:${[here.mediaId, id].sort().join('|')}`,
+      kind: 'duplicate-title',
+      type: here.type,
+      title: here.title,
+      thumbnailUrl: here.thumbnailUrl ?? incoming.thumbnailUrl,
+      local: here,
+      remote: incoming,
+      actions: [
+        { kind: 'merge', label: 'Combinar', primary: true },
+        { kind: 'keep-both', label: 'Conservar ambas' },
+      ],
+    });
+  }
+
+  /* ── 3 · sources ── */
+  const sourceMappings: SyncReconcileResult['sourceMappings'] = {};
+  if (meta.context && meta.installedExtensions?.length) {
+    const groups = new Map<string, LibraryEntry[]>();
+    for (const e of merged.values()) groups.set(e.sourceId, [...(groups.get(e.sourceId) ?? []), e]);
+    for (const [sourceId, entries] of groups) {
+      const resolution = resolveCrossDeviceSource(entries[0], meta.installedExtensions, meta.context);
+      if (resolution.status === 'auto-mapped') {
+        const { resolvedSourceId, lookup, reason } = resolution;
+        sourceMappings[sourceId] = { resolvedSourceId, lookup };
+        log('source-mapped', `${reason} Se usará para ${entries.length === 1 ? `«${entries[0].title}»` : `${entries.length} obras sincronizadas`}.`);
+      } else if (resolution.status === 'missing') {
+        interventions.push({ ...resolution.intervention, titles: entries.map((e) => e.title), mediaIds: entries.map((e) => e.mediaId) });
+      }
+    }
+  }
+
+  const snoozed = new Set(meta.snoozed ?? []);
+  return {
+    autoResolved,
+    interventions: interventions.filter((i) => !snoozed.has(i.id)),
+    mergedLibrary: [...merged.values()].sort((a, b) => b.lastUpdatedAt - a.lastUpdatedAt),
+    mergedProgress: mergedProgress.sort((a, b) => b.updatedAt - a.updatedAt),
+    mergedCategories: categories.merged,
+    tombstones: [...tombstones].map(([mediaId, deletedAt]) => ({ mediaId, deletedAt })),
+    sourceMappings,
+    unsettledMediaIds: [...unsettled],
+    plan,
+  };
+}
+
+/**
+ * Baseline for the next sync. Pass what `getLibrary()` returns **after** writing the plan, not
+ * `mergedLibrary`: a title the database refused would otherwise look deleted next time. Titles with
+ * an open conflict keep their old baseline, so the conflict is found again until it is settled.
+ */
+export function buildSyncBaseline(stored: readonly LibraryEntry[], unsettledMediaIds: readonly string[] = [], previous: SyncBaseline | null = null): SyncBaseline {
+  const open = new Set(unsettledMediaIds);
+  const next: Record<string, readonly [number, string]> = {};
+  for (const e of stored) {
+    if (!open.has(e.mediaId)) next[e.mediaId] = [e.lastUpdatedAt, e.category];
+    else if (previous?.[e.mediaId]) next[e.mediaId] = previous[e.mediaId];
+  }
+  return next;
+}
+
+export const emptyAppliedLedger = (): AppliedLedger => ({ library: {}, progress: {} });
+
+/** Remembers the original dates of a row that was just written with `addToLibrary`. */
+export function recordAppliedLibrary(ledger: AppliedLedger, saved: LibraryEntry, original: LibraryEntry): AppliedLedger {
+  return { ...ledger, library: { ...ledger.library, [saved.mediaId]: [saved.addedAt, original.addedAt, original.lastUpdatedAt] } };
+}
+
+/** The same for a batch written with `saveProgress`. */
+export function recordAppliedProgress(ledger: AppliedLedger, rows: ReadonlyArray<{ saved: ProgressEntry; original: ProgressEntry }>): AppliedLedger {
+  const progress = { ...ledger.progress };
+  for (const { saved, original } of rows) progress[progressKey(saved)] = [saved.updatedAt, original.updatedAt];
+  return { ...ledger, progress };
+}
+
+/* ───────────────────────── user choices ───────────────────────── */
+
+export interface InterventionChoicePlan {
+  setCategory?: { mediaId: string; category: string };
+  saveProgress: SyncProgressEntry[];
+  /** Only after `saveProgress` succeeded. */
+  removeFromLibrary: string[];
+  /** To upload with the next sync. */
+  ops: PendingOp[];
+  /** Progress with no matching chapter in the kept source. It stays in the history. */
+  unmatched: SyncProgressEntry[];
+}
+
+/**
+ * Writes needed for a conflict or duplicate choice. `merge` on a duplicate keeps this device's copy;
+ * `data` brings the progress of both copies and the chapter list of the kept one, which is what
+ * allows moving progress between sources with different URLs (matched by number).
+ */
+export function planInterventionChoice(
+  item: Exclude<SyncInterventionItem, MissingExtensionIntervention>,
+  choice: SyncActionKind,
+  now: number = Date.now(),
+  data: { progress?: readonly SyncProgressEntry[]; targetItems?: readonly ChapterOrEpisode[] } = {},
+): InterventionChoicePlan {
+  const out: InterventionChoicePlan = { saveProgress: [], removeFromLibrary: [], ops: [], unmatched: [] };
+  if (item.kind === 'category-conflict') {
+    if (choice !== 'keep-local' && choice !== 'use-remote') return out;
+    const { category } = choice === 'keep-local' ? item.local : item.remote;
+    out.setCategory = { mediaId: item.mediaId, category };
+    out.ops.push({ kind: 'category-set', mediaId: item.mediaId, category, at: now, decided: true });
+    return out;
+  }
+  if (item.kind === 'progress-conflict') {
+    const { local, remote } = item;
+    const base = choice === 'keep-local' ? local : choice === 'use-remote' ? remote : choice === 'merge' ? (local.position >= remote.position ? local : remote) : null;
+    if (!base) return out;
+    const entry: SyncProgressEntry = { ...base, updatedAt: now, deviceId: undefined };
+    out.saveProgress.push(entry);
+    out.ops.push({ kind: 'progress', entry, at: now, decided: true });
+    return out;
+  }
+  if (choice !== 'merge') return out;
+
+  const { local: keep, remote: drop } = item;
+  const progress = validProgress(data.progress);
+  const number = (n: number) => num(n).toFixed(2);
+  const targets = new Map<string, { url: string; name: string; number: number }>();
+  for (const i of data.targetItems ?? []) if (i.number >= 0 && !targets.has(number(i.number))) targets.set(number(i.number), i);
+  const existing = new Map<string, SyncProgressEntry>();
+  for (const p of progress) {
+    if (p.mediaId !== keep.mediaId) continue;
+    existing.set(p.itemUrl, p);
+    if (p.itemNumber >= 0 && !targets.has(number(p.itemNumber))) targets.set(number(p.itemNumber), { url: p.itemUrl, name: p.itemName, number: p.itemNumber });
+  }
+  for (const p of progress.filter((e) => e.mediaId === drop.mediaId).sort((a, b) => a.updatedAt - b.updatedAt)) {
+    const target = p.itemNumber >= 0 ? targets.get(number(p.itemNumber)) : undefined;
+    if (!target) {
+      out.unmatched.push(p);
+      continue;
+    }
+    const moved: SyncProgressEntry = {
+      ...p,
+      mediaId: keep.mediaId,
+      sourceId: keep.sourceId,
+      mediaTitle: keep.title,
+      mediaUrl: keep.url,
+      thumbnailUrl: keep.thumbnailUrl,
+      headers: keep.headers,
+      itemUrl: target.url,
+      itemName: target.name,
+      itemNumber: target.number,
+    };
+    const before = existing.get(target.url);
+    const entry = before ? mergeProgressEntries(before, moved) : moved;
+    if (before && sameProgress(before, entry)) continue;
+    existing.set(target.url, entry);
+    out.saveProgress = [...out.saveProgress.filter((s) => s.itemUrl !== target.url), entry];
+  }
+  out.removeFromLibrary.push(drop.mediaId);
+  out.ops.push(...out.saveProgress.map((entry): PendingOp => ({ kind: 'progress', entry, at: now })), { kind: 'library-delete', mediaId: drop.mediaId, at: now });
+  return out;
+}
+
+/* ───────────────────────── Storage ───────────────────────── */
+
+export const SYNC_STORAGE_KEYS = {
+  tombstones: 'kaniyomi:sync.tombstones',
+  pendingOps: 'kaniyomi:sync.pendingOps',
+  applied: 'kaniyomi:sync.applied',
+  snoozed: 'kaniyomi:sync.snoozed',
+  interventions: 'kaniyomi:sync.interventions',
+} as const;
+type StorageKey = (typeof SYNC_STORAGE_KEYS)[keyof typeof SYNC_STORAGE_KEYS];
+
+/** Values that did not fit or could not be stored: kept for this session. */
+const memory = new Map<StorageKey, string>();
+
+export function readSyncStorage(key: StorageKey): unknown {
+  try {
+    const raw = memory.get(key) ?? (typeof localStorage === 'undefined' ? null : localStorage.getItem(key));
+    return raw ? (JSON.parse(raw) as unknown) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeSyncStorage(key: StorageKey, value: unknown): void {
+  const raw = JSON.stringify(value);
+  try {
+    if (typeof localStorage === 'undefined') throw new Error('no storage');
+    localStorage.setItem(key, raw);
+    memory.delete(key);
+  } catch {
+    memory.set(key, raw);
+  }
+}
+
+const readList = (key: StorageKey): unknown[] => {
+  const v = readSyncStorage(key);
+  return Array.isArray(v) ? v : [];
+};
+const ofAccount = (account?: string) => (v: { account?: string }) => !account || !v.account || v.account === account;
+
+export const readTombstones = (account?: string): SyncTombstone[] =>
+  validTombstones(readList(SYNC_STORAGE_KEYS.tombstones) as SyncTombstone[]).filter(ofAccount(account));
+
+/** Call after every `removeFromLibrary` the user asked for. */
+export function recordTombstone(mediaId: string, account?: string, deletedAt: number = Date.now()): void {
+  if (!mediaId) return;
+  const others = readTombstones().filter((t) => t.mediaId !== mediaId || t.account !== account);
+  writeSyncStorage(SYNC_STORAGE_KEYS.tombstones, [...others, { mediaId, deletedAt, account }]);
+}
+
+/** Replaces the account's tombstones with `result.tombstones`. */
+export function saveTombstones(tombstones: readonly SyncTombstone[], account?: string): void {
+  const others = account ? readTombstones().filter((t) => t.account && t.account !== account) : [];
+  writeSyncStorage(SYNC_STORAGE_KEYS.tombstones, [...others, ...tombstones.map((t) => ({ ...t, account }))]);
+}
+
+export const readPendingOps = (account?: string): PendingOp[] => readList(SYNC_STORAGE_KEYS.pendingOps).filter(isPendingOp).filter(ofAccount(account));
+
+export function queuePendingOp(op: PendingOp): void {
+  writeSyncStorage(SYNC_STORAGE_KEYS.pendingOps, enqueuePendingOp(readPendingOps(), op));
+}
+
+/** Call with the same list given to `reconcileSyncState`, once the push was accepted. */
+export function confirmPendingOps(sent: readonly PendingOp[]): void {
+  writeSyncStorage(SYNC_STORAGE_KEYS.pendingOps, acknowledgePendingOps(readPendingOps(), sent));
+}
+
+export function readAppliedLedger(): AppliedLedger {
+  const v = readSyncStorage(SYNC_STORAGE_KEYS.applied) as Partial<AppliedLedger> | null;
+  return { library: { ...v?.library }, progress: { ...v?.progress } };
+}
+export const saveAppliedLedger = (ledger: AppliedLedger): void => writeSyncStorage(SYNC_STORAGE_KEYS.applied, ledger);
+
+const SNOOZE_MS = 7 * 24 * 60 * 60_000;
+
+function snoozes(now: number): Record<string, number> {
+  const v = readSyncStorage(SYNC_STORAGE_KEYS.snoozed);
+  if (!v || typeof v !== 'object') return {};
+  return Object.fromEntries(Object.entries(v as Record<string, unknown>).filter((e): e is [string, number] => num(e[1]) > now));
+}
+/** Ids the user chose to skip; they come back after a week. */
+export const readSnoozedInterventions = (now: number = Date.now()): string[] => Object.keys(snoozes(now));
+export function snoozeIntervention(id: string, now: number = Date.now()): void {
+  writeSyncStorage(SYNC_STORAGE_KEYS.snoozed, { ...snoozes(now), [id]: now + SNOOZE_MS });
+}

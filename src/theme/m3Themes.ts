@@ -51,25 +51,42 @@ const AMOLED_OVERRIDE: Partial<M3ColorScheme> = {
   onBackground: '#FFFFFF',
   surface: '#000000',
   onSurface: '#FFFFFF',
-  // Containers cannot be pure black: content scrolls behind the navigation bar.
-  surfaceVariant: '#0C0C0C',
+  // Containers cannot be pure black: content scrolls behind the navigation bar, and cards
+  // (`surfaceContainerLow`) need a visible edge. Each tier stays lighter than the one before.
+  surfaceVariant: '#171514',
   surfaceContainerLowest: '#0C0C0C',
-  surfaceContainerLow: '#0C0C0C',
-  surfaceContainer: '#0C0C0C',
-  surfaceContainerHigh: '#131313',
-  surfaceContainerHighest: '#1B1B1B',
+  surfaceContainerLow: '#141211',
+  surfaceContainer: '#171514',
+  surfaceContainerHigh: '#1F1C1B',
+  surfaceContainerHighest: '#292624',
 };
 
-/** Yotsuba's light secondary text, a little darker than upstream so it stays readable on tinted cards. */
+/**
+ * Where Kaniyomi departs from the upstream palettes, which stay a 1:1 port. Most of these are label
+ * colors below 4.5:1 (WCAG AA) on their own container.
+ */
+const DARK_OVERRIDE: Partial<Record<M3ThemeId, Partial<M3ColorScheme>>> = {
+  // Upstream repeats `primaryContainer` here, which leaves tonal buttons without a tier of their own.
+  kaniyomi: { secondaryContainer: '#5D4037', onSecondaryContainer: '#FFDBCF' },
+  midnight: { onSecondaryContainer: '#FFD9E1' },
+  lavender: { onPrimaryContainer: '#1F0057', onSecondaryContainer: '#E9DDFF' },
+  nord: { onSecondaryContainer: '#ECEFF4' },
+};
 const LIGHT_OVERRIDE: Partial<Record<M3ThemeId, Partial<M3ColorScheme>>> = {
+  // Secondary text a little darker than upstream, so it stays readable on tinted cards.
   kaniyomi: { onSurfaceVariant: '#4A3B36' },
+  strawberry: { onSecondaryContainer: '#FFFFFF' },
+  midnight: { onSecondaryContainer: '#3E001D' },
+  lavender: { onPrimaryContainer: '#FFFFFF', onSecondaryContainer: '#23005C' },
+  teal: { onSecondaryContainer: '#00403F' },
+  monochrome: { onSecondaryContainer: '#000000' },
 };
 
 /** Resolves the concrete scheme. `amoledBlack` only affects dark. */
 export function getM3Scheme(themeId: M3ThemeId, isDark: boolean, amoledBlack = false): M3ColorScheme {
   const palette = M3_THEMES[themeId] ?? M3_THEMES[DEFAULT_M3_THEME];
   if (!isDark) return { ...palette.light, ...LIGHT_OVERRIDE[palette.id] };
-  return amoledBlack ? { ...palette.dark, ...AMOLED_OVERRIDE } : palette.dark;
+  return { ...palette.dark, ...DARK_OVERRIDE[palette.id], ...(amoledBlack && AMOLED_OVERRIDE) };
 }
 
 const kebab = (role: string) => role.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);

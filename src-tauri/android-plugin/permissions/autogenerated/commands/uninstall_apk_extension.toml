@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-uninstall-apk-extension"
+description = "Enables the uninstall_apk_extension command without any pre-configured scope."
+commands.allow = ["uninstall_apk_extension"]
+
+[[permission]]
+identifier = "deny-uninstall-apk-extension"
+description = "Denies the uninstall_apk_extension command without any pre-configured scope."
+commands.deny = ["uninstall_apk_extension"]

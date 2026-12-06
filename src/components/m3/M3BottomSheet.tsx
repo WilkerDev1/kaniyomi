@@ -1,5 +1,6 @@
 import { useRef, useState, type PointerEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { cn } from '@/lib/cn';
 import { useModalLayer } from './useModalLayer';
 
@@ -17,6 +18,10 @@ export interface M3BottomSheetProps {
 
 /** Modal sheet: 28px top corners, drag handle (drag down to dismiss), max 640px on wide screens. */
 export function M3BottomSheet({ open, ...props }: M3BottomSheetProps) {
+  useBackHandler(open, BACK_PRIORITY.MODAL, () => {
+    props.onClose();
+    return true;
+  });
   // Mounting the content per opening resets any leftover drag offset.
   return open ? createPortal(<Sheet {...props} />, document.body) : null;
 }

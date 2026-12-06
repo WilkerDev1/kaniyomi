@@ -7,20 +7,24 @@
  * Exports other screens can use:
  *  - `ExtensionsView({ active })`            → standalone screen (`extensions` route).
  *  - `ExtensionsPanel({ mediaType, query })` → the list alone, embedded by BrowseView.
+ *  - `useExtensionInstaller()`               → install / uninstall / import, owned by the host screen.
+ *  - `LanguageFilterSheet`                   → the only language filter of Fuentes and Extensiones.
  *  - `RepoManagerDialog`, `SuwayomiDialog`   → dialogs of the `⋮` menu.
  *  - `openSourceInBrowse(sourceId, tab?)`    → asks BrowseView to open a source catalogue. The
  *    caller still has to `navigate('browse')`; it works even if BrowseView was never mounted.
  */
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import {
   ArrowLeft,
   BookOpen,
   Clapperboard,
+  Cloud,
   Download,
   EllipsisVertical,
   ExternalLink,
   FileCode2,
+  Filter,
   Info,
   Link2,
   LoaderCircle,
@@ -29,21 +33,28 @@ import {
   RefreshCw,
   Search,
   ShieldCheck,
+  Smartphone,
   Trash2,
+  TriangleAlert,
   Wifi,
   WifiOff,
   X,
   type LucideIcon,
 } from 'lucide-react';
-import type { ExtensionHealth, ExtensionMeta, ExternalRepoConfig, ExternalRepoExtension, MediaType } from '@shared/types';
+import type { ApkExtensionInstallResult, ExtensionHealth, ExtensionMeta, ExternalRepoConfig, ExternalRepoExtension, MediaType } from '@shared/types';
 import { useApp } from '@/context/AppContext';
 import { DEFAULT_SUWAYOMI_URL, isSuwayomiBridgeUrl, suwayomiTokenFor, useSocial } from '@/lib/socialClient';
 import { api, errorMessage, isMobileRuntimeActive } from '@/lib/api';
+import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { useAsync, useDismiss } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
 import { formatCount, hashHue, hostOf } from '@/lib/format';
-import { usePreference } from '@/lib/preferences';
+import { usePreference, usePreferences } from '@/lib/preferences';
+import { parseSourceId } from '@/lib/syncResolver';
+import { customSuwayomiToken } from '@/views/settings/sync';
 import { ErrorState, Switch } from '@/components/ui';
+import { M3BottomSheet } from '@/components/m3/M3BottomSheet';
+import { M3Divider, M3ListItem } from '@/components/m3/M3ListItem';
 import { useModalLayer } from '@/components/m3/useModalLayer';
 
 /* ═════════════════════ Shared stores ═════════════════════ */
@@ -92,8 +103,17 @@ export function useStore<T>(store: Store<T>): T {
 
 /** Ids of the sources pinned in «Fuentes». */
 export const pinnedStore = createStore<string[]>([], 'browse.pinned');
-/** Language codes hidden from «Fuentes» (`baseLang` values). */
-export const hiddenLangsStore = createStore<string[]>([], 'browse.hiddenLangs');
+/** Always first in «Filtrar idiomas», and the only ones on until the user changes it. */
+const MAIN_LANGS = ['es', 'es-419', 'en', 'all'];
+/** Languages shown in Fuentes and Extensiones, anime and manga alike (`langKey` values). */
+export const enabledLangsStore = createStore<string[]>(MAIN_LANGS, 'browse.enabledLangs');
+
+/** The funnel is tinted while the filter differs from its defaults: those languages, +18 hidden. */
+export function useLangFilterActive(): boolean {
+  const enabled = useStore(enabledLangsStore);
+  const hideNsfw = usePreference('hideNsfwSources');
+  return !hideNsfw || new Set(enabled).size !== MAIN_LANGS.length || MAIN_LANGS.some((l) => !enabled.includes(l));
+}
 
 export type CatalogTab = 'popular' | 'latest' | 'search';
 export interface OpenSourceRequest {
@@ -114,6 +134,16 @@ export function baseLang(lang: string | undefined): string {
   return l.split(/[-_]/)[0];
 }
 
+/** One switch of «Filtrar idiomas»: regional variants count apart (`es-419`, `pt-br`), as in Mihon. */
+export function langKey(lang: string | undefined): string {
+  const l = String(lang ?? '').toLowerCase().replace('_', '-');
+  const base = baseLang(l);
+  if (base === 'all' || base === 'en') return base;
+  if (l === 'es-la' || l === 'es-419') return 'es-419';
+  if (base === 'es') return 'es';
+  return l === 'localsourcelang' ? 'other' : l;
+}
+
 const langNames = (() => {
   try {
     return new Intl.DisplayNames(['es'], { type: 'language' });
@@ -126,6 +156,7 @@ export function langName(lang: string | undefined): string {
   const l = String(lang ?? '').toLowerCase();
   if (baseLang(l) === 'all') return 'Multi';
   if (l === 'es') return 'Español';
+  if (langKey(l) === 'es-419') return 'Español (Latinoamérica)';
   if (l === 'en') return 'English';
   if (l === 'other' || l === 'localsourcelang') return 'Otro';
   try {
@@ -203,7 +234,8 @@ export function M3Button({
       disabled={disabled || loading}
       onClick={onClick}
       className={cn(
-        'inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded-full text-[14px] font-medium whitespace-nowrap transition-colors disabled:opacity-40',
+        // `after` stretches the 40px pill to a 48px touch target.
+        'relative inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded-full after:absolute after:inset-x-0 after:-inset-y-1 text-[14px] font-medium whitespace-nowrap transition-colors disabled:opacity-40',
         variant === 'text' && 'px-3 text-(--md-primary) hover:bg-(--md-primary)/8 active:bg-(--md-primary)/12',
         variant === 'danger' && 'px-3 text-(--md-error) hover:bg-(--md-error)/8',
         variant === 'filled' && 'bg-(--md-primary) px-5 text-(--md-on-primary) hover:opacity-90',
@@ -235,9 +267,20 @@ export function M3Chip({ selected, onClick, children }: { selected: boolean; onC
   );
 }
 
+/** System Back does the same as the header's arrow. Screens kept mounted but hidden let the press through. */
+function useHeaderBack(ref: RefObject<HTMLElement | null>, onBack?: () => void) {
+  useBackHandler(Boolean(onBack), BACK_PRIORITY.SUBVIEW, () => {
+    if (!onBack || !ref.current?.offsetParent) return false;
+    onBack();
+    return true;
+  });
+}
+
 export function M3TopBar({ title, subtitle, onBack, children }: { title: ReactNode; subtitle?: ReactNode; onBack?: () => void; children?: ReactNode }) {
+  const ref = useRef<HTMLElement>(null);
+  useHeaderBack(ref, onBack);
   return (
-    <header className={cn('flex h-16 shrink-0 items-center gap-1 bg-(--md-surface) pr-1.5', onBack ? 'pl-1.5' : 'pl-4')}>
+    <header ref={ref} className={cn('flex h-16 shrink-0 items-center gap-1 bg-(--md-surface) pr-1.5', onBack ? 'pl-1.5' : 'pl-4')}>
       {onBack && <M3IconButton icon={ArrowLeft} label="Volver" onClick={onBack} className="text-(--md-on-surface)" />}
       <div className="flex min-w-0 flex-1 flex-col">
         <h1 className="truncate text-[21px] leading-tight font-normal tracking-normal text-(--md-on-surface)">{title}</h1>
@@ -265,9 +308,16 @@ export function M3SearchBar({
   autoFocus?: boolean;
 }) {
   const ref = useRef<HTMLInputElement>(null);
+  useHeaderBack(ref, onBack);
   return (
     <form
       role="search"
+      onKeyDown={(e) => {
+        if (e.key !== 'Escape' || e.nativeEvent.isComposing) return;
+        e.preventDefault();
+        e.stopPropagation();
+        onBack();
+      }}
       className="flex h-16 shrink-0 items-center gap-1 bg-(--md-surface) px-1.5"
       onSubmit={(e) => {
         e.preventDefault();
@@ -362,7 +412,7 @@ export function M3Tabs<T extends string>({
               onClick={() => onChange(t.value)}
               className={cn(
                 'relative h-12 shrink-0 px-4 text-[14px] font-medium whitespace-nowrap transition-colors focus-visible:-outline-offset-2',
-                on ? 'text-(--md-primary)' : 'text-(--md-on-surface) hover:bg-(--md-on-surface)/5',
+                on ? 'text-(--md-primary)' : 'text-(--md-on-surface-variant) hover:bg-(--md-on-surface)/5',
               )}
             >
               {t.label}
@@ -398,6 +448,10 @@ export interface M3MenuItem {
 export function M3Menu({ items }: { items: M3MenuItem[] }) {
   const [open, setOpen] = useState(false);
   const ref = useDismiss(open, () => setOpen(false));
+  useBackHandler(open, BACK_PRIORITY.MODAL, () => {
+    setOpen(false);
+    return true;
+  });
   return (
     <div ref={ref} className="relative">
       <M3IconButton icon={EllipsisVertical} label="Más opciones" onClick={() => setOpen((o) => !o)} />
@@ -440,6 +494,10 @@ export function M3Dialog({
   actions?: ReactNode;
 }) {
   const panelRef = useModalLayer(open, onClose);
+  useBackHandler(open, BACK_PRIORITY.MODAL, () => {
+    onClose();
+    return true;
+  });
   if (!open) return null;
   return createPortal(
     <div className="fixed inset-0 z-[70] flex items-center justify-center p-6">
@@ -587,36 +645,77 @@ function hostKey(url: string): string {
   }
 }
 
-const isNativeBuiltIn = (e: ExtensionMeta) => Boolean(e.isBuiltIn) && e.sourceOrigin !== 'suwayomi';
+/** Sources that live outside Kaniyomi's own runtime: a Suwayomi server or an Android APK. */
+const isExternal = (e: ExtensionMeta) => e.sourceOrigin === 'suwayomi' || e.sourceOrigin === 'apk';
+const isNativeBuiltIn = (e: ExtensionMeta) => Boolean(e.isBuiltIn) && !isExternal(e);
+/** Extensions written in .ts / .js and imported by the user. */
+const isImported = (e: ExtensionMeta) => !e.isBuiltIn && !isExternal(e);
 export const isEnabled = (e: ExtensionMeta) => e.enabled !== false;
-/** Built-ins count as installed while enabled; Suwayomi and user extensions always do. */
+/** Built-ins count as installed while enabled; the rest always do. */
 const isInstalled = (e: ExtensionMeta) => isEnabled(e) || !isNativeBuiltIn(e);
 
-/** Built-in Kaniyomi engines that cover a Mihon / Aniyomi repo entry (by name or site). */
-export function matchNativeEngines(repoExt: ExternalRepoExtension, extensions: ExtensionMeta[]): ExtensionMeta[] {
-  const names = new Set([repoExt.name, ...repoExt.sources.map((s) => s.name)].map(nameKey).filter(Boolean));
-  const hosts = new Set(repoExt.sources.map((s) => hostKey(s.baseUrl)).filter(Boolean));
-  const langs = new Set([repoExt.lang, ...repoExt.sources.map((s) => s.lang)].map(baseLang));
-  return extensions.filter(
-    (e) =>
-      isNativeBuiltIn(e) &&
-      e.type === repoExt.type &&
-      (langs.has('all') || baseLang(e.lang) === 'all' || langs.has(baseLang(e.lang))) &&
-      (names.has(nameKey(e.name)) || hosts.has(hostKey(e.baseUrl))),
-  );
+type NativeMatcher = (repoExt: ExternalRepoExtension) => ExtensionMeta[];
+
+/** Finds the built-in Kaniyomi engines that cover a Mihon / Aniyomi repo entry (by name or site). */
+function nativeMatcher(extensions: ExtensionMeta[]): NativeMatcher {
+  const engines = extensions.filter(isNativeBuiltIn).map((ext) => ({ ext, name: nameKey(ext.name), host: hostKey(ext.baseUrl), lang: baseLang(ext.lang) }));
+  return (repoExt) => {
+    const names = new Set([repoExt.name, ...repoExt.sources.map((s) => s.name)].map(nameKey).filter(Boolean));
+    const hosts = new Set(repoExt.sources.map((s) => hostKey(s.baseUrl)).filter(Boolean));
+    const langs = new Set([repoExt.lang, ...repoExt.sources.map((s) => s.lang)].map(baseLang));
+    return engines
+      .filter((e) => e.ext.type === repoExt.type && (langs.has('all') || e.lang === 'all' || langs.has(e.lang)) && (names.has(e.name) || hosts.has(e.host)))
+      .map((e) => e.ext);
+  };
+}
+
+/** Repo entries not covered yet by an enabled native engine, an installed APK or a Suwayomi source. */
+function notInstalled(entries: ExternalRepoExtension[], extensions: ExtensionMeta[], match: NativeMatcher): ExternalRepoExtension[] {
+  const suwayomi = new Set(extensions.filter((e) => e.type === 'manga' && e.sourceOrigin === 'suwayomi').map((e) => parseSourceId(e.id).numericId));
+  const apks = new Set(extensions.filter((e) => e.sourceOrigin === 'apk').map((e) => e.apkPkg));
+  return entries.filter((ext) => !apks.has(ext.pkg) && !(ext.type === 'manga' && ext.sources.some((s) => suwayomi.has(String(s.id)))) && !match(ext).some(isEnabled));
 }
 
 /** Suwayomi publishes every source under the same numeric id the Mihon index uses. */
-const suwayomiIds = (repoExt: ExternalRepoExtension) => new Set(repoExt.sources.map((s) => `suwayomi:${s.id}`));
+const suwayomiIds = (repoExt: ExternalRepoExtension) => new Set(repoExt.sources.map((s) => String(s.id)));
+const suwayomiTokenOf = (url: string) => suwayomiTokenFor(url) || customSuwayomiToken(url);
 
 /* ═════════════════════ External repo catalogues ═════════════════════ */
 
 const catalogCache = new Map<string, ExternalRepoExtension[]>();
+/** Downloads in progress, shared by the list and the language filter. */
+const catalogRequests = new Map<string, Promise<ExternalRepoExtension[]>>();
 /** Bumped when repositories are added, removed or re-downloaded. */
 const repoVersionStore = createStore(0);
 
+function loadCatalog(repoId: string): Promise<ExternalRepoExtension[]> {
+  const cached = catalogCache.get(repoId);
+  if (cached) return Promise.resolve(cached);
+  const running = catalogRequests.get(repoId);
+  if (running) return running;
+  const request: Promise<ExternalRepoExtension[]> = api()
+    .fetchExternalRepoCatalog(repoId)
+    .then((list) => {
+      // A reload asked meanwhile owns the cache now.
+      if (catalogRequests.get(repoId) === request) catalogCache.set(repoId, list);
+      return list;
+    })
+    .finally(() => {
+      if (catalogRequests.get(repoId) === request) catalogRequests.delete(repoId);
+    });
+  catalogRequests.set(repoId, request);
+  return request;
+}
+
+/** Everything the enabled repositories list. One that cannot be read is left out. */
+export async function loadRepoEntries(type?: MediaType): Promise<ExternalRepoExtension[]> {
+  const repos = (await api().listExternalRepos()).filter((r) => r.enabled !== false && (!type || r.type === type));
+  return (await Promise.all(repos.map((r) => loadCatalog(r.id).catch(() => [])))).flat();
+}
+
 function reloadCatalogs(): void {
   catalogCache.clear();
+  catalogRequests.clear();
   repoVersionStore.set(repoVersionStore.get() + 1);
 }
 
@@ -654,11 +753,7 @@ function useRepoCatalogs(mediaType: MediaType): CatalogState {
         const lists = await Promise.all(
           repos.map(async (repo) => {
             try {
-              const cached = catalogCache.get(repo.id);
-              if (cached) return cached;
-              const list = await api().fetchExternalRepoCatalog(repo.id);
-              catalogCache.set(repo.id, list);
-              return list;
+              return await loadCatalog(repo.id);
             } catch (err) {
               errors.push({ repo: repo.name, message: errorMessage(err) });
               return [];
@@ -684,12 +779,83 @@ function useRepoCatalogs(mediaType: MediaType): CatalogState {
   return state;
 }
 
+/* ═════════════════════ Language filter ═════════════════════ */
+
+/** The one language filter of Explorar: shared by Fuentes and Extensiones, anime and manga. */
+export function LanguageFilterSheet({ open, onClose }: { open: boolean; onClose: () => void }) {
+  return (
+    <M3BottomSheet open={open} onClose={onClose} title="Filtrar idiomas">
+      <LanguageFilterList />
+    </M3BottomSheet>
+  );
+}
+
+function LanguageFilterList() {
+  const { extensions } = useApp();
+  const [prefs, setPrefs] = usePreferences();
+  const enabled = useStore(enabledLangsStore);
+  const anime = useRepoCatalogs('anime');
+  const manga = useRepoCatalogs('manga');
+  const loading = anime.loading || manga.loading;
+
+  /** Every known language with what it has to offer: installed plus available. */
+  const langs = useMemo(() => {
+    const count = new Map(MAIN_LANGS.map((l) => [l, 0]));
+    for (const { lang } of [...extensions, ...notInstalled([...anime.entries, ...manga.entries], extensions, nativeMatcher(extensions))]) {
+      count.set(langKey(lang), (count.get(langKey(lang)) ?? 0) + 1);
+    }
+    const rank = (l: string) => (MAIN_LANGS.includes(l) ? MAIN_LANGS.indexOf(l) : MAIN_LANGS.length);
+    return [...count].sort(([a], [b]) => rank(a) - rank(b) || langName(a).localeCompare(langName(b), 'es'));
+  }, [extensions, anime.entries, manga.entries]);
+
+  return (
+    <>
+      <div className="sticky top-0 z-10 flex items-center gap-2 bg-md-surface-container-low px-6 pb-3">
+        <M3Button variant="tonal" onClick={() => enabledLangsStore.set(MAIN_LANGS)}>
+          Predeterminados
+        </M3Button>
+        {/* Languages still downloading would be left out. */}
+        <M3Button variant="tonal" disabled={loading} onClick={() => enabledLangsStore.set([...new Set([...enabled, ...langs.map(([l]) => l)])])}>
+          Activar todos
+        </M3Button>
+        {loading && <LoaderCircle size={18} aria-label="Cargando idiomas" className="mr-2 ml-auto animate-spin text-md-on-surface-variant" />}
+      </div>
+      {langs.map(([lang, n]) => (
+        <M3ListItem
+          key={lang}
+          title={
+            <>
+              {langName(lang)} {n > 0 && <span className="text-md-on-surface-variant">({formatCount(n)})</span>}
+            </>
+          }
+          className="px-2"
+          checked={enabled.includes(lang)}
+          onCheckedChange={(on) => enabledLangsStore.set(on ? [...enabled, lang] : enabled.filter((l) => l !== lang))}
+        />
+      ))}
+      <M3Divider className="my-2" />
+      <M3ListItem className="px-2" title="Mostrar contenido +18" checked={!prefs.hideNsfwSources} onCheckedChange={(on) => setPrefs({ hideNsfwSources: !on })} />
+    </>
+  );
+}
+
 /* ═════════════════════ Installer ═════════════════════ */
 
 const MAX_EXTENSION_BYTES = 512 * 1024;
 
+/**
+ * How a repo entry gets installed here:
+ *  - `native`   a built-in engine already covers the site: no APK, no account.
+ *  - `apk`      Android loads the APK itself. With the bridge on, manga asks where to install it.
+ *  - `suwayomi` the bridge runs it on a server (manga only).
+ *  - `none`     not on this device: explain the alternatives.
+ */
+type InstallRoute = 'native' | 'apk' | 'suwayomi' | 'none';
+
 type Notice =
+  | { kind: 'where'; ext: ExternalRepoExtension }
   | { kind: 'apk'; ext: ExternalRepoExtension; reason?: string }
+  | { kind: 'apk-failed'; ext: ExternalRepoExtension; reason: string }
   | { kind: 'uninstall'; ext: ExtensionMeta }
   | null;
 
@@ -697,8 +863,13 @@ type Notice =
  * Every install / uninstall path. Each one stores the list returned by the backend in the app
  * context before reporting success, so «Instaladas» and «Fuentes» change in the same frame.
  */
-function useExtensionInstaller() {
-  const { extensions, setExtensions, settings, pingAllExtensions, openSettings, toast, isMobile } = useApp();
+export function useExtensionInstaller() {
+  const { extensions, setExtensions, settings, pingAllExtensions, openSyncSettings, toast, isMobile, isDesktop, appInfo } = useApp();
+  // `isDesktop` means «inside Tauri», phones included; the user agent answers before `appInfo` does.
+  const isAndroid = appInfo?.platform.toLowerCase() === 'android' || (isDesktop && /android/i.test(navigator.userAgent));
+  const match = useMemo(() => nativeMatcher(extensions), [extensions]);
+  const bridged = (ext: ExternalRepoExtension) => ext.type === 'manga' && Boolean(settings?.suwayomiEnabled);
+  const routeOf = (ext: ExternalRepoExtension): InstallRoute => (match(ext).length > 0 ? 'native' : isAndroid ? 'apk' : bridged(ext) ? 'suwayomi' : 'none');
   const hideNsfw = usePreference('hideNsfwSources');
   const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
   const [notice, setNotice] = useState<Notice>(null);
@@ -733,7 +904,7 @@ function useExtensionInstaller() {
    * result of a tap, so this is also where imported code becomes trusted to run inside the app.
    */
   const enable = async (targets: ExtensionMeta[]): Promise<void> => {
-    const custom = targets.filter((t) => !t.isBuiltIn && t.sourceOrigin !== 'suwayomi');
+    const custom = targets.filter(isImported);
     if (custom.length > 0 && isMobileRuntimeActive()) {
       const { trustCustomExtension } = await import('../../packages/mobile-runtime');
       for (const t of custom) await trustCustomExtension(t.id);
@@ -745,15 +916,13 @@ function useExtensionInstaller() {
     if (missing) throw new Error(`No se pudo activar ${missing.name}. Recarga las extensiones e inténtalo de nuevo.`);
   };
 
-  /** A fresh install must never stay invisible in «Fuentes» because of a language filter. */
+  /** A fresh install must never stay invisible in «Fuentes» because of the language filter. */
   const announce = (installed: ExtensionMeta[], message: string) => {
-    const hidden = hiddenLangsStore.get();
-    if (installed.length > 0 && installed.every((e) => hidden.includes(baseLang(e.lang)))) {
-      const langs = new Set(installed.map((e) => baseLang(e.lang)));
-      hiddenLangsStore.set(hidden.filter((l) => !langs.has(l)));
-    }
+    const on = enabledLangsStore.get();
+    const langs = installed.map((e) => langKey(e.lang));
+    if (langs.length > 0 && !langs.some((l) => on.includes(l))) enabledLangsStore.set([...new Set([...on, ...langs])]);
     const filtered = hideNsfw && installed.length > 0 && installed.every((e) => e.nsfw);
-    toast(filtered ? `${message}. No se ve en Fuentes mientras ocultes las +18 (filtro de Explorar).` : message, 'success');
+    toast(filtered ? `${message}. No se ve en Fuentes mientras ocultes el contenido +18 (⋮ → Filtrar idiomas).` : message, 'success');
     void pingAllExtensions();
   };
 
@@ -763,49 +932,69 @@ function useExtensionInstaller() {
       announce([ext], isNativeBuiltIn(ext) ? `${ext.name} instalada en Fuentes nativas` : `${ext.name} activada en Fuentes`);
     });
 
+  const installEngines = async (engines: ExtensionMeta[]) => {
+    const preferred = (settings?.preferredLangs ?? []).map((l) => baseLang(String(l)));
+    const inMyLangs = engines.filter((e) => preferred.includes(baseLang(e.lang)));
+    const targets = inMyLangs.length > 0 ? inMyLangs : engines;
+    await enable(targets);
+    const names = targets.map((t) => t.name).join(' y ');
+    announce(targets, `${names} ${targets.length > 1 ? 'instaladas' : 'instalada'} en Fuentes nativas`);
+  };
+
+  /** Android: downloads the APK and loads its sources inside Kaniyomi. */
+  const installApk = async (ext: ExternalRepoExtension) => {
+    const name = repoDisplayName(ext.name);
+    const { apkUrl, pkg, type, lang, version, iconUrl } = ext;
+    const res = await api()
+      .installApkExtension({ apkUrl, pkg, name, type, lang, version, iconUrl })
+      .catch((err): ApkExtensionInstallResult => ({ ok: false, installed: false, sources: [], error: errorMessage(err) }));
+    if (!res.ok || res.sources.length === 0) {
+      setNotice({ kind: 'apk-failed', ext, reason: res.error || res.message || 'El APK no contiene ninguna fuente compatible.' });
+      return;
+    }
+    const ids = new Set(res.sources.map((e) => e.id));
+    const added = (await reload()).filter((e) => ids.has(e.id));
+    // Switched off before an earlier uninstall.
+    const disabled = added.filter((e) => !isEnabled(e));
+    if (disabled.length > 0) await enable(disabled);
+    announce(res.sources, `${name} instalada (${res.sources.length === 1 ? '1 fuente' : `${res.sources.length} fuentes`})`);
+  };
+
+  const installOnSuwayomi = async (ext: ExternalRepoExtension) => {
+    if (!settings) return;
+    const name = repoDisplayName(ext.name);
+    const status = await api()
+      .testSuwayomiConnection(settings.suwayomiUrl, suwayomiTokenOf(settings.suwayomiUrl))
+      .catch((err) => ({ ok: false, error: errorMessage(err) }));
+    if (!status.ok) {
+      const reason = status.error || 'sin respuesta del servidor';
+      if (isAndroid) throw new Error(`El puente Suwayomi no responde: ${reason}`);
+      setNotice({ kind: 'apk', ext, reason });
+      return;
+    }
+    const before = new Set(extensions.map((e) => e.id));
+    const res = await api().installSuwayomiExtension(ext.pkg);
+    if (!res.ok) throw new Error(res.error || `Suwayomi no pudo instalar ${name}.`);
+    const list = await reload();
+    const ids = suwayomiIds(ext);
+    const added = list.filter((e) => e.sourceOrigin === 'suwayomi' && (ids.has(parseSourceId(e.id).numericId ?? '') || !before.has(e.id)));
+    if (added.length === 0) {
+      toast(`Suwayomi instaló ${name}, pero todavía no publica sus fuentes. Recarga en unos segundos.`, 'info');
+      return;
+    }
+    const disabled = added.filter((e) => !isEnabled(e));
+    if (disabled.length > 0) await enable(disabled);
+    announce(added, `${name} instalada en Fuentes Manga`);
+  };
+
   const installRepoEntry = (ext: ExternalRepoExtension) =>
     run(ext.pkg, async () => {
-      const name = repoDisplayName(ext.name);
-
-      // a) A built-in engine already covers this site: no APK, no account.
-      const engines = matchNativeEngines(ext, extensions);
-      if (engines.length > 0) {
-        const preferred = (settings?.preferredLangs ?? []).map((l) => baseLang(String(l)));
-        const inMyLangs = engines.filter((e) => preferred.includes(baseLang(e.lang)));
-        const targets = inMyLangs.length > 0 ? inMyLangs : engines;
-        await enable(targets);
-        const names = targets.map((t) => t.name).join(' y ');
-        announce(targets, `${names} ${targets.length > 1 ? 'instaladas' : 'instalada'} en Fuentes nativas`);
-        return;
-      }
-
-      // c) Suwayomi only runs manga extensions, and only when the bridge answers.
-      if (ext.type !== 'manga' || !settings?.suwayomiEnabled) {
-        setNotice({ kind: 'apk', ext });
-        return;
-      }
-      const status = await api()
-        .testSuwayomiConnection(settings.suwayomiUrl, suwayomiTokenFor(settings.suwayomiUrl))
-        .catch((err) => ({ ok: false, error: errorMessage(err) }));
-      if (!status.ok) {
-        setNotice({ kind: 'apk', ext, reason: status.error || 'sin respuesta del servidor' });
-        return;
-      }
-
-      // b) Install on the connected Suwayomi.
-      const before = new Set(extensions.map((e) => e.id));
-      const res = await api().installSuwayomiExtension(ext.pkg);
-      if (!res.ok) throw new Error(res.error || `Suwayomi no pudo instalar ${name}.`);
-      const list = await reload();
-      const ids = suwayomiIds(ext);
-      const added = list.filter((e) => e.sourceOrigin === 'suwayomi' && (ids.has(e.id) || !before.has(e.id)));
-      if (added.length === 0) {
-        toast(`Suwayomi instaló ${name}, pero todavía no publica sus fuentes. Recarga en unos segundos.`, 'info');
-        return;
-      }
-      const disabled = added.filter((e) => !isEnabled(e));
-      if (disabled.length > 0) await enable(disabled);
-      announce(added, `${name} instalada en Fuentes Manga`);
+      const route = routeOf(ext);
+      if (route === 'native') await installEngines(match(ext));
+      else if (route === 'apk' && bridged(ext)) setNotice({ kind: 'where', ext });
+      else if (route === 'apk') await installApk(ext);
+      else if (route === 'suwayomi') await installOnSuwayomi(ext);
+      else setNotice({ kind: 'apk', ext });
     });
 
   const importFile = (file: File) =>
@@ -823,7 +1012,7 @@ function useExtensionInstaller() {
       const res = await api().installSharedExtension({ fileName, code });
       const list = await reload();
       const wanted = res.extension?.id ?? codeId;
-      const ext = list.find((e) => e.id === wanted) ?? list.find((e) => !before.has(e.id) && e.sourceOrigin !== 'suwayomi');
+      const ext = list.find((e) => e.id === wanted) ?? list.find((e) => !before.has(e.id) && !isExternal(e));
       if (!ext) {
         throw new Error(`«${fileName}» se guardó, pero no carga: debe exportar por defecto una clase KaniyomiMangaSource o KaniyomiAnimeSource.`);
       }
@@ -837,15 +1026,21 @@ function useExtensionInstaller() {
       toast(isNativeBuiltIn(ext) ? `${ext.name} desinstalada. La tienes en Disponibles.` : `${ext.name} desactivada`);
     });
 
-  const uninstallCustom = (ext: ExtensionMeta) =>
+  /** Sources that leave together with `ext`: one APK may publish one per language. */
+  const siblings = (ext: ExtensionMeta) => (ext.apkPkg ? extensions.filter((e) => e.apkPkg === ext.apkPkg) : [ext]);
+
+  const uninstall = (ext: ExtensionMeta) =>
     run(ext.id, async () => {
-      await api().uninstallExtension(ext.id);
+      const gone = new Set(siblings(ext).map((e) => e.id));
+      if (ext.sourceOrigin !== 'apk') await api().uninstallExtension(ext.id);
+      else if (ext.apkPkg) await api().uninstallApkExtension(ext.apkPkg);
+      else throw new Error(`No se sabe de qué APK viene ${ext.name}. Recarga las extensiones e inténtalo de nuevo.`);
       await reload();
-      pinnedStore.set(pinnedStore.get().filter((id) => id !== ext.id));
+      pinnedStore.set(pinnedStore.get().filter((id) => !gone.has(id)));
       toast(`${ext.name} desinstalada`);
     });
 
-  /** User extensions are deleted from disk (confirmed first); the rest are only switched off. */
+  /** APKs and imported files are deleted (confirmed first); the rest are only switched off. */
   const remove = (ext: ExtensionMeta) => {
     if (isNativeBuiltIn(ext) || ext.sourceOrigin === 'suwayomi') void disable(ext);
     else setNotice({ kind: 'uninstall', ext });
@@ -879,7 +1074,7 @@ function useExtensionInstaller() {
             <M3Button
               variant="danger"
               onClick={() => {
-                if (notice?.kind === 'uninstall') void uninstallCustom(notice.ext);
+                if (notice?.kind === 'uninstall') void uninstall(notice.ext);
                 close();
               }}
             >
@@ -888,14 +1083,63 @@ function useExtensionInstaller() {
           </>
         }
       >
-        Se borrará el archivo de la extensión. Tu biblioteca y tu progreso se conservan.
+        {notice?.kind === 'uninstall' && siblings(notice.ext).length > 1
+          ? `Se quitará la extensión con sus ${siblings(notice.ext).length} fuentes, también las de otros idiomas.`
+          : 'Se borrará el archivo de la extensión.'}{' '}
+        Tu biblioteca y tu progreso se conservan.
       </M3Dialog>
+      <M3Dialog
+        open={notice?.kind === 'apk-failed'}
+        onClose={close}
+        icon={TriangleAlert}
+        title={`No se pudo instalar ${notice?.kind === 'apk-failed' ? repoDisplayName(notice.ext.name) : ''}`}
+        actions={
+          notice?.kind === 'apk-failed' && (
+            <>
+              <M3Button onClick={close}>Cerrar</M3Button>
+              {bridged(notice.ext) && (
+                <M3Button
+                  onClick={() => {
+                    close();
+                    void run(notice.ext.pkg, () => installOnSuwayomi(notice.ext));
+                  }}
+                >
+                  Usar Suwayomi
+                </M3Button>
+              )}
+              <M3Button
+                variant="tonal"
+                onClick={() => {
+                  close();
+                  void run(notice.ext.pkg, () => installApk(notice.ext));
+                }}
+              >
+                Reintentar
+              </M3Button>
+            </>
+          )
+        }
+      >
+        <p>
+          Kaniyomi no pudo descargar o cargar este APK. Comprueba tu conexión; si vuelve a fallar, la extensión no es compatible con esta versión.
+        </p>
+        {notice?.kind === 'apk-failed' && <NoticeReason>{notice.reason}</NoticeReason>}
+      </M3Dialog>
+      <WhereDialog
+        ext={notice?.kind === 'where' ? notice.ext : null}
+        onClose={close}
+        onPick={(ext, where) => {
+          close();
+          void run(ext.pkg, () => (where === 'phone' ? installApk(ext) : installOnSuwayomi(ext)));
+        }}
+      />
       <ApkNotice
         notice={notice?.kind === 'apk' ? notice : null}
+        builtIn={extensions.filter((e) => e.type === 'anime' && isNativeBuiltIn(e)).map((e) => e.name)}
         onClose={close}
         onSettings={() => {
           close();
-          openSettings('browse');
+          openSyncSettings();
         }}
         onImport={() => {
           close();
@@ -905,16 +1149,63 @@ function useExtensionInstaller() {
     </>
   );
 
-  return { busy, installNative, installRepoEntry, pickFile, disable, remove, ui };
+  return { busy, routeOf, installNative, installRepoEntry, pickFile, disable, remove, ui };
 }
 
+export type ExtensionInstaller = ReturnType<typeof useExtensionInstaller>;
+
+function NoticeReason({ children }: { children: ReactNode }) {
+  return <p className="mt-3 rounded-xl bg-(--md-on-surface)/6 px-3.5 py-2.5 text-[13px] break-words">{children}</p>;
+}
+
+/** Android with the bridge on: a manga APK can run on the phone or on the server. */
+function WhereDialog({
+  ext,
+  onClose,
+  onPick,
+}: {
+  ext: ExternalRepoExtension | null;
+  onClose: () => void;
+  onPick: (ext: ExternalRepoExtension, where: 'phone' | 'suwayomi') => void;
+}) {
+  const options = [
+    { where: 'phone', icon: Smartphone, title: 'En este teléfono (APK local)', detail: 'Funciona offline y sin depender del servidor' },
+    { where: 'suwayomi', icon: Cloud, title: 'En Suwayomi (Móvil + PC)', detail: 'Disponible también en tu PC' },
+  ] as const;
+  return (
+    <M3Dialog open={ext !== null} onClose={onClose} title={ext ? `¿Dónde instalar ${repoDisplayName(ext.name)}?` : ''} actions={<M3Button onClick={onClose}>Cancelar</M3Button>}>
+      <ul className="flex flex-col gap-2">
+        {options.map(({ where, icon: Icon, title, detail }) => (
+          <li key={where}>
+            <button
+              type="button"
+              onClick={() => ext && onPick(ext, where)}
+              className="flex min-h-18 w-full items-center gap-4 rounded-2xl border border-(--md-outline-variant) px-4 py-3 text-left transition-colors hover:bg-(--md-on-surface)/8 active:bg-(--md-on-surface)/12"
+            >
+              <Icon size={24} aria-hidden className="shrink-0 text-(--md-primary)" />
+              <span className="flex min-w-0 flex-col gap-0.5">
+                <span className="text-[15.5px] text-(--md-on-surface)">{title}</span>
+                <span className="text-[13px] leading-[18px] text-(--md-on-surface-variant)">{detail}</span>
+              </span>
+            </button>
+          </li>
+        ))}
+      </ul>
+    </M3Dialog>
+  );
+}
+
+/** PC only: what to do with an Android APK that cannot be installed here. */
 function ApkNotice({
   notice,
+  builtIn,
   onClose,
   onSettings,
   onImport,
 }: {
   notice: { ext: ExternalRepoExtension; reason?: string } | null;
+  /** Names of the anime sources that ship with Kaniyomi. */
+  builtIn: string[];
   onClose: () => void;
   onSettings: () => void;
   onImport: () => void;
@@ -924,7 +1215,7 @@ function ApkNotice({
     <M3Dialog
       open={notice !== null}
       onClose={onClose}
-      title={notice ? `${repoDisplayName(notice.ext.name)} es un APK` : ''}
+      title={notice ? `${repoDisplayName(notice.ext.name)} es un APK de Android` : ''}
       actions={
         <>
           <M3Button onClick={onClose}>Cerrar</M3Button>
@@ -941,27 +1232,22 @@ function ApkNotice({
     >
       {manga ? (
         <p>
-          Esta extensión es un APK de Mihon/Aniyomi. Para usarla en Kaniyomi activa el puente Suwayomi en Ajustes → Explorar (iniciando sesión en
-          Comunidad), o instala una de las fuentes nativas integradas que funcionan sin cuenta.
+          En Kaniyomi para Android se instala con un toque. En el PC la ejecuta el puente Suwayomi: actívalo en Ajustes → Sincronización e inicia sesión en
+          Comunidad si tu servidor lo pide. Las fuentes nativas integradas funcionan sin él.
         </p>
       ) : (
         <p>
-          Esta extensión es un APK de Aniyomi, y el puente Suwayomi solo ejecuta extensiones de manga. Para ver anime en Kaniyomi instala una de las
-          fuentes nativas integradas, que funcionan sin cuenta, o importa una extensión .ts/.js.
+          En Kaniyomi para Android se instala con un toque, pero los APK de anime no funcionan en el PC. Aquí puedes usar las fuentes de anime
+          integradas{builtIn.length > 0 && ` (${builtIn.join(', ')})`} o importar una extensión .ts/.js.
         </p>
       )}
-      {notice?.reason && (
-        <p className="mt-3 rounded-xl bg-(--md-on-surface)/6 px-3.5 py-2.5 text-[13px] break-words">
-          El puente está activado, pero no responde: {notice.reason}
-        </p>
-      )}
+      {notice?.reason && <NoticeReason>El puente está activado, pero no responde: {notice.reason}</NoticeReason>}
     </M3Dialog>
   );
 }
 
 /* ═════════════════════ Extensions list ═════════════════════ */
 
-type RepoLang = 'any' | 'es' | 'en' | 'all';
 const PAGE = 50;
 
 const byName = (a: { name: string }, b: { name: string }) => a.name.localeCompare(b.name, 'es');
@@ -969,9 +1255,14 @@ const byName = (a: { name: string }, b: { name: string }) => a.name.localeCompar
 export function ExtensionsPanel({
   mediaType,
   query = '',
+  installer,
+  onFilter,
   onOpenSource,
 }: {
   mediaType: MediaType;
+  installer: ExtensionInstaller;
+  /** Opens «Filtrar idiomas». */
+  onFilter: () => void;
   /** Filter typed in the host screen's search bar. */
   query?: string;
   onOpenSource: (sourceId: string) => void;
@@ -979,13 +1270,12 @@ export function ExtensionsPanel({
   const { extensions, extensionsLoading, extensionsError, refreshExtensions, extensionHealth, settings, pingingHealth, pingAllExtensions } = useApp();
   const hideNsfw = usePreference('hideNsfwSources');
   const catalog = useRepoCatalogs(mediaType);
-  const installer = useExtensionInstaller();
-  const [lang, setLang] = useState<RepoLang>('any');
+  const enabledLangs = useStore(enabledLangsStore);
   const [limit, setLimit] = useState(PAGE);
   const [infoId, setInfoId] = useState<string | null>(null);
 
   const q = query.trim().toLowerCase();
-  useEffect(() => setLimit(PAGE), [q, lang, mediaType]);
+  useEffect(() => setLimit(PAGE), [q, enabledLangs, mediaType]);
 
   const own = useMemo(
     () =>
@@ -994,14 +1284,16 @@ export function ExtensionsPanel({
         .sort(byName),
     [extensions, mediaType, q],
   );
-  const installed = own.filter(isInstalled);
-  const available = own.filter((e) => !isInstalled(e));
+  const inMyLangs = (e: { lang: string }) => enabledLangs.includes(langKey(e.lang));
+  const allInstalled = own.filter(isInstalled);
+  const installed = allInstalled.filter(inMyLangs);
+  const available = own.filter((e) => !isInstalled(e) && inMyLangs(e));
 
-  /** Repo entries not covered yet by an enabled native engine or an installed Suwayomi source. */
-  const pending = useMemo(() => {
-    const suwayomi = new Set(extensions.filter((e) => e.sourceOrigin === 'suwayomi').map((e) => e.id));
-    return catalog.entries.filter((ext) => !ext.sources.some((s) => suwayomi.has(`suwayomi:${s.id}`)) && !matchNativeEngines(ext, extensions).some(isEnabled));
-  }, [catalog.entries, extensions]);
+  const pending = useMemo(() => notInstalled(catalog.entries, extensions, nativeMatcher(extensions)), [catalog.entries, extensions]);
+  const found = useMemo(
+    () => pending.filter((e) => !q || e.name.toLowerCase().includes(q) || e.pkg.toLowerCase().includes(q) || e.sources.some((s) => s.baseUrl.toLowerCase().includes(q))),
+    [pending, q],
+  );
 
   const matching = useMemo(() => {
     const preferred = (settings?.preferredLangs ?? ['es', 'en']).map((l) => baseLang(String(l)));
@@ -1010,11 +1302,10 @@ export function ExtensionsPanel({
       const i = preferred.indexOf(b);
       return i >= 0 ? i : b === 'all' ? preferred.length : preferred.length + 1;
     };
-    return pending
-      .filter((e) => lang === 'any' || baseLang(e.lang) === lang)
-      .filter((e) => !q || e.name.toLowerCase().includes(q) || e.pkg.toLowerCase().includes(q) || e.sources.some((s) => s.baseUrl.toLowerCase().includes(q)))
+    return found
+      .filter((e) => enabledLangs.includes(langKey(e.lang)))
       .sort((a, b) => rank(a.lang) - rank(b.lang) || repoDisplayName(a.name).localeCompare(repoDisplayName(b.name), 'es'));
-  }, [pending, lang, q, settings?.preferredLangs]);
+  }, [found, enabledLangs, settings?.preferredLangs]);
   const repoList = hideNsfw ? matching.filter((e) => !e.nsfw) : matching;
   const hiddenNsfw = matching.length - repoList.length;
 
@@ -1042,7 +1333,7 @@ export function ExtensionsPanel({
         </div>
       ) : extensionsLoading && extensions.length === 0 ? (
         <RowSkeletons />
-      ) : installed.length === 0 ? (
+      ) : installed.length === 0 && allInstalled.length > 0 ? null : installed.length === 0 ? (
         <ListNote>{q ? `Ninguna instalada coincide con «${query.trim()}».` : 'Todavía no tienes ninguna. Instala una fuente nativa de la lista de abajo: funcionan sin cuenta.'}</ListNote>
       ) : (
         <ul>
@@ -1060,6 +1351,7 @@ export function ExtensionsPanel({
           ))}
         </ul>
       )}
+      <OtherLangs count={allInstalled.length - installed.length} onClick={onFilter} />
 
       {available.length > 0 && (
         <>
@@ -1087,20 +1379,6 @@ export function ExtensionsPanel({
       <SectionHeader trailing={<M3IconButton icon={RefreshCw} size={19} label="Volver a descargar los repositorios" spinning={catalog.loading} disabled={catalog.loading} onClick={reloadCatalogs} />}>
         Disponibles · {catalog.repos.length > 0 ? catalog.repos.map((r) => r.name).join(', ') : 'Repositorios externos'}
       </SectionHeader>
-      <div className="k-noscroll flex gap-2 overflow-x-auto px-4 pb-2">
-        {(
-          [
-            ['any', 'Todos'],
-            ['es', 'Español'],
-            ['en', 'English'],
-            ['all', 'Multi'],
-          ] as const
-        ).map(([value, label]) => (
-          <M3Chip key={value} selected={lang === value} onClick={() => setLang(value)}>
-            {label}
-          </M3Chip>
-        ))}
-      </div>
       {catalog.errors.map((e) => (
         <ListNote key={e.repo}>
           No se pudo leer {e.repo}: {e.message}
@@ -1109,17 +1387,20 @@ export function ExtensionsPanel({
       {catalog.loading ? (
         <RowSkeletons />
       ) : repoList.length === 0 ? (
-        catalog.errors.length === 0 && (
+        catalog.errors.length === 0 &&
+        (hiddenNsfw === 0 || catalog.repos.length === 0) && (
           <ListNote>
             {catalog.repos.length === 0
               ? `No hay repositorios de ${mediaType}. Añade uno desde ⋮ → Repositorios de extensiones.`
-              : 'Ninguna extensión coincide con el filtro.'}
+              : q
+                ? `Ninguna disponible coincide con «${query.trim()}».`
+                : 'No queda ninguna por instalar en tus idiomas.'}
           </ListNote>
         )
       ) : (
         <ul>
           {repoList.slice(0, limit).map((ext) => (
-            <RepoRow key={ext.pkg} ext={ext} busy={installer.busy.has(ext.pkg)} native={matchNativeEngines(ext, extensions).length > 0} onInstall={() => void installer.installRepoEntry(ext)} />
+            <RepoRow key={ext.pkg} ext={ext} busy={installer.busy.has(ext.pkg)} route={installer.routeOf(ext)} onInstall={() => void installer.installRepoEntry(ext)} />
           ))}
         </ul>
       )}
@@ -1130,7 +1411,9 @@ export function ExtensionsPanel({
           </M3Button>
         </div>
       )}
-      {hiddenNsfw > 0 && <ListNote>{hiddenNsfw === 1 ? '1 extensión +18 oculta' : `${formatCount(hiddenNsfw)} extensiones +18 ocultas`}. Se muestran desde el filtro de Fuentes.</ListNote>}
+      {hiddenNsfw > 0 && <ListNote>{hiddenNsfw === 1 ? '1 extensión +18 oculta' : `${formatCount(hiddenNsfw)} extensiones +18 ocultas`}. Se muestran desde ⋮ → Filtrar idiomas.</ListNote>}
+      {/* With hundreds of entries on screen the total would be noise: only when something seems missing. */}
+      {!catalog.loading && (q || repoList.length === 0) && <OtherLangs count={found.length - matching.length} onClick={onFilter} />}
 
       <ExtensionInfoDialog
         ext={info}
@@ -1144,7 +1427,18 @@ export function ExtensionsPanel({
           if (info) void (on ? installer.installNative(info) : installer.disable(info));
         }}
       />
-      {installer.ui}
+    </div>
+  );
+}
+
+/** Way out when the language filter is what hides an extension. */
+function OtherLangs({ count, onClick }: { count: number; onClick: () => void }) {
+  if (count <= 0) return null;
+  return (
+    <div className="px-1">
+      <M3Button icon={Filter} onClick={onClick}>
+        {formatCount(count)} más en otros idiomas
+      </M3Button>
     </div>
   );
 }
@@ -1222,8 +1516,8 @@ function ExtensionRow({
 }
 
 function originLabel(ext: ExtensionMeta): string {
-  if (ext.sourceOrigin === 'suwayomi') return 'Suwayomi';
-  return isNativeBuiltIn(ext) ? ext.version : `${ext.version} · Importada`;
+  if (ext.sourceOrigin === 'suwayomi') return 'Instalada (Suwayomi)';
+  return isImported(ext) ? `${ext.version} · Importada` : ext.version;
 }
 
 function InstalledRow({
@@ -1245,12 +1539,14 @@ function InstalledRow({
 }) {
   const on = isEnabled(ext);
   const suwayomi = ext.sourceOrigin === 'suwayomi';
+  const apk = ext.sourceOrigin === 'apk';
   return (
     <ExtensionRow
       glyph={<SourceGlyph ext={ext} />}
       name={ext.name}
       nsfw={ext.nsfw}
       meta={`${originLabel(ext)} · ${langName(ext.lang)}`}
+      badge={apk ? 'APK' : undefined}
       flag={on ? undefined : 'DESACTIVADA'}
       health={on ? health : undefined}
       onClick={onInfo}
@@ -1259,6 +1555,10 @@ function InstalledRow({
           {on ? (
             <M3Button label={`Abrir ${ext.name}`} onClick={onOpen}>
               Abrir
+            </M3Button>
+          ) : apk ? (
+            <M3Button label={`Activar ${ext.name}`} loading={busy} onClick={onTrust}>
+              Activar
             </M3Button>
           ) : (
             <M3Button icon={ShieldCheck} label={`Confiar en ${ext.name}`} loading={busy} onClick={onTrust}>
@@ -1281,22 +1581,21 @@ function InstalledRow({
   );
 }
 
-function RepoRow({ ext, busy, native, onInstall }: { ext: ExternalRepoExtension; busy: boolean; native: boolean; onInstall: () => void }) {
-  const { imageUrl, settings, toast } = useApp();
+const ROUTE_BADGE: Record<InstallRoute, string | undefined> = { native: undefined, apk: undefined, suwayomi: 'Vía Suwayomi', none: 'APK Android' };
+
+function RepoRow({ ext, busy, route, onInstall }: { ext: ExternalRepoExtension; busy: boolean; route: InstallRoute; onInstall: () => void }) {
+  const { imageUrl, toast } = useApp();
   const name = repoDisplayName(ext.name);
-  // Suwayomi only runs manga APKs. Anything else cannot be installed from here: explain it instead.
-  const bridged = !native && ext.type === 'manga' && Boolean(settings?.suwayomiEnabled);
-  const badge = native ? undefined : bridged ? 'Vía Suwayomi' : ext.type === 'manga' ? 'Requiere Suwayomi' : 'APK no compatible';
   return (
     <ExtensionRow
       glyph={<GlyphImage src={ext.iconUrl ? imageUrl(ext.iconUrl) : ''} name={name} className="size-10 rounded-lg text-[13px]" />}
       name={name}
       nsfw={ext.nsfw}
-      meta={`${ext.version} · ${langName(ext.lang)}${native ? ' · Motor nativo' : ''}`}
-      badge={badge}
+      meta={`${ext.version} · ${langName(ext.lang)}${route === 'native' ? ' · Motor nativo' : ''}`}
+      badge={route === 'none' && ext.type === 'manga' ? 'Requiere Suwayomi' : ROUTE_BADGE[route]}
       trailing={
         <>
-          {ext.apkUrl && !native && (
+          {ext.apkUrl && (route === 'suwayomi' || route === 'none') && (
             <M3IconButton
               icon={ExternalLink}
               size={18}
@@ -1304,7 +1603,7 @@ function RepoRow({ ext, busy, native, onInstall }: { ext: ExternalRepoExtension;
               onClick={() => api().openExternalUrl(ext.apkUrl).catch((e) => toast(errorMessage(e), 'error'))}
             />
           )}
-          {native || bridged ? (
+          {route !== 'none' ? (
             <M3Button variant="tonal" label={`Instalar ${name}`} icon={Download} loading={busy} onClick={onInstall}>
               Instalar
             </M3Button>
@@ -1340,6 +1639,7 @@ function ExtensionInfoDialog({
     ['Idioma', langName(ext.lang)],
     ['Sitio', hostOf(ext.baseUrl) || 'Sin URL'],
     ['Estado', extensionHealth[ext.id]?.message ?? 'Sin comprobar'],
+    ...(ext.apkPkg ? [['Paquete', ext.apkPkg] as [string, string]] : []),
     ['ID', ext.id],
   ];
   return (
@@ -1352,7 +1652,7 @@ function ExtensionInfoDialog({
           {/^https?:/.test(ext.baseUrl) && (
             <M3Button onClick={() => api().openExternalUrl(ext.baseUrl).catch((e) => toast(errorMessage(e), 'error'))}>Abrir sitio</M3Button>
           )}
-          {!isMobile && ext.sourceOrigin !== 'suwayomi' && (
+          {!isMobile && !isExternal(ext) && (
             <M3Button
               onClick={() => {
                 onClose();
@@ -1491,7 +1791,7 @@ function SuwayomiDialogBody({ onClose }: { onClose: () => void }) {
     setBusy('test');
     setResult(null);
     try {
-      setResult(await api().testSuwayomiConnection(url.trim(), suwayomiTokenFor(url)));
+      setResult(await api().testSuwayomiConnection(url.trim(), suwayomiTokenOf(url)));
     } catch (err) {
       setResult({ ok: false, error: errorMessage(err) });
     } finally {
@@ -1561,23 +1861,29 @@ function SuwayomiDialogBody({ onClose }: { onClose: () => void }) {
 
 /* ═════════════════════ Standalone screen ═════════════════════ */
 
-export function ExtensionsView({ active }: { active: boolean }) {
-  const { mode, navigate, isMobile, toast } = useApp();
+export function ExtensionsView({ active, onBack }: { active: boolean; onBack?: () => void }) {
+  const { mode, navigate, isMobile, toast, pingingHealth, pingAllExtensions } = useApp();
+  const installer = useExtensionInstaller();
   const [tab, setTab] = useState<MediaType>(mode === 'manga' ? 'manga' : 'anime');
   const [query, setQuery] = useState<string | null>(null);
-  const [dialog, setDialog] = useState<'repos' | 'suwayomi' | null>(null);
+  const [dialog, setDialog] = useState<'langs' | 'repos' | 'suwayomi' | null>(null);
+  const filterActive = useLangFilterActive();
 
   return (
     <div className="isolate flex h-full flex-col bg-(--md-surface) text-(--md-on-surface)" inert={!active}>
       {query !== null ? (
         <M3SearchBar value={query} onChange={setQuery} onBack={() => setQuery(null)} placeholder="Buscar extensiones…" />
       ) : (
-        <M3TopBar title="Extensiones">
+        <M3TopBar title="Extensiones" onBack={onBack}>
+          <M3IconButton icon={Filter} label="Filtrar idiomas" active={filterActive} className={filterActive ? '[&_svg]:fill-current' : undefined} onClick={() => setDialog('langs')} />
           <M3IconButton icon={Search} label="Buscar extensiones" onClick={() => setQuery('')} />
           <M3Menu
             items={[
+              { label: 'Filtrar idiomas', onClick: () => setDialog('langs') },
               { label: 'Repositorios de extensiones', onClick: () => setDialog('repos') },
+              { label: pingingHealth ? 'Probando conexión…' : 'Probar conexión (Ping)', onClick: () => void pingAllExtensions() },
               { label: 'Puente Suwayomi', onClick: () => setDialog('suwayomi') },
+              { label: 'Importar .ts/.js', onClick: installer.pickFile },
               ...(isMobile ? [] : [{ label: 'Abrir carpeta de extensiones', onClick: () => void api().openExtensionsFolder().catch((e) => toast(errorMessage(e), 'error')) }]),
             ]}
           />
@@ -1596,12 +1902,16 @@ export function ExtensionsView({ active }: { active: boolean }) {
         <ExtensionsPanel
           mediaType={tab}
           query={query ?? ''}
+          installer={installer}
+          onFilter={() => setDialog('langs')}
           onOpenSource={(id) => {
             openSourceInBrowse(id);
             navigate('browse');
           }}
         />
       </div>
+      {installer.ui}
+      <LanguageFilterSheet open={dialog === 'langs'} onClose={() => setDialog(null)} />
       <RepoManagerDialog open={dialog === 'repos'} onClose={() => setDialog(null)} />
       <SuwayomiDialog open={dialog === 'suwayomi'} onClose={() => setDialog(null)} />
     </div>

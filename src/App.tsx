@@ -1,14 +1,19 @@
 import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react';
 import type { MediaType } from '@shared/types';
-import { AppProvider, useApp, type ModeFilter, type ViewKey } from '@/context/AppContext';
+import { AppProvider, isSubScreen, useApp, type ModeFilter, type ViewKey } from '@/context/AppContext';
 import { NavRail } from '@/components/NavRail';
 import { TopBar } from '@/components/TopBar';
 import { Toasts } from '@/components/Toasts';
 import { PreviewBanner } from '@/components/PreviewBanner';
 import { MobileNavBar } from '@/components/MobileNavBar';
 import { UpdateModal } from '@/components/UpdateModal';
+import { SyncInterventionModal } from '@/components/SyncInterventionModal';
+import { M3Snackbar } from '@/components/m3';
 import { Spinner } from '@/components/ui';
+import { rawApi, syncAccount } from '@/lib/api';
+import { BACK_EXIT_PROMPT_EVENT, BACK_EXIT_WINDOW_MS, BACK_PRIORITY, installGlobalBackListener, useBackHandler } from '@/lib/backHandler';
 import { cn } from '@/lib/cn';
+import { useSocial } from '@/lib/socialClient';
 import { LibraryView } from '@/views/LibraryView';
 import { UpdatesView, useScheduledLibraryRefresh } from '@/views/UpdatesView';
 import { BrowseView } from '@/views/BrowseView';
@@ -29,10 +34,61 @@ const AnimePlayer = lazy(() => import('@/player/AnimePlayer'));
 /** Every other view draws its own heading (Comunidad included), so the shared bar would repeat it. */
 const USES_APP_BAR: ReadonlySet<ViewKey> = new Set(['studio']);
 
+const openNativeDialogs = () => [...document.querySelectorAll<HTMLDialogElement>('dialog[open]')];
+
+/**
+ * System Back for everything the shell owns: player, detail, sub-screens and tabs. Screens and
+ * overlays register their own steps on top of these. Returns whether to show the exit prompt.
+ */
+function useShellBack() {
+  const { view, detail, reader, player, isMobile, closeDetail, closePlayback, goBack, goBackTab } = useApp();
+  const [exitPrompt, setExitPrompt] = useState(false);
+
+  useEffect(() => installGlobalBackListener(), []);
+  useEffect(() => {
+    if (!isMobile) return;
+    const show = () => setExitPrompt(true);
+    window.addEventListener(BACK_EXIT_PROMPT_EVENT, show);
+    return () => window.removeEventListener(BACK_EXIT_PROMPT_EVENT, show);
+  }, [isMobile]);
+
+  // The PIN screen covers the app, so Back must not move anything underneath it.
+  useBackHandler(true, BACK_PRIORITY.MODAL + 10, () => {
+    if (!openNativeDialogs().some((d) => d.getAttribute('aria-label') === 'Kaniyomi está bloqueado')) return false;
+    void rawApi().minimizeAndroidApp().catch(() => undefined);
+    return true;
+  });
+  // Native dialogs without a handler of their own: the same event Escape sends them.
+  useBackHandler(true, BACK_PRIORITY.MODAL - 1, () => {
+    const top = openNativeDialogs().at(-1);
+    top?.dispatchEvent(new Event('cancel', { cancelable: true }));
+    return Boolean(top);
+  });
+  // Also covers the moment before the reader or player has loaded and registers its own.
+  useBackHandler(Boolean(reader || player), BACK_PRIORITY.PLAYER, () => {
+    closePlayback();
+    return true;
+  });
+  useBackHandler(Boolean(detail), BACK_PRIORITY.DETAIL, () => {
+    closeDetail();
+    return true;
+  });
+  const subScreen = isSubScreen(view, isMobile);
+  useBackHandler(subScreen, BACK_PRIORITY.SUBVIEW, () => {
+    goBack();
+    return true;
+  });
+  useBackHandler(!subScreen, BACK_PRIORITY.TAB, goBackTab);
+
+  return { exitPrompt, hideExitPrompt: () => setExitPrompt(false) };
+}
+
 function Shell() {
   const app = useApp();
-  const { view, detail, reader, player, isDesktop, isMobile, navigate, goBack, openSettings, openMigration, setMode, toast } = app;
+  const { view, detail, reader, player, isDesktop, isMobile, navigate, goBack, openSettings, openMigration, setMode, toast, refreshExtensions, bumpData } = app;
   const { downloadedOnly } = useMoreFlags();
+  const { exitPrompt, hideExitPrompt } = useShellBack();
+  useSocial(); // `syncAccount()` follows the session
   useScheduledLibraryRefresh();
 
   // Keep visited views mounted so Explorar / Taller keep their state between hops.
@@ -79,7 +135,8 @@ function Shell() {
           />
         );
       case 'updates':
-        return <UpdatesView active={active} />;
+        // The bottom bar has no Novedades: on mobile it is a screen with a way back.
+        return <UpdatesView active={active} onBack={isMobile ? goBack : undefined} />;
       case 'browse':
         return <BrowseView key={app.browseKey} active={active} />;
       case 'more':
@@ -98,7 +155,7 @@ function Shell() {
       case 'settings':
         return <SettingsView active={active} onBack={goBack} />;
       case 'extensions':
-        return <ExtensionsView active={active} />;
+        return <ExtensionsView active={active} onBack={isMobile ? goBack : undefined} />;
       case 'studio':
         return <ExtensionStudioView active={active} />;
       default:
@@ -157,6 +214,13 @@ function Shell() {
         {player && <AnimePlayer key={player.nonce} session={player} />}
       </Suspense>
       <UpdateModal />
+      <SyncInterventionModal
+        account={syncAccount()}
+        onMigrate={(item, query) => migrate({ type: item.type, title: query })}
+        onExtensionsChanged={() => void refreshExtensions()}
+        onResolved={() => bumpData()}
+      />
+      <M3Snackbar open={exitPrompt} message="Pulsa atrás de nuevo para salir" duration={BACK_EXIT_WINDOW_MS} onClose={hideExitPrompt} />
       <Toasts />
     </div>
   );

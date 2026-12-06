@@ -1,20 +1,6 @@
-import { UserRound } from 'lucide-react';
-import { SyncServerSettings, TrackerSettings } from '@/components/TrackerSettings';
-import { useSocial } from '@/lib/socialClient';
-import { Row } from './kit';
-import { group, type ScreenDef, type SettingsCtx } from './model';
-
-function ProfileRow({ ctx }: { ctx: SettingsCtx }) {
-  const { session } = useSocial();
-  return (
-    <Row
-      icon={UserRound}
-      title="Mi perfil"
-      subtitle={session ? `${session.user.displayName} · @${session.user.username}` : 'Inicia sesión para sincronizar biblioteca y progreso'}
-      onClick={() => ctx.open('profile')}
-    />
-  );
-}
+import { Cloud } from 'lucide-react';
+import { TrackerSettings } from '@/components/TrackerSettings';
+import { group, type ScreenDef } from './model';
 
 export const trackingScreen: ScreenDef = {
   id: 'tracking',
@@ -35,19 +21,8 @@ export const trackingScreen: ScreenDef = {
       },
       { kind: 'info', text: 'La sincronización es unidireccional: Kaniyomi actualiza el progreso en el servicio. Vincula cada obra con el botón «Seguimiento» de su ficha.' },
     ]),
-    group('Kaniyomi Sync', [
-      { kind: 'custom', title: 'Mi perfil', subtitle: 'Cuenta, avatar, privacidad y contraseña', keywords: 'iniciar sesión cerrar comunidad', render: () => <ProfileRow ctx={ctx} /> },
-      {
-        kind: 'custom',
-        title: 'Servidor de sincronización',
-        keywords: 'kaniyomi sync url servidor',
-        render: () => (
-          // Its URL field and two buttons do not fit in one line on a phone.
-          <div className="flex flex-col gap-4 px-4 py-2 [&_*]:min-w-0 max-md:[&>div:first-child>div:first-child]:flex-wrap max-md:[&>div:first-child>div:first-child>:first-child]:basis-full">
-            <SyncServerSettings />
-          </div>
-        ),
-      },
+    group('Entre tus dispositivos', [
+      { kind: 'action', icon: Cloud, title: 'Cuenta y servidor de Kaniyomi Sync', subtitle: 'En Ajustes → Sincronización', onClick: () => ctx.open('sync') },
     ]),
   ],
 };

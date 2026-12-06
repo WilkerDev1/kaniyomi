@@ -1,6 +1,6 @@
 ## Default Permission
 
-Allows checking the unknown-sources permission and launching the system APK installer for in-app updates, and playing videos in the native player.
+Allows checking the unknown-sources permission and launching the system APK installer for in-app updates, playing videos in the native player, minimizing the app, and installing and running Aniyomi / Mihon extensions.
 
 #### This default permission set includes the following:
 
@@ -8,6 +8,11 @@ Allows checking the unknown-sources permission and launching the system APK inst
 - `allow-can-request-package-installs`
 - `allow-play-video`
 - `allow-player-capabilities`
+- `allow-minimize-app`
+- `allow-install-apk-extension`
+- `allow-uninstall-apk-extension`
+- `allow-list-apk-extensions`
+- `allow-apk-source-call`
 
 ## Permission Table
 
@@ -17,6 +22,32 @@ Allows checking the unknown-sources permission and launching the system APK inst
 <th>Description</th>
 </tr>
 
+
+<tr>
+<td>
+
+`kaniyomi-android-installer:allow-apk-source-call`
+
+</td>
+<td>
+
+Enables the apk_source_call command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`kaniyomi-android-installer:deny-apk-source-call`
+
+</td>
+<td>
+
+Denies the apk_source_call command without any pre-configured scope.
+
+</td>
+</tr>
 
 <tr>
 <td>
@@ -73,6 +104,84 @@ Denies the install_apk command without any pre-configured scope.
 <tr>
 <td>
 
+`kaniyomi-android-installer:allow-install-apk-extension`
+
+</td>
+<td>
+
+Enables the install_apk_extension command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`kaniyomi-android-installer:deny-install-apk-extension`
+
+</td>
+<td>
+
+Denies the install_apk_extension command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`kaniyomi-android-installer:allow-list-apk-extensions`
+
+</td>
+<td>
+
+Enables the list_apk_extensions command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`kaniyomi-android-installer:deny-list-apk-extensions`
+
+</td>
+<td>
+
+Denies the list_apk_extensions command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`kaniyomi-android-installer:allow-minimize-app`
+
+</td>
+<td>
+
+Enables the minimize_app command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`kaniyomi-android-installer:deny-minimize-app`
+
+</td>
+<td>
+
+Denies the minimize_app command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `kaniyomi-android-installer:allow-play-video`
 
 </td>
@@ -118,6 +227,32 @@ Enables the player_capabilities command without any pre-configured scope.
 <td>
 
 Denies the player_capabilities command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`kaniyomi-android-installer:allow-uninstall-apk-extension`
+
+</td>
+<td>
+
+Enables the uninstall_apk_extension command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`kaniyomi-android-installer:deny-uninstall-apk-extension`
+
+</td>
+<td>
+
+Denies the uninstall_apk_extension command without any pre-configured scope.
 
 </td>
 </tr>

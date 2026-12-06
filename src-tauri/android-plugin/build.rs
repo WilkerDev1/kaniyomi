@@ -3,6 +3,11 @@ const COMMANDS: &[&str] = &[
     "can_request_package_installs",
     "play_video",
     "player_capabilities",
+    "minimize_app",
+    "install_apk_extension",
+    "uninstall_apk_extension",
+    "list_apk_extensions",
+    "apk_source_call",
 ];
 
 fn main() {

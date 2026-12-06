@@ -17,6 +17,7 @@ import {
 import type { MangaPageImage } from '@shared/types';
 import { useApp, useImmersive, type PlaybackSession } from '@/context/AppContext';
 import { api, errorMessage } from '@/lib/api';
+import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { toggleChapterBookmark, useBookmarks } from '@/lib/bookmarks';
 import { isTypingTarget, useStoredState } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
@@ -91,6 +92,7 @@ function tapAction(zones: TapZones, x: number, y: number, vertical: boolean): Ta
 export default function MangaReader({ session }: { session: PlaybackSession }) {
   const { closePlayback, imageUrl, toast, isMobile } = useApp();
   const { media, items } = session;
+  const servedBy = session.servedBy ?? media.sourceId;
   const [prefs, setPrefs] = usePreferences();
   const scale = prefs.readerScale;
   const background = resolveReaderBackground(prefs.readerBackground);
@@ -126,7 +128,7 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
   const preloaded = useRef<Set<string>>(new Set());
   const snapRef = useRef<Snapshot | null>(null);
 
-  const srcOf = useCallback((p: MangaPageImage) => imageUrl(p.imageUrl, p.headers, media.sourceId), [imageUrl, media.sourceId]);
+  const srcOf = useCallback((p: MangaPageImage) => imageUrl(p.imageUrl, p.headers, servedBy), [imageUrl, servedBy]);
 
   const toggleBookmark = () => {
     if (chapter && !toggleChapterBookmark(media.id, chapter.url)) toast('No se pudo guardar el marcador', 'error');
@@ -141,7 +143,7 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
     setPages([]);
     pageRefs.current = [];
     api()
-      .getMangaPages(media.sourceId, chapter.url)
+      .getMangaPages(servedBy, chapter.url)
       .then((list) => {
         if (!alive) return;
         const sorted = [...list].sort((a, b) => a.index - b.index);
@@ -156,7 +158,7 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
     return () => {
       alive = false;
     };
-  }, [chapter, media.sourceId, reloadKey]);
+  }, [chapter, servedBy, reloadKey]);
 
   /* ───── Double-page spreads (cover alone, then pairs) ───── */
   const spreads = useMemo(() => {
@@ -337,6 +339,10 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
     exitFullscreen();
     closePlayback();
   }, [closePlayback, exitFullscreen]);
+  useBackHandler(true, BACK_PRIORITY.PLAYER, () => {
+    close();
+    return true;
+  });
 
   /* ───── Keyboard ───── */
   useEffect(() => {

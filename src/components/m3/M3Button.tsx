@@ -12,7 +12,7 @@ export interface M3ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   danger?: boolean;
 }
 
-/** 40px pill button (label-large). */
+/** 40px pill button (label-large) with a 48px touch target. */
 export function M3Button({ variant = 'filled', icon: Icon, danger, className, children, type = 'button', ...rest }: M3ButtonProps) {
   const tone = {
     filled: danger ? 'bg-md-error text-md-on-error' : 'bg-md-primary text-md-on-primary',
@@ -32,6 +32,8 @@ export function M3Button({ variant = 'filled', icon: Icon, danger, className, ch
       )}
       {...rest}
     >
+      {/* Taps just above and below count too. Not `::after`: that is the ripple, which ignores the pointer. */}
+      <span aria-hidden="true" className="absolute inset-x-0 top-1/2 h-12 -translate-y-1/2" />
       {Icon && <Icon size={18} className="shrink-0" />}
       {children}
     </button>

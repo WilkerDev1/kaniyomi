@@ -51,8 +51,51 @@ jobs:
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
-  build-linux:
+  quality-gate:
     needs: validate-version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Install Rust and Linux dependencies
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add clippy
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libsoup-3.0-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            src-tauri
+            src-tauri/android-plugin
+            sync-server
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build:ext-host
+      - run: npm run build:renderer
+      - run: npx tsx tests/verify-contracts.mts --strict
+      - run: npx tsx tests/sync.test.mts
+      - run: cargo test --manifest-path src-tauri/Cargo.toml
+        env:
+          KANIYOMI_OFFLINE: '1'
+      - run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --manifest-path src-tauri/android-plugin/Cargo.toml
+      - run: cargo clippy --manifest-path sync-server/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --manifest-path sync-server/Cargo.toml
+      - name: Check shell script syntax
+        run: |
+          for script in scripts/*.sh; do
+            bash -n "$script"
+          done
+
+  build-linux:
+    needs: [validate-version, quality-gate]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -68,6 +111,9 @@ jobs:
           rustup default stable
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libsoup-3.0-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libfuse2 patchelf
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
       - run: npm ci
       - run: npm run build:ext-host
       - run: npm run build:renderer
@@ -101,7 +147,7 @@ jobs:
           if-no-files-found: error
 
   build-windows:
-    needs: validate-version
+    needs: [validate-version, quality-gate]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -116,6 +162,9 @@ jobs:
           rustup update stable-x86_64-pc-windows-msvc --no-self-update
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           rustup default stable-x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
       - run: npm ci
       - run: npm run build:ext-host
       - run: npm run build:renderer
@@ -136,7 +185,7 @@ jobs:
           if-no-files-found: error
 
   build-android:
-    needs: validate-version
+    needs: [validate-version, quality-gate]
     runs-on: ubuntu-latest
     env:
       KANIYOMI_NDK_VERSION: '28.2.13676358'
@@ -148,7 +197,7 @@ jobs:
         with:
           node-version: '22'
           cache: npm
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '21'
@@ -163,6 +212,9 @@ jobs:
           rustup update stable --no-self-update
           rustup default stable
           rustup target add aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
       - run: npm ci
       - run: npm run build:renderer
       - name: Initialize Tauri Android

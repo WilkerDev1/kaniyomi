@@ -9,7 +9,7 @@
  * From outside, `openSourceInBrowse(id, tab)` + `navigate('browse')` opens a catalogue too.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowRight, CircleHelp, ListFilter, Pin, RefreshCw, Search } from 'lucide-react';
+import { ArrowRight, CircleHelp, Filter, Pin, RefreshCw, Search } from 'lucide-react';
 import type { ExtensionMeta, MediaItem, MediaType } from '@shared/types';
 import { useApp } from '@/context/AppContext';
 import { api, errorMessage } from '@/lib/api';
@@ -18,15 +18,17 @@ import { cn } from '@/lib/cn';
 import { usePreferences } from '@/lib/preferences';
 import { Cover } from '@/components/Cover';
 import { PosterCard, PosterGrid, PosterSkeleton } from '@/components/PosterCard';
-import { ErrorState, Spinner, Switch } from '@/components/ui';
+import { ErrorState, Spinner } from '@/components/ui';
 import {
   baseLang,
+  enabledLangsStore,
   ExtensionsPanel,
   HealthDot,
   HealthPill,
-  hiddenLangsStore,
   isEnabled,
+  langKey,
   langName,
+  LanguageFilterSheet,
   ListNote,
   M3Button,
   M3Chip,
@@ -42,6 +44,8 @@ import {
   SectionHeader,
   SourceGlyph,
   SuwayomiDialog,
+  useExtensionInstaller,
+  useLangFilterActive,
   useStore,
   type CatalogTab,
 } from './ExtensionsView';
@@ -86,6 +90,8 @@ export function BrowseView({ active, initialTab }: { active: boolean; initialTab
   const [globalQuery, setGlobalQuery] = useState<{ query: string; nonce: number } | null>(null);
   const [extQuery, setExtQuery] = useState<string | null>(null);
   const [dialog, setDialog] = useState<'repos' | 'suwayomi' | 'filter' | 'help' | null>(null);
+  const filterActive = useLangFilterActive();
+  const installer = useExtensionInstaller();
   const nonce = useRef(0);
 
   const library = useAsync(() => api().getLibrary(), [dataVersion], active);
@@ -119,16 +125,19 @@ export function BrowseView({ active, initialTab }: { active: boolean; initialTab
   }, [browseIntent?.nonce]);
 
   // Escape walks back like the arrow; dialogs and the detail screen handle it first.
+  // (The system Back button is wired in the headers: M3TopBar and M3SearchBar.)
+  const searchingExtensions = section === 'extensions' && extQuery !== null;
   useEffect(() => {
-    if (!active || detail || !(source || globalQuery)) return;
+    if (!active || detail || !(source || globalQuery || searchingExtensions)) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || e.defaultPrevented || isTypingTarget(e.target)) return;
       if (source) setCatalog(null);
-      else setGlobalQuery(null);
+      else if (globalQuery) setGlobalQuery(null);
+      else setExtQuery(null);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [active, detail, source, globalQuery]);
+  }, [active, detail, source, globalQuery, searchingExtensions]);
 
   const covered = Boolean(source || globalQuery);
 
@@ -140,14 +149,16 @@ export function BrowseView({ active, initialTab }: { active: boolean; initialTab
         ) : (
           <M3TopBar title="Explorar">
             <M3IconButton icon={GlobalSearchIcon} size={24} label="Búsqueda global" onClick={() => setGlobalQuery({ query: '', nonce: ++nonce.current })} />
-            {section === 'sources' && <M3IconButton icon={ListFilter} label="Filtrar idiomas" onClick={() => setDialog('filter')} />}
+            {section !== 'migrate' && <M3IconButton icon={Filter} label="Filtrar idiomas" active={filterActive} className={filterActive ? '[&_svg]:fill-current' : undefined} onClick={() => setDialog('filter')} />}
             {section === 'extensions' && <M3IconButton icon={Search} label="Buscar extensiones" onClick={() => setExtQuery('')} />}
             {section === 'migrate' && <M3IconButton icon={CircleHelp} label="Cómo funciona la migración" onClick={() => setDialog('help')} />}
             <M3Menu
               items={[
+                { label: 'Filtrar idiomas', onClick: () => setDialog('filter') },
                 { label: 'Repositorios de extensiones', onClick: () => setDialog('repos') },
                 { label: pingingHealth ? 'Probando conexión…' : 'Probar conexión (Ping)', onClick: () => void pingAllExtensions() },
                 { label: 'Puente Suwayomi', onClick: () => setDialog('suwayomi') },
+                { label: 'Importar .ts/.js', onClick: installer.pickFile },
               ]}
             />
           </M3TopBar>
@@ -156,7 +167,7 @@ export function BrowseView({ active, initialTab }: { active: boolean; initialTab
         {/* Not `relative`: MigrateView's full-screen steps are positioned against the view root. */}
         <div key={tab} role="tabpanel" aria-label={TABS.find((t) => t.value === tab)?.label} className="k-scroll min-h-0 flex-1 overflow-y-auto">
           {section === 'sources' && <SourcesPanel mediaType={mediaType} onOpen={openCatalog} onExtensions={() => setTab(`${mediaType}-extensions`)} onFilter={() => setDialog('filter')} />}
-          {section === 'extensions' && <ExtensionsPanel mediaType={mediaType} query={extQuery ?? ''} onOpenSource={openCatalog} />}
+          {section === 'extensions' && <ExtensionsPanel mediaType={mediaType} query={extQuery ?? ''} installer={installer} onFilter={() => setDialog('filter')} onOpenSource={openCatalog} />}
           {section === 'migrate' && <MigrateView mediaType={mediaType} active={active} />}
         </div>
       </div>
@@ -177,7 +188,8 @@ export function BrowseView({ active, initialTab }: { active: boolean; initialTab
 
       <RepoManagerDialog open={dialog === 'repos'} onClose={() => setDialog(null)} />
       <SuwayomiDialog open={dialog === 'suwayomi'} onClose={() => setDialog(null)} />
-      <FilterDialog open={dialog === 'filter'} onClose={() => setDialog(null)} mediaType={mediaType} />
+      <LanguageFilterSheet open={dialog === 'filter'} onClose={() => setDialog(null)} />
+      {installer.ui}
       <M3Dialog open={dialog === 'help'} onClose={() => setDialog(null)} title="Migrar de fuente">
         <p>Elige la fuente de origen y después un título. Kaniyomi lo busca en todas tus fuentes instaladas y, al tocar Migrar, mueve la categoría, el progreso y los trackers.</p>
         <p className="mt-3">El triángulo marca fuentes que no tienes instaladas, por ejemplo las de una copia de Aniyomi o Mihon.</p>
@@ -210,16 +222,16 @@ function SourcesPanel({
   const { extensions, extensionsLoading, extensionsError, refreshExtensions, extensionHealth } = useApp();
   const [{ hideNsfwSources }] = usePreferences();
   const pinned = useStore(pinnedStore);
-  const hiddenLangs = useStore(hiddenLangsStore);
+  const enabledLangs = useStore(enabledLangsStore);
 
   const installed = useMemo(() => extensions.filter((e) => isEnabled(e) && e.type === mediaType), [extensions, mediaType]);
   const groups = useMemo(() => {
     const pins = new Set(pinned);
     const visible = installed
-      .filter((e) => !(hideNsfwSources && e.nsfw) && (pins.has(e.id) || !hiddenLangs.includes(baseLang(e.lang))))
+      .filter((e) => !(hideNsfwSources && e.nsfw) && (pins.has(e.id) || enabledLangs.includes(langKey(e.lang))))
       .sort((a, b) => a.name.localeCompare(b.name, 'es'));
     return GROUPS.map((name) => ({ name, items: visible.filter((e) => groupOf(e, pins) === name) })).filter((g) => g.items.length > 0);
-  }, [installed, pinned, hiddenLangs, hideNsfwSources]);
+  }, [installed, pinned, enabledLangs, hideNsfwSources]);
 
   if (extensions.length === 0 && extensionsLoading) {
     return (
@@ -297,39 +309,6 @@ function SourcesPanel({
         </section>
       ))}
     </div>
-  );
-}
-
-function FilterDialog({ open, onClose, mediaType }: { open: boolean; onClose: () => void; mediaType: MediaType }) {
-  const { extensions } = useApp();
-  const [prefs, setPrefs] = usePreferences();
-  const hidden = useStore(hiddenLangsStore);
-  const langs = useMemo(() => {
-    const count = new Map<string, number>();
-    for (const e of extensions) if (isEnabled(e) && e.type === mediaType) count.set(baseLang(e.lang), (count.get(baseLang(e.lang)) ?? 0) + 1);
-    const rank = (l: string) => ['es', 'en', 'all'].indexOf(l) + 1 || 9;
-    return [...count].sort(([a], [b]) => rank(a) - rank(b) || langName(a).localeCompare(langName(b), 'es'));
-  }, [extensions, mediaType]);
-
-  return (
-    <M3Dialog open={open} onClose={onClose} title="Filtrar fuentes">
-      {langs.map(([lang, n]) => (
-        <div key={lang} className="flex min-h-12 items-center justify-between gap-4 text-(--md-on-surface)">
-          <span>
-            {langName(lang)} <span className="text-(--md-on-surface-variant)">({n})</span>
-          </span>
-          <Switch
-            checked={!hidden.includes(lang)}
-            onChange={(on) => hiddenLangsStore.set(on ? hidden.filter((l) => l !== lang) : [...hidden, lang])}
-            label={`Mostrar fuentes en ${langName(lang)}`}
-          />
-        </div>
-      ))}
-      <div className="mt-2 flex min-h-14 items-center justify-between gap-4 border-t border-(--md-outline-variant) pt-2 text-(--md-on-surface)">
-        Mostrar fuentes +18
-        <Switch checked={!prefs.hideNsfwSources} onChange={(on) => setPrefs({ hideNsfwSources: !on })} label="Mostrar fuentes +18" />
-      </div>
-    </M3Dialog>
   );
 }
 
@@ -504,15 +483,19 @@ function GlobalSearchScreen({
   const { extensions, openDetail } = useApp();
   const [{ hideNsfwSources }] = usePreferences();
   const pinned = useStore(pinnedStore);
+  const enabledLangs = useStore(enabledLangsStore);
   const [query, setQuery] = useState(initialQuery);
   const [submitted, setSubmitted] = useState(initialQuery);
   const [type, setType] = useState<MediaType | 'all'>('all');
   const [onlyHits, setOnlyHits] = useState(false);
 
-  // Every enabled source is searched; the chips only narrow what is shown.
+  // Everything listed in «Fuentes» is searched; the chips only narrow what is shown.
   const sources = useMemo(
-    () => extensions.filter((e) => isEnabled(e) && !(hideNsfwSources && e.nsfw)).sort((a, b) => a.name.localeCompare(b.name, 'es')),
-    [extensions, hideNsfwSources],
+    () =>
+      extensions
+        .filter((e) => isEnabled(e) && !(hideNsfwSources && e.nsfw) && (pinned.includes(e.id) || enabledLangs.includes(langKey(e.lang))))
+        .sort((a, b) => a.name.localeCompare(b.name, 'es')),
+    [extensions, hideNsfwSources, pinned, enabledLangs],
   );
   const { results, retry } = useMultiSearch(sources, submitted);
 

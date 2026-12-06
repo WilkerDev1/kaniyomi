@@ -28,19 +28,25 @@ pub mod repo_parsers;
 pub mod suwayomi;
 pub mod updater;
 
+use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use kaniyomi_android_installer::{
+    AndroidInstallerExt, ApkSourceCallParams, ApkSourceCallRequest, ApkSourceMeta, InstallApkExtensionRequest,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tauri::{Emitter, Manager, RunEvent};
+use tokio::io::AsyncWriteExt;
 
-use crate::db::Database;
+use crate::db::{Database, SaveProgressInput};
 use crate::ext_host::{EventSink, ExtHost, DEFAULT_TIMEOUT};
 use crate::models::{
     AppSettings, BackupCreateResult, BackupRestoreSummary, CategoryEntry, CustomExtensionRecord, ExternalRepoConfig,
-    ExternalRepoExtension, LibraryEntry, PingTarget, ProgressEntry, ProgressInput, SuwayomiStatus,
+    ExternalRepoExtension, LibraryEntry, PingTarget, ProgressEntry, SuwayomiStatus,
 };
 use crate::suwayomi::{is_suwayomi_source_id, SuwayomiClient};
 
@@ -59,6 +65,7 @@ pub struct AppState {
     pub proxy_base_url: String,
     pub default_user_dir: PathBuf,
     pub proxy: Mutex<Option<proxy::ProxyHandle>>,
+    apk_source_errors: Mutex<HashMap<String, String>>,
 }
 
 impl AppState {
@@ -173,7 +180,7 @@ async fn open_extensions_folder(state: tauri::State<'_, AppState>) -> CmdResult<
 
 // ============================================================================ Extensions
 
-async fn collect_extensions(state: &AppState, force_suwayomi: bool) -> CmdResult<Vec<Value>> {
+async fn collect_extensions(app: &tauri::AppHandle, state: &AppState, force_suwayomi: bool) -> CmdResult<Vec<Value>> {
     let settings = state.settings()?;
     let states = state.db.get_extension_states()?;
     let native = state
@@ -200,6 +207,10 @@ async fn collect_extensions(state: &AppState, force_suwayomi: bool) -> CmdResult
             Err(e) => log::warn!("[suwayomi] cannot list sources: {e}"),
         }
     }
+    match apk_extension_metas(app, state, &states).await {
+        Ok(list) => out.extend(list),
+        Err(e) => log::warn!("[apk-extensions] cannot list sources: {e}"),
+    }
     if let Some(err) = native_err {
         if out.is_empty() {
             return Err(err);
@@ -207,20 +218,20 @@ async fn collect_extensions(state: &AppState, force_suwayomi: bool) -> CmdResult
         log::warn!("[ext-host] {err}");
     }
     for meta in out.iter_mut() {
-        let id = meta["id"].as_str().unwrap_or_default().to_string();
-        let enabled = states.get(&id).copied().unwrap_or(true);
+        let id = meta["id"].as_str().unwrap_or_default();
+        let enabled = meta["error"].is_null() && states.get(id).copied().unwrap_or(true);
         meta["enabled"] = Value::Bool(enabled);
     }
     Ok(out)
 }
 
 #[tauri::command]
-async fn list_extensions(state: tauri::State<'_, AppState>) -> CmdResult<Vec<Value>> {
-    collect_extensions(&state, false).await
+async fn list_extensions(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> CmdResult<Vec<Value>> {
+    collect_extensions(&app, &state, false).await
 }
 
 #[tauri::command]
-async fn reload_extensions(state: tauri::State<'_, AppState>) -> CmdResult<Vec<Value>> {
+async fn reload_extensions(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> CmdResult<Vec<Value>> {
     let first = state
         .ext_host
         .request("reloadExtensions", json!({}), DEFAULT_TIMEOUT)
@@ -230,16 +241,16 @@ async fn reload_extensions(state: tauri::State<'_, AppState>) -> CmdResult<Vec<V
         log::warn!("[ext-host] reload failed ({e}); restarting the host");
         state.ext_host.restart().await;
     }
-    collect_extensions(&state, true).await
+    collect_extensions(&app, &state, true).await
 }
 
 #[tauri::command]
-async fn toggle_extension(state: tauri::State<'_, AppState>, id: String, enabled: bool) -> CmdResult<Vec<Value>> {
+async fn toggle_extension(app: tauri::AppHandle, state: tauri::State<'_, AppState>, id: String, enabled: bool) -> CmdResult<Vec<Value>> {
     if id.trim().is_empty() {
         return Err("Extension id is required".into());
     }
     state.db.set_extension_enabled(&id, enabled)?;
-    collect_extensions(&state, false).await
+    collect_extensions(&app, &state, false).await
 }
 
 #[tauri::command]
@@ -283,13 +294,17 @@ async fn install_shared_extension(state: tauri::State<'_, AppState>, input: Valu
     }
     let (stem, ext_suffix) = raw_name
         .rsplit_once('.')
-        .filter(|(_, ext)| matches!(*ext, "ts" | "js" | "mjs"))
-        .unwrap_or((raw_name, "ts"));
+        .filter(|(stem, ext)| {
+            !stem.contains(['/', '\\', '\0']) && !stem.contains("..")
+                && matches!(ext.to_ascii_lowercase().as_str(), "ts" | "js")
+        })
+        .ok_or("Extension filename must end in .ts or .js and contain no path segments")?;
+    let ext_suffix = ext_suffix.to_ascii_lowercase();
     let clean_stem: String = stem
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
         .collect();
-    let safe_stem = clean_stem.trim_matches('-');
+    let safe_stem = clean_stem.trim_matches(['-', '_']);
     if safe_stem.is_empty() {
         return Err("Invalid extension filename".into());
     }
@@ -297,7 +312,12 @@ async fn install_shared_extension(state: tauri::State<'_, AppState>, input: Valu
     let user_dir = state.user_dir(&settings);
     std::fs::create_dir_all(&user_dir).map_err(|e| format!("Cannot create extensions dir: {e}"))?;
     let target = user_dir.join(format!("{safe_stem}.{ext_suffix}"));
-    std::fs::write(&target, code).map_err(|e| format!("Cannot write shared extension: {e}"))?;
+    // The install action follows the trust prompt. Publish the complete file atomically
+    // so hot reload cannot import partial code or write through an existing symlink.
+    let mut staged = tempfile::NamedTempFile::new_in(&user_dir)
+        .map_err(|e| format!("Cannot create shared extension file: {e}"))?;
+    staged.write_all(code.as_bytes()).map_err(|e| format!("Cannot write shared extension: {e}"))?;
+    staged.persist(&target).map_err(|e| format!("Cannot install shared extension: {}", e.error))?;
 
     let all = state
         .ext_host
@@ -413,6 +433,176 @@ async fn uninstall_extension(state: tauri::State<'_, AppState>, id: String) -> C
     Ok(())
 }
 
+// ============================================================================ Android APK extensions
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApkExtensionInstallInput {
+    apk_url: String,
+    pkg: String,
+    name: String,
+    #[serde(rename = "type")]
+    media_type: String,
+    lang: Option<String>,
+    version: Option<String>,
+    icon_url: Option<String>,
+}
+
+fn validate_apk_pkg(pkg: &str) -> CmdResult<()> {
+    if pkg.is_empty()
+        || pkg.contains("..")
+        || !pkg.bytes().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'.' | b'_' | b'-'))
+    {
+        return Err("Invalid Android package name".into());
+    }
+    Ok(())
+}
+
+fn apk_meta(source: ApkSourceMeta, states: &HashMap<String, bool>) -> CmdResult<Value> {
+    let enabled = source.error.is_none() && states.get(&source.id).copied().unwrap_or(true);
+    let mut meta = serde_json::to_value(source).map_err(|e| e.to_string())?;
+    meta["enabled"] = Value::Bool(enabled);
+    Ok(meta)
+}
+
+async fn apk_extension_metas(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    states: &HashMap<String, bool>,
+) -> CmdResult<Vec<Value>> {
+    let sources = app.android_installer()
+        .list_apk_extensions()
+        .await
+        .map_err(|e| e.to_string())?;
+    *state.apk_source_errors.lock().unwrap_or_else(|e| e.into_inner()) = sources
+        .iter()
+        .filter_map(|source| Some((source.id.clone(), source.error.clone()?)))
+        .collect();
+    sources.into_iter()
+        .map(|source| apk_meta(source, states))
+        .collect()
+}
+
+const APK_HTTPS_ONLY: &str = "Extension APKs can only be downloaded over HTTPS";
+
+/// The APK runs inside the app, so it never travels in clear text.
+fn parse_apk_url(raw: &str) -> CmdResult<url::Url> {
+    url::Url::parse(raw)
+        .ok()
+        .filter(|url| url.scheme() == "https" && url.has_host())
+        .ok_or_else(|| APK_HTTPS_ONLY.into())
+}
+
+/// `https_only` also covers every redirect, not just the first and last URL.
+fn build_apk_client() -> CmdResult<reqwest::Client> {
+    reqwest::Client::builder()
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+async fn download_extension_apk(app: &tauri::AppHandle, url: url::Url) -> CmdResult<tempfile::TempPath> {
+    const MAX_APK_BYTES: u64 = 64 * 1024 * 1024;
+    const TOO_LARGE: &str = "Extension APK exceeds 64 MiB";
+
+    let mut response = build_apk_client()?
+        .get(url)
+        .timeout(Duration::from_secs(180))
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|e| format!("Cannot download extension APK: {}", e.without_url()))?;
+    if response.url().scheme() != "https" {
+        return Err(APK_HTTPS_ONLY.into());
+    }
+    if response.content_length().is_some_and(|len| len > MAX_APK_BYTES) {
+        return Err(TOO_LARGE.into());
+    }
+
+    let cache = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+    tokio::fs::create_dir_all(&cache).await.map_err(|e| e.to_string())?;
+    let temp = tempfile::Builder::new()
+        .prefix("kaniyomi-extension-")
+        .suffix(".apk")
+        .tempfile_in(&cache)
+        .map_err(|e| e.to_string())?;
+    let (file, path) = temp.into_parts();
+    let mut file = tokio::fs::File::from_std(file);
+    let mut bytes_written = 0;
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.without_url().to_string())? {
+        bytes_written += chunk.len() as u64;
+        if bytes_written > MAX_APK_BYTES {
+            return Err(TOO_LARGE.into());
+        }
+        file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+    }
+    file.flush().await.map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+#[tauri::command]
+async fn install_apk_extension(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    input: ApkExtensionInstallInput,
+) -> CmdResult<Value> {
+    let result: CmdResult<Value> = async {
+        validate_apk_pkg(&input.pkg)?;
+        models::validate_media_type(&input.media_type)?;
+        let url = parse_apk_url(&input.apk_url)?;
+        if !cfg!(target_os = "android") {
+            return Err("Android only".into());
+        }
+
+        let path = download_extension_apk(&app, url).await?;
+        let resp = app.android_installer()
+            .install_apk_extension(InstallApkExtensionRequest {
+                apk_path: path.to_string_lossy().into_owned(),
+                pkg: input.pkg,
+                name: input.name,
+                media_type: input.media_type,
+                lang: input.lang,
+                version: input.version,
+                icon_url: input.icon_url,
+            })
+            .await;
+        // The plugin imports its own copy before returning. TempPath also cleans up on early exit.
+        drop(path);
+        let resp = resp.map_err(|e| e.to_string())?;
+        let mut errors = state.apk_source_errors.lock().unwrap_or_else(|e| e.into_inner());
+        for source in &resp.sources {
+            errors.remove(&source.id);
+        }
+        drop(errors);
+        let states = state.db.get_extension_states()?;
+        let sources = resp.sources.into_iter()
+            .map(|source| apk_meta(source, &states))
+            .collect::<CmdResult<Vec<_>>>()?;
+        Ok(json!({ "ok": true, "installed": resp.installed, "sources": sources }))
+    }.await;
+    Ok(result.unwrap_or_else(|error| json!({
+        "ok": false, "installed": false, "sources": [], "error": error
+    })))
+}
+
+#[tauri::command]
+async fn uninstall_apk_extension(app: tauri::AppHandle, pkg: String) -> CmdResult<()> {
+    validate_apk_pkg(&pkg)?;
+    app.android_installer().uninstall_apk_extension(pkg).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_apk_extensions(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> CmdResult<Vec<Value>> {
+    apk_extension_metas(&app, &state, &state.db.get_extension_states()?).await
+}
+
+#[tauri::command]
+async fn minimize_android_app(app: tauri::AppHandle) -> CmdResult<()> {
+    app.android_installer().minimize_app().map_err(|e| e.to_string())
+}
+
 // ============================================================================ Source operations
 
 fn page_or_default(page: Option<f64>) -> u32 {
@@ -425,9 +615,36 @@ async fn host_op(state: &AppState, method: &str, params: Value) -> CmdResult<Val
     state.ext_host.request(method, params, DEFAULT_TIMEOUT).await
 }
 
+fn is_apk_source_id(id: &str) -> bool {
+    id.starts_with("apk-anime::") || id.starts_with("apk-manga::")
+}
+
+async fn apk_source_call(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    source_id: String,
+    action: &str,
+    params: ApkSourceCallParams,
+) -> CmdResult<Value> {
+    if state.db.get_extension_states()?.get(&source_id) == Some(&false) {
+        return Err("APK extension source is disabled".into());
+    }
+    if let Some(error) = state.apk_source_errors.lock().unwrap_or_else(|e| e.into_inner()).get(&source_id) {
+        return Err(error.clone());
+    }
+    app.android_installer()
+        .apk_source_call(ApkSourceCallRequest { source_id, action: action.into(), params })
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
-async fn get_popular(state: tauri::State<'_, AppState>, source_id: String, page: Option<f64>) -> CmdResult<Value> {
+async fn get_popular(app: tauri::AppHandle, state: tauri::State<'_, AppState>, source_id: String, page: Option<f64>) -> CmdResult<Value> {
     let page = page_or_default(page);
+    if is_apk_source_id(&source_id) {
+        let params = ApkSourceCallParams { page: Some(page), ..Default::default() };
+        return apk_source_call(&app, &state, source_id, "popular", params).await;
+    }
     if native_sources::is_native_rust_source(&source_id) {
         return native_sources::get_popular(&state.http, &source_id, page).await;
     }
@@ -442,8 +659,12 @@ async fn get_popular(state: tauri::State<'_, AppState>, source_id: String, page:
 }
 
 #[tauri::command]
-async fn get_latest(state: tauri::State<'_, AppState>, source_id: String, page: Option<f64>) -> CmdResult<Value> {
+async fn get_latest(app: tauri::AppHandle, state: tauri::State<'_, AppState>, source_id: String, page: Option<f64>) -> CmdResult<Value> {
     let page = page_or_default(page);
+    if is_apk_source_id(&source_id) {
+        let params = ApkSourceCallParams { page: Some(page), ..Default::default() };
+        return apk_source_call(&app, &state, source_id, "latest", params).await;
+    }
     if native_sources::is_native_rust_source(&source_id) {
         return native_sources::get_latest(&state.http, &source_id, page).await;
     }
@@ -459,6 +680,7 @@ async fn get_latest(state: tauri::State<'_, AppState>, source_id: String, page: 
 
 #[tauri::command]
 async fn search(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     source_id: String,
     query: Option<String>,
@@ -466,6 +688,10 @@ async fn search(
 ) -> CmdResult<Value> {
     let page = page_or_default(page);
     let query = query.unwrap_or_default();
+    if is_apk_source_id(&source_id) {
+        let params = ApkSourceCallParams { page: Some(page), query: Some(query), ..Default::default() };
+        return apk_source_call(&app, &state, source_id, "search", params).await;
+    }
     if native_sources::is_native_rust_source(&source_id) {
         return native_sources::search(&state.http, &source_id, &query, page).await;
     }
@@ -480,7 +706,11 @@ async fn search(
 }
 
 #[tauri::command]
-async fn get_details(state: tauri::State<'_, AppState>, source_id: String, media_url: String) -> CmdResult<Value> {
+async fn get_details(app: tauri::AppHandle, state: tauri::State<'_, AppState>, source_id: String, media_url: String) -> CmdResult<Value> {
+    if is_apk_source_id(&source_id) {
+        let params = ApkSourceCallParams { media_url: Some(media_url), ..Default::default() };
+        return apk_source_call(&app, &state, source_id, "details", params).await;
+    }
     if native_sources::is_native_rust_source(&source_id) {
         return native_sources::get_details(&state.http, &source_id, &media_url).await;
     }
@@ -493,10 +723,15 @@ async fn get_details(state: tauri::State<'_, AppState>, source_id: String, media
 
 #[tauri::command]
 async fn get_chapters_or_episodes(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     source_id: String,
     media_url: String,
 ) -> CmdResult<Value> {
+    if is_apk_source_id(&source_id) {
+        let params = ApkSourceCallParams { media_url: Some(media_url), ..Default::default() };
+        return apk_source_call(&app, &state, source_id, "chapters", params).await;
+    }
     if native_sources::is_native_rust_source(&source_id) {
         return native_sources::get_chapters(&state.http, &source_id, &media_url).await;
     }
@@ -528,8 +763,24 @@ fn matching_downloads(state: &AppState, source_id: &str, item_url: &str) -> Vec<
         .collect()
 }
 
+fn prefetch_manga_pages(state: &AppState, pages: &Value) {
+    let prefetch = pages
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(3)
+        .filter_map(|page| {
+            Some((
+                page["imageUrl"].as_str()?.to_owned(),
+                models::headers_from_value(&page["headers"]).unwrap_or_default(),
+            ))
+        })
+        .collect();
+    native_sources::spawn_prefetch_pages(state.http.clone(), state.proxy_base_url.clone(), prefetch, 3);
+}
+
 #[tauri::command]
-async fn get_manga_pages(state: tauri::State<'_, AppState>, source_id: String, chapter_url: String) -> CmdResult<Value> {
+async fn get_manga_pages(app: tauri::AppHandle, state: tauri::State<'_, AppState>, source_id: String, chapter_url: String) -> CmdResult<Value> {
     for task in matching_downloads(&state, &source_id, &chapter_url) {
         if let Some(pages) = state.downloads.get_local_pages(&task.media_id, &chapter_url) {
             let pages: Option<Vec<_>> = pages
@@ -542,21 +793,15 @@ async fn get_manga_pages(state: tauri::State<'_, AppState>, source_id: String, c
             }
         }
     }
+    if is_apk_source_id(&source_id) {
+        let params = ApkSourceCallParams { chapter_url: Some(chapter_url), ..Default::default() };
+        let pages = apk_source_call(&app, &state, source_id, "pages", params).await?;
+        prefetch_manga_pages(&state, &pages);
+        return Ok(pages);
+    }
     if native_sources::is_native_rust_source(&source_id) {
         let pages = native_sources::get_manga_pages(&state.http, &source_id, &chapter_url).await?;
-        let prefetch = pages
-            .as_array()
-            .into_iter()
-            .flatten()
-            .take(3)
-            .filter_map(|page| {
-                Some((
-                    page["imageUrl"].as_str()?.to_owned(),
-                    models::headers_from_value(&page["headers"]).unwrap_or_default(),
-                ))
-            })
-            .collect();
-        native_sources::spawn_prefetch_pages(state.http.clone(), state.proxy_base_url.clone(), prefetch, 3);
+        prefetch_manga_pages(&state, &pages);
         return Ok(pages);
     }
     if is_suwayomi_source_id(&source_id) {
@@ -567,7 +812,7 @@ async fn get_manga_pages(state: tauri::State<'_, AppState>, source_id: String, c
 }
 
 #[tauri::command]
-async fn get_anime_videos(state: tauri::State<'_, AppState>, source_id: String, episode_url: String) -> CmdResult<Value> {
+async fn get_anime_videos(app: tauri::AppHandle, state: tauri::State<'_, AppState>, source_id: String, episode_url: String) -> CmdResult<Value> {
     for task in matching_downloads(&state, &source_id, &episode_url) {
         if let Some(path) = state.downloads.get_local_video(&task.media_id, &episode_url) {
             if let Some(url) = offline_url(&state, &path) {
@@ -575,6 +820,10 @@ async fn get_anime_videos(state: tauri::State<'_, AppState>, source_id: String, 
                 return Ok(json!([{ "url": url, "quality": "Offline", "server": "Offline", "isHls": is_hls }]));
             }
         }
+    }
+    if is_apk_source_id(&source_id) {
+        let params = ApkSourceCallParams { episode_url: Some(episode_url), ..Default::default() };
+        return apk_source_call(&app, &state, source_id, "videos", params).await;
     }
     if is_suwayomi_source_id(&source_id) {
         return Err("Suwayomi sources are manga-only".into());
@@ -595,11 +844,11 @@ struct TestParams {
     target_url: Option<String>,
 }
 
-async fn backend_source_test(state: tauri::State<'_, AppState>, p: &TestParams) -> Value {
+async fn backend_source_test(app: tauri::AppHandle, state: tauri::State<'_, AppState>, p: &TestParams) -> Value {
     let started = Instant::now();
     let source_id = &p.source_id;
     let first_media = || async {
-        let page = get_popular(state.clone(), source_id.clone(), Some(1.0)).await?;
+        let page = get_popular(app.clone(), state.clone(), source_id.clone(), Some(1.0)).await?;
         page["items"][0]["url"]
             .as_str()
             .map(String::from)
@@ -608,11 +857,11 @@ async fn backend_source_test(state: tauri::State<'_, AppState>, p: &TestParams) 
     let target = p.target_url.clone().filter(|url| !url.trim().is_empty());
     let result: CmdResult<(Value, Instant)> = async {
         let data = match p.step.as_str() {
-            "popular" => get_popular(state.clone(), source_id.clone(), Some(1.0)).await?,
-            "latest" => get_latest(state.clone(), source_id.clone(), Some(1.0)).await?,
+            "popular" => get_popular(app.clone(), state.clone(), source_id.clone(), Some(1.0)).await?,
+            "latest" => get_latest(app.clone(), state.clone(), source_id.clone(), Some(1.0)).await?,
             "search" => {
                 let query = p.query.clone().filter(|query| !query.trim().is_empty());
-                search(state.clone(), source_id.clone(), query.or_else(|| Some("one piece".into())), Some(1.0)).await?
+                search(app.clone(), state.clone(), source_id.clone(), query.or_else(|| Some("one piece".into())), Some(1.0)).await?
             }
             "details" | "chapters" => {
                 let url = match target {
@@ -621,9 +870,9 @@ async fn backend_source_test(state: tauri::State<'_, AppState>, p: &TestParams) 
                 };
                 let started = Instant::now();
                 let data = if p.step == "details" {
-                    get_details(state.clone(), source_id.clone(), url).await?
+                    get_details(app.clone(), state.clone(), source_id.clone(), url).await?
                 } else {
-                    get_chapters_or_episodes(state.clone(), source_id.clone(), url).await?
+                    get_chapters_or_episodes(app.clone(), state.clone(), source_id.clone(), url).await?
                 };
                 return Ok((data, started));
             }
@@ -631,12 +880,17 @@ async fn backend_source_test(state: tauri::State<'_, AppState>, p: &TestParams) 
                 let url = match target {
                     Some(url) => url,
                     None => {
-                        let chapters = get_chapters_or_episodes(state.clone(), source_id.clone(), first_media().await?).await?;
+                        let chapters = get_chapters_or_episodes(app.clone(), state.clone(), source_id.clone(), first_media().await?).await?;
                         chapters[0]["url"].as_str().map(String::from).ok_or("No chapters found — provide a targetUrl")?
                     }
                 };
                 let started = Instant::now();
-                return Ok((get_manga_pages(state.clone(), source_id.clone(), url).await?, started));
+                let content = if source_id.starts_with("apk-anime::") {
+                    get_anime_videos(app.clone(), state.clone(), source_id.clone(), url).await?
+                } else {
+                    get_manga_pages(app.clone(), state.clone(), source_id.clone(), url).await?
+                };
+                return Ok((content, started));
             }
             other => return Err(format!("Unknown test step \"{other}\"")),
         };
@@ -649,10 +903,12 @@ async fn backend_source_test(state: tauri::State<'_, AppState>, p: &TestParams) 
 }
 
 #[tauri::command]
-async fn run_extension_test(state: tauri::State<'_, AppState>, params: Value) -> CmdResult<Value> {
+async fn run_extension_test(app: tauri::AppHandle, state: tauri::State<'_, AppState>, params: Value) -> CmdResult<Value> {
     let p: TestParams = serde_json::from_value(params.clone()).map_err(|e| format!("Invalid test parameters: {e}"))?;
-    if is_suwayomi_source_id(&p.source_id) || native_sources::is_native_rust_source(&p.source_id) {
-        return Ok(backend_source_test(state, &p).await);
+    if is_apk_source_id(&p.source_id) || is_suwayomi_source_id(&p.source_id)
+        || native_sources::is_native_rust_source(&p.source_id)
+    {
+        return Ok(backend_source_test(app, state, &p).await);
     }
     match state
         .ext_host
@@ -701,7 +957,7 @@ async fn get_progress_for_media(state: tauri::State<'_, AppState>, media_id: Str
 }
 
 #[tauri::command]
-async fn save_progress(state: tauri::State<'_, AppState>, entry: ProgressInput) -> CmdResult<ProgressEntry> {
+async fn save_progress(state: tauri::State<'_, AppState>, entry: SaveProgressInput) -> CmdResult<ProgressEntry> {
     state.db.save_progress(entry)
 }
 
@@ -1079,12 +1335,13 @@ struct ExtensionHealth {
 
 #[tauri::command]
 async fn ping_extensions(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     extra_targets: Option<Vec<PingTarget>>,
 ) -> CmdResult<Vec<ExtensionHealth>> {
     let settings = state.settings()?;
     let disabled = state.db.get_extension_states()?;
-    let all = collect_extensions(&state, false).await.unwrap_or_default();
+    let all = collect_extensions(&app, &state, false).await.unwrap_or_default();
     let mut targets = std::collections::BTreeMap::new();
     let http_url = |url: &str| url::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"));
     for ext in all.into_iter().filter(|meta| meta["enabled"].as_bool().unwrap_or(true)) {
@@ -1285,6 +1542,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         proxy_base_url,
         default_user_dir,
         proxy: Mutex::new(Some(proxy_handle)),
+        apk_source_errors: Mutex::new(HashMap::new()),
     });
 
     // Warm up the extension host so the first listExtensions() is instant.
@@ -1375,6 +1633,10 @@ pub fn run() {
             play_native_video,
             get_installed_custom_extensions,
             uninstall_extension,
+            install_apk_extension,
+            uninstall_apk_extension,
+            list_apk_extensions,
+            minimize_android_app,
             list_external_repos,
             add_external_repo,
             remove_external_repo,
@@ -1451,5 +1713,27 @@ mod tests {
         if let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
             assert_eq!(expand_user_dir("~/.config/k", d), PathBuf::from(home).join(".config/k"));
         }
+    }
+
+    #[test]
+    fn extension_apks_require_https() {
+        assert!(parse_apk_url("https://raw.githubusercontent.com/keiyoushi/extensions/repo/apk/a.apk").is_ok());
+        assert!(parse_apk_url("HTTPS://example.com/a.apk").is_ok());
+        for url in ["http://example.com/a.apk", "http://127.0.0.1/a.apk", "file:///a.apk", "ftp://example.com/a.apk", "https://", "a.apk", ""] {
+            assert_eq!(parse_apk_url(url).unwrap_err(), APK_HTTPS_ONLY, "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn extension_apk_client_refuses_cleartext() {
+        // A server that would answer, so only the HTTPS rule can make the request fail.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/a.apk", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let router = axum::Router::new().route("/a.apk", axum::routing::get(|| async { "apk" }));
+            axum::serve(listener, router).await.unwrap();
+        });
+        assert!(proxy::build_client().get(&url).send().await.unwrap().status().is_success());
+        assert!(build_apk_client().unwrap().get(&url).send().await.is_err());
     }
 }

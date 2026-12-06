@@ -1,0 +1,1066 @@
+/**
+ * Ajustes → Sincronización: Kaniyomi Sync account and server, what travels between devices, and
+ * the Suwayomi bridge. The HTTP side lives in `@/lib/socialClient`; this file adds the choice of
+ * what to sync, the round with the server (rules in `@/lib/syncResolver`) and the automatic sync
+ * (`startAutoSync`, started by `SettingsView.tsx`).
+ */
+import { useEffect, useState, useSyncExternalStore, type FormEvent, type ReactNode } from 'react';
+import { CircleCheck, RefreshCw } from 'lucide-react';
+import type { ExtensionMeta, ExternalRepoExtension, LibraryEntry, ProgressEntry } from '@shared/types';
+import { clearSyncInterventions, openSyncInterventions, publishSyncInterventions, useSyncInterventions } from '@/components/SyncInterventionModal';
+import { M3Button, M3Dialog } from '@/components/m3';
+import { OutlinedField } from '@/components/social/SocialBits';
+import { api, errorMessage, hasDesktopBridge, onProgressSaved, rawApi, syncAccount } from '@/lib/api';
+import { cn } from '@/lib/cn';
+import { formatCount, formatRelative, hostOf } from '@/lib/format';
+import {
+  DEFAULT_SUWAYOMI_URL,
+  DEFAULT_SYNC_SERVER_URL,
+  LAN_SUWAYOMI_URL,
+  SocialApiError,
+  checkServerHealth,
+  collectLocalSyncData,
+  fetchMe,
+  fetchSnapshot,
+  getDeviceId,
+  getServerUrl,
+  getSession,
+  isOfflineError,
+  isSuwayomiBridgeUrl,
+  login,
+  normalizeServerUrl,
+  pushSnapshot,
+  setServerUrl,
+  subscribeSocial,
+  suwayomiTokenFor,
+  useSocial,
+} from '@/lib/socialClient';
+import {
+  buildSyncBaseline,
+  confirmPendingOps,
+  progressKey,
+  readAppliedLedger,
+  readPendingOps,
+  readSnoozedInterventions,
+  readTombstones,
+  reconcileSyncState,
+  recordAppliedLibrary,
+  recordAppliedProgress,
+  saveAppliedLedger,
+  saveTombstones,
+  type AutoResolution,
+  type PendingOp,
+  type RemoteSyncState,
+  type SourceContext,
+  type SyncBaseline,
+  type SyncInterventionItem,
+  type SyncPlan,
+} from '@/lib/syncResolver';
+import { loadRepoEntries } from '@/views/ExtensionsView';
+import { Row, Spinner } from './kit';
+import { group, type ScreenDef, type SettingsCtx } from './model';
+
+/* ───────────── store ───────────── */
+
+const PREFS_KEY = 'kaniyomi:sync.prefs';
+const BASELINE_KEY = 'kaniyomi:sync.baseline';
+const MARKS_KEY = 'kaniyomi:sync.lastSync';
+const LOG_KEY = 'kaniyomi:sync.log';
+const TOKEN_KEY = 'kaniyomi:sync.suwayomiToken';
+
+export interface SyncPrefs {
+  /** Syncs on its own as things change. Off until the user asks for it: it also feeds their activity. */
+  auto: boolean;
+  library: boolean;
+  history: boolean;
+}
+
+interface SyncState {
+  prefs: SyncPrefs;
+  syncing: boolean;
+  /** Result of the last «Sincronizar ahora» of this session. */
+  outcome: { ok: boolean; text: string } | null;
+  /** Last one of this session; `readMarks` has the ones before. */
+  lastSyncAt: number;
+  /** Why the automatic sync is waiting to try again. */
+  syncError: string | null;
+  /** What was decided without asking, newest first. */
+  log: AutoResolution[];
+}
+
+function read<T>(key: string): T | null {
+  try {
+    return JSON.parse(localStorage.getItem(key) ?? 'null') as T | null;
+  } catch {
+    return null;
+  }
+}
+function write(key: string, value: unknown): void {
+  try {
+    if (value === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    /* storage blocked: kept in memory only */
+  }
+}
+
+let state: SyncState = {
+  prefs: { auto: false, library: true, history: true, ...read<Partial<SyncPrefs>>(PREFS_KEY) },
+  syncing: false,
+  outcome: null,
+  lastSyncAt: 0,
+  syncError: null,
+  log: read<AutoResolution[]>(LOG_KEY) ?? [],
+};
+const listeners = new Set<() => void>();
+const update = (patch: Partial<SyncState>) => {
+  state = { ...state, ...patch };
+  listeners.forEach((l) => l());
+};
+const subscribe = (l: () => void) => {
+  listeners.add(l);
+  return () => void listeners.delete(l);
+};
+const getState = () => state;
+
+export const useSyncState = () => useSyncExternalStore(subscribe, getState, getState);
+
+function setSyncPrefs(patch: Partial<SyncPrefs>): void {
+  const prefs = { ...state.prefs, ...patch };
+  write(PREFS_KEY, prefs);
+  lastSeen = null; // the half just switched on has to be compared again
+  update({ prefs, syncError: null });
+  if (prefs.auto) void autoSync();
+}
+
+/* ───────────── per-account memory ───────────── */
+
+/**
+ * Library as this device last agreed it with the server. Without it a title removed here would come
+ * back with the next sync, and a change of category (which keeps its date) would go unnoticed.
+ */
+interface Baseline {
+  account: string;
+  entries: SyncBaseline;
+}
+/** Each half has its own date: one that was switched off until now has never been synced. */
+interface SyncMarks {
+  library?: number;
+  history?: number;
+}
+
+const currentAccount = () => syncAccount() ?? '';
+const readBaseline = (account: string) => {
+  const b = read<Baseline>(BASELINE_KEY);
+  return b?.entries && b.account === account ? b.entries : null;
+};
+const readMarks = (account: string): SyncMarks => read<Record<string, SyncMarks>>(MARKS_KEY)?.[account] ?? {};
+
+const LOG_SIZE = 50;
+
+function addToLog(entries: readonly AutoResolution[]): void {
+  // Equivalent sources are found again by every sync; one line each is enough.
+  const known = new Set(state.log.filter((l) => l.kind === 'source-mapped').map((l) => l.message));
+  const fresh = entries.filter((e) => !known.has(e.message));
+  if (!fresh.length) return;
+  const log = [...fresh, ...state.log].slice(0, LOG_SIZE);
+  write(LOG_KEY, log);
+  update({ log });
+}
+
+/* ───────────── popups ───────────── */
+
+let watching = false;
+let heldBack: readonly SyncInterventionItem[] | null = null;
+
+function publish(items: readonly SyncInterventionItem[]): void {
+  if (watching) heldBack = items;
+  else publishSyncInterventions(items);
+}
+
+/** Nothing the automatic sync finds interrupts a chapter or an episode: it waits until it is closed. */
+export function setSyncWatching(open: boolean): void {
+  watching = open;
+  if (open || !heldBack) return;
+  const items = heldBack;
+  heldBack = null;
+  publishSyncInterventions(items);
+}
+
+/* ───────────── sync ───────────── */
+
+/** What `resolveCrossDeviceSource` needs to know about this device. */
+export async function sourceContextFor(extensions: readonly ExtensionMeta[]): Promise<SourceContext> {
+  const [info, settings] = await Promise.all([api().getAppInfo(), api().getSettings()]);
+  const context: SourceContext = { isAndroid: /android/i.test(info.platform), suwayomiEnabled: settings.suwayomiEnabled };
+  if (!settings.suwayomiEnabled) return context;
+  if (extensions.some((e) => e.sourceOrigin === 'suwayomi')) return { ...context, suwayomiOnline: true };
+  // No sources listed: either the server has none or it does not answer.
+  const url = settings.suwayomiUrl;
+  const status = await api()
+    .testSuwayomiConnection(url, suwayomiTokenFor(url) || customSuwayomiToken(url))
+    .catch(() => ({ ok: false }));
+  return { ...context, suwayomiOnline: status.ok };
+}
+
+interface Received {
+  library: number;
+  moved: number;
+  progress: number;
+  removed: number;
+}
+
+/** A row the local database refuses does not stop the rest. */
+async function attempt<T>(job: () => Promise<T>): Promise<{ value: T } | null> {
+  try {
+    return { value: await job() };
+  } catch (err) {
+    console.warn('[sync] a change could not be applied here:', err);
+    return null;
+  }
+}
+
+/**
+ * Writes the plan in this device's database. `rawApi()` on purpose: none of this is new reading, so
+ * trackers must not hear about it, nor are the deletions new ones.
+ */
+async function applyPlan(plan: SyncPlan['local'], before: readonly ProgressEntry[]): Promise<Received> {
+  const bridge = rawApi();
+  const got: Received = { library: 0, moved: 0, progress: 0, removed: 0 };
+  let ledger = readAppliedLedger();
+  const rows: Array<{ saved: ProgressEntry; original: ProgressEntry }> = [];
+  const stampBefore = new Map(before.map((p) => [progressKey(p), p.updatedAt]));
+  try {
+    for (const category of plan.createCategories) await attempt(() => bridge.createCategory(category));
+    // Before adding titles: saving progress also moves the date of the ones already in the library.
+    for (const original of plan.saveProgress) {
+      const { resetAt: _reset, deviceId: _device, ...entry } = original;
+      // The core keeps `updatedAt`, unless the stored row is newer. When that row is the one this
+      // plan was made from (a clock that ran ahead), the merged version still has to win.
+      const save = (reset: boolean) => attempt(() => bridge.saveProgress({ ...entry, reset } as Parameters<typeof bridge.saveProgress>[0]));
+      let saved = (await save(false))?.value;
+      const refused = saved && saved.updatedAt > entry.updatedAt && saved.updatedAt === stampBefore.get(progressKey(entry));
+      if (refused) saved = (await save(true))?.value;
+      if (!saved || saved.position !== entry.position || saved.completed !== entry.completed) continue; // read again meanwhile
+      rows.push({ saved, original });
+      got.progress++;
+    }
+    for (const { mediaId, itemUrl } of plan.deleteProgress) await attempt(() => bridge.deleteHistoryEntry(mediaId, itemUrl));
+    for (const original of plan.addToLibrary) {
+      const { mediaId: id, sourceId, type, url, title, thumbnailUrl, author, status, headers, category } = original;
+      const saved = await attempt(() => bridge.addToLibrary({ id, sourceId, type, url, title, thumbnailUrl, author, status, headers }, category || undefined));
+      if (!saved) continue;
+      ledger = recordAppliedLibrary(ledger, saved.value, original);
+      got.library++;
+    }
+    for (const { mediaId, category } of plan.setCategory) if (await attempt(() => bridge.setLibraryCategory(mediaId, category))) got.moved++;
+    for (const mediaId of plan.removeFromLibrary) if (await attempt(() => bridge.removeFromLibrary(mediaId))) got.removed++;
+  } finally {
+    // Also after an interruption: rows without their original date would look like new reading.
+    if (rows.length || got.library) saveAppliedLedger(recordAppliedProgress(ledger, rows));
+  }
+  return got;
+}
+
+/** Changes waiting to be uploaded, without those of a half that is switched off. */
+const pendingOpsOf = (account: string): PendingOp[] =>
+  readPendingOps(account).filter((op) => (op.kind === 'progress' || op.kind === 'progress-reset' ? state.prefs.history : state.prefs.library));
+
+/** Library as it was after the last sync; null until the first one of this session. */
+let lastSeen: string | null = null;
+let progressDirty = false;
+const fingerprint = (library: readonly LibraryEntry[]) => library.map((e) => `${e.mediaId}|${e.lastUpdatedAt}|${e.category}`).sort().join('\n');
+
+/** Pushes and syncs never overlap. */
+let queue: Promise<unknown> = Promise.resolve();
+function enqueue<T>(job: () => Promise<T>): Promise<T> {
+  const run = queue.then(job);
+  queue = run.catch(() => undefined);
+  return run;
+}
+
+/**
+ * One round with the server, in the order of `docs/SYNC_EDGE_CASES.md` §7: read, reconcile, write
+ * here, upload, confirm, ask. Any step may fail: the next round starts over with the same result.
+ */
+async function syncRound(): Promise<Received & { pending: number }> {
+  const account = currentAccount();
+  const { library: withLibrary, history: withHistory } = state.prefs;
+  if (!account) throw new Error('Inicia sesión para sincronizar.');
+  const sameAccount = () => {
+    if (currentAccount() !== account) throw new Error('La sesión cambió durante la sincronización.');
+  };
+
+  const snapshot = await fetchSnapshot();
+  const startedAt = Date.now();
+  progressDirty = false;
+  try {
+    const ops = pendingOpsOf(account);
+    const [data, categories, extensions] = await Promise.all([
+      collectLocalSyncData(),
+      rawApi().listCategories().catch(() => undefined),
+      api().listExtensions().catch(() => []),
+    ]);
+    sameAccount();
+
+    // A half that is switched off is left out on both sides, so nothing in it looks missing.
+    const local = {
+      library: withLibrary ? data.library : [],
+      progress: withHistory ? data.progress : [],
+      categories: withLibrary ? categories : undefined,
+      tombstones: withLibrary ? readTombstones(account) : [],
+    };
+    const remote: RemoteSyncState = {
+      library: withLibrary ? snapshot.library : [],
+      progress: withHistory ? snapshot.progress : [],
+      deletedMediaIds: withLibrary ? snapshot.deletedMediaIds : [],
+      serverTime: snapshot.serverTime,
+    };
+    const marks = readMarks(account);
+    const baseline = withLibrary ? readBaseline(account) : null;
+    const context = withLibrary ? await sourceContextFor(extensions).catch(() => undefined) : undefined;
+    const reconcile = (catalog?: ExternalRepoExtension[]) =>
+      reconcileSyncState(local, remote, {
+        // Deletions depend on this date, so the library's one rules.
+        lastSyncAt: withLibrary ? marks.library : marks.history,
+        baseline,
+        applied: readAppliedLedger(),
+        pendingOps: ops,
+        deviceId: getDeviceId(),
+        installedExtensions: extensions,
+        context: context && { ...context, catalog },
+        snoozed: readSnoozedInterventions(),
+      });
+    let result = reconcile();
+    // The repositories are large: they are only read when a source has no obvious equivalent.
+    if (result.interventions.some((i) => i.kind === 'missing-extension')) {
+      const catalog = await loadRepoEntries().catch(() => []);
+      if (catalog.length) result = reconcile(catalog);
+      sameAccount();
+    }
+
+    const got = await applyPlan(result.plan.local, data.progress);
+    const repos = withLibrary ? data.externalRepos : [];
+    if (withLibrary) {
+      const here = new Set(repos.map((r) => r.url));
+      const deleted = new Set((snapshot.deletedRepoIds ?? []).map((r) => r.id));
+      for (const { id, name, url, type } of snapshot.externalRepos ?? []) {
+        if (!here.has(url) && !deleted.has(id)) await attempt(() => rawApi().addExternalRepo({ name, url, type }));
+      }
+    }
+    // Read before uploading: what the user changes from here on belongs to the next round.
+    const stored = await rawApi().getLibrary();
+    sameAccount();
+
+    const there = new Set((snapshot.externalRepos ?? []).map((r) => r.url));
+    const externalRepos = repos.filter((r) => !there.has(r.url));
+    const { push } = result.plan;
+    if (push.library.length || push.progress.length || push.deletedMediaIds.length || externalRepos.length) {
+      await pushSnapshot({ ...push, externalRepos, deviceId: getDeviceId() });
+    }
+
+    confirmPendingOps(ops);
+    if (withLibrary) {
+      const late = readTombstones(account).filter((t) => t.deletedAt >= startedAt);
+      const lateIds = new Set(late.map((t) => t.mediaId));
+      saveTombstones([...result.tombstones.filter((t) => !lateIds.has(t.mediaId)), ...late], account);
+      const agreed = new Map(result.mergedLibrary.map((e) => [e.mediaId, e.category]));
+      const entries = buildSyncBaseline(
+        stored.flatMap((e) => (agreed.has(e.mediaId) ? [{ ...e, category: agreed.get(e.mediaId) ?? e.category }] : [])),
+        result.unsettledMediaIds,
+        baseline,
+      );
+      write(BASELINE_KEY, { account, entries } satisfies Baseline);
+    }
+    write(MARKS_KEY, {
+      ...read<Record<string, SyncMarks>>(MARKS_KEY),
+      [account]: { ...marks, ...(withLibrary && { library: startedAt }), ...(withHistory && { history: startedAt }) },
+    });
+    lastSeen = fingerprint(stored);
+
+    // After the account was closed there is nobody to ask.
+    if (currentAccount() === account) {
+      addToLog(result.autoResolved);
+      publish(result.interventions);
+    }
+    return { ...got, pending: result.interventions.length };
+  } catch (err) {
+    progressDirty = true;
+    throw err;
+  }
+}
+
+const count = (n: number, one: string, many: string) => `${formatCount(n)} ${n === 1 ? one : many}`;
+
+const appliedListeners = new Set<() => void>();
+/** Runs after a sync wrote in the local database. Returns the unsubscribe function. */
+export function onSyncApplied(listener: () => void): () => void {
+  appliedListeners.add(listener);
+  return () => void appliedListeners.delete(listener);
+}
+
+export async function runFullSync(): Promise<{ ok: boolean; text: string }> {
+  if (state.syncing) return { ok: true, text: 'Sincronización en curso' };
+  update({ syncing: true, outcome: null });
+  let outcome: { ok: boolean; text: string } = { ok: true, text: 'Todo al día' };
+  try {
+    const got = await enqueue(syncRound);
+    const parts = [
+      got.library ? count(got.library, 'obra recibida', 'obras recibidas') : '',
+      got.moved ? count(got.moved, 'cambio de categoría', 'cambios de categoría') : '',
+      got.progress ? count(got.progress, 'avance recibido', 'avances recibidos') : '',
+      got.removed ? count(got.removed, 'obra quitada', 'obras quitadas') : '',
+      got.pending ? `${formatCount(got.pending)} por revisar` : '',
+    ].filter(Boolean);
+    outcome = { ok: true, text: parts.length ? parts.join(' · ') : 'Todo al día' };
+    update({ outcome, lastSyncAt: Date.now(), syncError: null });
+  } catch (e) {
+    outcome = { ok: false, text: errorMessage(e) };
+    update({ outcome });
+    if (e instanceof SocialApiError && e.unauthorized) void fetchMe().catch(() => undefined); // closes an expired session
+  } finally {
+    update({ syncing: false });
+    // Library and history reload from here, also after a sync that stopped halfway.
+    appliedListeners.forEach((l) => l());
+  }
+  return outcome;
+}
+
+/* ───────────── automatic sync ───────────── */
+
+const FIRST_SYNC_MS = 5_000;
+const READING_DELAY_MS = 60_000;
+const LIBRARY_CHECK_MS = 60_000;
+/** Without changes here, how often to look for those of other devices. */
+const PULL_EVERY_MS = 15 * 60_000;
+
+// The browser preview runs on demo data, which must never reach a real account.
+const autoActive = () => hasDesktopBridge() && state.prefs.auto && (state.prefs.library || state.prefs.history) && getSession() !== null;
+
+async function somethingToSync(): Promise<boolean> {
+  if (lastSeen === null || progressDirty || Date.now() - state.lastSyncAt > PULL_EVERY_MS) return true;
+  if (pendingOpsOf(currentAccount()).length) return true;
+  return state.prefs.library && fingerprint(await rawApi().getLibrary()) !== lastSeen;
+}
+
+async function autoSync(): Promise<void> {
+  if (!autoActive()) return;
+  try {
+    const got = await enqueue(async () => (autoActive() && (await somethingToSync()) ? syncRound() : null));
+    if (!got) return;
+    update({ lastSyncAt: Date.now(), syncError: null });
+    if (got.library || got.moved || got.progress || got.removed) appliedListeners.forEach((l) => l());
+  } catch (e) {
+    update({ syncError: errorMessage(e) }); // everything stays pending for the next attempt
+    if (e instanceof SocialApiError && e.unauthorized) void fetchMe().catch(() => undefined);
+  }
+}
+
+let started = false;
+
+export function startAutoSync(): void {
+  if (started || !hasDesktopBridge()) return;
+  started = true;
+  let timer = 0;
+  onProgressSaved(() => {
+    progressDirty = true;
+    // Not postponed by later pages: a long chapter uploads while it is being read.
+    timer ||= window.setTimeout(() => {
+      timer = 0;
+      void autoSync();
+    }, READING_DELAY_MS);
+  });
+  // Soon after opening, once the sources have loaded: brings what other devices did meanwhile.
+  window.setTimeout(() => void autoSync(), FIRST_SYNC_MS);
+  // Nothing announces library edits. With no changes this only reads the local database.
+  window.setInterval(() => {
+    if (!document.hidden) void autoSync();
+  }, LIBRARY_CHECK_MS);
+  document.addEventListener('visibilitychange', () => void autoSync());
+  window.addEventListener('online', () => void autoSync());
+
+  // What is pending belongs to the account that found it.
+  let account = currentAccount();
+  subscribeSocial(() => {
+    if (currentAccount() === account) return;
+    account = currentAccount();
+    lastSeen = null;
+    heldBack = null;
+    clearSyncInterventions();
+    write(LOG_KEY, null);
+    update({ log: [], lastSyncAt: 0, outcome: null, syncError: null });
+    void autoSync();
+  });
+}
+
+/* ───────────── Suwayomi token ───────────── */
+
+const suwayomiBase = (url: string) => url.trim().replace(/\/+$/, '').replace(/\/api\/graphql$/i, '').toLowerCase();
+
+/** Token typed by the user for a self-hosted Suwayomi. Tied to its URL: it is never sent elsewhere. */
+export function customSuwayomiToken(url: string | undefined | null): string {
+  const saved = read<{ url: string; token: string }>(TOKEN_KEY);
+  return url && saved?.token && !isSuwayomiBridgeUrl(url) && saved.url === suwayomiBase(url) ? saved.token : '';
+}
+
+/* ───────────── pieces ───────────── */
+
+function StatusPill({ ok, children }: { ok: boolean; children: ReactNode }) {
+  return (
+    <span
+      role="status"
+      className={cn(
+        'inline-flex max-w-full items-center gap-2 rounded-2xl px-3 py-1.5 text-[13px] leading-[18px]',
+        ok ? 'bg-[color-mix(in_srgb,var(--color-jade)_16%,transparent)] text-jade' : 'bg-[var(--md-error-container)] text-[var(--md-on-error-container)]',
+      )}
+    >
+      {ok && <Dot on />}
+      <span className="min-w-0 break-words">{children}</span>
+    </span>
+  );
+}
+
+const Dot = ({ on }: { on: boolean }) => <span aria-hidden className={cn('inline-block size-2 shrink-0 rounded-full', on ? 'bg-jade' : 'bg-[var(--md-outline)]')} />;
+
+/** Addresses and tokens: nothing here is prose. */
+const CODE_INPUT = { autoComplete: 'off', autoCapitalize: 'none', autoCorrect: 'off', spellCheck: false } as const;
+
+const validUrl = (example: string) => (v: string) => {
+  try {
+    return /^https?:$/.test(new URL(v.trim()).protocol) ? null : 'La dirección debe empezar por http:// o https://';
+  } catch {
+    return `Escribe una dirección completa, por ejemplo ${example}`;
+  }
+};
+
+/** Enter confirms the dialog. The hidden button allows it with more than one field. */
+function DialogForm({ onSubmit, children }: { onSubmit: () => void; children: ReactNode }) {
+  return (
+    <form
+      noValidate
+      className="flex flex-col gap-4 pt-2"
+      onSubmit={(e: FormEvent) => {
+        e.preventDefault();
+        onSubmit();
+      }}
+    >
+      {children}
+      <button type="submit" hidden />
+    </form>
+  );
+}
+
+/* ───────────── account ───────────── */
+
+function LoginDialog({ ctx, onClose }: { ctx: SettingsCtx; onClose: () => void }) {
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const ready = Boolean(username.trim() && password);
+
+  const submit = async () => {
+    if (!ready || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const { user } = await login(username, password);
+      ctx.app.toast(`Sesión iniciada como @${user.username}`, 'success');
+      onClose();
+    } catch (err) {
+      setError(err instanceof SocialApiError && err.unauthorized ? 'Usuario o contraseña incorrectos.' : errorMessage(err));
+      setBusy(false);
+    }
+  };
+
+  return (
+    <M3Dialog
+      open
+      onClose={() => !busy && onClose()}
+      title="Iniciar sesión"
+      actions={[
+        {
+          label: 'Crear cuenta',
+          disabled: busy,
+          onClick: () => {
+            onClose();
+            ctx.app.navigate('social');
+          },
+        },
+        { label: 'Cancelar', disabled: busy, onClick: onClose },
+        { label: busy ? 'Entrando…' : 'Entrar', disabled: !ready || busy, onClick: () => void submit() },
+      ]}
+    >
+      <DialogForm onSubmit={() => void submit()}>
+        <p>Usa tu cuenta de {hostOf(getServerUrl())}. Para crear una necesitas una invitación.</p>
+        <OutlinedField label="Usuario" autoFocus autoComplete="username" autoCapitalize="none" spellCheck={false} value={username} onChange={setUsername} />
+        <OutlinedField label="Contraseña" type="password" autoComplete="current-password" value={password} onChange={setPassword} error={error} />
+      </DialogForm>
+    </M3Dialog>
+  );
+}
+
+function AccountRow({ ctx }: { ctx: SettingsCtx }) {
+  const { session } = useSocial();
+  const [signingIn, setSigningIn] = useState(false);
+  const [reach, setReach] = useState<'checking' | 'online' | 'offline'>('checking');
+  const token = session?.token;
+
+  useEffect(() => {
+    if (!token) return;
+    let current = true;
+    setReach('checking');
+    // An expired session is closed by `fetchMe` itself; any other answer means the server is there.
+    fetchMe().then(
+      () => current && setReach('online'),
+      (e) => current && setReach(isOfflineError(e) ? 'offline' : 'online'),
+    );
+    return () => {
+      current = false;
+    };
+  }, [token]);
+
+  if (session) {
+    return (
+      <Row
+        title={
+          <span className="flex flex-wrap items-center gap-x-2">
+            <span className="min-w-0 break-all">@{session.user.username}</span>
+            <span aria-hidden>·</span>
+            <span role="status" className="inline-flex items-center gap-2">
+              {reach !== 'checking' && <Dot on={reach === 'online'} />}
+              {reach === 'checking' ? 'Comprobando…' : reach === 'online' ? 'Conectado' : 'Sin conexión'}
+            </span>
+          </span>
+        }
+        subtitle="Perfil, privacidad y cerrar sesión"
+        onClick={() => ctx.open('profile')}
+      />
+    );
+  }
+  return (
+    <>
+      <Row
+        title="Sin sesión iniciada"
+        subtitle="Tu biblioteca solo está en este dispositivo"
+        trailing={
+          <M3Button onClick={() => setSigningIn(true)}>Iniciar sesión</M3Button>
+        }
+      />
+      {signingIn && <LoginDialog ctx={ctx} onClose={() => setSigningIn(false)} />}
+    </>
+  );
+}
+
+const SpinningSync = ({ size }: { size?: number | string }) => <RefreshCw size={size} className="shrink-0 animate-spin" />;
+
+/**
+ * When this account last synced on this device and whether the last attempt failed — the one
+ * source for every «última vez» label (the old `syncMeta` of `socialClient` is no longer written).
+ */
+export function useLastSync(): { lastSyncAt: number; lastError: string | null } {
+  const { syncMeta } = useSocial();
+  const { outcome, lastSyncAt, syncError } = useSyncState();
+  const marks = readMarks(currentAccount());
+  return {
+    lastSyncAt: Math.max(lastSyncAt, marks.library ?? 0, marks.history ?? 0, syncMeta.lastSyncAt ?? 0),
+    lastError: syncError ?? (outcome && !outcome.ok ? outcome.text : null),
+  };
+}
+
+/** Signing out lives in «Mi perfil», one row above. */
+function SyncAction() {
+  const { prefs, syncing, outcome } = useSyncState();
+  const nothing = !prefs.library && !prefs.history;
+  const { lastSyncAt: last } = useLastSync();
+  const when = last ? `Última sincronización: ${formatRelative(last)}` : 'Todavía no has sincronizado este dispositivo';
+
+  return (
+    <div className="flex flex-col gap-2 px-4 py-2 sm:flex-row sm:items-center sm:gap-4">
+      <M3Button icon={syncing ? SpinningSync : RefreshCw} disabled={nothing || syncing} aria-busy={syncing} onClick={() => void runFullSync()} className="w-full sm:w-auto">
+        Sincronizar ahora
+      </M3Button>
+      <p role="status" className={cn('min-w-0 text-[13px] leading-[18px] break-words', outcome?.ok === false ? 'text-[var(--md-error)]' : 'text-[var(--md-on-surface-variant)]')}>
+        {syncing
+          ? 'Sincronizando…'
+          : nothing
+            ? 'Activa abajo qué quieres sincronizar.'
+            : outcome
+              ? outcome.ok
+                ? `${when} · ${outcome.text}`
+                : `No se pudo sincronizar: ${outcome.text}`
+              : when}
+      </p>
+    </div>
+  );
+}
+
+function ServerDialog({ ctx, onClose }: { ctx: SettingsCtx; onClose: () => void }) {
+  const { session } = useSocial();
+  const current = getServerUrl();
+  const [draft, setDraft] = useState(current);
+  const [busy, setBusy] = useState(false);
+  const [health, setHealth] = useState<{ url: string; ok: boolean; text: string } | null>(null);
+  const url = normalizeServerUrl(draft);
+  // `normalizeServerUrl` adds the scheme that is missing, also in front of a wrong one.
+  const error = validUrl(DEFAULT_SYNC_SERVER_URL)(draft.includes('://') ? draft : url);
+  const changed = url !== current;
+
+  const test = async () => {
+    setBusy(true);
+    const at = performance.now();
+    const r = await checkServerHealth(url);
+    const ms = Math.round(performance.now() - at);
+    // Any web page answers 200: only a Kaniyomi server says what it is.
+    const ours = r.ok && Boolean(r.service || r.version);
+    setHealth({
+      url,
+      ok: ours,
+      text: ours ? ['En línea', r.version && `v${r.version}`, `${ms} ms`].filter(Boolean).join(' · ') : r.ok ? 'Responde, pero no es un servidor de Kaniyomi' : (r.error ?? 'El servidor no responde'),
+    });
+    setBusy(false);
+  };
+  const save = () => {
+    if (error || !changed) return;
+    setServerUrl(url);
+    ctx.app.toast(session ? 'Servidor cambiado. Inicia sesión de nuevo' : 'Servidor guardado', 'success');
+    onClose();
+  };
+
+  return (
+    <M3Dialog
+      open
+      onClose={onClose}
+      title="Servidor de sincronización"
+      actions={[
+        ...(url !== DEFAULT_SYNC_SERVER_URL ? [{ label: 'Restablecer', onClick: () => setDraft(DEFAULT_SYNC_SERVER_URL) }] : []),
+        { label: 'Cancelar', onClick: onClose },
+        { label: 'Guardar', onClick: save, disabled: Boolean(error) || !changed },
+      ]}
+    >
+      <DialogForm onSubmit={save}>
+        <OutlinedField
+          {...CODE_INPUT}
+          label="Dirección"
+          autoFocus
+          inputMode="url"
+          value={draft}
+          placeholder={DEFAULT_SYNC_SERVER_URL}
+          onChange={setDraft}
+          error={error}
+          support={changed && session ? `Al cambiar de servidor se cerrará la sesión de @${session.user.username}.` : undefined}
+        />
+        <div className="flex flex-wrap items-center gap-3">
+          <M3Button variant="outlined" disabled={Boolean(error) || busy} aria-busy={busy} onClick={() => void test()}>
+            {busy ? 'Probando…' : 'Probar servidor'}
+          </M3Button>
+          {health?.url === url && !busy && <StatusPill ok={health.ok}>{health.text}</StatusPill>}
+        </div>
+      </DialogForm>
+    </M3Dialog>
+  );
+}
+
+function ServerRow({ ctx }: { ctx: SettingsCtx }) {
+  useSocial();
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <Row title="Servidor de sincronización" subtitle={getServerUrl()} onClick={() => setOpen(true)} />
+      {open && <ServerDialog ctx={ctx} onClose={() => setOpen(false)} />}
+    </>
+  );
+}
+
+/** Conflicts that need an answer. Only shown while there are any. */
+function PendingRow() {
+  const { count: pending } = useSyncInterventions();
+  if (!pending) return null;
+  return <Row title={count(pending, 'cosa por revisar', 'cosas por revisar')} subtitle="Extensiones que faltan o datos que no coinciden" onClick={openSyncInterventions} />;
+}
+
+function LogRow() {
+  const { log } = useSyncState();
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <Row
+        title="Registro de sincronización"
+        subtitle={log.length ? `${count(log.length, 'ajuste resuelto', 'ajustes resueltos')} sin preguntarte` : 'Aún no ha hecho falta resolver nada'}
+        disabled={!log.length}
+        onClick={() => setOpen(true)}
+      />
+      <M3Dialog open={open} onClose={() => setOpen(false)} title="Registro de sincronización" actions={[{ label: 'Cerrar', onClick: () => setOpen(false) }]}>
+        <ul className="flex flex-col gap-3">
+          {log.map((l, i) => (
+            <li key={`${l.at}-${i}`} className="flex flex-col">
+              <span className="break-words text-md-on-surface">{l.message}</span>
+              <span className="text-body-small">{formatRelative(l.at)}</span>
+            </li>
+          ))}
+        </ul>
+      </M3Dialog>
+    </>
+  );
+}
+
+/* ───────────── Suwayomi ───────────── */
+
+function TokenDialog({ ctx, url, onClose }: { ctx: SettingsCtx; url: string; onClose: () => void }) {
+  const saved = customSuwayomiToken(url);
+  const [draft, setDraft] = useState(saved);
+  const token = draft.trim().replace(/^Bearer\s+/i, '');
+  const store = (next: string) => {
+    write(TOKEN_KEY, next ? { url: suwayomiBase(url), token: next } : null);
+    void ctx.save({ suwayomiToken: next }).then(() => {
+      if (ctx.settings?.suwayomiEnabled) return ctx.app.refreshExtensions(true);
+    });
+    ctx.app.toast(next ? 'Token guardado' : 'Token eliminado', 'success');
+    onClose();
+  };
+  const save = () => {
+    if (token && token !== saved) store(token);
+  };
+  return (
+    <M3Dialog
+      open
+      onClose={onClose}
+      title="Token de Suwayomi"
+      actions={[
+        ...(saved ? [{ label: 'Eliminar', danger: true, onClick: () => store('') }] : []),
+        { label: 'Cancelar', onClick: onClose },
+        { label: 'Guardar', onClick: save, disabled: !token || token === saved },
+      ]}
+    >
+      <DialogForm onSubmit={save}>
+        <OutlinedField
+          {...CODE_INPUT}
+          label="Token (Bearer)"
+          type="password"
+          autoFocus
+          value={draft}
+          onChange={setDraft}
+          support={`Solo hace falta si tu servidor lo pide. Se envía únicamente a ${hostOf(url)}.`}
+        />
+      </DialogForm>
+    </M3Dialog>
+  );
+}
+
+const validSuwayomiUrl = validUrl(DEFAULT_SUWAYOMI_URL);
+
+function SuwayomiUrlDialog({ ctx, onClose }: { ctx: SettingsCtx; onClose: () => void }) {
+  const current = ctx.settings?.suwayomiUrl ?? '';
+  const [draft, setDraft] = useState(current);
+  const error = validSuwayomiUrl(draft);
+  const url = draft.trim().replace(/\/+$/, '');
+  const save = () => {
+    if (error || url === current) return;
+    void ctx.save({ suwayomiUrl: url }, 'URL guardada').then(() => {
+      if (ctx.settings?.suwayomiEnabled) return ctx.app.refreshExtensions(true);
+    });
+    onClose();
+  };
+  return (
+    <M3Dialog
+      open
+      onClose={onClose}
+      title="URL del puente Suwayomi"
+      actions={[
+        ...(url !== DEFAULT_SUWAYOMI_URL ? [{ label: 'Restablecer', onClick: () => setDraft(DEFAULT_SUWAYOMI_URL) }] : []),
+        { label: 'Cancelar', onClick: onClose },
+        { label: 'Guardar', onClick: save, disabled: Boolean(error) || url === current },
+      ]}
+    >
+      <DialogForm onSubmit={save}>
+        <OutlinedField
+          {...CODE_INPUT}
+          label="Dirección"
+          autoFocus
+          inputMode="url"
+          value={draft}
+          placeholder={DEFAULT_SUWAYOMI_URL}
+          onChange={setDraft}
+          error={error}
+          support={`También puedes usar tu propio servidor, por ejemplo ${LAN_SUWAYOMI_URL} en tu red local.`}
+        />
+      </DialogForm>
+    </M3Dialog>
+  );
+}
+
+function SuwayomiUrlRow({ ctx }: { ctx: SettingsCtx }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <Row title="URL del puente Suwayomi" subtitle={ctx.settings?.suwayomiUrl || 'Sin configurar'} disabled={!ctx.settings} onClick={() => setOpen(true)} />
+      {open && <SuwayomiUrlDialog ctx={ctx} onClose={() => setOpen(false)} />}
+    </>
+  );
+}
+
+function AuthRow({ ctx }: { ctx: SettingsCtx }) {
+  const { session } = useSocial();
+  const [open, setOpen] = useState<'token' | 'login' | null>(null);
+  const url = ctx.settings?.suwayomiUrl ?? '';
+  const title = 'Autenticación';
+
+  if (suwayomiTokenFor(url, session)) {
+    return <Row title={title} subtitle="Token de sesión automático (Bearer)" trailing={<CircleCheck size={20} aria-hidden className="shrink-0 text-jade" />} />;
+  }
+  if (isSuwayomiBridgeUrl(url)) {
+    // The login dialog signs in to the sync server: it only helps when the bridge is that server's.
+    const sameServer = suwayomiBase(url) === `${getServerUrl()}/suwayomi`.toLowerCase();
+    return (
+      <>
+        <Row
+          title={title}
+          subtitle={
+            sameServer ? 'Inicia sesión para usar este puente' : `Este puente pide una cuenta de ${hostOf(url)}, que no es tu servidor de sincronización`
+          }
+          onClick={sameServer ? () => setOpen('login') : undefined}
+        />
+        {open === 'login' && <LoginDialog ctx={ctx} onClose={() => setOpen(null)} />}
+      </>
+    );
+  }
+  const token = customSuwayomiToken(url);
+  return (
+    <>
+      <Row
+        title={title}
+        subtitle={token ? 'Token propio (Bearer)' : 'Sin token. Toca para añadir uno'}
+        disabled={!url}
+        onClick={() => setOpen('token')}
+      />
+      {open === 'token' && <TokenDialog ctx={ctx} url={url} onClose={() => setOpen(null)} />}
+    </>
+  );
+}
+
+function SuwayomiTestRow({ ctx }: { ctx: SettingsCtx }) {
+  const { session } = useSocial();
+  const url = ctx.settings?.suwayomiUrl ?? '';
+  const token = suwayomiTokenFor(url, session) || customSuwayomiToken(url);
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<{ url: string; token: string; ok: boolean; text: string } | null>(null);
+
+  const run = async () => {
+    setBusy(true);
+    try {
+      const r = await api().testSuwayomiConnection(url, token);
+      // The core answers «Suwayomi-Server v2.4.1 (Stable)».
+      const version = r.version?.match(/v?\d+(?:\.\d+)+\S*/)?.[0] ?? r.version;
+      const text = r.ok
+        ? ['Conectado', version, r.sourceCount !== undefined && count(r.sourceCount, 'fuente', 'fuentes')].filter(Boolean).join(' · ')
+        : (r.error ?? 'El servidor no responde');
+      setResult({ url, token, ok: r.ok, text });
+    } catch (e) {
+      setResult({ url, token, ok: false, text: errorMessage(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const shown = !busy && result?.url === url && result.token === token ? result : null;
+  return (
+    <Row
+      title="Probar conexión con Suwayomi"
+      subtitle={shown ? undefined : busy ? 'Conectando…' : 'Comprueba que el puente responde'}
+      disabled={!url || busy}
+      onClick={() => void run()}
+      trailing={busy ? <Spinner /> : undefined}
+    >
+      {shown && (
+        <span className="flex pt-1.5">
+          <StatusPill ok={shown.ok}>{shown.text}</StatusPill>
+        </span>
+      )}
+    </Row>
+  );
+}
+
+/* ───────────── screen ───────────── */
+
+export const syncScreen: ScreenDef = {
+  id: 'sync',
+  title: 'Sincronización',
+  parent: 'main',
+  // `SettingsView` subscribes to both stores read here (`useSocial`, `useSyncState`).
+  build: (ctx) => {
+    const { settings, app } = ctx;
+    const { prefs, lastSyncAt, syncError } = state;
+    const signedIn = getSession() !== null;
+    const autoStatus = !prefs.auto
+      ? ''
+      : !signedIn
+        ? 'Empezará cuando inicies sesión.'
+        : syncError
+          ? 'No se pudo sincronizar: se volverá a intentar.'
+          : lastSyncAt
+            ? `Última vez: ${formatRelative(lastSyncAt)}`
+            : '';
+    return [
+      group('Cuenta y sincronización en la nube', [
+        { kind: 'custom', title: 'Cuenta de Kaniyomi', subtitle: 'Iniciar sesión, perfil, cerrar sesión', keywords: 'nube usuario conectado sincronizar comunidad', render: () => <AccountRow ctx={ctx} /> },
+        signedIn
+          ? { kind: 'custom', title: 'Sincronizar ahora', keywords: 'nube cuenta subir descargar dispositivos', render: () => <SyncAction /> }
+          : null,
+        signedIn ? { kind: 'custom', title: 'Cosas por revisar', keywords: 'asuntos conflictos extensiones faltan', render: () => <PendingRow /> } : null,
+        { kind: 'custom', title: 'Servidor de sincronización', subtitle: getServerUrl(), keywords: 'nube cuenta sincronizar url probar kaniyomi sync', render: () => <ServerRow ctx={ctx} /> },
+      ]),
+      group('Sincronización entre dispositivos', [
+        {
+          kind: 'switch',
+          title: 'Sincronización automática',
+          subtitle: ['Sube lo que lees o cambias y trae lo de tus otros dispositivos', autoStatus].filter(Boolean).join('\n'),
+          keywords: 'nube sincronizar subir',
+          checked: prefs.auto,
+          disabled: !prefs.library && !prefs.history,
+          onChange: (auto) => setSyncPrefs({ auto }),
+        },
+        {
+          kind: 'switch',
+          title: 'Sincronizar biblioteca y categorías',
+          subtitle: 'Incluye los repositorios de extensiones',
+          keywords: 'nube obras repos',
+          checked: prefs.library,
+          onChange: (library) => setSyncPrefs({ library }),
+        },
+        {
+          kind: 'switch',
+          title: 'Sincronizar historial y progreso',
+          keywords: 'nube capítulos episodios leído visto',
+          checked: prefs.history,
+          onChange: (history) => setSyncPrefs({ history }),
+        },
+        signedIn ? { kind: 'custom', title: 'Registro de sincronización', keywords: 'conflictos historial ajustes automáticos', render: () => <LogRow /> } : null,
+        {
+          kind: 'info',
+          text: 'Inicia sesión con la misma cuenta en tu PC (Linux o Windows) y en tu móvil Android. Si dos dispositivos no coinciden, se conserva el avance más reciente y nada terminado se pierde; solo se pregunta cuando no hay una respuesta clara.',
+        },
+      ]),
+      group('Puente Suwayomi', [
+        {
+          kind: 'switch',
+          title: 'Activar puente Suwayomi',
+          subtitle: 'Usa extensiones de manga de Mihon desde un servidor',
+          keywords: 'apk keiyoushi tachiyomi servidor',
+          checked: settings?.suwayomiEnabled ?? false,
+          disabled: !settings,
+          onChange: (v) => void ctx.save({ suwayomiEnabled: v }).then(() => app.refreshExtensions(true)),
+        },
+        {
+          kind: 'custom',
+          title: 'URL del puente Suwayomi',
+          subtitle: settings?.suwayomiUrl,
+          keywords: 'servidor dirección red local',
+          render: () => <SuwayomiUrlRow ctx={ctx} />,
+        },
+        { kind: 'custom', title: 'Autenticación', keywords: 'suwayomi token bearer sesión cuenta', render: () => <AuthRow ctx={ctx} /> },
+        { kind: 'custom', title: 'Probar conexión con Suwayomi', keywords: 'servidor puente fuentes', render: () => <SuwayomiTestRow ctx={ctx} /> },
+        { kind: 'info', text: 'El puente comparte las extensiones de manga entre el PC y el móvil. En Android también puedes instalar APK de anime y manga sin él.' },
+      ]),
+    ];
+  },
+};

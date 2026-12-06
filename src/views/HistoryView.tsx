@@ -4,6 +4,7 @@ import { ArrowLeft, Heart, Search, Trash, X, type LucideIcon } from 'lucide-reac
 import type { MediaType, ProgressEntry } from '@shared/types';
 import { useApp } from '@/context/AppContext';
 import { api, errorMessage } from '@/lib/api';
+import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { useAsync } from '@/lib/hooks';
 import { formatPreferredDate, usePreferences, type Preferences } from '@/lib/preferences';
 import { cn } from '@/lib/cn';
@@ -231,6 +232,10 @@ export function M3Dialog({
   const titleId = useId();
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
+  useBackHandler(true, BACK_PRIORITY.MODAL, () => {
+    onClose();
+    return true;
+  });
   useEffect(() => {
     const onKey = (e: globalThis.KeyboardEvent) => {
       if (e.key !== 'Escape') return;
@@ -368,6 +373,10 @@ export function HistoryView({ active = true, onBack }: SubScreenProps) {
   };
 
   const searching = query !== null;
+  useBackHandler(active && searching, BACK_PRIORITY.SUBVIEW, () => {
+    setQuery(null);
+    return true;
+  });
 
   return (
     <M3Screen

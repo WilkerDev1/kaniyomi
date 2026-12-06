@@ -1,10 +1,9 @@
-import { useState } from 'react';
+import { Cloud } from 'lucide-react';
 import type { LangCode } from '@shared/types';
 import { api, errorMessage } from '@/lib/api';
 import { cn } from '@/lib/cn';
 import { formatRelative } from '@/lib/format';
-import { DEFAULT_SUWAYOMI_URL, LAN_SUWAYOMI_URL, isSuwayomiBridgeUrl, suwayomiTokenFor, useSocial } from '@/lib/socialClient';
-import { Row, Spinner } from './kit';
+import { Row } from './kit';
 import { group, numberChoice, toggle, type ScreenDef, type SettingsCtx } from './model';
 
 const LANGS: Array<{ code: LangCode; label: string }> = [
@@ -51,63 +50,11 @@ function LanguageChips({ ctx }: { ctx: SettingsCtx }) {
   );
 }
 
-function SuwayomiTest({ ctx }: { ctx: SettingsCtx }) {
-  useSocial(); // the bridge token depends on the session
-  const url = ctx.settings?.suwayomiUrl ?? '';
-  const [busy, setBusy] = useState(false);
-  const [result, setResult] = useState<{ url: string; ok: boolean; text: string } | null>(null);
-  const needsLogin = isSuwayomiBridgeUrl(url) && !suwayomiTokenFor(url);
-
-  const run = async () => {
-    setBusy(true);
-    try {
-      const r = await api().testSuwayomiConnection(url, suwayomiTokenFor(url));
-      const text = r.ok
-        ? ['Conectado', r.version, r.sourceCount !== undefined ? `${r.sourceCount} fuentes` : ''].filter(Boolean).join(' · ')
-        : (r.error ?? 'El servidor no responde');
-      setResult({ url, ok: r.ok, text });
-    } catch (e) {
-      setResult({ url, ok: false, text: errorMessage(e) });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const shown = result?.url === url ? result : null;
-  return (
-    <Row
-      title="Probar conexión"
-      subtitle={
-        shown ? (
-          <span role="status" className={shown.ok ? 'text-[var(--md-primary)]' : 'text-[var(--md-error)]'}>
-            {shown.text}
-          </span>
-        ) : needsLogin ? (
-          'Este servidor pide una cuenta: inicia sesión en Seguimiento → Mi perfil.'
-        ) : (
-          'Comprueba que el servidor responde'
-        )
-      }
-      disabled={!url || busy}
-      onClick={() => void run()}
-      trailing={busy ? <Spinner /> : undefined}
-    />
-  );
-}
-
 /** Opens the folder the core loads personal extensions from (desktop only). */
 export const openExtensionsFolder = (ctx: SettingsCtx) =>
   void api()
     .openExtensionsFolder()
     .catch((e) => ctx.app.toast(`No se pudo abrir la carpeta: ${errorMessage(e)}`, 'error'));
-
-const validUrl = (v: string) => {
-  try {
-    return /^https?:$/.test(new URL(v.trim()).protocol) ? null : 'La dirección debe empezar por http:// o https://';
-  } catch {
-    return `Escribe una dirección completa, por ejemplo ${DEFAULT_SUWAYOMI_URL}`;
-  }
-};
 
 export const browseScreen: ScreenDef = {
   id: 'browse',
@@ -138,6 +85,7 @@ export const browseScreen: ScreenDef = {
           keywords: 'repo url keiyoushi',
           onClick: () => app.navigate('extensions'),
         },
+        { kind: 'action', icon: Cloud, title: 'Puente Suwayomi', subtitle: `${settings?.suwayomiEnabled ? 'Activado' : 'Desactivado'} · En Ajustes → Sincronización`, keywords: 'apk servidor', onClick: () => ctx.open('sync') },
         toggle(ctx, 'checkExtensionUpdates', 'Buscar actualizaciones de las extensiones'),
         numberChoice(ctx, 'pingInterval', 'Comprobar el estado de las fuentes', [30, 60, 180, 0], (n) => (n === 0 ? 'Solo manual' : n === 60 ? 'Cada minuto' : n < 60 ? `Cada ${n} s` : `Cada ${n / 60} min`), {
           subtitle: 'Solo mientras la ventana está visible.',
@@ -163,32 +111,6 @@ export const browseScreen: ScreenDef = {
               validate: (v) => (v.trim() ? null : 'Indica una carpeta'),
               onSave: (v) => void ctx.save({ userExtensionsDir: v.trim() }, 'Carpeta actualizada').then(() => app.refreshExtensions(true)),
             },
-      ]),
-      group('Puente Suwayomi', [
-        {
-          kind: 'switch',
-          title: 'Usar un servidor Suwayomi',
-          subtitle: 'Permite usar extensiones APK de Mihon y Aniyomi',
-          checked: settings?.suwayomiEnabled ?? false,
-          disabled: !settings,
-          onChange: (v) => void ctx.save({ suwayomiEnabled: v }).then(() => app.refreshExtensions(true)),
-        },
-        {
-          kind: 'text',
-          title: 'Dirección del servidor Suwayomi',
-          value: settings?.suwayomiUrl ?? '',
-          disabled: !settings,
-          mono: true,
-          placeholder: DEFAULT_SUWAYOMI_URL,
-          resetTo: DEFAULT_SUWAYOMI_URL,
-          validate: validUrl,
-          info: `En tu red local puedes usar ${LAN_SUWAYOMI_URL}.`,
-          onSave: (v) =>
-            void ctx.save({ suwayomiUrl: v.trim() }, 'Dirección guardada').then(() => {
-              if (settings?.suwayomiEnabled) return app.refreshExtensions(true);
-            }),
-        },
-        { kind: 'custom', title: 'Probar conexión', keywords: 'suwayomi servidor', render: () => <SuwayomiTest ctx={ctx} /> },
       ]),
       group('Contenido para mayores de 18 años (NSFW)', [
         toggle(ctx, 'showNsfw', 'Mostrar en la lista de fuentes y extensiones', undefined, { keywords: 'nsfw +18 adultos' }),

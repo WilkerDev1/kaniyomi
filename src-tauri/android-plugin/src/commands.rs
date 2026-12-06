@@ -31,3 +31,39 @@ pub(crate) async fn player_capabilities<R: Runtime>(
 ) -> Result<PlayerCapabilitiesResponse> {
     app.android_installer().player_capabilities()
 }
+
+#[command]
+pub(crate) async fn minimize_app<R: Runtime>(app: AppHandle<R>) -> Result<()> {
+    app.android_installer().minimize_app()
+}
+
+#[command]
+pub(crate) async fn install_apk_extension<R: Runtime>(
+    app: AppHandle<R>,
+    req: InstallApkExtensionRequest,
+) -> Result<InstallApkExtensionResponse> {
+    app.android_installer().install_apk_extension(req).await
+}
+
+#[command]
+pub(crate) async fn uninstall_apk_extension<R: Runtime>(
+    app: AppHandle<R>,
+    pkg: String,
+) -> Result<()> {
+    app.android_installer().uninstall_apk_extension(pkg).await
+}
+
+#[command]
+pub(crate) async fn list_apk_extensions<R: Runtime>(
+    app: AppHandle<R>,
+) -> Result<Vec<ApkSourceMeta>> {
+    app.android_installer().list_apk_extensions().await
+}
+
+#[command]
+pub(crate) async fn apk_source_call<R: Runtime>(
+    app: AppHandle<R>,
+    req: ApkSourceCallRequest,
+) -> Result<serde_json::Value> {
+    app.android_installer().apk_source_call(req).await
+}
