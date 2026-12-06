@@ -1,0 +1,526 @@
+/**
+ * Kaniyomi Sync · Social HTTP client.
+ *
+ * ES: Cliente para el servidor multiusuario `kaniyomi-sync` (por defecto en
+ *     `http://naski:8787`). Guarda la sesión en localStorage, expone los
+ *     endpoints de perfil / amigos / grupos / watch party y sincroniza la
+ *     biblioteca + progreso + repos externos locales con el servidor.
+ * EN: Client for the multi-user `kaniyomi-sync` server. Persists the session,
+ *     wraps the social endpoints and syncs local library/progress/repos.
+ *
+ * Never throws raw `TypeError`s: every failure is a `SocialApiError` with
+ * `offline` / `unauthorized` flags so the UI can degrade gracefully.
+ */
+import { useSyncExternalStore } from 'react';
+import type { ExternalRepoConfig, LibraryEntry, MediaItem, MediaType, ProgressEntry } from '@shared/types';
+import type {
+  ActivityEvent,
+  AuthSession,
+  FriendRecord,
+  GroupMember,
+  GroupMessage,
+  GroupRecommendation,
+  SocialGroup,
+  UserProfile,
+  WatchPartyState,
+} from '@shared/social-types';
+import { rawApi } from './api';
+
+export const DEFAULT_SYNC_SERVER = 'http://naski:8787';
+export const DEFAULT_SUWAYOMI_URL = 'http://naski:4567';
+
+const SESSION_KEY = 'kaniyomi:social.session';
+const SERVER_KEY = 'kaniyomi:social.serverUrl';
+const SYNC_META_KEY = 'kaniyomi:social.syncMeta';
+const DEVICE_KEY = 'kaniyomi:social.deviceId';
+const REQUEST_TIMEOUT_MS = 12_000;
+
+/* ───────────────────────── storage helpers ───────────────────────── */
+
+function readJson<T>(key: string): T | null {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeJson(key: string, value: unknown): void {
+  try {
+    if (value === null || value === undefined) localStorage.removeItem(key);
+    else localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    /* storage blocked — keep in memory only */
+  }
+}
+
+/** `naski:8787/` → `http://naski:8787` */
+export function normalizeServerUrl(url: string | undefined | null): string {
+  let u = (url ?? '').trim();
+  if (!u) return DEFAULT_SYNC_SERVER;
+  if (!/^https?:\/\//i.test(u)) u = `http://${u}`;
+  return u.replace(/\/+$/, '');
+}
+
+/* ───────────────────────── session store ───────────────────────── */
+
+export interface SyncMeta {
+  lastSyncAt?: number;
+  serverTime?: number;
+  lastError?: string;
+}
+
+interface SocialState {
+  session: AuthSession | null;
+  serverUrl: string;
+  syncMeta: SyncMeta;
+}
+
+function isSession(v: unknown): v is AuthSession {
+  const s = v as AuthSession | null;
+  return Boolean(s && typeof s.token === 'string' && s.token && s.user && typeof s.user.id === 'string');
+}
+
+let state: SocialState = (() => {
+  const stored = readJson<AuthSession>(SESSION_KEY);
+  const session = isSession(stored) ? { ...stored, serverUrl: normalizeServerUrl(stored.serverUrl) } : null;
+  const serverUrl = normalizeServerUrl(session?.serverUrl ?? readJson<string>(SERVER_KEY) ?? DEFAULT_SYNC_SERVER);
+  return { session, serverUrl, syncMeta: readJson<SyncMeta>(SYNC_META_KEY) ?? {} };
+})();
+
+const listeners = new Set<() => void>();
+
+function setState(patch: Partial<SocialState>): void {
+  state = { ...state, ...patch };
+  if ('session' in patch) writeJson(SESSION_KEY, state.session);
+  if ('serverUrl' in patch) writeJson(SERVER_KEY, state.serverUrl);
+  if ('syncMeta' in patch) writeJson(SYNC_META_KEY, state.syncMeta);
+  listeners.forEach((l) => l());
+}
+
+export function subscribeSocial(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+export function getSocialState(): SocialState {
+  return state;
+}
+
+export function getSession(): AuthSession | null {
+  return state.session;
+}
+
+/** Server URL the next request will target (session server wins when logged in). */
+export function getServerUrl(): string {
+  return state.session?.serverUrl ?? state.serverUrl;
+}
+
+export function setServerUrl(url: string): void {
+  const serverUrl = normalizeServerUrl(url);
+  if (state.session && state.session.serverUrl !== serverUrl) {
+    // Different server ⇒ the token is meaningless there.
+    setState({ serverUrl, session: null });
+  } else {
+    setState({ serverUrl });
+  }
+}
+
+export function logout(): void {
+  setState({ session: null });
+}
+
+function updateSessionUser(user: UserProfile): void {
+  if (state.session) setState({ session: { ...state.session, user } });
+}
+
+/** React hook: live social state (session, server URL, last sync). */
+export function useSocial(): SocialState {
+  return useSyncExternalStore(subscribeSocial, getSocialState, getSocialState);
+}
+
+/* ───────────────────────── HTTP core ───────────────────────── */
+
+export class SocialApiError extends Error {
+  readonly status?: number;
+  readonly offline: boolean;
+  readonly body?: unknown;
+  constructor(message: string, opts: { status?: number; offline?: boolean; body?: unknown } = {}) {
+    super(message);
+    this.name = 'SocialApiError';
+    this.status = opts.status;
+    this.offline = Boolean(opts.offline);
+    this.body = opts.body;
+  }
+  get unauthorized(): boolean {
+    return this.status === 401;
+  }
+}
+
+export function isOfflineError(err: unknown): boolean {
+  return err instanceof SocialApiError && err.offline;
+}
+
+interface RequestOptions {
+  method?: 'GET' | 'POST' | 'PATCH' | 'DELETE' | 'PUT';
+  body?: unknown;
+  /** Attach the bearer token (default true). */
+  auth?: boolean;
+  /** Override the target server (login/register/health before a session exists). */
+  serverUrl?: string;
+  /** Explicit token (e.g. right after login, before the session is stored). */
+  token?: string;
+  timeoutMs?: number;
+}
+
+function extractError(body: unknown): string | undefined {
+  if (!body) return undefined;
+  if (typeof body === 'string') return body.slice(0, 240);
+  const b = body as Record<string, unknown>;
+  if (typeof b.error === 'string') return b.error;
+  if (typeof b.message === 'string') return b.message;
+  return undefined;
+}
+
+async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
+  const base = normalizeServerUrl(opts.serverUrl ?? getServerUrl());
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
+  if (opts.auth !== false) {
+    const token = opts.token ?? state.session?.token;
+    if (!token) throw new SocialApiError('Inicia sesión en Kaniyomi Sync para usar esta función.', { status: 401 });
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  const ctrl = new AbortController();
+  const timer = window.setTimeout(() => ctrl.abort(), opts.timeoutMs ?? REQUEST_TIMEOUT_MS);
+  let res: Response;
+  try {
+    res = await fetch(`${base}${path}`, {
+      method: opts.method ?? 'GET',
+      headers,
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      signal: ctrl.signal,
+    });
+  } catch (err) {
+    const aborted = (err as { name?: string })?.name === 'AbortError';
+    throw new SocialApiError(
+      aborted
+        ? `${base} no respondió a tiempo. ¿Está encendido naski y en la misma red?`
+        : `No se pudo conectar con ${base}. Comprueba que kaniyomi-sync está en marcha y que la URL es correcta.`,
+      { offline: true },
+    );
+  } finally {
+    window.clearTimeout(timer);
+  }
+
+  const text = await res.text().catch(() => '');
+  let body: unknown;
+  if (text) {
+    try {
+      body = JSON.parse(text);
+    } catch {
+      body = text;
+    }
+  }
+  if (!res.ok) {
+    const msg =
+      extractError(body) ??
+      (res.status === 401
+        ? 'Sesión caducada o credenciales inválidas.'
+        : res.status === 404
+          ? `Endpoint ${path} no disponible en este servidor (¿versión antigua de kaniyomi-sync?).`
+          : res.statusText || `HTTP ${res.status}`);
+    throw new SocialApiError(msg, { status: res.status, body });
+  }
+  return body as T;
+}
+
+/* ───────────────────────── auth ───────────────────────── */
+
+export interface RegisterInput {
+  username: string;
+  displayName: string;
+  password: string;
+  inviteCode: string;
+}
+
+export async function checkServerHealth(
+  serverUrl = getServerUrl(),
+): Promise<{ ok: boolean; version?: string; service?: string; error?: string }> {
+  try {
+    const res = await request<{ ok?: boolean; version?: string; service?: string }>('/api/health', {
+      auth: false,
+      serverUrl,
+      timeoutMs: 6000,
+    });
+    return { ok: res?.ok !== false, version: res?.version, service: res?.service };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+function startSession(serverUrl: string, res: { token: string; user: UserProfile }): AuthSession {
+  if (!res?.token || !res.user) throw new SocialApiError('Respuesta de autenticación inesperada del servidor.');
+  const session: AuthSession = { serverUrl: normalizeServerUrl(serverUrl), token: res.token, user: res.user };
+  setState({ session, serverUrl: session.serverUrl });
+  return session;
+}
+
+export async function login(username: string, password: string, serverUrl = getServerUrl()): Promise<AuthSession> {
+  const res = await request<{ token: string; user: UserProfile }>('/api/auth/login', {
+    method: 'POST',
+    auth: false,
+    serverUrl,
+    body: { username: username.trim().replace(/^@/, ''), password },
+  });
+  return startSession(serverUrl, res);
+}
+
+export async function register(input: RegisterInput, serverUrl = getServerUrl()): Promise<AuthSession> {
+  const res = await request<{ token: string; user: UserProfile }>('/api/auth/register', {
+    method: 'POST',
+    auth: false,
+    serverUrl,
+    body: {
+      username: input.username.trim().replace(/^@/, ''),
+      displayName: input.displayName.trim() || input.username.trim(),
+      password: input.password,
+      inviteCode: input.inviteCode.trim(),
+    },
+  });
+  return startSession(serverUrl, res);
+}
+
+/** Refreshes the cached profile; logs out on 401. */
+export async function fetchMe(): Promise<UserProfile> {
+  try {
+    const user = await request<UserProfile>('/api/auth/me');
+    updateSessionUser(user);
+    return user;
+  } catch (err) {
+    if (err instanceof SocialApiError && err.unauthorized) logout();
+    throw err;
+  }
+}
+
+export interface ProfilePatch {
+  displayName?: string;
+  bio?: string;
+  avatarUrl?: string;
+  shareActivity?: boolean;
+}
+
+export async function updateProfile(patch: ProfilePatch): Promise<UserProfile> {
+  const user = await request<UserProfile>('/api/profile', { method: 'PATCH', body: patch });
+  updateSessionUser(user);
+  return user;
+}
+
+/* ───────────────────────── friends & activity ───────────────────────── */
+
+export const listFriends = () => request<FriendRecord[]>('/api/friends');
+export const sendFriendRequest = (query: string) =>
+  request<FriendRecord>('/api/friends/request', { method: 'POST', body: { query: query.trim() } });
+export const acceptFriend = (friendshipId: string) =>
+  request<FriendRecord>(`/api/friends/${encodeURIComponent(friendshipId)}/accept`, { method: 'POST' });
+export const removeFriend = (friendshipId: string) =>
+  request<void>(`/api/friends/${encodeURIComponent(friendshipId)}`, { method: 'DELETE' });
+export const listActivity = () => request<ActivityEvent[]>('/api/activity');
+
+/* ───────────────────────── groups ───────────────────────── */
+
+export interface GroupDetail {
+  group: SocialGroup;
+  members: GroupMember[];
+  recommendations: GroupRecommendation[];
+  messages: GroupMessage[];
+  watchParty?: WatchPartyState | null;
+}
+
+export interface RecommendationInput {
+  mediaType: MediaType;
+  sourceId: string;
+  mediaUrl: string;
+  title: string;
+  thumbnailUrl?: string;
+  comment: string;
+  rating?: number;
+}
+
+export const listGroups = () => request<SocialGroup[]>('/api/groups');
+export const createGroup = (name: string, description: string) =>
+  request<SocialGroup>('/api/groups', { method: 'POST', body: { name: name.trim(), description: description.trim() } });
+export const joinGroup = (inviteCode: string) =>
+  request<SocialGroup>('/api/groups/join', { method: 'POST', body: { inviteCode: inviteCode.trim() } });
+export const getGroup = (groupId: string) => request<GroupDetail>(`/api/groups/${encodeURIComponent(groupId)}`);
+export const recommendToGroup = (groupId: string, input: RecommendationInput) =>
+  request<GroupRecommendation>(`/api/groups/${encodeURIComponent(groupId)}/recommendations`, {
+    method: 'POST',
+    body: input,
+  });
+export const sendGroupMessage = (groupId: string, body: string) =>
+  request<GroupMessage>(`/api/groups/${encodeURIComponent(groupId)}/messages`, {
+    method: 'POST',
+    body: { body: body.trim() },
+  });
+export const broadcastWatchParty = (groupId: string, party: WatchPartyState) =>
+  request<WatchPartyState>(`/api/groups/${encodeURIComponent(groupId)}/watch-party`, { method: 'POST', body: party });
+
+/* ───────────────────────── library sync ───────────────────────── */
+
+export interface SyncSnapshot {
+  library: LibraryEntry[];
+  progress: ProgressEntry[];
+  externalRepos: ExternalRepoConfig[];
+  deletedMediaIds?: Array<{ mediaId: string; deletedAt: number }>;
+  deletedRepoIds?: Array<{ id: string; deletedAt: number }>;
+  serverTime?: number;
+}
+
+export interface SyncReport {
+  pushed: { library: number; progress: number; repos: number };
+  pulled: { library: number; progress: number; repos: number; removed: number };
+  at: number;
+}
+
+export function getDeviceId(): string {
+  let id = readJson<string>(DEVICE_KEY);
+  if (!id) {
+    id = `desktop-${Math.random().toString(36).slice(2, 10)}`;
+    writeJson(DEVICE_KEY, id);
+  }
+  return id;
+}
+
+const progressKey = (p: Pick<ProgressEntry, 'mediaId' | 'itemUrl'>) => `${p.mediaId}|${p.itemUrl}`;
+
+/** Gathers everything worth syncing from the local bridge. */
+export async function collectLocalSyncData(): Promise<Pick<SyncSnapshot, 'library' | 'progress' | 'externalRepos'>> {
+  const bridge = rawApi();
+  const [library, history, externalRepos] = await Promise.all([
+    bridge.getLibrary(),
+    bridge.getHistory(1000).catch(() => [] as ProgressEntry[]),
+    bridge.listExternalRepos().catch(() => [] as ExternalRepoConfig[]),
+  ]);
+  // getHistory returns only the latest entry per title → expand per media.
+  const mediaIds = new Set<string>([...library.map((l) => l.mediaId), ...history.map((h) => h.mediaId)]);
+  const progress = new Map<string, ProgressEntry>();
+  const ids = [...mediaIds];
+  for (let i = 0; i < ids.length; i += 8) {
+    const chunk = await Promise.all(ids.slice(i, i + 8).map((id) => bridge.getProgressForMedia(id).catch(() => [])));
+    chunk.flat().forEach((p) => progress.set(progressKey(p), p));
+  }
+  history.forEach((h) => {
+    const k = progressKey(h);
+    if (!progress.has(k)) progress.set(k, h);
+  });
+  return { library, progress: [...progress.values()], externalRepos };
+}
+
+export const fetchSnapshot = () => request<SyncSnapshot>('/api/sync/snapshot', { timeoutMs: 30_000 });
+export const pushSnapshot = (payload: Partial<SyncSnapshot> & { deviceId?: string }) =>
+  request<unknown>('/api/sync/push', { method: 'POST', body: payload, timeoutMs: 30_000 });
+
+/**
+ * Two-way sync: push local state (server merges by timestamp), pull the
+ * canonical snapshot and apply what is missing/newer locally.
+ */
+export async function syncNow(): Promise<SyncReport> {
+  const bridge = rawApi();
+  try {
+    const local = await collectLocalSyncData();
+    await pushSnapshot({ ...local, deviceId: getDeviceId() });
+    const remote = await fetchSnapshot();
+
+    const pulled = { library: 0, progress: 0, repos: 0, removed: 0 };
+    const localLib = new Map(local.library.map((l) => [l.mediaId, l]));
+    const tombstones = new Map((remote.deletedMediaIds ?? []).map((t) => [t.mediaId, t.deletedAt]));
+
+    for (const entry of remote.library ?? []) {
+      if (localLib.has(entry.mediaId) || tombstones.has(entry.mediaId)) continue;
+      const item: MediaItem = {
+        id: entry.mediaId,
+        sourceId: entry.sourceId,
+        type: entry.type,
+        url: entry.url,
+        title: entry.title,
+        thumbnailUrl: entry.thumbnailUrl,
+        author: entry.author,
+        status: entry.status,
+      };
+      try {
+        await bridge.addToLibrary(item, entry.category || undefined);
+        pulled.library++;
+      } catch {
+        /* skip entries the local DB refuses */
+      }
+    }
+    for (const [mediaId, deletedAt] of tombstones) {
+      const mine = localLib.get(mediaId);
+      if (mine && Math.max(mine.addedAt, mine.lastUpdatedAt) < deletedAt) {
+        try {
+          await bridge.removeFromLibrary(mediaId);
+          pulled.removed++;
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+
+    const localProgress = new Map(local.progress.map((p) => [progressKey(p), p]));
+    for (const p of remote.progress ?? []) {
+      const mine = localProgress.get(progressKey(p));
+      if (mine && mine.updatedAt >= p.updatedAt) continue;
+      const { updatedAt: _ignored, ...rest } = p;
+      try {
+        await bridge.saveProgress(rest);
+        pulled.progress++;
+      } catch {
+        /* ignore */
+      }
+    }
+
+    const localRepoUrls = new Set(local.externalRepos.map((r) => r.url));
+    const deletedRepos = new Set((remote.deletedRepoIds ?? []).map((r) => r.id));
+    for (const repo of remote.externalRepos ?? []) {
+      if (localRepoUrls.has(repo.url) || deletedRepos.has(repo.id)) continue;
+      try {
+        await bridge.addExternalRepo({ name: repo.name, url: repo.url, type: repo.type });
+        pulled.repos++;
+      } catch {
+        /* ignore */
+      }
+    }
+
+    const at = Date.now();
+    setState({ syncMeta: { lastSyncAt: at, serverTime: remote.serverTime, lastError: undefined } });
+    return {
+      pushed: { library: local.library.length, progress: local.progress.length, repos: local.externalRepos.length },
+      pulled,
+      at,
+    };
+  } catch (err) {
+    setState({ syncMeta: { ...state.syncMeta, lastError: err instanceof Error ? err.message : String(err) } });
+    throw err;
+  }
+}
+
+/* ───────────────────────── avatars ───────────────────────── */
+
+/** Built-in crab mascot avatars, stored as `preset:<id>` in `avatarUrl`. */
+export const AVATAR_PRESETS: Array<{ id: string; label: string; hue: number; bg: string }> = [
+  { id: 'crab', label: 'Bermellón', hue: 0, bg: '#2a1a10' },
+  { id: 'crab-jade', label: 'Jade', hue: 130, bg: '#11231a' },
+  { id: 'crab-amber', label: 'Ámbar', hue: 25, bg: '#2a2210' },
+  { id: 'crab-sakura', label: 'Sakura', hue: 300, bg: '#2a1020' },
+  { id: 'crab-ice', label: 'Hielo', hue: 180, bg: '#10202a' },
+  { id: 'crab-violet', label: 'Violeta', hue: 240, bg: '#1a1030' },
+];
+
+export function avatarPreset(avatarUrl?: string) {
+  if (!avatarUrl?.startsWith('preset:')) return undefined;
+  const id = avatarUrl.slice('preset:'.length);
+  return AVATAR_PRESETS.find((p) => p.id === id) ?? AVATAR_PRESETS[0];
+}

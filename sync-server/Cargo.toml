@@ -1,0 +1,47 @@
+[package]
+name = "kaniyomi-sync"
+version = "0.1.0"
+edition = "2021"
+description = "Kaniyomi Sync Server: self-hosted multi-user library/progress sync, social features + extension repo mirror"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "kaniyomi-sync"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "tracing"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "signal", "sync", "time", "io-util"] }
+tokio-util = { version = "0.7", features = ["io"] }
+tower-http = { version = "0.6", features = ["cors", "compression-gzip", "limit"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "http2"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
+getrandom = "0.3"
+httpdate = "1"
+anyhow = "1"
+# Password hashing (pure Rust, Argon2id PHC strings) + session-token digests.
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash"] }
+sha2 = "0.10"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+tempfile = "3"
+
+# Argon2 is painfully slow unoptimised; keep `cargo test` fast.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

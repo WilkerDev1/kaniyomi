@@ -1,0 +1,54 @@
+[package]
+name = "kaniyomi"
+version = "0.1.0"
+description = "Kaniyomi — Desktop Manga Reader & Anime Player (Linux & Windows) with Mihon/Aniyomi-compatible extensions"
+authors = ["WilkerDev1"]
+license = "Apache-2.0"
+edition = "2021"
+rust-version = "1.77.2"
+default-run = "kaniyomi"
+
+[lib]
+name = "kaniyomi_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "kaniyomi"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Self-contained SQLite (compiled from source) — no system libsqlite3 needed on Linux or Windows.
+rusqlite = { version = "0.32", features = ["bundled"] }
+# rustls everywhere: no OpenSSL on Linux, no schannel quirks on Windows. No automatic
+# decompression, so proxied media bytes (and Content-Length) pass through untouched.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "http2", "charset"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "io-util", "sync", "time", "fs"] }
+axum = { version = "0.8", default-features = false, features = ["tokio", "http1", "query", "json"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+bytes = "1"
+url = "2"
+regex = "1"
+base64 = "0.22"
+flate2 = "1"
+open = "5"
+log = "0.4"
+
+[dev-dependencies]
+tempfile = "3"
+
+[features]
+# Tauri uses this feature to enable the custom protocol in production builds.
+custom-protocol = ["tauri/custom-protocol"]
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

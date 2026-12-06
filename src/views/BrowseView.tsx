@@ -1,0 +1,416 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { BookOpen, Clapperboard, Clock, Flame, Puzzle, RefreshCw, Search, X } from 'lucide-react';
+import type { ExtensionMeta, MediaItem, MediaType } from '@shared/types';
+import { useApp } from '@/context/AppContext';
+import { api, errorMessage } from '@/lib/api';
+import { useAsync, useStoredState } from '@/lib/hooks';
+import { cn } from '@/lib/cn';
+import { hostOf, langLabel } from '@/lib/format';
+import { PosterCard, PosterGrid, PosterSkeleton } from '@/components/PosterCard';
+import { Button, EmptyState, ErrorState, LangBadge, Pill, Segmented, Spinner, TextInput } from '@/components/ui';
+
+type Tab = 'popular' | 'latest' | 'search';
+
+interface ListState {
+  items: MediaItem[];
+  page: number;
+  hasNextPage: boolean;
+  loading: boolean;
+  error: string | null;
+}
+
+const EMPTY: ListState = { items: [], page: 0, hasNextPage: false, loading: false, error: null };
+
+function langBucket(lang: string): 'es' | 'en' | 'other' {
+  const l = lang.toLowerCase();
+  if (l.startsWith('es')) return 'es';
+  if (l.startsWith('en')) return 'en';
+  return 'other';
+}
+
+export function BrowseView({ active }: { active: boolean }) {
+  const { extensions, extensionsLoading, extensionsError, refreshExtensions, mode, navigate, openDetail, browseIntent, dataVersion, settings } =
+    useApp();
+  const [storedSource, setStoredSource] = useStoredState<string>('browse.source', '');
+  const [tab, setTab] = useState<Tab>('popular');
+  const [query, setQuery] = useState('');
+  const [submitted, setSubmitted] = useState('');
+  const [list, setList] = useState<ListState>(EMPTY);
+  const reqId = useRef(0);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const sentinelRef = useRef<HTMLDivElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+
+  const library = useAsync(() => api().getLibrary(), [dataVersion], active);
+  const libraryIds = useMemo(() => new Set((library.data ?? []).map((e) => e.mediaId)), [library.data]);
+
+  const sources = useMemo(
+    () => extensions.filter((e) => e.enabled !== false && (mode === 'all' || e.type === mode)),
+    [extensions, mode],
+  );
+
+  const source: ExtensionMeta | undefined = sources.find((s) => s.id === storedSource) ?? sources[0];
+
+  // Keep stored selection valid
+  useEffect(() => {
+    if (source && source.id !== storedSource) setStoredSource(source.id);
+  }, [source, storedSource, setStoredSource]);
+
+  // Group: type → lang bucket (preferred languages first)
+  const groups = useMemo(() => {
+    const pref = settings?.preferredLangs ?? ['es', 'en'];
+    const order = (b: string) => {
+      const i = pref.findIndex((p) => langBucket(String(p)) === b);
+      return i < 0 ? 99 : i;
+    };
+    const types: MediaType[] = mode === 'all' ? ['manga', 'anime'] : [mode];
+    return types
+      .map((type) => {
+        const ofType = sources.filter((s) => s.type === type);
+        const buckets = (['es', 'en', 'other'] as const)
+          .map((b) => ({ bucket: b, items: ofType.filter((s) => langBucket(String(s.lang)) === b).sort((x, y) => x.name.localeCompare(y.name)) }))
+          .filter((g) => g.items.length > 0)
+          .sort((a, b) => order(a.bucket) - order(b.bucket));
+        return { type, buckets, total: ofType.length };
+      })
+      .filter((g) => g.total > 0);
+  }, [sources, mode, settings?.preferredLangs]);
+
+  const fetchPage = useCallback(
+    async (page: number, reset: boolean) => {
+      if (!source) return;
+      const id = ++reqId.current;
+      setList((prev) => ({ ...(reset ? EMPTY : prev), loading: true, error: null }));
+      try {
+        const res =
+          tab === 'search'
+            ? await api().search(source.id, submitted, page)
+            : tab === 'latest'
+              ? await api().getLatest(source.id, page)
+              : await api().getPopular(source.id, page);
+        if (id !== reqId.current) return;
+        setList((prev) => {
+          const base = reset ? [] : prev.items;
+          const seen = new Set(base.map((i) => i.id));
+          const merged = [...base, ...res.items.filter((i) => !seen.has(i.id) && seen.add(i.id))];
+          return { items: merged, page, hasNextPage: res.hasNextPage, loading: false, error: null };
+        });
+      } catch (err) {
+        if (id !== reqId.current) return;
+        setList((prev) => ({ ...prev, loading: false, error: errorMessage(err) }));
+      }
+    },
+    [source, tab, submitted],
+  );
+
+  // Reset & load first page on source / tab / query change
+  useEffect(() => {
+    if (!source) return;
+    if (tab === 'search' && !submitted) {
+      reqId.current++;
+      setList(EMPTY);
+      return;
+    }
+    if (tab === 'latest' && !source.supportsLatest) {
+      setTab('popular');
+      return;
+    }
+    scrollRef.current?.scrollTo({ top: 0 });
+    void fetchPage(1, true);
+  }, [source?.id, tab, submitted]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Top-bar search intent
+  useEffect(() => {
+    if (!browseIntent?.query) return;
+    setTab('search');
+    setQuery(browseIntent.query);
+    setSubmitted(browseIntent.query);
+  }, [browseIntent?.nonce]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Infinite scroll
+  useEffect(() => {
+    const el = sentinelRef.current;
+    const root = scrollRef.current;
+    if (!el || !root || !active) return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting && list.hasNextPage && !list.loading && !list.error) {
+          void fetchPage(list.page + 1, false);
+        }
+      },
+      { root, rootMargin: '600px 0px' },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [active, list.hasNextPage, list.loading, list.error, list.page, fetchPage]);
+
+  if (extensionsLoading && extensions.length === 0) {
+    return (
+      <div className="flex h-full items-center justify-center">
+        <Spinner size={26} />
+      </div>
+    );
+  }
+
+  if (extensionsError && extensions.length === 0) {
+    return (
+      <div className="mx-auto max-w-xl p-10">
+        <ErrorState message={extensionsError} onRetry={() => refreshExtensions()} />
+      </div>
+    );
+  }
+
+  if (!source) {
+    return (
+      <div className="mx-auto max-w-2xl p-10">
+        <EmptyState
+          kanji="探"
+          title={mode === 'all' ? 'No hay fuentes activas' : `No hay fuentes de ${mode === 'manga' ? 'manga' : 'anime'} activas`}
+          description="Activa o instala extensiones nativas de Kaniyomi desde el Hub de Extensiones, o crea la tuya en el Taller Dev."
+          action={
+            <>
+              <Button variant="primary" icon={Puzzle} onClick={() => navigate('extensions')}>
+                Abrir Extensiones
+              </Button>
+              <Button onClick={() => navigate('studio')}>Ir al Taller Dev</Button>
+            </>
+          }
+        />
+      </div>
+    );
+  }
+
+  const submitSearch = () => {
+    const q = query.trim();
+    setTab('search');
+    setSubmitted(q);
+  };
+
+  return (
+    <div className="flex h-full">
+      {/* Source rail */}
+      <aside className="k-scroll flex w-[264px] shrink-0 flex-col gap-5 overflow-y-auto border-r border-line bg-panel/40 px-3 py-5">
+        <div className="flex items-center justify-between px-2">
+          <span className="text-[10.5px] font-semibold uppercase tracking-[0.16em] text-faint">Fuentes</span>
+          <button
+            onClick={() => refreshExtensions(true)}
+            title="Recargar extensiones"
+            className="text-faint transition-colors hover:text-glow"
+            aria-label="Recargar extensiones"
+          >
+            <RefreshCw size={13} className={extensionsLoading ? 'animate-spin' : undefined} />
+          </button>
+        </div>
+        {groups.map((g) => (
+          <div key={g.type} className="flex flex-col gap-2">
+            <div className="flex items-center gap-2 px-2">
+              {g.type === 'manga' ? <BookOpen size={14} className="text-crab" /> : <Clapperboard size={14} className="text-crab" />}
+              <span className="font-display text-[13px] font-semibold text-bone">{g.type === 'manga' ? 'Manga' : 'Anime'}</span>
+              <span className="font-mono text-[10px] text-faint">{g.total}</span>
+            </div>
+            {g.buckets.map((b) => (
+              <div key={b.bucket} className="flex flex-col gap-0.5">
+                <span className="px-2 pt-1 pb-0.5 font-mono text-[10px] tracking-wider text-faint">
+                  {b.bucket === 'es' ? 'ESPAÑOL' : b.bucket === 'en' ? 'ENGLISH' : 'MULTI / OTROS'}
+                </span>
+                {b.items.map((s) => {
+                  const sel = s.id === source.id;
+                  return (
+                    <button
+                      key={s.id}
+                      onClick={() => setStoredSource(s.id)}
+                      className={cn(
+                        'group flex items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors',
+                        sel ? 'bg-card ring-1 ring-crab/30' : 'hover:bg-white/[0.03]',
+                      )}
+                    >
+                      <SourceGlyph ext={s} active={sel} />
+                      <span className={cn('min-w-0 flex-1 truncate text-[13px]', sel ? 'font-semibold text-bone' : 'text-muted group-hover:text-bone')}>
+                        {s.name}
+                      </span>
+                      <LangBadge lang={s.lang} />
+                    </button>
+                  );
+                })}
+              </div>
+            ))}
+          </div>
+        ))}
+      </aside>
+
+      {/* Content */}
+      <div ref={scrollRef} className="k-scroll relative min-w-0 flex-1 overflow-y-auto">
+        <div className="sticky top-0 z-10 border-b border-line bg-canvas/90 px-8 pt-6 pb-4 backdrop-blur-xl">
+          <div className="flex flex-wrap items-end justify-between gap-4">
+            <div className="flex min-w-0 items-center gap-3.5">
+              <SourceGlyph ext={source} active large />
+              <div className="flex min-w-0 flex-col gap-1">
+                <div className="flex items-center gap-2">
+                  <h1 className="truncate font-display text-2xl font-semibold text-bone">{source.name}</h1>
+                  <LangBadge lang={source.lang} />
+                  <Pill mono>v{source.version}</Pill>
+                  {source.nsfw && <Pill tone="danger">+18</Pill>}
+                  {source.sourceOrigin === 'suwayomi' && <Pill tone="amber">Suwayomi</Pill>}
+                </div>
+                <span className="truncate font-mono text-[11.5px] text-faint">{hostOf(source.baseUrl)}</span>
+              </div>
+            </div>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                submitSearch();
+              }}
+            >
+              <TextInput
+                ref={searchRef}
+                icon={Search}
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder={`Buscar en ${source.name}…`}
+                className="w-[320px]"
+                trailing={
+                  query ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setQuery('');
+                        if (tab === 'search') {
+                          setSubmitted('');
+                          setTab('popular');
+                        }
+                      }}
+                      className="text-faint hover:text-bone"
+                      aria-label="Limpiar"
+                    >
+                      <X size={14} />
+                    </button>
+                  ) : null
+                }
+              />
+            </form>
+          </div>
+          <div className="mt-4 flex items-center gap-3">
+            <Segmented<Tab>
+              value={tab}
+              onChange={(t) => {
+                setTab(t);
+                if (t === 'search') {
+                  searchRef.current?.focus();
+                  if (query.trim()) setSubmitted(query.trim());
+                }
+              }}
+              options={[
+                { value: 'popular', label: 'Populares', icon: Flame },
+                ...(source.supportsLatest ? [{ value: 'latest' as Tab, label: 'Recientes', icon: Clock }] : []),
+                { value: 'search', label: 'Buscar', icon: Search },
+              ]}
+            />
+            {tab === 'search' && submitted && (
+              <span className="text-[13px] text-muted">
+                Resultados para <span className="font-semibold text-glow">«{submitted}»</span>
+              </span>
+            )}
+            <div className="flex-1" />
+            {list.items.length > 0 && (
+              <span className="font-mono text-[11px] text-faint">
+                {list.items.length} obras · pág. {list.page}
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div className="px-8 pt-6 pb-16">
+          {tab === 'search' && !submitted ? (
+            <EmptyState
+              compact
+              kanji="検"
+              title={`Busca en ${source.name}`}
+              description={`Escribe un título y pulsa Enter. La búsqueda se ejecuta en vivo contra ${hostOf(source.baseUrl)} (${langLabel(source.lang)}).`}
+            />
+          ) : list.error && list.items.length === 0 ? (
+            <ErrorState message={list.error} onRetry={() => fetchPage(1, true)} />
+          ) : list.loading && list.items.length === 0 ? (
+            <PosterGrid>
+              {Array.from({ length: 18 }).map((_, i) => (
+                <PosterSkeleton key={i} />
+              ))}
+            </PosterGrid>
+          ) : list.items.length === 0 ? (
+            <EmptyState
+              compact
+              title="Sin resultados"
+              description={tab === 'search' ? `La fuente no devolvió nada para «${submitted}».` : 'Esta fuente no devolvió obras.'}
+              action={
+                <Button size="sm" icon={RefreshCw} onClick={() => fetchPage(1, true)}>
+                  Volver a cargar
+                </Button>
+              }
+            />
+          ) : (
+            <>
+              <PosterGrid>
+                {list.items.map((item, i) => (
+                  <PosterCard
+                    key={item.id}
+                    index={i % 24}
+                    title={item.title}
+                    type={item.type}
+                    thumbnailUrl={item.thumbnailUrl}
+                    headers={item.headers}
+                    sourceId={item.sourceId}
+                    inLibrary={libraryIds.has(item.id)}
+                    subtitle={item.author}
+                    onClick={() => openDetail({ sourceId: item.sourceId, url: item.url, seed: item })}
+                  />
+                ))}
+                {list.loading &&
+                  Array.from({ length: 6 }).map((_, i) => <PosterSkeleton key={`sk-${i}`} />)}
+              </PosterGrid>
+              <div ref={sentinelRef} className="h-px" />
+              <div className="mt-10 flex justify-center">
+                {list.error ? (
+                  <ErrorState compact message={list.error} onRetry={() => fetchPage(list.page + 1, false)} />
+                ) : list.hasNextPage ? (
+                  <Button loading={list.loading} onClick={() => fetchPage(list.page + 1, false)}>
+                    Cargar más
+                  </Button>
+                ) : (
+                  <span className="font-mono text-[11px] text-faint">— fin del catálogo —</span>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function SourceGlyph({ ext, active, large }: { ext: ExtensionMeta; active?: boolean; large?: boolean }) {
+  const { imageUrl } = useApp();
+  const [failed, setFailed] = useState(false);
+  const size = large ? 'size-12 rounded-xl text-lg' : 'size-7 rounded-md text-[11px]';
+  if (ext.iconUrl && !failed) {
+    return (
+      <img
+        src={imageUrl(ext.iconUrl, undefined, ext.id)}
+        alt=""
+        onError={() => setFailed(true)}
+        className={cn('shrink-0 border border-line bg-card object-cover', size)}
+      />
+    );
+  }
+  return (
+    <span
+      className={cn(
+        'flex shrink-0 items-center justify-center border font-display font-bold',
+        size,
+        active ? 'border-crab/40 bg-crab/15 text-glow' : 'border-line bg-card text-muted',
+      )}
+    >
+      {ext.name.slice(0, 2).toUpperCase()}
+    </span>
+  );
+}
+
+export { SourceGlyph };

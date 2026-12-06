@@ -1,0 +1,319 @@
+# Kaniyomi Sync Server
+
+Servidor **self-hosted, 100 % Rust + Docker** para tu servidor doméstico **`naski`**. Hace tres cosas:
+
+1. **Sincroniza** biblioteca, progreso de lectura/visionado y repos externos entre
+   Kaniyomi Desktop (Linux/Windows) y Kaniyomi Android, **por cuenta de usuario**
+   (los datos de una cuenta nunca se mezclan con los de otra).
+2. **Social:** cuentas con perfil y estadísticas, amigos, feed de actividad, grupos/clubs
+   con recomendaciones y chat, y *watch party* sincronizada.
+3. **Hace de mirror y caché** de los repos de extensiones (Keiyoushi, Yuzono) y además
+   publica tus **extensiones propias** desde una carpeta.
+
+`docker compose up -d` levanta **kaniyomi-sync (8787)** y **Suwayomi (4567)**.
+
+Consumo típico: **~7–20 MB de RAM** (medido: 7 MiB en reposo), imagen de ~135 MB (binario de 5,5 MB), base de datos SQLite en un solo fichero.
+
+---
+
+## 1. Despliegue en `naski` (paso a paso)
+
+```bash
+# 1) Copia la carpeta sync-server/ a naski (o clona el repo allí)
+rsync -av sync-server/ naski:~/kaniyomi-sync/
+ssh naski
+cd ~/kaniyomi-sync
+
+# 2) Configuración
+cp .env.example .env
+openssl rand -hex 32            # copia el resultado…
+nano .env                       # …y pégalo en KANIYOMI_SYNC_TOKEN=
+
+# 3) Carpeta de datos con TU usuario como dueño (importante, ver "Permisos")
+mkdir -p data/custom-extensions
+sed -i "s/^KANIYOMI_UID=.*/KANIYOMI_UID=$(id -u)/; s/^KANIYOMI_GID=.*/KANIYOMI_GID=$(id -g)/" .env
+
+# 4) Construir y arrancar
+docker compose up -d --build
+
+# 5) Comprobar
+docker compose ps                         # estado "healthy"
+curl http://localhost:8787/api/health     # {"ok":true,"service":"kaniyomi-sync",...}
+docker compose logs -f kaniyomi-sync
+```
+
+> **Primera cuenta = admin.** Abre Kaniyomi Desktop → *Social*, servidor `http://naski:8787`,
+> y regístrate: la primera cuenta no necesita código de invitación. Tus amigos sí necesitan el
+> código de `KANIYOMI_INVITE_CODE` (si lo dejaste vacío se genera, se guarda en `./data/invite-code`
+> y aparece en los logs): `docker compose exec kaniyomi-sync cat /data/invite-code`.
+>
+> **¿Dejaste `KANIYOMI_SYNC_TOKEN` vacío?** El servidor genera un token "legacy" aleatorio, lo guarda
+> en `./data/sync-token` y lo muestra en los logs. Para verlo de nuevo:
+> `docker compose exec kaniyomi-sync cat /data/sync-token`
+
+### Suwayomi en el mismo `naski`
+
+`docker compose up -d` también arranca Suwayomi, que ejecuta **las extensiones `.apk` reales de
+Keiyoushi** de forma centralizada en tu LAN o Tailscale (WebUI: `http://naski:4567`).
+Para arrancar solo uno de los dos: `docker compose up -d kaniyomi-sync` (o `suwayomi`).
+
+En Kaniyomi Desktop: *Ajustes → Suwayomi → URL* `http://naski:4567`.
+Los datos de Suwayomi (extensiones instaladas, ajustes) persisten en el volumen `suwayomi-data`.
+
+> Keiyoushi ya solo publica su catálogo en formato **index v2** (`index.pb`, a través de
+> `repo.json`). Su `index.min.json` es un stub con un aviso de "Outdated App". Si tu versión
+> de Suwayomi muestra ese aviso, actualiza la imagen (`docker compose pull suwayomi`) o
+> cambia `SUWAYOMI_EXTENSION_REPOS` en `.env`.
+
+### Actualizar
+
+```bash
+cd ~/kaniyomi-sync && git pull   # o vuelve a hacer rsync
+docker compose up -d --build
+```
+
+### Permisos
+
+El contenedor **no** corre como root: corre con `KANIYOMI_UID:KANIYOMI_GID` (por defecto `1000:1000`).
+Si Docker crea `./data` por ti, será de root y el servidor se negará a arrancar con un mensaje claro. Arréglalo con:
+
+```bash
+sudo chown -R "$(id -u):$(id -g)" ./data
+```
+
+---
+
+## 2. Conectar los clientes
+
+| Cliente | Dónde | Valor |
+|---|---|---|
+| Kaniyomi Desktop / Android | URL del servidor de sync | `http://naski:8787` (LAN) o `http://naski.<tu-tailnet>.ts.net:8787` (Tailscale) |
+| | Cuenta | usuario + contraseña (Desktop → *Social*); cada login emite un token propio |
+| | Token legacy | el de `KANIYOMI_SYNC_TOKEN` (cuenta interna `legacy-default`) |
+| Repos externos (Desktop) | Keiyoushi (manga, `pb`) | `http://naski:8787/mirror/keiyoushi/index.pb` |
+| | Yuzono (anime, `json`) | `http://naski:8787/mirror/yuzono-anime/index.min.json` |
+| | Tus extensiones (`json`) | `http://naski:8787/mirror/custom/index.json` |
+
+Todas las peticiones a `/api/*` (salvo `/api/health`, `/api/auth/register` y `/api/auth/login`) llevan la cabecera:
+
+```
+Authorization: Bearer <token de sesión | KANIYOMI_SYNC_TOKEN>
+```
+
+El token de sesión (64 hex) que devuelven `register`/`login` funciona como **API key persistente
+por usuario** (estilo SyncYomi): no caduca. El token legacy sigue funcionando y sincroniza la
+cuenta interna `legacy-default` (al actualizar desde la versión monousuario, todos los datos
+existentes pasan a esa cuenta automáticamente).
+
+CORS está abierto (`Access-Control-Allow-Origin: *`, métodos `GET/POST/PATCH/DELETE/OPTIONS`,
+cabeceras `Authorization` y `Content-Type`) para que la WebView de Tauri (`tauri://localhost`,
+`http://tauri.localhost`) y el modo dev (`http://127.0.0.1:5173`) puedan llamar a la API desde JS.
+
+`/mirror/*` es público por defecto, porque Mihon/Aniyomi en Android no pueden enviar cabeceras
+al añadir un repo. Si solo lo usas desde Desktop, puedes protegerlo con `KANIYOMI_MIRROR_REQUIRE_AUTH=true`.
+
+**Seguridad:** no expongas el puerto 8787 a Internet directamente. Usa la LAN, Tailscale o un
+reverse proxy con HTTPS (Caddy, Traefik, NPM).
+
+---
+
+## 3. API
+
+Los JSON siguen exactamente `shared/types.ts` (`LibraryEntry`, `ProgressEntry`, `ExternalRepoConfig`).
+
+| Método | Ruta | Auth | Descripción |
+|---|---|---|---|
+| GET | `/api/health` | no | `{ ok, service, version, uptimeSecs }` |
+| GET | `/api/sync/snapshot` | sí | Estado completo: `{ library, progress, externalRepos, deletedMediaIds, deletedRepoIds, serverTime }` |
+| POST | `/api/sync/push` | sí | Fusiona (LWW + tombstones) y devuelve snapshot canónico + `stats` |
+| GET | `/api/sync/changes?since=<ms>` | sí | Delta incremental desde el cursor `since` |
+| GET | `/api/backup/export` | sí | Descarga `kaniyomi-backup-<ms>.json` |
+| POST | `/api/backup/import?mode=merge\|replace` | sí | Restaura un backup |
+| POST | `/api/mirror/refresh` | sí | Fuerza el refresco del mirror (409 si ya hay uno en curso) |
+| GET | `/api/mirror/status` | sí | Estado de cada fichero del mirror |
+| GET | `/mirror/<repo>/<fichero>` | no* | Ficheros cacheados (`index.pb`, `index.min.json`, `repo.json`, `apk/…`, `icon/…`) |
+
+Todas las rutas `sync`/`backup` operan **solo sobre los datos del usuario autenticado**.
+
+### Cuentas, amigos, grupos (JSON de `shared/social-types.ts`)
+
+| Método | Ruta | Cuerpo → Respuesta |
+|---|---|---|
+| POST | `/api/auth/register` | `{ username, displayName, password, inviteCode }` → `{ token, user }` (1.ª cuenta: admin, sin código) |
+| POST | `/api/auth/login` | `{ username, password }` → `{ token, user }` |
+| GET | `/api/auth/me` | → `UserProfile` (con `stats` reales y `currentlyActive`) |
+| PATCH | `/api/profile` | `{ displayName?, bio?, avatarUrl?, shareActivity? }` → `UserProfile` |
+| GET | `/api/admin/invite-code` | (solo admin) → `{ inviteCode }` |
+| GET | `/api/friends` | → `FriendRecord[]` (aceptadas y pendientes, `direction: incoming\|outgoing`) |
+| POST | `/api/friends/request` | `{ query }` (`@usuario` o código de amigo) → `FriendRecord` |
+| POST | `/api/friends/:id/accept` | → `FriendRecord` (solo el destinatario) |
+| DELETE | `/api/friends/:id` | → `{ ok: true }` (eliminar / cancelar / rechazar) |
+| GET | `/api/activity` | → `ActivityEvent[]` (tuyos + amigos con `shareActivity`, 50 más recientes) |
+| GET / POST | `/api/groups` | → `SocialGroup[]` / `{ name, description }` → `SocialGroup` |
+| POST | `/api/groups/join` | `{ inviteCode }` → `SocialGroup` |
+| GET | `/api/groups/:id` | → `{ group, members, recommendations, messages, watchParty \| null }` (solo miembros) |
+| POST | `/api/groups/:id/recommendations` | `{ mediaType, sourceId, mediaUrl, title, thumbnailUrl?, comment, rating? }` → `GroupRecommendation` |
+| POST | `/api/groups/:id/messages` | `{ body }` → `GroupMessage` |
+| POST | `/api/groups/:id/watch-party` | `{ sourceId, mediaUrl, mediaTitle, episodeUrl, episodeName, positionSecs, isPlaying }` → `WatchPartyState` |
+
+Detalles:
+
+- Contraseñas con **Argon2id** (sal aleatoria); los tokens de sesión se guardan como SHA-256.
+- `stats`: `mangaInLibrary`/`animeInLibrary` (biblioteca), `chaptersCompleted`/`episodesCompleted`
+  (progreso `completed`), `animeMinutesWatched` (posición o duración de cada episodio),
+  `favoritesCount` (entradas en una categoría *Favoritos/Favorites*).
+- `currentlyActive` = el progreso más reciente; los demás solo lo ven si `shareActivity` es `true`.
+- El **feed** se alimenta solo: al hacer push se registran títulos añadidos, capítulos/episodios
+  empezados y completados (solo cambios de las últimas 72 h y máx. 10 por tipo y push, para que la
+  primera sincronización de una biblioteca antigua no inunde el feed); además recomendaciones y
+  entradas a grupos. Los imports de backup no generan actividad.
+- Errores: `4xx` con `{ ok: false, error: "<mensaje>" }`.
+
+### Push
+
+```jsonc
+POST /api/sync/push
+{
+  "deviceId": "android-pixel",          // opcional, solo para logs
+  "library": [ /* LibraryEntry[] */ ],
+  "progress": [ /* ProgressEntry[] */ ],
+  "externalRepos": [ /* ExternalRepoConfig[] */ ],
+  "deletedMediaIds": ["mangadex-en::/title/x", { "mediaId": "…", "deletedAt": 1733400000000 }],
+  "deletedRepoIds":  ["repo-id"]
+}
+```
+
+Todos los campos son opcionales, así que se pueden enviar deltas parciales. Respuesta: el snapshot completo más
+
+```jsonc
+"stats": {
+  "library":       { "received": 2, "inserted": 1, "updated": 0, "unchanged": 0, "stale": 1, "deleted": 1 },
+  "progress":      { … },
+  "externalRepos": { … },
+  "conflicts": 1,            // registros entrantes más viejos que los del servidor
+  "clampedTimestamps": 0     // timestamps del futuro (> 5 min) recortados
+}
+```
+
+### Reglas de fusión
+
+- **Last-write-wins:** gana el `lastUpdatedAt` (biblioteca) o el `updatedAt` (progreso) más reciente.
+  El progreso se identifica por `mediaId + itemUrl`.
+- **Repos externos:** se compara `updatedAt` si el cliente lo envía (campo opcional, extensión del servidor)
+  y, si no, `addedAt`. Para sincronizar un cambio de `enabled`, envía `updatedAt: Date.now()`.
+- **Tombstones:** borrar un manga/anime genera un tombstone. Una copia vieja de otro dispositivo
+  **no lo resucita**; volver a añadirlo después del borrado (con timestamp mayor) sí.
+  Una cadena sin `deletedAt` cuenta como borrada "ahora" (hora del servidor).
+- **Empate** (mismo timestamp y contenido distinto): gana el último en llegar.
+- **Relojes rotos:** los timestamps a más de 5 minutos en el futuro se recortan a `ahora + 5 min`.
+
+### Delta sync
+
+1. Primer arranque: `GET /api/sync/changes?since=0` (equivale a un snapshot, `"full": true`).
+2. Guarda `serverTime` como cursor.
+3. Siguiente vez: `GET /api/sync/changes?since=<cursor>`. Solo llegan los registros que cambiaron
+   en el servidor desde entonces, tombstones incluidos.
+
+El cursor es un reloj **del servidor** (estrictamente creciente), no la hora del cliente. Si un
+dispositivo que estuvo offline sube datos antiguos, los demás también los reciben en su próximo delta.
+
+### Backups
+
+```bash
+TOKEN=$(grep ^KANIYOMI_SYNC_TOKEN .env | cut -d= -f2)
+# Exportar
+curl -OJ -H "Authorization: Bearer $TOKEN" http://naski:8787/api/backup/export
+# Restaurar fusionando (LWW)
+curl -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+     --data-binary @kaniyomi-backup-XXXX.json http://naski:8787/api/backup/import
+# Restaurar reemplazando: el backup pasa a ser la verdad y lo que falte se borra en todos los dispositivos
+curl -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+     --data-binary @kaniyomi-backup-XXXX.json "http://naski:8787/api/backup/import?mode=replace"
+```
+
+> En `replace`, el progreso que no está en el backup se borra solo en el servidor (el progreso no tiene
+> tombstones). Si un dispositivo aún lo tiene, lo volverá a subir en su próximo push.
+
+Backup "en frío" de todo: copia la carpeta `./data` (`kaniyomi-sync.db*`, `sync-token`, `invite-code`, `mirror/`, `custom-extensions/`).
+
+---
+
+## 4. Mirror de extensiones
+
+- Cada `KANIYOMI_MIRROR_INTERVAL_MINS` (60 por defecto) descarga, con peticiones condicionales (ETag):
+  - `keiyoushi/index.pb` y `keiyoushi/repo.json`
+  - `yuzono-anime/index.min.json` y `yuzono-anime/repo.json`
+- Las escrituras son atómicas y los JSON se validan antes de reemplazar. Si GitHub cae, se sigue
+  sirviendo la última copia buena.
+- `apk/…` e `icon/…` se descargan la **primera vez** que alguien los pide y quedan cacheados
+  (`KANIYOMI_MIRROR_CACHE_ASSETS`). Así, un repo `index.min.json` añadido apuntando al mirror descarga
+  los APK desde `naski`. Ojo: `index.pb` (Keiyoushi) contiene URLs absolutas de APK, que los clientes descargan de GitHub.
+- Repos adicionales: `KANIYOMI_MIRROR_EXTRA=nombre|https://…/index.min.json;otro|https://…/index.pb`
+  quedan servidos en `/mirror/nombre/index.min.json`.
+- El estado se consulta con `GET /api/mirror/status`.
+
+### Extensiones propias (`/mirror/custom/index.json`)
+
+Deja ficheros en `./data/custom-extensions/`:
+
+| Fichero | Cómo se indexa |
+|---|---|
+| `mi-fuente-es.ts` / `.js` / `.mjs` | Lee los campos de la clase Kaniyomi (`readonly id`, `name`, `lang`, `version`, `baseUrl`, `description`, `nsfw`). `extends KaniyomiAnimeSource` ⇒ tipo `anime`. Los ficheros sin `id` (helpers) se ignoran. |
+| `tachiyomi-es.foo-v1.4.2.apk` / `aniyomi-es.bar-v14.3.apk` | Deduce `pkg`, `lang`, `version` y tipo del nombre estándar. |
+| `<nombre>.json` (sidecar, opcional) | Sobrescribe o añade campos a la entrada del fichero con el mismo nombre base. |
+| `icons/<pkg>.png` | Se sirve en `/mirror/custom/icon/<pkg>.png`. |
+
+El índice se genera en cada petición, así que no hace falta reiniciar nada. Tiene el formato
+`index.min.json` de Aniyomi (lo entiende el parser del Desktop), y cada fichero se descarga en
+`/mirror/custom/apk/<fichero>`.
+
+---
+
+## 5. Variables de entorno
+
+| Variable | Defecto | Descripción |
+|---|---|---|
+| `KANIYOMI_PORT` | `8787` | Puerto publicado en el host (compose) |
+| `KANIYOMI_INVITE_CODE` | — | Código para registrar cuentas (salvo la 1.ª). Vacío ⇒ se autogenera en `/data/invite-code` |
+| `KANIYOMI_SYNC_TOKEN` | — | Token Bearer legacy (cuenta `legacy-default`). Vacío ⇒ se autogenera en `/data/sync-token` |
+| `KANIYOMI_ALLOW_ANONYMOUS` | `false` | `true` ⇒ API sin auth como `legacy-default` (solo si no hay token) |
+| `KANIYOMI_UID` / `KANIYOMI_GID` | `1000` | Usuario del contenedor (dueño de `./data`) |
+| `KANIYOMI_MIRROR_ENABLED` | `true` | Activa el refresco periódico |
+| `KANIYOMI_MIRROR_INTERVAL_MINS` | `60` | Intervalo de refresco (`0` = solo manual) |
+| `KANIYOMI_MIRROR_CACHE_ASSETS` | `true` | Caché bajo demanda de `apk/` e `icon/` |
+| `KANIYOMI_MIRROR_REQUIRE_AUTH` | `false` | Exigir token también en `/mirror/*` |
+| `KANIYOMI_MIRROR_EXTRA` | — | Repos extra `nombre\|url;…` |
+| `KANIYOMI_CUSTOM_EXTENSIONS_DIR` | `/data/custom-extensions` | Carpeta de extensiones propias |
+| `KANIYOMI_MAX_BODY_MB` | `32` | Tamaño máximo de push/import |
+| `KANIYOMI_WORKER_THREADS` | `2` | Hilos de Tokio |
+| `KANIYOMI_DATA_DIR` | `/data` | Carpeta de datos (dentro del contenedor) |
+| `KANIYOMI_LISTEN` | `0.0.0.0:8787` | Dirección de escucha (dentro del contenedor) |
+| `RUST_LOG` | `info` | Nivel de log (`debug`, `warn`…) |
+| `SUWAYOMI_PORT` | `4567` | Puerto de Suwayomi |
+| `SUWAYOMI_JAVA_OPTS` | `-Xmx1g` | Memoria máxima de la JVM de Suwayomi |
+| `SUWAYOMI_EXTENSION_REPOS` | Keiyoushi `repo.json` | Lista JSON de repos para Suwayomi |
+
+---
+
+## 6. Desarrollo local (sin Docker)
+
+```bash
+cd sync-server
+cargo test                                         # tests unitarios + de integración HTTP
+KANIYOMI_DATA_DIR=./data KANIYOMI_SYNC_TOKEN=dev cargo run
+curl -H 'Authorization: Bearer dev' localhost:8787/api/sync/snapshot
+```
+
+Estructura:
+
+```
+src/main.rs     arranque, configuración por env, apagado limpio, subcomando `healthcheck`
+src/api.rs        rutas axum, CORS, mapeo de errores + tests end-to-end
+src/auth.rs       sesiones Bearer por usuario + token legacy, Argon2id, código de invitación
+src/db.rs         SQLite (WAL), migración v1→v2, motor LWW/tombstones por usuario + reloj de revisiones
+src/social.rs     esquema y consultas sociales (usuarios, amigos, actividad, grupos, watch party)
+src/social_api.rs rutas sociales + tests end-to-end (aislamiento, amigos, grupos…)
+src/error.rs      errores HTTP tipados (4xx) que atraviesan anyhow
+src/mirror.rs     mirror periódico, caché de apk/icon e indexador de extensiones propias
+src/models.rs     tipos JSON 1:1 con shared/types.ts
+```

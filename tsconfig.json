@@ -1,0 +1,31 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "jsx": "react-jsx",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
+    "baseUrl": ".",
+    "paths": {
+      "@shared/*": ["shared/*"],
+      "@sdk/*": ["packages/extension-sdk/*"],
+      "@trackers/*": ["packages/trackers/*"],
+      "@/*": ["src/*"]
+    }
+  },
+  "include": [
+    "src",
+    "shared",
+    "packages",
+    "extensions",
+    "runtime",
+    "scripts"
+  ]
+}

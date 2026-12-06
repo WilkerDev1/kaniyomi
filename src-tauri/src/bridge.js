@@ -1,0 +1,145 @@
+/*
+ * Kaniyomi ⇄ Tauri v2 bridge.
+ *
+ * Injected by the Rust core as a webview `initialization_script` (runs before any page script,
+ * on every navigation), it defines `window.kaniyomi` implementing `KaniyomiApi`
+ * (shared/types.ts) on top of `window.__TAURI_INTERNALS__.invoke(...)`. The React frontend
+ * therefore runs unchanged on Tauri — exactly as it did against the Electron preload.
+ *
+ * Extras (not part of KaniyomiApi): every backend event is re-dispatched as a DOM event on
+ * `window`, e.g. `window.addEventListener('kaniyomi:extensions-changed', e => e.detail)`.
+ */
+(function () {
+  'use strict';
+  if (typeof window === 'undefined' || window.kaniyomi) return;
+
+  function internals() {
+    return window.__TAURI_INTERNALS__;
+  }
+
+  function waitForInternals(timeoutMs) {
+    return new Promise(function (resolve, reject) {
+      var started = Date.now();
+      (function poll() {
+        var i = internals();
+        if (i && typeof i.invoke === 'function') return resolve(i);
+        if (Date.now() - started > timeoutMs) return reject(new Error('Tauri IPC is not available'));
+        setTimeout(poll, 10);
+      })();
+    });
+  }
+
+  function toError(err) {
+    if (err instanceof Error) return err;
+    if (typeof err === 'string') return new Error(err);
+    if (err && typeof err.message === 'string') return new Error(err.message);
+    try {
+      return new Error(JSON.stringify(err));
+    } catch (_) {
+      return new Error(String(err));
+    }
+  }
+
+  /** Drops `undefined` so Rust `Option<T>` params receive `None` cleanly. */
+  function clean(args) {
+    var out = {};
+    for (var k in args) {
+      if (Object.prototype.hasOwnProperty.call(args, k) && args[k] !== undefined) out[k] = args[k];
+    }
+    return out;
+  }
+
+  function invoke(cmd, args) {
+    var i = internals();
+    var ready = i && typeof i.invoke === 'function' ? Promise.resolve(i) : waitForInternals(5000);
+    return ready
+      .then(function (tauri) {
+        return tauri.invoke(cmd, clean(args || {}));
+      })
+      .catch(function (err) {
+        throw toError(err);
+      });
+  }
+
+  var api = {
+    // App & environment
+    getAppInfo: function () { return invoke('get_app_info'); },
+    getSettings: function () { return invoke('get_settings'); },
+    updateSettings: function (patch) { return invoke('update_settings', { patch: patch || {} }); },
+    openExternalUrl: function (url) { return invoke('open_external_url', { url: url }); },
+    openExtensionsFolder: function () { return invoke('open_extensions_folder'); },
+
+    // Native (+ optional Suwayomi) Extensions
+    listExtensions: function () { return invoke('list_extensions'); },
+    reloadExtensions: function () { return invoke('reload_extensions'); },
+    toggleExtension: function (id, enabled) { return invoke('toggle_extension', { id: id, enabled: !!enabled }); },
+    getExtensionSourceCode: function (id) { return invoke('get_extension_source_code', { id: id }); },
+    scaffoldExtension: function (input) { return invoke('scaffold_extension', { input: input }); },
+
+    // Source operations (unified Manga & Anime)
+    getPopular: function (sourceId, page) { return invoke('get_popular', { sourceId: sourceId, page: page }); },
+    getLatest: function (sourceId, page) { return invoke('get_latest', { sourceId: sourceId, page: page }); },
+    search: function (sourceId, query, page) {
+      return invoke('search', { sourceId: sourceId, query: query == null ? '' : String(query), page: page });
+    },
+    getDetails: function (sourceId, mediaUrl) { return invoke('get_details', { sourceId: sourceId, mediaUrl: mediaUrl }); },
+    getChaptersOrEpisodes: function (sourceId, mediaUrl) {
+      return invoke('get_chapters_or_episodes', { sourceId: sourceId, mediaUrl: mediaUrl });
+    },
+    getMangaPages: function (sourceId, chapterUrl) {
+      return invoke('get_manga_pages', { sourceId: sourceId, chapterUrl: chapterUrl });
+    },
+    getAnimeVideos: function (sourceId, episodeUrl) {
+      return invoke('get_anime_videos', { sourceId: sourceId, episodeUrl: episodeUrl });
+    },
+
+    // Extension Studio testing
+    runExtensionTest: function (params) { return invoke('run_extension_test', { params: params || {} }); },
+
+    // Library & History & Progress
+    getLibrary: function () { return invoke('get_library'); },
+    addToLibrary: function (item, category) { return invoke('add_to_library', { item: item, category: category }); },
+    removeFromLibrary: function (mediaId) { return invoke('remove_from_library', { mediaId: mediaId }); },
+    isInLibrary: function (mediaId) { return invoke('is_in_library', { mediaId: mediaId }); },
+    getHistory: function (limit) { return invoke('get_history', { limit: limit }); },
+    getProgressForMedia: function (mediaId) { return invoke('get_progress_for_media', { mediaId: mediaId }); },
+    saveProgress: function (entry) { return invoke('save_progress', { entry: entry }); },
+
+    // External Mihon (index.pb) & Aniyomi (index.min.json) Repositories
+    listExternalRepos: function () { return invoke('list_external_repos'); },
+    addExternalRepo: function (input) { return invoke('add_external_repo', { input: input }); },
+    removeExternalRepo: function (repoId) { return invoke('remove_external_repo', { repoId: repoId }); },
+    fetchExternalRepoCatalog: function (repoId) { return invoke('fetch_external_repo_catalog', { repoId: repoId }); },
+
+    // Optional Suwayomi Bridge check
+    testSuwayomiConnection: function (url) { return invoke('test_suwayomi_connection', { url: url }); },
+  };
+
+  Object.defineProperty(window, 'kaniyomi', {
+    value: Object.freeze(api),
+    writable: false,
+    enumerable: true,
+    configurable: false,
+  });
+
+  // Backend events → DOM events (best effort; requires the core event plugin, enabled by default).
+  var EVENTS = ['kaniyomi:extensions-changed', 'kaniyomi:ext-host-ready'];
+  function subscribe() {
+    var i = internals();
+    if (!i || typeof i.transformCallback !== 'function') return false;
+    EVENTS.forEach(function (name) {
+      var handler = i.transformCallback(function (evt) {
+        try {
+          window.dispatchEvent(new CustomEvent(name, { detail: evt && evt.payload }));
+        } catch (_) {
+          /* ignore */
+        }
+      });
+      i.invoke('plugin:event|listen', { event: name, target: { kind: 'Any' }, handler: handler }).catch(function () {});
+    });
+    return true;
+  }
+  if (!subscribe()) {
+    waitForInternals(5000).then(subscribe, function () {});
+  }
+})();

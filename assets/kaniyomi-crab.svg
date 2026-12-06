@@ -1,0 +1,222 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none">
+  <defs>
+    <clipPath id="bowl-clip">
+      <path d="M 48 152 C 48 200 78 222 128 222 C 178 222 208 200 208 152 Q 128 172 48 152 Z" />
+    </clipPath>
+    <linearGradient id="shell-grad" x1="128" y1="60" x2="128" y2="154" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF7F36" />
+      <stop offset="58%" stop-color="#FF6A1A" />
+      <stop offset="100%" stop-color="#E8530A" />
+    </linearGradient>
+    <linearGradient id="bowl-grad" x1="128" y1="150" x2="128" y2="226" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFF7EC" />
+      <stop offset="65%" stop-color="#F4E4CE" />
+      <stop offset="100%" stop-color="#E3CCA9" />
+    </linearGradient>
+    <linearGradient id="broth-grad" x1="128" y1="138" x2="128" y2="168" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFD26A" />
+      <stop offset="100%" stop-color="#F09F24" />
+    </linearGradient>
+  </defs>
+
+  <!-- Minimalist Japanese steam wisps -->
+  <g stroke="#FFB88A" stroke-width="5" stroke-linecap="round" opacity="0.82">
+    <path d="M 98 44 C 93 35 103 28 98 19" />
+    <path d="M 128 36 C 123 27 133 20 128 11" />
+    <path d="M 158 44 C 153 35 163 28 158 19" />
+  </g>
+
+  <!-- Crab arms (behind body) -->
+  <g stroke="#3A1307" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Left raised arm & iconic stubby V-claw -->
+    <path d="M 68 104 C 52 98 44 85 44 71" fill="none" />
+    <path
+      d="M 44 75 C 28 75 20 63 24 48 C 27 38 36 34 41 43 L 45 51 L 50 41 C 55 33 65 38 64 51 C 63 65 56 75 44 75 Z"
+      fill="url(#shell-grad)"
+    />
+
+    <!-- Right arm reaching out to hold chopsticks -->
+    <path d="M 188 106 C 204 102 213 94 215 84" fill="none" />
+  </g>
+
+  <!-- Crab plump wide body (faithful to original 11x11 silhouette) -->
+  <rect
+    x="56"
+    y="60"
+    width="144"
+    height="96"
+    rx="44"
+    fill="url(#shell-grad)"
+    stroke="#3A1307"
+    stroke-width="7"
+  />
+
+  <!-- Subtle top shell highlight -->
+  <path
+    d="M 88 74 Q 128 64 168 74"
+    stroke="#FFA570"
+    stroke-width="5"
+    stroke-linecap="round"
+    opacity="0.65"
+  />
+
+  <!-- Original kawaii face: wide vertical pill eyes, rosy blush & signature w-mouth -->
+  <g>
+    <ellipse cx="77" cy="110" rx="9.5" ry="5.5" fill="#FF3B2F" opacity="0.4" />
+    <ellipse cx="179" cy="110" rx="9.5" ry="5.5" fill="#FF3B2F" opacity="0.4" />
+
+    <!-- Eyes completely clear & expressive -->
+    <rect x="88" y="83" width="13" height="22" rx="6.5" fill="#3A1307" />
+    <circle cx="92.5" cy="89" r="2.7" fill="#FFF7EE" />
+
+    <rect x="155" y="83" width="13" height="22" rx="6.5" fill="#3A1307" />
+    <circle cx="159.5" cy="89" r="2.7" fill="#FFF7EE" />
+
+    <!-- Signature kawaii w-smile -->
+    <path
+      d="M 111 108 Q 119.5 118 128 109 Q 136.5 118 145 108"
+      stroke="#3A1307"
+      stroke-width="6"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+  </g>
+
+  <!-- Ramen Bowl Interior & Golden Broth -->
+  <ellipse
+    cx="128"
+    cy="152"
+    rx="80"
+    ry="20"
+    fill="#3A1307"
+    stroke="#3A1307"
+    stroke-width="7"
+  />
+  <ellipse cx="128" cy="155" rx="72" ry="14" fill="url(#broth-grad)" />
+
+  <!-- Roasted Nori sheet (left) -->
+  <path
+    d="M 62 151 L 69 122 Q 70 118 74 119 L 95 125 Q 99 126 98 130 L 92 157 Z"
+    fill="#1F3025"
+    stroke="#3A1307"
+    stroke-width="5.5"
+    stroke-linejoin="round"
+  />
+  <path d="M 74 130 L 89 134 M 71 140 L 86 144" stroke="#314B3A" stroke-width="2.5" stroke-linecap="round" />
+
+  <!-- Narutomaki fishcake (right) -->
+  <g transform="translate(172, 143)">
+    <circle cx="0" cy="0" r="16.5" fill="#FFF9F2" stroke="#3A1307" stroke-width="5.5" />
+    <path
+      d="M 0 0 C 0 -4 5 -4 5 0 C 5 5 -5 6 -6 -1 C -7 -8 8 -10 10 -1"
+      stroke="#FF6B8A"
+      stroke-width="3.6"
+      stroke-linecap="round"
+      fill="none"
+    />
+  </g>
+
+  <!-- Minimal Negi (scallion) rings -->
+  <circle cx="105" cy="155" r="4.5" fill="#5BBF6B" stroke="#3A1307" stroke-width="2.5" />
+  <circle cx="150" cy="157" r="4" fill="#5BBF6B" stroke="#3A1307" stroke-width="2.5" />
+
+  <!-- Silky golden ramen noodles lifted up toward mouth -->
+  <g stroke-linecap="round" stroke-linejoin="round">
+    <path
+      d="M 117 160 C 116 144 121 133 128 119 M 126 162 C 126 146 132 135 139 122 M 136 161 C 138 147 144 138 148 126"
+      stroke="#3A1307"
+      stroke-width="11"
+      fill="none"
+    />
+    <path
+      d="M 117 160 C 116 144 121 133 128 119 M 126 162 C 126 146 132 135 139 122 M 136 161 C 138 147 144 138 148 126"
+      stroke="#FFE38E"
+      stroke-width="5.5"
+      fill="none"
+    />
+  </g>
+
+  <!-- Bamboo Chopsticks (Ohashi) cleanly angled below right eye into right claw -->
+  <g stroke="#3A1307" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 122 128 L 236 75 L 239 81 L 124 132 Z" fill="#D49A54" />
+    <path d="M 127 139 L 240 92 L 243 98 L 129 143 Z" fill="#F0C78E" />
+  </g>
+
+  <!-- Noodle strand draped over front chopstick -->
+  <path
+    d="M 131 126 C 135 131 135 138 131 145"
+    stroke="#3A1307"
+    stroke-width="9.5"
+    stroke-linecap="round"
+  />
+  <path
+    d="M 131 126 C 135 131 135 138 131 145"
+    stroke="#FFE38E"
+    stroke-width="4.5"
+    stroke-linecap="round"
+  />
+
+  <!-- Right Crab Claw visibly gripping the chopsticks -->
+  <path
+    d="M 215 92 C 231 92 239 80 235 65 C 232 55 223 51 218 60 L 214 68 L 209 58 C 204 50 194 55 195 68 C 196 82 203 92 215 92 Z"
+    fill="url(#shell-grad)"
+    stroke="#3A1307"
+    stroke-width="7"
+    stroke-linejoin="round"
+  />
+
+  <!-- Ramen Bowl Foot Ring (Kōdai) -->
+  <path
+    d="M 94 218 L 99 234 Q 128 240 157 234 L 162 218 Z"
+    fill="#E3CCA9"
+    stroke="#3A1307"
+    stroke-width="7"
+    stroke-linejoin="round"
+  />
+
+  <!-- Ramen Bowl Front Shell (Warm Japanese Ceramic Ivory for universal dark & light pop!) -->
+  <path
+    d="M 48 152 C 48 200 78 222 128 222 C 178 222 208 200 208 152 Q 128 172 48 152 Z"
+    fill="url(#bowl-grad)"
+    stroke="#3A1307"
+    stroke-width="7"
+    stroke-linejoin="round"
+  />
+
+  <!-- Minimalist Japanese Vermilion & Lacquer Bowl Motif -->
+  <g clip-path="url(#bowl-clip)">
+    <!-- Bold vermilion Japanese band -->
+    <path
+      d="M 46 173 Q 128 194 210 173"
+      stroke="#FF6A1A"
+      stroke-width="14"
+      stroke-linecap="round"
+    />
+    <!-- Crisp minimalist geometric dashes & central hanko diamond -->
+    <path
+      d="M 74 178 L 89 180.5 M 101 182.5 L 116 184 M 140 184 L 155 182.5 M 167 180.5 L 182 178"
+      stroke="#FFF7EC"
+      stroke-width="3.5"
+      stroke-linecap="round"
+    />
+    <path
+      d="M 128 179.5 L 133.5 184.5 L 128 189.5 L 122.5 184.5 Z"
+      fill="#FFF7EC"
+    />
+    <!-- Subtle warm underside shadow on ceramic bowl -->
+    <path
+      d="M 52 204 Q 128 226 204 204 L 208 224 L 48 224 Z"
+      fill="#3A1307"
+      opacity="0.09"
+    />
+  </g>
+
+  <!-- Crisp outer bowl contour -->
+  <path
+    d="M 48 152 C 48 200 78 222 128 222 C 178 222 208 200 208 152 Q 128 172 48 152 Z"
+    fill="none"
+    stroke="#3A1307"
+    stroke-width="7"
+    stroke-linejoin="round"
+  />
+</svg>

@@ -1,0 +1,89 @@
+# Kaniyomi Sync Server stack for `naski`.
+#
+#   docker compose up -d --build
+#
+# brings up BOTH services:
+#   kaniyomi-sync → http://naski:8787  multi-user sync + social (friends, groups,
+#                                      watch party) + extension repo mirror
+#   suwayomi      → http://naski:4567  runs real Mihon/Tachiyomi .apk extensions
+#
+# Only one of them:  docker compose up -d --build kaniyomi-sync   (or `suwayomi`)
+#
+name: kaniyomi
+
+services:
+  kaniyomi-sync:
+    build: .
+    image: kaniyomi-sync:0.1.0
+    container_name: kaniyomi-sync
+    restart: unless-stopped
+    # Must own ./data on the host (see README: "Permisos").
+    user: "${KANIYOMI_UID:-1000}:${KANIYOMI_GID:-1000}"
+    ports:
+      - "${KANIYOMI_PORT:-8787}:8787"
+    environment:
+      # Legacy single-token access (maps to the built-in `legacy-default` account).
+      KANIYOMI_SYNC_TOKEN: ${KANIYOMI_SYNC_TOKEN:-}
+      # Invite code friends need to register (the first account needs none and becomes admin).
+      # Empty ⇒ generated once, saved to ./data/invite-code and printed in the logs.
+      KANIYOMI_INVITE_CODE: ${KANIYOMI_INVITE_CODE:-}
+      KANIYOMI_ALLOW_ANONYMOUS: ${KANIYOMI_ALLOW_ANONYMOUS:-false}
+      KANIYOMI_MIRROR_ENABLED: ${KANIYOMI_MIRROR_ENABLED:-true}
+      KANIYOMI_MIRROR_INTERVAL_MINS: ${KANIYOMI_MIRROR_INTERVAL_MINS:-60}
+      KANIYOMI_MIRROR_CACHE_ASSETS: ${KANIYOMI_MIRROR_CACHE_ASSETS:-true}
+      KANIYOMI_MIRROR_REQUIRE_AUTH: ${KANIYOMI_MIRROR_REQUIRE_AUTH:-false}
+      KANIYOMI_MIRROR_EXTRA: ${KANIYOMI_MIRROR_EXTRA:-}
+      KANIYOMI_MAX_BODY_MB: ${KANIYOMI_MAX_BODY_MB:-32}
+      KANIYOMI_WORKER_THREADS: ${KANIYOMI_WORKER_THREADS:-2}
+      RUST_LOG: ${RUST_LOG:-info}
+      TZ: ${TZ:-UTC}
+    volumes:
+      - ./data:/data
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/kaniyomi-sync", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Runs real Mihon/Tachiyomi .apk extensions centrally on the LAN/Tailscale.
+  # Kaniyomi Desktop uses it via Settings → Suwayomi (http://naski:4567).
+  suwayomi:
+    image: ghcr.io/suwayomi/tachidesk:stable
+    container_name: kaniyomi-suwayomi
+    restart: unless-stopped
+    ports:
+      - "${SUWAYOMI_PORT:-4567}:4567"
+    environment:
+      TZ: ${TZ:-UTC}
+      BIND_IP: 0.0.0.0
+      BIND_PORT: "4567"
+      EXTENSION_REPOS: ${SUWAYOMI_EXTENSION_REPOS:-["https://raw.githubusercontent.com/keiyoushi/extensions/repo/repo.json"]}
+      JAVA_TOOL_OPTIONS: ${SUWAYOMI_JAVA_OPTS:--Xmx1g}
+      WEB_UI_ENABLED: "true"
+    volumes:
+      - suwayomi-data:/home/suwayomi/.local/share/Tachidesk
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  suwayomi-data:
