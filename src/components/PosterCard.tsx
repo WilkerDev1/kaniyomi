@@ -61,7 +61,7 @@ export function PosterCard({
           </span>
         )}
         {sourceLabel && (
-          <span className="absolute bottom-2 left-2 max-w-[calc(100%-1rem)] truncate rounded-md border border-white/10 bg-black/55 px-1.5 py-0.5 font-mono text-[10px] text-bone/85 backdrop-blur-md">
+          <span className="absolute bottom-2 left-2 max-w-[calc(100%-1rem)] truncate rounded-md border border-white/12 bg-[#120f0d]/85 px-1.5 py-0.5 font-mono text-[10px] text-bone/90">
             {sourceLabel}
           </span>
         )}

@@ -519,10 +519,27 @@ async fn image(
         .find(|(k, _)| k.eq_ignore_ascii_case("accept"))
         .map(|(_, v)| v.clone())
         .unwrap_or_else(|| "image/avif,image/webp,image/apng,image/*,*/*;q=0.8".into());
+    let mut req_headers = q.headers.clone();
+    if let Ok(parsed) = Url::parse(&q.target) {
+        if let Some(host) = parsed.host_str() {
+            let h = host.to_ascii_lowercase();
+            let has_ua = req_headers.keys().any(|k| k.eq_ignore_ascii_case("user-agent"));
+            if !has_ua
+                && (h == "mangadex.org"
+                    || h.ends_with(".mangadex.org")
+                    || h.ends_with(".mangadex.network"))
+            {
+                req_headers.insert(
+                    "User-Agent".into(),
+                    "Kaniyomi/0.1.0 (desktop manga reader; MangaDex API v5 client)".into(),
+                );
+            }
+        }
+    }
     let req = st
         .client
         .get(&q.target)
-        .headers(upstream_headers(&q.headers, &accept))
+        .headers(upstream_headers(&req_headers, &accept))
         .timeout(Duration::from_secs(45));
     let upstream = match req.send().await {
         Ok(r) => r,
@@ -530,6 +547,18 @@ async fn image(
     };
     if !upstream.status().is_success() {
         return status_error(&upstream);
+    }
+    if let Some(ct) = upstream
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    {
+        if ct.to_ascii_lowercase().starts_with("text/html") {
+            return json_error(
+                StatusCode::BAD_GATEWAY,
+                "Upstream returned HTML instead of an image",
+            );
+        }
     }
     let mut out = HeaderMap::new();
     apply_cors(&mut out);

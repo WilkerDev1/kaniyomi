@@ -16,18 +16,23 @@ interface CoverProps {
 
 /** Proxied cover image with a crafted typographic fallback. */
 export function Cover({ url, headers, sourceId, title, className, imgClassName, eager }: CoverProps) {
-  const { imageUrl } = useApp();
+  const { imageUrl, isDesktop, appInfo } = useApp();
+  // On desktop, wait until proxyBaseUrl is known before firing the first <img> request
+  // so covers never fail on render 1 with an unproxied direct URL.
+  const proxyReady = !isDesktop || Boolean(appInfo?.proxyBaseUrl);
+  const resolvedSrc = url && proxyReady ? imageUrl(url, headers, sourceId) : '';
+
   const [failed, setFailed] = useState(false);
   const [loaded, setLoaded] = useState(false);
-  const [prevUrl, setPrevUrl] = useState(url);
-  // Reset during render (not in an effect) so a cached image's early onLoad is never overwritten.
-  if (url !== prevUrl) {
-    setPrevUrl(url);
+  const [prevSrc, setPrevSrc] = useState(resolvedSrc);
+  // Reset during render whenever the final proxied src changes.
+  if (resolvedSrc !== prevSrc) {
+    setPrevSrc(resolvedSrc);
     setFailed(false);
     setLoaded(false);
   }
 
-  const src = url && !failed ? imageUrl(url, headers, sourceId) : '';
+  const src = !failed ? resolvedSrc : '';
 
   return (
     <div className={cn('relative overflow-hidden bg-card', className)}>

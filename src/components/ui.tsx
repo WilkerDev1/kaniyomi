@@ -104,7 +104,7 @@ const toneCls: Record<Tone, string> = {
   jade: 'bg-jade/10 text-jade border-jade/25',
   amber: 'bg-amber/10 text-amber border-amber/25',
   danger: 'bg-danger/10 text-danger border-danger/25',
-  ghost: 'bg-black/55 text-bone border-white/10 backdrop-blur-md',
+  ghost: 'bg-[#120f0d]/85 text-bone border-white/12',
 };
 
 export function Pill({

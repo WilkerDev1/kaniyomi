@@ -128,6 +128,14 @@ export abstract class MangaDexBaseSource extends KaniyomiMangaSource {
     };
   }
 
+  /** Headers required for MangaDex covers & MD@Home pages (honest UA avoids browser verification). */
+  protected get imageHeaders(): Record<string, string> {
+    return {
+      'User-Agent': 'Kaniyomi/0.1.0 (desktop manga reader; MangaDex API v5 client)',
+      Referer: `${this.baseUrl}/`,
+    };
+  }
+
   // ── Helpers ─────────────────────────────────────────────────────────────
 
   /** Builds `?a=1&b[]=x&b[]=y` query strings (MangaDex uses PHP-style arrays). */
@@ -190,6 +198,7 @@ export abstract class MangaDexBaseSource extends KaniyomiMangaSource {
       genres: manga.attributes.tags.map((t) => this.pickLocalized(t.attributes.name)).filter(Boolean),
       status: this.mapStatus(manga.attributes.status),
       lang: this.lang,
+      headers: this.imageHeaders,
     };
   }
 
@@ -312,6 +321,7 @@ export abstract class MangaDexBaseSource extends KaniyomiMangaSource {
     return data.map((file, index) => ({
       index,
       imageUrl: `${json.baseUrl}/data/${hash}/${file}`,
+      headers: this.imageHeaders,
     }));
   }
 }
