@@ -171,6 +171,17 @@ export interface ScaffoldExtensionInput {
   baseUrl: string;
 }
 
+export type ExtensionHealthState = 'online' | 'degraded' | 'offline' | 'unknown';
+
+export interface ExtensionHealth {
+  id: string;
+  status: ExtensionHealthState;
+  latencyMs: number;
+  httpStatus?: number;
+  message?: string;
+  checkedAt: number;
+}
+
 export interface KaniyomiApi {
   // App & environment
   getAppInfo(): Promise<{
@@ -224,9 +235,10 @@ export interface KaniyomiApi {
   removeExternalRepo(repoId: string): Promise<void>;
   fetchExternalRepoCatalog(repoId: string): Promise<ExternalRepoExtension[]>;
 
-  // Optional Suwayomi Bridge check & 1-click extension install
+  // Optional Suwayomi Bridge check & 1-click extension install + live health ping
   testSuwayomiConnection(url: string): Promise<{ ok: boolean; version?: string; sourceCount?: number; error?: string }>;
   installSuwayomiExtension(pkgName: string): Promise<{ ok: boolean; name?: string; error?: string }>;
+  pingExtensions(): Promise<ExtensionHealth[]>;
 }
 
 declare global {

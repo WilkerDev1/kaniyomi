@@ -33,9 +33,10 @@ export function Cover({ url, headers, sourceId, title, className, imgClassName }
   }
 
   const src = !failed ? resolvedSrc : '';
+  const hasPosition = /\b(absolute|fixed|sticky|relative)\b/.test(className ?? '');
 
   return (
-    <div className={cn('relative overflow-hidden bg-card', className)}>
+    <div className={cn(!hasPosition && 'relative', 'overflow-hidden bg-card', className)}>
       {(!src || !loaded) && <CoverFallback title={title} loading={Boolean(src) && !loaded} />}
       {src && (
         <img

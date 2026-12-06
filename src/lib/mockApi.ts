@@ -373,6 +373,18 @@ export function createMockApi(): KaniyomiApi {
       await wait(400);
       return { ok: false, error: 'Vista previa web: requiere la app de escritorio conectada a Suwayomi.' };
     },
+    async pingExtensions() {
+      await wait(200);
+      const now = Date.now();
+      return extensions.map((e) => ({
+        id: e.id,
+        status: 'online' as const,
+        latencyMs: 42,
+        httpStatus: 200,
+        message: 'Activa · 42 ms',
+        checkedAt: now,
+      }));
+    },
   };
   return api;
 }

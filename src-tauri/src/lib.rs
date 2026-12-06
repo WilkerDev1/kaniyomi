@@ -507,6 +507,195 @@ async fn install_suwayomi_extension(state: tauri::State<'_, AppState>, pkg_name:
     }
 }
 
+#[derive(Clone)]
+struct ProbeOutcome {
+    status: &'static str,
+    latency_ms: u64,
+    http_status: Option<u16>,
+    message: String,
+    checked_at: i64,
+}
+
+async fn probe_url(client: &reqwest::Client, url: &str) -> ProbeOutcome {
+    let checked_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let started = std::time::Instant::now();
+    let probe_target = if url.contains("mangadex.org") {
+        "https://api.mangadex.org/ping".to_string()
+    } else if url.contains("manhwaweb.com") {
+        "https://api.manhwaweb.com/manhwa/library?buscar=&estado=&tipo=&erotico=&demografia=&order_item=alfabetico&order_dir=desc&page=0".to_string()
+    } else {
+        url.to_string()
+    };
+    let ua = if probe_target.contains("mangadex.org") {
+        "Kaniyomi/0.1.0 (health check)"
+    } else {
+        proxy::DEFAULT_UA
+    };
+
+    let res = client
+        .get(&probe_target)
+        .header(reqwest::header::USER_AGENT, ua)
+        .header(reqwest::header::ACCEPT, "text/html,application/json,*/*;q=0.8")
+        .timeout(std::time::Duration::from_secs(6))
+        .send()
+        .await;
+    let latency_ms = started.elapsed().as_millis() as u64;
+
+    match res {
+        Ok(resp) => {
+            let code = resp.status().as_u16();
+            let cf_mitigated = resp
+                .headers()
+                .get("cf-mitigated")
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.to_ascii_lowercase().contains("challenge"))
+                .unwrap_or(false);
+            let is_cf_server = resp
+                .headers()
+                .get(reqwest::header::SERVER)
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.to_ascii_lowercase().contains("cloudflare"))
+                .unwrap_or(false);
+
+            if cf_mitigated || (is_cf_server && (code == 403 || code == 503)) {
+                ProbeOutcome {
+                    status: "degraded",
+                    latency_ms,
+                    http_status: Some(code),
+                    message: format!("Bloqueo Cloudflare (HTTP {code})"),
+                    checked_at,
+                }
+            } else if (200..400).contains(&code) {
+                ProbeOutcome {
+                    status: "online",
+                    latency_ms,
+                    http_status: Some(code),
+                    message: format!("Activa · {latency_ms} ms"),
+                    checked_at,
+                }
+            } else if code == 401 || code == 403 || code == 405 || code == 429 {
+                ProbeOutcome {
+                    status: "degraded",
+                    latency_ms,
+                    http_status: Some(code),
+                    message: format!("Restringida (HTTP {code})"),
+                    checked_at,
+                }
+            } else {
+                ProbeOutcome {
+                    status: "offline",
+                    latency_ms,
+                    http_status: Some(code),
+                    message: format!("Error HTTP {code}"),
+                    checked_at,
+                }
+            }
+        }
+        Err(err) => {
+            let msg = if err.is_timeout() {
+                "Tiempo agotado (>6s)".to_string()
+            } else {
+                "Sin respuesta / caída".to_string()
+            };
+            ProbeOutcome {
+                status: "offline",
+                latency_ms,
+                http_status: None,
+                message: msg,
+                checked_at,
+            }
+        }
+    }
+}
+
+#[tauri::command]
+async fn ping_extensions(state: tauri::State<'_, AppState>) -> CmdResult<Vec<Value>> {
+    let settings = state.settings()?;
+    let mut items: Vec<(String, String)> = Vec::new();
+
+    if let Ok(Value::Array(native)) = state.ext_host.request("list", json!({}), DEFAULT_TIMEOUT).await {
+        for ext in native {
+            if let Some(id) = ext.get("id").and_then(Value::as_str) {
+                let base_url = ext.get("baseUrl").and_then(Value::as_str).unwrap_or("").to_string();
+                items.push((id.to_string(), base_url));
+            }
+        }
+    }
+    if settings.suwayomi_enabled {
+        if let Ok(sw_list) = state.suwayomi.list_extension_metas(&settings.suwayomi_url, false).await {
+            for ext in sw_list {
+                if let Some(id) = ext.get("id").and_then(Value::as_str) {
+                    let base_url = ext.get("baseUrl").and_then(Value::as_str).unwrap_or("").to_string();
+                    let target = if base_url.starts_with("http://") || base_url.starts_with("https://") {
+                        base_url
+                    } else {
+                        settings.suwayomi_url.clone()
+                    };
+                    items.push((id.to_string(), target));
+                }
+            }
+        }
+    }
+
+    // Deduplicate identical URLs so multi-language sources (e.g. MANGA Plus) are probed once.
+    let mut unique_urls: Vec<String> = Vec::new();
+    for (_, u) in &items {
+        if !u.is_empty() && !unique_urls.contains(u) {
+            unique_urls.push(u.clone());
+        }
+    }
+
+    let mut handles = Vec::with_capacity(unique_urls.len());
+    for url in unique_urls {
+        let client = state.http.clone();
+        handles.push(tokio::spawn(async move {
+            let outcome = probe_url(&client, &url).await;
+            (url, outcome)
+        }));
+    }
+
+    let mut by_url = std::collections::HashMap::<String, ProbeOutcome>::new();
+    for h in handles {
+        if let Ok((url, outcome)) = h.await {
+            by_url.insert(url, outcome);
+        }
+    }
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+
+    let results = items
+        .into_iter()
+        .map(|(id, url)| {
+            if let Some(o) = by_url.get(&url) {
+                json!({
+                    "id": id,
+                    "status": o.status,
+                    "latencyMs": o.latency_ms,
+                    "httpStatus": o.http_status,
+                    "message": o.message,
+                    "checkedAt": o.checked_at,
+                })
+            } else {
+                json!({
+                    "id": id,
+                    "status": "unknown",
+                    "latencyMs": 0,
+                    "message": "Sin URL base",
+                    "checkedAt": now,
+                })
+            }
+        })
+        .collect();
+
+    Ok(results)
+}
+
 // ============================================================================ bootstrap
 
 struct StderrLogger;
@@ -684,6 +873,7 @@ pub fn run() {
             fetch_external_repo_catalog,
             test_suwayomi_connection,
             install_suwayomi_extension,
+            ping_extensions,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Kaniyomi");

@@ -24,7 +24,7 @@ import { api, errorMessage } from '@/lib/api';
 import { useAsync } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
 import { formatCount, hostOf } from '@/lib/format';
-import { SourceGlyph } from './BrowseView';
+import { HealthPill, SourceGlyph } from './BrowseView';
 import {
   Button,
   EmptyState,
@@ -177,6 +177,7 @@ function ExtensionGroup({
   onToggle: (e: ExtensionMeta, v: boolean) => void;
   onInspect: (id: string) => void;
 }) {
+  const { extensionHealth } = useApp();
   return (
     <section className="flex flex-col gap-3">
       <div className="flex items-center gap-2">
@@ -185,16 +186,16 @@ function ExtensionGroup({
         <span className="font-mono text-xs text-faint">{list.length}</span>
       </div>
       <div className="grid grid-cols-[repeat(auto-fill,minmax(330px,1fr))] gap-4">
-        {list.map((ext, i) => {
+        {list.map((ext) => {
           const enabled = ext.enabled !== false;
+          const health = extensionHealth[ext.id];
           return (
             <article
               key={ext.id}
               className={cn(
-                'group flex animate-fade-up flex-col gap-4 rounded-2xl border bg-panel p-4 transition-all duration-200',
+                'group flex flex-col gap-4 rounded-2xl border bg-panel p-4 transition-colors duration-200',
                 enabled ? 'border-line hover:border-line-strong' : 'border-line/60 opacity-60 hover:opacity-90',
               )}
-              style={{ animationDelay: `${i * 25}ms` }}
             >
               <div className="flex items-start gap-3">
                 <SourceGlyph ext={ext} active={enabled} large />
@@ -214,6 +215,7 @@ function ExtensionGroup({
                 <Pill mono>v{ext.version}</Pill>
                 {ext.supportsLatest && <Pill>Recientes</Pill>}
                 {ext.isBuiltIn ? <Pill tone="crab">Integrada</Pill> : ext.sourceOrigin === 'suwayomi' ? <Pill tone="amber">Suwayomi</Pill> : <Pill tone="jade">Usuario</Pill>}
+                <HealthPill health={health} />
               </div>
               <div className="flex items-center gap-2 border-t border-line pt-3">
                 <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-faint">{hostOf(ext.baseUrl)}</span>

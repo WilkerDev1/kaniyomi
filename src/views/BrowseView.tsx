@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BookOpen, Clapperboard, Clock, Flame, Puzzle, RefreshCw, Search, X } from 'lucide-react';
-import type { ExtensionMeta, MediaItem, MediaType } from '@shared/types';
+import { Activity, BookOpen, Clapperboard, Clock, Flame, Puzzle, RefreshCw, Search, X } from 'lucide-react';
+import type { ExtensionHealth, ExtensionMeta, MediaItem, MediaType } from '@shared/types';
 import { useApp } from '@/context/AppContext';
 import { api, errorMessage } from '@/lib/api';
 import { useAsync, useStoredState } from '@/lib/hooks';
@@ -29,8 +29,21 @@ function langBucket(lang: string): 'es' | 'en' | 'other' {
 }
 
 export function BrowseView({ active }: { active: boolean }) {
-  const { extensions, extensionsLoading, extensionsError, refreshExtensions, mode, navigate, openDetail, browseIntent, dataVersion, settings } =
-    useApp();
+  const {
+    extensions,
+    extensionsLoading,
+    extensionsError,
+    refreshExtensions,
+    extensionHealth,
+    pingingHealth,
+    pingAllExtensions,
+    mode,
+    navigate,
+    openDetail,
+    browseIntent,
+    dataVersion,
+    settings,
+  } = useApp();
   const [storedSource, setStoredSource] = useStoredState<string>('browse.source', '');
   const [tab, setTab] = useState<Tab>('popular');
   const [query, setQuery] = useState('');
@@ -192,14 +205,24 @@ export function BrowseView({ active }: { active: boolean }) {
       <aside className="k-scroll flex w-[264px] shrink-0 flex-col gap-5 overflow-y-auto border-r border-line bg-panel/40 px-3 py-5">
         <div className="flex items-center justify-between px-2">
           <span className="text-[10.5px] font-semibold uppercase tracking-[0.16em] text-faint">Fuentes</span>
-          <button
-            onClick={() => refreshExtensions(true)}
-            title="Recargar extensiones"
-            className="text-faint transition-colors hover:text-glow"
-            aria-label="Recargar extensiones"
-          >
-            <RefreshCw size={13} className={extensionsLoading ? 'animate-spin' : undefined} />
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => void pingAllExtensions()}
+              title="Probar estado de todas las extensiones (auto cada 60s)"
+              className="text-faint transition-colors hover:text-jade"
+              aria-label="Ping extensiones"
+            >
+              <Activity size={13} className={pingingHealth ? 'animate-pulse text-crab' : undefined} />
+            </button>
+            <button
+              onClick={() => refreshExtensions(true)}
+              title="Recargar extensiones"
+              className="text-faint transition-colors hover:text-glow"
+              aria-label="Recargar extensiones"
+            >
+              <RefreshCw size={13} className={extensionsLoading ? 'animate-spin' : undefined} />
+            </button>
+          </div>
         </div>
         {groups.map((g) => (
           <div key={g.type} className="flex flex-col gap-2">
@@ -215,16 +238,20 @@ export function BrowseView({ active }: { active: boolean }) {
                 </span>
                 {b.items.map((s) => {
                   const sel = s.id === source.id;
+                  const health = extensionHealth[s.id];
                   return (
                     <button
                       key={s.id}
                       onClick={() => setStoredSource(s.id)}
                       className={cn(
-                        'group flex items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors',
+                        'group flex items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors',
                         sel ? 'bg-card ring-1 ring-crab/30' : 'hover:bg-white/[0.03]',
                       )}
                     >
-                      <SourceGlyph ext={s} active={sel} />
+                      <span className="relative shrink-0">
+                        <SourceGlyph ext={s} active={sel} />
+                        <HealthDot health={health} className="absolute -right-0.5 -bottom-0.5 ring-2 ring-panel" />
+                      </span>
                       <span className={cn('min-w-0 flex-1 truncate text-[13px]', sel ? 'font-semibold text-bone' : 'text-muted group-hover:text-bone')}>
                         {s.name}
                       </span>
@@ -240,7 +267,7 @@ export function BrowseView({ active }: { active: boolean }) {
 
       {/* Content */}
       <div ref={scrollRef} className="k-scroll relative min-w-0 flex-1 overflow-y-auto">
-        <div className="sticky top-0 z-10 border-b border-line bg-canvas/90 px-8 pt-6 pb-4 backdrop-blur-xl">
+        <div className="sticky top-0 z-10 border-b border-line bg-canvas/95 px-8 pt-6 pb-4">
           <div className="flex flex-wrap items-end justify-between gap-4">
             <div className="flex min-w-0 items-center gap-3.5">
               <SourceGlyph ext={source} active large />
@@ -251,6 +278,7 @@ export function BrowseView({ active }: { active: boolean }) {
                   <Pill mono>v{source.version}</Pill>
                   {source.nsfw && <Pill tone="danger">+18</Pill>}
                   {source.sourceOrigin === 'suwayomi' && <Pill tone="amber">Suwayomi</Pill>}
+                  <HealthPill health={extensionHealth[source.id]} />
                 </div>
                 <span className="truncate font-mono text-[11.5px] text-faint">{hostOf(source.baseUrl)}</span>
               </div>
@@ -386,15 +414,71 @@ export function BrowseView({ active }: { active: boolean }) {
   );
 }
 
+function HealthDot({ health, className }: { health?: ExtensionHealth; className?: string }) {
+  const status = health?.status ?? 'unknown';
+  const color =
+    status === 'online'
+      ? 'bg-jade'
+      : status === 'degraded'
+        ? 'bg-amber'
+        : status === 'offline'
+          ? 'bg-danger'
+          : 'bg-faint/60';
+  const label = health?.message ?? 'Comprobando estado…';
+  return (
+    <span
+      title={label}
+      aria-label={label}
+      className={cn('inline-block size-2 rounded-full', color, className)}
+    />
+  );
+}
+
+function HealthPill({ health }: { health?: ExtensionHealth }) {
+  if (!health) return null;
+  const tone =
+    health.status === 'online'
+      ? 'jade'
+      : health.status === 'degraded'
+        ? 'amber'
+        : health.status === 'offline'
+          ? 'danger'
+          : 'neutral';
+  const text =
+    health.status === 'online'
+      ? `Activa · ${health.latencyMs}ms`
+      : health.status === 'degraded'
+        ? health.message || 'Restringida'
+        : health.status === 'offline'
+          ? health.message || 'Caída'
+          : 'Sin comprobar';
+  return (
+    <Pill tone={tone} mono>
+      <span className="inline-flex items-center gap-1.5">
+        <HealthDot health={health} className="size-1.5" />
+        {text}
+      </span>
+    </Pill>
+  );
+}
+
 function SourceGlyph({ ext, active, large }: { ext: ExtensionMeta; active?: boolean; large?: boolean }) {
-  const { imageUrl } = useApp();
+  const { imageUrl, isDesktop, appInfo } = useApp();
+  const proxyReady = !isDesktop || Boolean(appInfo?.proxyBaseUrl);
+  const src = ext.iconUrl && proxyReady ? imageUrl(ext.iconUrl, undefined, ext.id) : '';
   const [failed, setFailed] = useState(false);
+  const [prevSrc, setPrevSrc] = useState(src);
+  if (src !== prevSrc) {
+    setPrevSrc(src);
+    setFailed(false);
+  }
   const size = large ? 'size-12 rounded-xl text-lg' : 'size-7 rounded-md text-[11px]';
-  if (ext.iconUrl && !failed) {
+  if (src && !failed) {
     return (
       <img
-        src={imageUrl(ext.iconUrl, undefined, ext.id)}
+        src={src}
         alt=""
+        loading="eager"
         onError={() => setFailed(true)}
         className={cn('shrink-0 border border-line bg-card object-cover', size)}
       />
@@ -413,4 +497,4 @@ function SourceGlyph({ ext, active, large }: { ext: ExtensionMeta; active?: bool
   );
 }
 
-export { SourceGlyph };
+export { HealthDot, HealthPill, SourceGlyph };

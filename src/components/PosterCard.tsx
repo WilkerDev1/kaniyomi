@@ -47,7 +47,7 @@ export function PosterCard({
           headers={headers}
           sourceId={sourceId}
           title={title}
-          className="absolute inset-0"
+          className="absolute inset-0 h-full w-full"
           imgClassName="transition-transform duration-500 ease-out group-hover:scale-[1.045]"
         />
         <div className="pointer-events-none absolute inset-x-0 top-0 h-16 bg-gradient-to-b from-black/55 to-transparent" />

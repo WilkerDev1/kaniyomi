@@ -11,6 +11,7 @@ import {
 import type {
   AppSettings,
   ChapterOrEpisode,
+  ExtensionHealth,
   ExtensionMeta,
   KaniyomiApi,
   MediaItem,
@@ -65,6 +66,9 @@ interface AppContextValue {
   setExtensions: (list: ExtensionMeta[]) => void;
   refreshExtensions: (hardReload?: boolean) => Promise<void>;
   extensionById: (id: string) => ExtensionMeta | undefined;
+  extensionHealth: Record<string, ExtensionHealth>;
+  pingingHealth: boolean;
+  pingAllExtensions: () => Promise<void>;
 
   view: ViewKey;
   navigate: (view: ViewKey) => void;
@@ -107,6 +111,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [extensions, setExtensions] = useState<ExtensionMeta[]>([]);
   const [extensionsLoading, setExtensionsLoading] = useState(true);
   const [extensionsError, setExtensionsError] = useState<string | null>(null);
+  const [extensionHealth, setExtensionHealth] = useState<Record<string, ExtensionHealth>>({});
+  const [pingingHealth, setPingingHealth] = useState(false);
+  const pingInFlight = useRef(false);
   const [view, setView] = useState<ViewKey>('library');
   const [mode, setMode] = useState<ModeFilter>('all');
   const [detail, setDetail] = useState<DetailTarget | null>(null);
@@ -141,11 +148,32 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [],
   );
 
+  const pingAllExtensions = useCallback(async () => {
+    if (pingInFlight.current) return;
+    pingInFlight.current = true;
+    setPingingHealth(true);
+    try {
+      const list = await api().pingExtensions();
+      const map: Record<string, ExtensionHealth> = {};
+      for (const h of list) map[h.id] = h;
+      setExtensionHealth(map);
+    } catch {
+      /* non-fatal background health check */
+    } finally {
+      pingInFlight.current = false;
+      setPingingHealth(false);
+    }
+  }, []);
+
   useEffect(() => {
     api().getAppInfo().then(setAppInfo).catch((e) => toast(`No se pudo leer la info de la app: ${errorMessage(e)}`, 'error'));
     api().getSettings().then(setSettings).catch((e) => toast(`No se pudieron cargar los ajustes: ${errorMessage(e)}`, 'error'));
-    void refreshExtensions();
-  }, [refreshExtensions, toast]);
+    void refreshExtensions().then(() => pingAllExtensions());
+    const timer = window.setInterval(() => {
+      void pingAllExtensions();
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, [refreshExtensions, pingAllExtensions, toast]);
 
   // Tracker auto-sync: every completed chapter/episode is pushed to bound AniList / MAL entries.
   useEffect(
@@ -282,6 +310,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setExtensions,
     refreshExtensions,
     extensionById,
+    extensionHealth,
+    pingingHealth,
+    pingAllExtensions,
     view,
     navigate,
     mode,
