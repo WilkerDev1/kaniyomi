@@ -21,9 +21,16 @@ pluginManagement {
 }
 
 dependencyResolutionManagement {
+    // build.gradle.kts adds JitPack to every project for the Tauri app, whose projects declare the
+    // other repositories too. Here they do not, and by default that would leave them with JitPack only.
+    repositoriesMode = RepositoriesMode.PREFER_SETTINGS
     repositories {
         mavenCentral()
         google()
+        exclusiveContent {
+            forRepository { maven { url = 'https://jitpack.io' } }
+            filter { includeModule('com.github.zhanghai.quickjs-java', 'quickjs-android') }
+        }
     }
 }
 

@@ -31,6 +31,7 @@ jobs:
       - run: npm run build:renderer
       - run: npx tsx tests/verify-contracts.mts --strict
       - run: npx tsx tests/sync.test.mts
+      - run: npx tsx tests/proxy-fetch.test.mts
       - run: npm run test:trackers
         env:
           OFFLINE: '1'
@@ -107,6 +108,6 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: '8.13'
-      - name: Compile the Android plugin
+      - name: Compile and test the Android plugin
         working-directory: src-tauri/android-plugin/android
-        run: gradle --no-daemon -Pandroid.useAndroidX=true compileDebugKotlin
+        run: gradle --no-daemon -Pandroid.useAndroidX=true compileDebugKotlin :testDebugUnitTest

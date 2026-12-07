@@ -31,6 +31,8 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y e
 - «Marcar como no leído» ya no se deshace con la siguiente sincronización.
 - Las extensiones instaladas en Suwayomi ya no aparecen también en Disponibles.
 - Un dispositivo con la biblioteca recién perdida recupera sus obras de la nube aunque solo tuviera una.
+- **Android: JKAnime, AnimeAV1 y WEBTOON vuelven a funcionar** (fallaban con sitios que envían varias cookies).
+- Los sitios protegidos por una comprobación de Cloudflare lo indican con un mensaje claro en lugar de un error genérico; siguen sin poder abrirse.
 
 ### Seguridad
 

@@ -3,6 +3,8 @@ interface ProxyResponse {
   statusText: string;
   url: string;
   headers: Record<string, string>;
+  /** One element per upstream `Set-Cookie`, which `headers` never has. */
+  setCookies: string[];
   body: string;
   bodyEncoding?: 'utf8' | 'base64';
 }
@@ -71,11 +73,24 @@ function createWrapper(baseUrl: string, nativeFetch: typeof fetch): typeof fetch
       headers: result.headers,
     });
     Object.defineProperties(response, {
+      headers: { value: responseHeaders(result) },
       url: { value: result.url },
       redirected: { value: result.url !== target.href },
     });
     return response;
   };
+}
+
+/**
+ * Browsers drop `Set-Cookie` from the headers of a `Response`, but not from standalone ones. With
+ * these, extensions read the cookies as they do in Node.
+ */
+function responseHeaders({ headers: values, setCookies }: ProxyResponse) {
+  const headers = new Headers(values);
+  for (const cookie of setCookies) headers.append('set-cookie', cookie);
+  // Missing in WebView < 113.
+  headers.getSetCookie ??= () => [...setCookies];
+  return headers;
 }
 
 function decodeBody(result: ProxyResponse) {

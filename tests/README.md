@@ -1,6 +1,6 @@
 # Kaniyomi verification suite
 
-Two fast, dependency-free scripts (Node ≥ 20 + `tsx`, already in devDependencies). Run them from the repo root.
+Fast, dependency-free scripts (Node ≥ 20 + `tsx`, already in devDependencies). Run them from the repo root.
 
 ## 1. Contract check (offline, ~1 s)
 
@@ -24,7 +24,17 @@ Flags:
 
 Exit code `0` means OK and `1` means at least one failure.
 
-## 2. Production smoke test (live, read-only, ~1 s)
+## 2. Mobile fetch bridge (offline, ~1 s)
+
+```sh
+npx tsx tests/proxy-fetch.test.mts
+```
+
+It runs `packages/mobile-runtime/proxyFetch.ts` against a fake `POST /fetch`, with a `Response` that
+drops `Set-Cookie` as browsers do. Responses with several cookies must not fail, and extensions must be
+able to read each cookie.
+
+## 3. Production smoke test (live, read-only, ~1 s)
 
 ```sh
 npx tsx tests/verify-production-naski.mts

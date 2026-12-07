@@ -140,6 +140,9 @@ app.android_installer().uninstall_apk_extension(pkg).await?;
 - Finding extensions installed as apps needs `QUERY_ALL_PACKAGES`, which Google Play restricts.
 - Outside Android the list is empty and the other calls fail with "Android only".
 
+A site that answers with a Cloudflare challenge fails with an error that says so: Kaniyomi does not
+solve them, see `CloudflareInterceptor`.
+
 Not supported: solving Cloudflare challenges, changing an extension's preferences (defaults are
 used), torrents, separate audio tracks, images that the extension descrambles while downloading, and
 sites without HTTPS.

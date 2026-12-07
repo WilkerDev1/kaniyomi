@@ -1162,7 +1162,8 @@ async fn stream(
 // ```text
 // request  { url, method?: "GET"|"POST"|"HEAD"|"PUT"|"PATCH"|"DELETE", headers?: {…},
 //            body?: string, bodyEncoding?: "utf8"|"base64", timeoutMs?: number }
-// response { ok, status, statusText, url, headers: {…}, body, bodyEncoding: "utf8"|"base64" }
+// response { ok, status, statusText, url, headers: {…}, setCookies: […], body,
+//            bodyEncoding: "utf8"|"base64" }
 // ```
 //
 // * Redirects are followed (max 10); `url` is the final URL.
@@ -1171,7 +1172,9 @@ async fn stream(
 // * Text bodies are returned as UTF-8 (decoded from the response charset when it is not UTF-8),
 //   binary bodies (images, archives, protobuf, non-UTF-8 data) as base64. Bodies above 16 MiB
 //   are refused rather than buffered.
-// * Multiple values of a response header are joined with `", "` (`set-cookie` with `"\n"`).
+// * Multiple values of a response header are joined with `", "`. `set-cookie` cannot be joined
+//   (`Expires` has a comma) nor set on a browser `Response`, so it is never in `headers`: each
+//   value is an element of `setCookies`.
 // * An upstream HTTP error (404, 500, …) is still a successful proxy round-trip: HTTP 200 with
 //   `ok: false` and the real `status`. Transport failures answer 502 (504 on timeout) with
 //   `status: 0` and an `error` string.
@@ -1264,6 +1267,7 @@ fn fetch_failure(status: StatusCode, url: &str, msg: &str) -> Response {
             "statusText": "",
             "url": url,
             "headers": {},
+            "setCookies": [],
             "body": "",
             "bodyEncoding": "utf8",
             "error": msg,
@@ -1358,20 +1362,25 @@ fn fetch_request_headers(raw: Option<serde_json::Map<String, serde_json::Value>>
     out
 }
 
-fn response_headers_json(h: &reqwest::header::HeaderMap) -> serde_json::Map<String, serde_json::Value> {
-    let mut map: BTreeMap<String, String> = BTreeMap::new();
+/// The `headers` and `setCookies` of a `/fetch` response.
+fn response_headers(h: &reqwest::header::HeaderMap) -> (BTreeMap<String, String>, Vec<String>) {
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    let mut set_cookies = Vec::new();
     for (name, value) in h.iter() {
         let v = String::from_utf8_lossy(value.as_bytes()).into_owned();
-        let key = name.as_str().to_ascii_lowercase();
-        let sep = if key == "set-cookie" { "\n" } else { ", " };
-        map.entry(key)
+        if name == header::SET_COOKIE {
+            set_cookies.push(v);
+            continue;
+        }
+        headers
+            .entry(name.as_str().to_ascii_lowercase())
             .and_modify(|cur| {
-                cur.push_str(sep);
+                cur.push_str(", ");
                 cur.push_str(&v);
             })
             .or_insert(v);
     }
-    map.into_iter().map(|(k, v)| (k, serde_json::Value::String(v))).collect()
+    (headers, set_cookies)
 }
 
 async fn fetch(
@@ -1481,7 +1490,7 @@ async fn fetch(
             return Err((StatusCode::BAD_GATEWAY, format!("Upstream redirected ({status}) with redirect=\"error\"")));
         }
         let final_url = upstream.url().to_string();
-        let resp_headers = response_headers_json(upstream.headers());
+        let (resp_headers, set_cookies) = response_headers(upstream.headers());
         let content_type = upstream
             .headers()
             .get(header::CONTENT_TYPE)
@@ -1504,9 +1513,9 @@ async fn fetch(
                 buf.extend_from_slice(&chunk);
             }
         }
-        Ok::<_, (StatusCode, String)>((status, final_url, resp_headers, content_type, buf.freeze()))
+        Ok::<_, (StatusCode, String)>((status, final_url, resp_headers, set_cookies, content_type, buf.freeze()))
     };
-    let (status, final_url, resp_headers, content_type, bytes) =
+    let (status, final_url, resp_headers, set_cookies, content_type, bytes) =
         match tokio::time::timeout(Duration::from_millis(timeout_ms), exchange).await {
             Ok(Ok(parts)) => parts,
             Ok(Err((code, msg))) => return fetch_failure(code, &target, &msg),
@@ -1527,6 +1536,7 @@ async fn fetch(
             "statusText": status.canonical_reason().unwrap_or(""),
             "url": final_url,
             "headers": resp_headers,
+            "setCookies": set_cookies,
             "body": body,
             "bodyEncoding": encoding,
         }),
@@ -2172,6 +2182,8 @@ mod tests {
             res.headers_mut().append(header::SET_COOKIE, HeaderValue::from_static("a=1; Path=/"));
             res.headers_mut().append(header::SET_COOKIE, HeaderValue::from_static("b=2; Expires=Wed, 21 Oct 2037 07:28:00 GMT"));
             res.headers_mut().insert("x-upstream", HeaderValue::from_static("yes"));
+            res.headers_mut().append("x-repeated", HeaderValue::from_static("1"));
+            res.headers_mut().append("x-repeated", HeaderValue::from_static("2"));
             res
         }
         async fn redirect() -> Response {
@@ -2218,6 +2230,26 @@ mod tests {
         (status, r.json().await.unwrap())
     }
 
+    /// The WebView builds a `Response` from `headers`, which throws if any value has a line break.
+    #[tokio::test]
+    async fn fetch_returns_each_set_cookie_apart_from_the_headers() {
+        let api = fake_api().await;
+        let mut proxy = start(0).await.unwrap();
+        let c = reqwest::Client::new();
+
+        let (_, v) = post_fetch(&c, &proxy.base_url, serde_json::json!({ "url": format!("{api}/echo") })).await;
+        let headers = v["headers"].as_object().unwrap();
+        assert!(!headers.contains_key("set-cookie"));
+        assert!(headers.values().all(|h| HeaderValue::from_str(h.as_str().unwrap()).is_ok()));
+        // Repeated values of any other header are still joined.
+        assert_eq!(headers["x-repeated"], "1, 2");
+        assert_eq!(v["setCookies"].as_array().unwrap().len(), 2);
+
+        let (_, v) = post_fetch(&c, &proxy.base_url, serde_json::json!({ "url": format!("{api}/final") })).await;
+        assert_eq!(v["setCookies"], serde_json::json!([]));
+        proxy.shutdown();
+    }
+
     #[tokio::test]
     async fn fetch_endpoint_end_to_end() {
         let api = fake_api().await;
@@ -2255,8 +2287,8 @@ mod tests {
         assert_eq!(v["url"], format!("{api}/echo"));
         assert_eq!(v["headers"]["x-upstream"], "yes");
         assert_eq!(
-            v["headers"]["set-cookie"],
-            "a=1; Path=/\nb=2; Expires=Wed, 21 Oct 2037 07:28:00 GMT"
+            v["setCookies"],
+            serde_json::json!(["a=1; Path=/", "b=2; Expires=Wed, 21 Oct 2037 07:28:00 GMT"])
         );
         let echoed: serde_json::Value = serde_json::from_str(v["body"].as_str().unwrap()).unwrap();
         assert_eq!(echoed["method"], "POST");

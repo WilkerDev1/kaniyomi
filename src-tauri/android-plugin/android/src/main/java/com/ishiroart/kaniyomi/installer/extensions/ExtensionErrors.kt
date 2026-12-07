@@ -1,6 +1,7 @@
 package com.ishiroart.kaniyomi.installer.extensions
 
 import eu.kanade.tachiyomi.network.HttpException
+import eu.kanade.tachiyomi.network.interceptor.CloudflareChallengeException
 import java.io.InterruptedIOException
 import java.net.ConnectException
 import java.net.UnknownHostException
@@ -20,7 +21,7 @@ internal fun describeExtensionError(error: Throwable): String {
 }
 
 private fun describeKnown(e: Throwable): String? = when (e) {
-    is ApkExtensionException -> e.message
+    is ApkExtensionException, is CloudflareChallengeException -> e.message
     // ExceptionInInitializerError only wraps the cause, which is next in the chain.
     is ExceptionInInitializerError -> null
     is LinkageError, is ClassNotFoundException ->

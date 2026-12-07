@@ -21,6 +21,11 @@ android {
         }
     }
 
+    testOptions {
+        // The unit tests run on the JVM, where OkHttp only calls android.util.Log.
+        unitTests.isReturnDefaultValues = true
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_1_8
         targetCompatibility = JavaVersion.VERSION_1_8
@@ -82,4 +87,6 @@ dependencies {
     //    is abandoned and whose 64-bit libquickjs.so does not support devices with 16 KiB pages.
     implementation("com.github.zhanghai.quickjs-java:quickjs-android:547f5b1597")
     implementation("org.nanohttpd:nanohttpd:2.3.1")
+
+    testImplementation("junit:junit:4.13.2")
 }

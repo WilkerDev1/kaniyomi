@@ -3,6 +3,7 @@ package eu.kanade.tachiyomi.network
 
 import android.content.Context
 import android.webkit.WebSettings
+import eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor
 import eu.kanade.tachiyomi.network.interceptor.UncaughtExceptionInterceptor
 import eu.kanade.tachiyomi.network.interceptor.UserAgentInterceptor
 import okhttp3.Cache
@@ -15,6 +16,7 @@ class NetworkHelper(private val context: Context) {
 
     val cookieJar = MemoryCookieJar()
 
+    /** Keiyoushi's extensions refuse to run unless it has these three interceptors, checked by name. */
     val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .cookieJar(cookieJar)
@@ -30,6 +32,7 @@ class NetworkHelper(private val context: Context) {
             )
             .addInterceptor(UncaughtExceptionInterceptor())
             .addInterceptor(UserAgentInterceptor(::defaultUserAgentProvider))
+            .addInterceptor(CloudflareInterceptor())
             .build()
     }
 

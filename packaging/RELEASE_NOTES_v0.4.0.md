@@ -41,6 +41,8 @@ Elige el archivo de tu dispositivo (los archivos `.sig`, `.asc`, `SHA256SUMS.txt
 - Lo que llega de otro dispositivo conserva su fecha en el historial.
 - «Marcar como no leído» ya no se deshace al sincronizar.
 - Las extensiones instaladas en Suwayomi ya no se repiten en Disponibles.
+- En Android vuelven a funcionar JKAnime, AnimeAV1 y WEBTOON.
+- Los sitios protegidos por una comprobación de Cloudflare lo dicen con claridad (siguen sin poder abrirse).
 
 ### 🔒 Seguridad
 
