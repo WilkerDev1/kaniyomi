@@ -161,6 +161,36 @@ test('the API of a site pauses its sources, but a video host does not', () => {
   assert.notEqual(status('bar'), 'cooldown');
 });
 
+test('a pause of this device does not reach the Anime Bridge, nor the other way round', () => {
+  const { clock, engine, ok, status } = setup();
+  const local = 'apk-anime::x.es.foo::7';
+  const [bridge, otherLang, otherSite] = ['aniyomi-bridge::7', 'aniyomi-bridge::8', 'aniyomi-bridge::9'];
+  engine.setSources([
+    { id: local, name: 'Foo', baseUrl: 'https://www.foo.com' },
+    { id: bridge, name: 'Foo', baseUrl: 'https://www.foo.com' },
+    { id: otherLang, name: 'Foo (EN)', baseUrl: 'https://foo.com/en' },
+    { id: otherSite, name: 'Bar', baseUrl: 'https://bar.net' },
+  ]);
+  ok(bridge);
+  engine.failed(engine.begin(local), cooldownError('foo.com', T0 + 10 * MIN));
+  assert.deepEqual([status(local), status(bridge)], ['cooldown', 'online']);
+  engine.assertNotPaused(bridge);
+  // Nor does an answer that the server got end the pause of this device.
+  clock.now += 1000;
+  ok(bridge);
+  engine.applyEvent({ host: 'foo.com', status: 'offline' });
+  assert.deepEqual([status(local), status(bridge)], ['cooldown', 'online']);
+
+  engine.applyEvent({ host: 'foo.com', cleared: true });
+  ok(local);
+  engine.failed(engine.begin(bridge), new Error('El servidor del Puente de Anime está dejando descansar a este sitio: demasiadas peticiones'));
+  assert.deepEqual([status(local), status(bridge)], ['online', 'degraded']);
+
+  // Bulk requests still wait for each other when the server sends them to the same site.
+  assert.equal(engine.hostOfSource(bridge), engine.hostOfSource(otherLang));
+  assert.equal(new Set([local, bridge, otherSite].map(engine.hostOfSource)).size, 3);
+});
+
 test('an answer after the pause of its API ends it, but one sent before or from a third party does not', () => {
   const { clock, engine, ok, status } = setup();
   const early = engine.begin('bar');

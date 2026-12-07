@@ -31,13 +31,14 @@ const waitSecs = Number(args.find((a) => a.startsWith('--wait='))?.slice(7) ?? 0
 
 const PROD_URL = 'https://kaniyomi.ishiroart.com';
 const PROD_SUWAYOMI_URL = `${PROD_URL}/suwayomi`;
+const PROD_ANIME_BRIDGE_URL = `${PROD_URL}/aniyomi`;
 const STALE_URLS = ['http://127.0.0.1:4567', 'http://localhost:4567', 'http://naski:8787'];
 const EXPECTED_BUILTIN = {
   manga: ['mangadex-es', 'mangaplus-es', 'manhwaweb-es', 'mangadex-en', 'mangaplus-en', 'mangapill-en', 'mangakatana-en', 'webtoon-en'],
   anime: ['animeav1-es', 'jkanime-es', 'tioanime-es', 'miruro-en', 'animeheaven-en'],
 } as const;
 /** Methods every implementation must have. Raise it when `KaniyomiApi` grows; never lower it to pass. */
-const MIN_API_METHODS = 61;
+const MIN_API_METHODS = 67;
 /** A file touched this recently is probably still being edited by a sibling agent. */
 const RECENT_EDIT_SECS = 180;
 
@@ -308,6 +309,18 @@ function checkUrlDefaults(): void {
     else
       add(S, 'fail', `${P.mock}:${line} suwayomiUrl default is ${v} — should be DEFAULT_SUWAYOMI_URL ("${PROD_SUWAYOMI_URL}") to mirror models.rs${editNote(P.mock)}`);
   }
+
+  // The Anime Bridge default: core, renderer and preview.
+  const animeBridge: Array<[string, RegExp]> = [
+    [P.models, /const\s+DEFAULT_ANIME_BRIDGE_URL\s*:\s*&str\s*=\s*"([^"]*)"/],
+    [P.social, /export const DEFAULT_ANIME_BRIDGE_URL\s*=\s*[`'"]([^`'"]*)[`'"]/],
+  ];
+  for (const [file, re] of animeBridge) {
+    const url = read(file)?.match(re)?.[1]?.replace('${DEFAULT_SYNC_SERVER_URL}', PROD_URL);
+    if (url === PROD_ANIME_BRIDGE_URL) add(S, 'pass', `${file} DEFAULT_ANIME_BRIDGE_URL = ${url}`);
+    else add(S, 'fail', `${file} DEFAULT_ANIME_BRIDGE_URL is "${url ?? 'missing'}", expected "${PROD_ANIME_BRIDGE_URL}"`);
+  }
+  if (mock && !/animeBridgeUrl\s*:\s*DEFAULT_ANIME_BRIDGE_URL\b/.test(mock)) add(S, 'fail', `${P.mock}: animeBridgeUrl should default to DEFAULT_ANIME_BRIDGE_URL`);
 
   // CSP (only relevant if one is configured).
   const conf = read(P.tauriConf);

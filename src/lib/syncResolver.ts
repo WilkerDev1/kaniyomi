@@ -69,8 +69,17 @@ export interface SourceContext {
   isAndroid: boolean;
   suwayomiEnabled: boolean;
   animeBridgeEnabled?: boolean;
-  /** `false` while the Suwayomi server does not answer: its sources are unknown, not missing. */
+  /**
+   * `false` while the Suwayomi server does not answer: its sources are unknown, not missing.
+   * Left out when it cannot be asked, e.g. without a session.
+   */
   suwayomiOnline?: boolean;
+  /** The same for the Anime Bridge. */
+  animeBridgeOnline?: boolean;
+  /** Suwayomi is the one of a Kaniyomi server and there is no session there. */
+  suwayomiBlocked?: 'login';
+  /** Why this account cannot install in the Anime Bridge, when it cannot. */
+  animeBridgeBlocked?: 'login' | 'admin';
   /** Entries of the user's repositories: names, APK links and the package behind a bare source id. */
   catalog?: readonly ExternalRepoExtension[];
 }
@@ -172,8 +181,8 @@ export type SourceResolution =
       /** `url`: same extension code, the saved URL works. `title`: other URLs, find it by title. */
       lookup: 'url' | 'title';
     }
-  /** Suwayomi is down: nothing to conclude until it answers. */
-  | { status: 'deferred'; reason: string }
+  /** The bridge is down, or it needs a session (`login`): nothing to conclude until it answers. */
+  | { status: 'deferred'; reason: string; login?: boolean }
   | { status: 'missing'; intervention: MissingExtensionIntervention };
 
 export type AutoResolutionKind =
@@ -448,24 +457,27 @@ function missingExtension(
   hit: CatalogHit | undefined,
   context: SourceContext,
 ): MissingExtensionIntervention {
-  const { isAndroid, suwayomiEnabled, animeBridgeEnabled } = context;
+  const { isAndroid, suwayomiEnabled, suwayomiBlocked, animeBridgeEnabled, animeBridgeBlocked } = context;
   const pkg = parsed.pkg ?? hit?.ext.pkg;
   const name = extensionName(parsed, entry.sourceId, hit);
   const actions: SyncInterventionAction[] = [];
 
   const apk = hit && hit.ext.pkg === pkg ? apkInstallInput(hit.ext) : undefined;
   if (pkg && isAndroid) actions.push({ kind: 'install-apk', label: 'Instalar APK en este dispositivo', pkg, apk });
-  if (pkg && entry.type === 'manga' && suwayomiEnabled) actions.push({ kind: 'install-suwayomi', label: 'Instalar en Suwayomi', pkg });
-  if (pkg && entry.type === 'anime' && !isAndroid && animeBridgeEnabled) {
-    actions.push({ kind: 'install-anime-bridge', label: 'Instalar en puente de Anime', pkg, apk });
+  if (pkg && entry.type === 'manga' && suwayomiEnabled && !suwayomiBlocked) actions.push({ kind: 'install-suwayomi', label: 'Instalar en Suwayomi', pkg });
+  if (pkg && entry.type === 'anime' && animeBridgeEnabled && !animeBridgeBlocked) {
+    actions.push({ kind: 'install-anime-bridge', label: 'Instalar en Anime Bridge', pkg, apk });
   }
 
   let hint: string | undefined;
   if (actions.length === 0) {
     if (parsed.family === 'native') hint = 'Es una extensión propia: impórtala desde Extensiones o busca la obra en otra fuente.';
     else if (!pkg) hint = 'Ningún repositorio configurado incluye esta fuente. Añade el suyo en Extensiones para poder instalarla.';
-    else if (entry.type === 'manga') hint = 'Para usar esta extensión en el ordenador, activa Suwayomi en Ajustes → Sincronización.';
-    else hint = 'Para usar esta extensión en el ordenador, activa el puente de Anime en Ajustes.';
+    else if (entry.type === 'manga' && !suwayomiEnabled) hint = 'Para usar esta extensión en el ordenador, activa Suwayomi en Ajustes → Sincronización.';
+    else if (entry.type === 'manga') hint = 'Para usar esta extensión en el ordenador, inicia sesión en Comunidad: la ejecuta Suwayomi en tu servidor.';
+    else if (!animeBridgeEnabled) hint = 'Para usar esta extensión en el ordenador, activa Anime Bridge en Ajustes → Sincronización.';
+    else if (animeBridgeBlocked === 'login') hint = 'Para usar esta extensión en el ordenador, inicia sesión en Comunidad: la ejecuta Anime Bridge en tu servidor.';
+    else hint = 'Pide a un administrador de tu servidor que la instale en Anime Bridge. Aparecerá aquí sola.';
   }
   actions.push({ kind: 'migrate-search', label: 'Buscar alternativa / Migrar', query: entry.title });
   actions[0].primary = true;
@@ -491,6 +503,12 @@ function missingExtension(
     actions,
   };
 }
+
+const unavailable = (bridge: string, login: boolean): SourceResolution => ({
+  status: 'deferred',
+  reason: login ? `Inicia sesión en Comunidad para usar las fuentes de ${bridge}.` : `${bridge} no responde: se comprobará en la próxima sincronización.`,
+  login,
+});
 
 /** Finds which installed source can open an entry that was saved on another device. */
 export function resolveCrossDeviceSource(
@@ -530,7 +548,7 @@ export function resolveCrossDeviceSource(
   } else {
     const onBridge = sibling('aniyomi-bridge');
     if (onBridge) {
-      return { status: 'auto-mapped', resolvedSourceId: onBridge.id, reason: `${onBridge.name} está disponible a través del puente de Anime.`, lookup: 'url' };
+      return { status: 'auto-mapped', resolvedSourceId: onBridge.id, reason: `${onBridge.name} está disponible a través de Anime Bridge.`, lookup: 'url' };
     }
   }
 
@@ -545,7 +563,13 @@ export function resolveCrossDeviceSource(
     const noneListed = !installed.some((e) => parseSourceId(e.id).family === 'suwayomi');
     const down = context.suwayomiOnline === false || (context.suwayomiOnline === undefined && noneListed);
     const dependsOnIt = parsed.family === 'suwayomi' || (context.suwayomiOnline === false && parsed.family === 'apk-manga' && !context.isAndroid);
-    if (down && dependsOnIt) return { status: 'deferred', reason: 'Suwayomi no responde: se comprobará en la próxima sincronización.' };
+    if (down && dependsOnIt) return unavailable('Suwayomi', context.suwayomiBlocked === 'login');
+  }
+  if (entry.type === 'anime' && context.animeBridgeEnabled) {
+    const noneListed = !installed.some((e) => parseSourceId(e.id).family === 'aniyomi-bridge');
+    const down = context.animeBridgeOnline === false || (context.animeBridgeOnline === undefined && noneListed);
+    const dependsOnIt = parsed.family === 'aniyomi-bridge' || (context.animeBridgeOnline === false && parsed.family === 'apk-anime' && !context.isAndroid);
+    if (down && dependsOnIt) return unavailable('Anime Bridge', context.animeBridgeBlocked === 'login');
   }
   return { status: 'missing', intervention: missingExtension(entry, parsed, hit, context) };
 }

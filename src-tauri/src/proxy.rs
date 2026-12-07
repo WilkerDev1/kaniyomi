@@ -53,6 +53,7 @@ mod apk_images;
 pub(crate) use apk_images::ApkImages;
 
 use crate::host_guard::{self, Cooldown, HostGuard, TrafficClass};
+use crate::suwayomi::ImageAccess;
 pub use crate::models::DEFAULT_PROXY_PORT;
 use crate::native_sources::MANGADEX_UA;
 
@@ -718,9 +719,16 @@ async fn image(
     if req_headers.get("user-agent").is_some_and(|ua| ua.trim().is_empty() || ua.starts_with("Kaniyomi/")) {
         req_headers.remove("user-agent");
     }
-    // Covers and pages served through an authenticated Suwayomi bridge need the session token.
-    if let Some(auth) = crate::suwayomi::bridge_authorization(&q.target) {
-        req_headers.insert("authorization".into(), auth);
+    // The covers, pages and icons of an authenticated Suwayomi need the session token. The URL comes
+    // from whoever calls, so no other route of the bridge gets it.
+    match crate::suwayomi::image_access(&q.target) {
+        ImageAccess::Authorized(auth) => {
+            req_headers.insert("authorization".into(), auth);
+        }
+        ImageAccess::NeedsLogin if !req_headers.contains_key("authorization") => {
+            return json_error(StatusCode::UNAUTHORIZED, "Inicia sesión en Comunidad para ver esta imagen");
+        }
+        _ => {}
     }
     let input = serde_json::to_vec(&(&q.target, &req_headers, &xor_key)).expect("serializable image key");
     let key = format!("{:x}", Sha256::digest(input));
@@ -1645,14 +1653,8 @@ async fn fetch(
     let Ok(target_url) = Url::parse(&target) else {
         return fetch_failure(StatusCode::BAD_REQUEST, &target, "Invalid URL");
     };
-    let mut headers = upstream_headers(&target_url, &custom, &accept);
-    if !custom.keys().any(|k| k.eq_ignore_ascii_case("authorization")) {
-        if let Some(auth) = crate::suwayomi::bridge_authorization(&target) {
-            if let Ok(v) = HeaderValue::from_str(&auth) {
-                headers.insert(header::AUTHORIZATION, v);
-            }
-        }
-    }
+    // Extensions choose the URL, the method and the body, so the token of a bridge is never added here.
+    let headers = upstream_headers(&target_url, &custom, &accept);
     let payload: Option<Vec<u8>> = match req.body {
         Some(b) if upstream_method != reqwest::Method::GET && upstream_method != reqwest::Method::HEAD => {
             match req.body_encoding.as_deref().map(str::to_ascii_lowercase).as_deref() {
@@ -2133,6 +2135,94 @@ mod tests {
         assert_eq!(ua("https://site.test/a", &[("User-Agent", "  ")]), DEFAULT_UA);
         assert_eq!(ua("https://site.test/a", &[("user-agent", "Mine/1")]), "Mine/1");
         assert_eq!(ua("https://uploads.mangadex.org/covers/a.jpg", &[]), MANGADEX_UA);
+    }
+
+    #[tokio::test]
+    async fn only_the_images_of_suwayomi_get_the_bridge_token() {
+        let _lock = crate::suwayomi::BRIDGE_TEST_LOCK.lock().await;
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let server = Router::new().fallback(move |headers: HeaderMap| async move {
+            let auth = headers.get(header::AUTHORIZATION).map(|value| value.to_str().unwrap().to_owned());
+            log.lock().unwrap().push(auth);
+            ([(header::CONTENT_TYPE, "image/png")], "\u{89}PNG")
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+        let sign_in = |manga: &str, anime: &str| {
+            crate::suwayomi::set_bridge_auth(&format!("{origin}/suwayomi"), manga);
+            crate::aniyomi::set_bridge_auth(&format!("{origin}/aniyomi"), anime);
+        };
+        sign_in("manga", "anime");
+
+        let proxy = start(0).await.unwrap();
+        let client = reqwest::Client::new();
+        let seen = || std::mem::take(&mut *seen.lock().unwrap());
+        let image = |path: &str| client.get(build_proxy_url(&proxy.base_url, "image", &format!("{origin}{path}"), "")).send();
+        let images = [
+            "/suwayomi/api/v1/manga/7/thumbnail",
+            "/suwayomi/api/v1/manga/7/thumbnail?fetchedAt=1",
+            "/suwayomi/api/v1/manga/7/chapter/12/page/0",
+            "/suwayomi/api/v1/extension/icon/tachiyomi-en.foo-v1.4.2.apk",
+        ];
+        let others = [
+            "/suwayomi/api/v1/extension/install/a.b",
+            "/suwayomi/api/v1/extension/update/a.b",
+            "/suwayomi/api/v1/extension/uninstall/a.b",
+            "/suwayomi/api/v1/extension/icon/../uninstall/a.b",
+            "/suwayomi/api/v1/extension/icon/%2e%2e/uninstall/a.b",
+            "/suwayomi/api/v1/extension/icon/..%2Funinstall%2Fa.b",
+            "/suwayomi/api/v1/extension/icon/%252e%252e%252funinstall%252fa.b",
+            "/suwayomi/api/v1/extension/icon/..%5Cuninstall",
+            "/suwayomi/api/v1/extension/icon/a/b",
+            "/suwayomi/api/v1/extension/icon/",
+            "/suwayomi/api/v1/manga/7",
+            "/suwayomi/api/v1/manga/x/thumbnail",
+            "/suwayomi/api/v1/manga//thumbnail",
+            "/suwayomi/api/v1/manga/7/thumbnail/",
+            "/suwayomi/api/v1/manga/7/chapter/12/page/0/x",
+            "/suwayomi/api/graphql?query=mutation",
+            "/suwayomi-evil/api/v1/manga/7/thumbnail",
+            "/api/v1/manga/7/thumbnail",
+            "/aniyomi/api/health",
+            "/aniyomi/api/v1/manga/7/thumbnail",
+        ];
+        for path in images {
+            assert!(image(path).await.unwrap().status().is_success(), "{path}");
+            assert_eq!(seen(), [Some("Bearer manga".to_owned())], "{path}");
+        }
+        for path in others {
+            assert!(image(path).await.unwrap().status().is_success(), "{path}");
+            assert_eq!(seen(), [None], "{path}");
+        }
+
+        // Extensions choose what `/fetch` and `/stream` ask for: not even an image gets the token there.
+        for path in images.into_iter().chain(others) {
+            let target = format!("{origin}{path}");
+            let stream = client.get(build_proxy_url(&proxy.base_url, "stream", &target, ""));
+            assert!(stream.send().await.unwrap().status().is_success(), "stream {path}");
+            for method in ["GET", "POST"] {
+                let ask = serde_json::json!({ "url": target, "method": method });
+                let (status, envelope) = post_fetch(&client, &proxy.base_url, ask).await;
+                assert!(status == 200 && envelope["ok"] == true, "fetch {method} {path}: {envelope}");
+            }
+            assert_eq!(seen(), [None, None, None], "{path}");
+        }
+        // What the caller sends itself is kept.
+        let own = serde_json::json!({ "url": format!("{origin}/suwayomi/api/graphql"), "headers": { "Authorization": "Bearer own" } });
+        post_fetch(&client, &proxy.base_url, own).await;
+        assert_eq!(seen(), [Some("Bearer own".to_owned())]);
+
+        // Signed out, a Kaniyomi server would refuse it; a server of the user may not need a token.
+        sign_in("", "");
+        assert_eq!(image(images[0]).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(seen(), []);
+        crate::suwayomi::set_bridge_auth(&origin, "");
+        assert!(image("/api/v1/manga/8/thumbnail").await.unwrap().status().is_success());
+        assert_eq!(seen(), [None]);
+        crate::suwayomi::set_bridge_auth("", "");
+        crate::aniyomi::set_bridge_auth("", "");
     }
 
     #[tokio::test]

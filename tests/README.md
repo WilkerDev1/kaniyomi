@@ -14,7 +14,7 @@ It checks three things:
 | --- | --- |
 | **API parity** | Every method in `KaniyomiApi` (`shared/types.ts`) is implemented in `src-tauri/src/bridge.js`, which invokes the matching `snake_case` command. It is also implemented in `src/lib/mockApi.ts`. The command is registered in `generate_handler![…]` (`src-tauri/src/lib.rs`) and has a `#[tauri::command]` fn. |
 | **Extensions** | The 13 built-in sources (8 manga + 5 anime) from `extensions/{manga,anime}/index.ts` are loaded at runtime. Each needs a unique kebab-case `id`, an https `baseUrl` with no trailing slash, and a valid `lang` that matches the `-xx` suffix of its id. Each needs an entry in `MANGA_/ANIME_EXTENSION_FILES` whose file exists and declares that id. The `*_SHARED_FILES` paths must exist. |
-| **URL defaults** | `DEFAULT_SUWAYOMI_URL` (Rust and TS) and `DEFAULT_SYNC_SERVER_URL` must resolve to `https://kaniyomi.ishiroart.com`. The mock settings must match the real defaults. No product code may use `http://127.0.0.1:4567`, `http://localhost:4567` or `http://naski:8787` as a default (that is a failure). The same URL in user-facing copy is only a warning. Explicit `LAN_*` constants, code comments and `#[cfg(test)]` code are allowed. |
+| **URL defaults** | `DEFAULT_SUWAYOMI_URL` and `DEFAULT_ANIME_BRIDGE_URL` (Rust and TS) and `DEFAULT_SYNC_SERVER_URL` must resolve to `https://kaniyomi.ishiroart.com`. The mock settings must match the real defaults. No product code may use `http://127.0.0.1:4567`, `http://localhost:4567` or `http://naski:8787` as a default (that is a failure). The same URL in user-facing copy is only a warning. Explicit `LAN_*` constants, code comments and `#[cfg(test)]` code are allowed. |
 
 Flags:
 

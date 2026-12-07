@@ -6,6 +6,33 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y e
 
 ## [Sin publicar]
 
+## [0.4.1] - 2026-12-07
+
+### Añadido
+
+- **Anime Bridge: extensiones de anime de Aniyomi también en el PC.** Las ejecuta tu servidor de Kaniyomi y sus fuentes aparecen en todos los dispositivos con sesión iniciada. El vídeo se reproduce directamente desde cada sitio.
+- **Android: «¿Dónde instalar?» también para anime.** Elige entre el APK local y el servidor, y añade después la extensión en el otro sitio si quieres.
+- **Ajustes → Sincronización → Anime Bridge**: activarlo, cambiar su dirección, ver qué permite tu cuenta y probar la conexión.
+- **Desactivar o desinstalar**: cualquiera puede desactivar en su dispositivo una extensión de Anime Bridge; solo los administradores la instalan o la quitan del servidor.
+- **Insignias de origen en Explorar** (`APK`, `Anime Bridge`, `Suwayomi`), para distinguir una misma fuente instalada en dos sitios.
+
+### Cambiado
+
+- **Sin sesión iniciada no se contacta con los puentes del servidor de Kaniyomi**, que solo responderían con un error 401. Una obra que los necesita ofrece «Iniciar sesión» en lugar de decir que el servidor no responde. Los servidores propios sin cuenta, como un Suwayomi en la red local, funcionan igual que antes.
+- Al instalar en el servidor se avisa de que la extensión estará disponible para todas sus cuentas.
+- La política de privacidad explica qué ve el servidor cuando usas Suwayomi o Anime Bridge.
+
+### Corregido
+
+- **Las descargas de manga desde Suwayomi ya no fallan con `HTTP 401 Unauthorized`.** Si la sesión ha caducado, o un servidor propio rechaza el token, el mensaje dice qué revisar.
+- **Android: instalar y cargar extensiones APK vuelve a funcionar en la versión publicada.** El verificador de ART rechazaba una clase (`HostGuard.waitUntil`) y la app se cerraba. La publicación comprueba ahora el código DEX de cada APK para que no se repita.
+- Si un repositorio ha cambiado de sitio el APK de una extensión (error 404), Kaniyomi vuelve a leer su índice y lo reintenta.
+
+### Seguridad
+
+- **El proxy local ya no añade la sesión a lo que piden las extensiones** (`/fetch` y `/stream`). En `/image` solo la añade a las portadas, páginas e iconos de Suwayomi.
+- **Cambiar la dirección de un puente borra su token en el mismo paso**, para que nunca llegue a otro servidor.
+
 ## [0.4.0] - 2026-12-06
 
 ### Añadido
@@ -136,7 +163,8 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y e
 - SQLite integrado y TLS con rustls: no hacen falta libsqlite3 ni OpenSSL del sistema.
 - Guía de desarrollo de extensiones y auditoría de Aniyomi con la hoja de ruta hacia Rust.
 
-[Sin publicar]: https://github.com/WilkerDev1/kaniyomi/compare/v0.4.0...HEAD
+[Sin publicar]: https://github.com/WilkerDev1/kaniyomi/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/WilkerDev1/kaniyomi/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/WilkerDev1/kaniyomi/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/WilkerDev1/kaniyomi/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/WilkerDev1/kaniyomi/compare/v0.1.0...v0.2.0

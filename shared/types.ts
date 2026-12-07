@@ -9,6 +9,9 @@ export type MediaStatus =
   | 'HIATUS'
   | 'CANCELLED';
 
+/** `aniyomi-bridge`: an Aniyomi APK that runs on the sync server; `apk`: one that runs on this device. */
+export type SourceOrigin = 'native' | 'suwayomi' | 'apk' | 'aniyomi-bridge';
+
 export interface ExtensionMeta {
   id: string;
   name: string;
@@ -23,7 +26,7 @@ export interface ExtensionMeta {
   isBuiltIn?: boolean;
   enabled?: boolean;
   filePath?: string;
-  sourceOrigin?: 'native' | 'suwayomi' | 'apk';
+  sourceOrigin?: SourceOrigin;
   /** Android package name when loaded from an Aniyomi/Mihon extension APK. */
   apkPkg?: string;
   /** It has settings of its own: `getSourcePreferences` works. */
@@ -161,6 +164,11 @@ export interface AppSettings {
   suwayomiUrl: string;
   /** Session token sent to `suwayomiUrl` when it is a sync server's authenticated bridge; '' otherwise. */
   suwayomiToken: string;
+  /** Anime Bridge: Aniyomi extension APKs that run on the sync server (`https://<server>/aniyomi`). */
+  animeBridgeEnabled: boolean;
+  animeBridgeUrl: string;
+  /** Like `suwayomiToken`, for `animeBridgeUrl`. */
+  animeBridgeToken: string;
   userExtensionsDir: string;
   proxyPort: number;
 }
@@ -364,6 +372,32 @@ export interface ApkExtensionInstallResult {
   error?: string;
 }
 
+/** `version` is like «kaniyomi-anime-bridge 0.1.0». */
+export interface AnimeBridgeStatus {
+  ok: boolean;
+  version?: string;
+  sourceCount?: number;
+  error?: string;
+}
+
+/** The optional fields only describe the extension. An `ApkExtensionInstallInput` also works. */
+export interface AnimeBridgeInstallInput {
+  pkg: string;
+  apkUrl: string;
+  name?: string;
+  lang?: string;
+  version?: string;
+  iconUrl?: string;
+}
+
+export interface AnimeBridgeInstallResult {
+  ok: boolean;
+  pkg: string;
+  /** Empty when `ok` is false. Their `enabled` is the one saved on this device. */
+  sources: ExtensionMeta[];
+  error?: string;
+}
+
 /**
  * `kaniyomi:apk-install-progress` DOM event while `installApkExtension` runs. `received` and `total`
  * (bytes) only come with `download`, and `total` only if the server sends it.
@@ -539,6 +573,12 @@ export interface KaniyomiApi {
   // Optional Suwayomi Bridge check & 1-click extension install + live health ping & host cooldowns
   testSuwayomiConnection(url: string, token?: string): Promise<{ ok: boolean; version?: string; sourceCount?: number; error?: string }>;
   installSuwayomiExtension(pkgName: string): Promise<{ ok: boolean; name?: string; error?: string }>;
+  /** Without `url`, the saved one. Without `token`, the saved one if `url` is the saved bridge. */
+  testAnimeBridge(url?: string, token?: string): Promise<AnimeBridgeStatus>;
+  /** On the server, for all its users: admins only. It can take up to 4 minutes. */
+  installAnimeBridgeExtension(input: AnimeBridgeInstallInput): Promise<AnimeBridgeInstallResult>;
+  /** On the server, for all its users: admins only. `uninstallExtension(id)` only hides a source here. */
+  uninstallAnimeBridgeExtension(pkg: string): Promise<void>;
   pingExtensions(extraTargets?: PingTarget[]): Promise<ExtensionHealth[]>;
   getHostCooldowns(): Promise<HostCooldown[]>;
   clearHostCooldown(host?: string, mode?: 'trial' | 'reset'): Promise<void>;

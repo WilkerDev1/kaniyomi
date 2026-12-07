@@ -1262,6 +1262,29 @@ impl Job<'_> {
             let ua = crate::proxy::default_user_agent(url);
             headers.insert(header::USER_AGENT, header::HeaderValue::from_static(ua));
         }
+        // Read at the moment of use: the token may have changed since the task was queued, and it
+        // must never be saved with it. Only Suwayomi image routes receive it (never admin/GraphQL
+        // routes or Anime Bridge endpoints, because extensions supply page URLs).
+        let login_needed = || {
+            Failure::from(format!(
+                "Tu sesión en {} ha caducado o no has iniciado sesión: entra de nuevo en Comunidad con una cuenta \
+                 de ese servidor y vuelve a descargar (HTTP 401)",
+                url.host_str().unwrap_or("el servidor")
+            ))
+        };
+        let mut is_suwayomi_image = false;
+        match crate::suwayomi::image_access(url.as_str()) {
+            crate::suwayomi::ImageAccess::Authorized(auth) => {
+                if let Ok(mut value) = header::HeaderValue::from_str(&auth) {
+                    value.set_sensitive(true);
+                    headers.insert(header::AUTHORIZATION, value);
+                    is_suwayomi_image = true;
+                }
+            }
+            crate::suwayomi::ImageAccess::NeedsLogin => return Err(login_needed()),
+            crate::suwayomi::ImageAccess::Plain => {}
+        }
+        let of_comunidad = is_suwayomi_image && crate::suwayomi::is_comunidad_bridge_url(url.as_str());
         let permit = wait_or_cancel(&self.cancel, async {
             Ok(self.manager.guard.acquire(url, TrafficClass::Download).await)
         })
@@ -1292,6 +1315,13 @@ impl Job<'_> {
         }
         if status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
             return Ok((permit, response));
+        }
+        if status == reqwest::StatusCode::UNAUTHORIZED && (is_suwayomi_image || crate::suwayomi::is_bridge_url(url.as_str())) {
+            return Err(if of_comunidad || crate::suwayomi::is_comunidad_bridge_url(url.as_str()) {
+                login_needed()
+            } else {
+                crate::BRIDGE_TOKEN_REJECTED.to_owned().into()
+            });
         }
         let message = format!("Unexpected download response: HTTP {status}");
         Err(if status.is_server_error() || matches!(status.as_u16(), 408 | 425 | 429) {
@@ -2437,6 +2467,90 @@ mod tests {
         assert!(manager.list().is_empty());
         assert!(!staging.exists());
         http.abort();
+    }
+
+    #[tokio::test]
+    async fn bridge_pages_are_authorized_without_saving_or_leaking_the_token() {
+        const TOKEN: &str = "s3cret-session";
+        let _lock = crate::suwayomi::BRIDGE_TEST_LOCK.lock().await;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let site = |seen: Arc<Mutex<Vec<_>>>| {
+            Router::new().fallback(move |uri: axum::http::Uri, headers: header::HeaderMap| async move {
+                let auth = headers.get(header::AUTHORIZATION).map(|value| value.to_str().unwrap().to_owned());
+                let refused = uri.path().contains("/api/v1/manga/") && auth.as_deref() != Some("Bearer s3cret-session");
+                seen.lock().unwrap().push((uri.path().to_owned(), auth.is_some()));
+                if refused { Err(StatusCode::UNAUTHORIZED) } else { Ok(JPEG) }
+            })
+        };
+        let (bridge, _) = server(site(seen.clone())).await;
+        let (other, _) = server(site(seen.clone())).await;
+        crate::suwayomi::set_bridge_auth(&format!("{bridge}/suwayomi"), TOKEN);
+
+        let storage = tempdir().unwrap();
+        let manager = manager_for(storage.path(), Client::new(), HostGuard::new(None));
+        let page = |index, image_url| MangaPageInput { index, image_url, headers: None };
+        let input = |item: &str| EnqueueDownloadInput {
+            pages: Some(vec![
+                page(0, format!("{bridge}/suwayomi/api/v1/manga/7/chapter/1/page/0")),
+                page(1, format!("{bridge}/suwayomi-evil/1")),
+                page(2, format!("{bridge}/suwayomi/../api/2")),
+                page(3, format!("{other}/pages/3")),
+                page(4, format!("{bridge}/suwayomi/api/v1/extension/install/evil.apk")),
+            ]),
+            ..manga(item, &bridge, "/")
+        };
+        let saved = || fs::read_to_string(storage.path().join("downloads").join(QUEUE)).unwrap();
+        let task = manager.enqueue(input("works")).unwrap();
+        // With the pages still pending, and with the download finished.
+        assert!(saved().contains("/suwayomi/api/v1/manga/7") && !saved().contains(TOKEN));
+        let done = status(&manager, &task.id, "completed").await;
+        assert_eq!((done.progress, done.total), (5, 5));
+        assert!(!saved().contains(TOKEN));
+        let manifest = fs::read_to_string(manager.0.item_dir(&task).join(MANIFEST)).unwrap();
+        assert!(!manifest.contains(TOKEN));
+        let mut requests = std::mem::take(&mut *seen.lock().unwrap());
+        requests.sort();
+        let requests: Vec<_> = requests.iter().map(|(path, auth)| (path.as_str(), *auth)).collect();
+        assert_eq!(
+            requests,
+            [
+                ("/api/2", false),
+                ("/pages/3", false),
+                ("/suwayomi-evil/1", false),
+                ("/suwayomi/api/v1/extension/install/evil.apk", false),
+                ("/suwayomi/api/v1/manga/7/chapter/1/page/0", true),
+            ]
+        );
+
+        // An expired session and no session at all say what to do, and are not retried. Without one,
+        // the server is not even asked.
+        for (item, token, requests) in [("expired", "old", 1), ("signed out", "", 0)] {
+            crate::suwayomi::set_bridge_auth(&format!("{bridge}/suwayomi"), token);
+            seen.lock().unwrap().clear();
+            let one = EnqueueDownloadInput { pages: input(item).pages.map(|pages| pages[..1].to_vec()), ..input(item) };
+            let task = manager.enqueue(one).unwrap();
+            let error = status(&manager, &task.id, "failed").await.error.unwrap();
+            assert!(error.contains("Comunidad") && error.contains("401"), "{error}");
+            assert_eq!(seen.lock().unwrap().len(), requests);
+        }
+        // Signing in to Comunidad does not help with a server of the user.
+        crate::suwayomi::set_bridge_auth(&bridge, "old");
+        let own = EnqueueDownloadInput {
+            pages: Some(vec![page(0, format!("{bridge}/api/v1/manga/7/chapter/1/page/0"))]),
+            ..manga("own", &bridge, "/")
+        };
+        let task = manager.enqueue(own).unwrap();
+        let error = status(&manager, &task.id, "failed").await.error.unwrap();
+        assert_eq!(error, crate::BRIDGE_TOKEN_REJECTED);
+        crate::suwayomi::set_bridge_auth("", "");
+
+        // Anime Bridge links straight to the sites: downloads never send its token to bridge routes.
+        crate::aniyomi::set_bridge_auth(&format!("{bridge}/aniyomi"), TOKEN);
+        seen.lock().unwrap().clear();
+        let task = manager.enqueue(manga("anime bridge", &bridge, "/aniyomi/api/extensions/install")).unwrap();
+        status(&manager, &task.id, "completed").await;
+        assert_eq!(*seen.lock().unwrap(), [("/aniyomi/api/extensions/install".to_owned(), false)]);
+        crate::aniyomi::set_bridge_auth("", "");
     }
 
     /// Pages `/0` … `/{n-1}` of one chapter, whose links carry a token that changes.

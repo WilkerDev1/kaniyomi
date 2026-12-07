@@ -46,6 +46,15 @@ export function normalizeHost(input: string | undefined | null): string {
   return `${group ?? name}${port}`;
 }
 
+/**
+ * What the requests of a source are counted against. The Anime Bridge reaches the sites from the
+ * address of the server, so a pause there says nothing about this device, nor the other way round.
+ */
+function hostKeyOf({ id, baseUrl }: SourceInfo): string {
+  const host = normalizeHost(baseUrl);
+  return host && id.startsWith('aniyomi-bridge::') ? `aniyomi-bridge:${host}` : host;
+}
+
 /* ───────────────────────── errors ───────────────────────── */
 
 const REASONS: readonly CooldownReason[] = ['rate_limited', 'challenge', 'blocked'];
@@ -346,7 +355,7 @@ export function createSourceHealth({ now = Date.now, isOffline = isDeviceOffline
     /** Installed sources: which host each one depends on. */
     setSources(list: readonly SourceInfo[]): void {
       sources.clear();
-      for (const { id, name, baseUrl } of list) sources.set(id, { name, host: normalizeHost(baseUrl) });
+      for (const source of list) sources.set(source.id, { name: source.name, host: hostKeyOf(source) });
       for (const id of observations.keys()) if (!sources.has(id)) observations.delete(id);
       refresh();
     },

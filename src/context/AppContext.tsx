@@ -27,7 +27,7 @@ import { handleProgressSaved, PROVIDER_LABEL, trackerErrorMessage } from '@/lib/
 import { buildApkCoverUrl, buildProxyImageUrl, buildProxyStreamUrl } from '@/lib/proxy';
 import { sortItemsAsc } from '@/lib/format';
 import { getPreferences, usePreference } from '@/lib/preferences';
-import { suwayomiTokenFor, useSocial } from '@/lib/socialClient';
+import { animeBridgeTokenFor, suwayomiTokenFor, useSocial } from '@/lib/socialClient';
 import { isDeviceOffline, MANUAL_PING_GAP_MS, sourceHealth } from '@/lib/sourceHealth';
 import type { SettingsSection } from '@/views/settings/model';
 import { customSuwayomiToken, onSyncApplied, setSyncWatching } from '@/views/settings/sync';
@@ -174,7 +174,7 @@ interface AppContextValue {
   inspectExtension: (id: string) => void;
   settingsIntent: SettingsIntent | null;
   openSettings: (category?: SettingsCategoryKey) => void;
-  /** Ajustes → Sincronización: account, sync server and the Suwayomi bridge. */
+  /** Ajustes → Sincronización: account, sync server and the Suwayomi and Anime bridges. */
   openSyncSettings: () => void;
   openUpdates: () => void;
 
@@ -430,19 +430,22 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [toast],
   );
 
-  // The Suwayomi bridge of a sync server (`<server>/suwayomi`) only answers to a logged-in
-  // account, so the backend needs the session token — and must lose it on logout or when the
-  // URL stops being that server's bridge. Any other server gets the token the user typed for it.
+  // The bridges of a sync server (`<server>/suwayomi` and `<server>/aniyomi`) only answer to a
+  // logged-in account, so the backend needs the session token — and must lose it on logout or when
+  // the URL stops being that server's bridge. Any other Suwayomi gets the token the user typed for it.
   const social = useSocial();
   const suwayomiUrl = settings?.suwayomiUrl;
   const storedSuwayomiToken = settings?.suwayomiToken;
+  const animeBridgeUrl = settings?.animeBridgeUrl;
+  const storedAnimeBridgeToken = settings?.animeBridgeToken;
   useEffect(() => {
     if (suwayomiUrl === undefined) return;
-    const wanted = suwayomiTokenFor(suwayomiUrl, social.session) || customSuwayomiToken(suwayomiUrl);
-    if ((storedSuwayomiToken ?? '') === wanted) return;
+    const suwayomiToken = suwayomiTokenFor(suwayomiUrl, social.session) || customSuwayomiToken(suwayomiUrl);
+    const animeBridgeToken = animeBridgeTokenFor(animeBridgeUrl, social.session);
+    if ((storedSuwayomiToken ?? '') === suwayomiToken && (storedAnimeBridgeToken ?? '') === animeBridgeToken) return;
     let cancelled = false;
     api()
-      .updateSettings({ suwayomiToken: wanted })
+      .updateSettings({ suwayomiToken, animeBridgeToken })
       .then((next) => {
         if (cancelled) return;
         setSettings(next);
@@ -452,7 +455,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [suwayomiUrl, storedSuwayomiToken, social.session, refreshExtensions]);
+  }, [suwayomiUrl, storedSuwayomiToken, animeBridgeUrl, storedAnimeBridgeToken, social.session, refreshExtensions]);
 
   const extMap = useMemo(() => new Map(extensions.map((e) => [e.id, e])), [extensions]);
   const extensionById = useCallback((id: string) => extMap.get(id), [extMap]);
@@ -468,6 +471,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const h = headers && Object.keys(headers).length > 0
         ? headers
         : ext?.baseUrl ? { Referer: `${ext.baseUrl.replace(/\/+$/, '')}/` } : undefined;
+      // Only an APK on this device can load its own covers. Those of a bridge go through `/image`.
       if (proxyBaseUrl && apkImageToken && sourceId && ext?.sourceOrigin === 'apk' && ext.enabled !== false) {
         return buildApkCoverUrl(proxyBaseUrl, apkImageToken, sourceId, url, h);
       }

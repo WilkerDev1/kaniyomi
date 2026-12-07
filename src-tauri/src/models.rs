@@ -43,6 +43,14 @@ pub struct AppSettings {
     /// authenticated bridge of a sync server (`https://<server>/suwayomi`). Empty for a plain
     /// LAN Suwayomi. The UI keeps it in step with the social session.
     pub suwayomi_token: String,
+    /// Anime Bridge: Aniyomi extension APKs that run on the sync server (`https://<server>/aniyomi`).
+    #[serde(default = "default_anime_bridge_enabled")]
+    pub anime_bridge_enabled: bool,
+    #[serde(default = "default_anime_bridge_url")]
+    pub anime_bridge_url: String,
+    /// Like `suwayomi_token`, for `anime_bridge_url`.
+    #[serde(default)]
+    pub anime_bridge_token: String,
     pub user_extensions_dir: String,
     pub proxy_port: u16,
 }
@@ -50,8 +58,17 @@ pub struct AppSettings {
 pub const DEFAULT_PROXY_PORT: u16 = 47821;
 /// Authenticated bridge on the public sync server (needs a Kaniyomi login).
 pub const DEFAULT_SUWAYOMI_URL: &str = "https://kaniyomi.ishiroart.com/suwayomi";
+pub const DEFAULT_ANIME_BRIDGE_URL: &str = "https://kaniyomi.ishiroart.com/aniyomi";
 /// The previous default: Suwayomi straight on the LAN / Tailscale, no login.
 pub const LAN_SUWAYOMI_URL: &str = "http://naski:4567";
+
+fn default_anime_bridge_enabled() -> bool {
+    true
+}
+
+fn default_anime_bridge_url() -> String {
+    DEFAULT_ANIME_BRIDGE_URL.into()
+}
 
 impl AppSettings {
     pub fn defaults(user_extensions_dir: String) -> Self {
@@ -63,6 +80,9 @@ impl AppSettings {
             suwayomi_enabled: true,
             suwayomi_url: DEFAULT_SUWAYOMI_URL.into(),
             suwayomi_token: String::new(),
+            anime_bridge_enabled: default_anime_bridge_enabled(),
+            anime_bridge_url: default_anime_bridge_url(),
+            anime_bridge_token: String::new(),
             user_extensions_dir,
             proxy_port: DEFAULT_PROXY_PORT,
         }
@@ -222,6 +242,9 @@ pub struct SuwayomiStatus {
     pub error: Option<String>,
 }
 
+/// Same shape: both bridges report a version, how many sources they have, or an error.
+pub type AnimeBridgeStatus = SuwayomiStatus;
+
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -283,4 +306,23 @@ pub struct CustomExtensionRecord {
     pub file_name: String,
     pub code: String,
     pub enabled: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_from_before_the_anime_bridge_still_load() {
+        let defaults = AppSettings::defaults("/ext".into());
+        let mut saved = serde_json::to_value(&defaults).unwrap();
+        for (key, value) in [
+            ("animeBridgeEnabled", Value::Bool(true)),
+            ("animeBridgeUrl", DEFAULT_ANIME_BRIDGE_URL.into()),
+            ("animeBridgeToken", "".into()),
+        ] {
+            assert_eq!(saved.as_object_mut().unwrap().remove(key), Some(value), "{key}");
+        }
+        assert_eq!(serde_json::from_value::<AppSettings>(saved).unwrap(), defaults);
+    }
 }

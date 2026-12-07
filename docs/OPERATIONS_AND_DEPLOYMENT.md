@@ -72,7 +72,7 @@ npm run test:sync
 npx tsx tests/source-health.test.mts
 npx tsx tests/host-guard.test.mts
 
-# 6. anime-bridge (JDK 21+). La CI no lo ejecuta
+# 6. anime-bridge (JDK 21+). La CI también lo ejecuta (`anime-bridge-check` en ci.yml)
 (cd sync-server/anime-bridge && ./gradlew test)
 
 # 7. Trackers (AniList / MAL) y pruebas EN VIVO de las 13 extensiones integradas

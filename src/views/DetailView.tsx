@@ -109,8 +109,10 @@ type SourceLookup =
   | { status: 'mapped'; sourceId: string; url: string }
   /** There is an equivalent source, but it does not list this title. */
   | { status: 'unmatched'; sourceName: string }
-  /** Suwayomi is down: its sources are unknown, not missing. */
-  | { status: 'deferred' }
+  /** The bridge (Suwayomi or Anime Bridge) is down: its sources are unknown, not missing. */
+  | { status: 'deferred'; bridge: string }
+  /** Only the bridge can open it, and it needs a session. */
+  | { status: 'login'; bridge: string }
   | { status: 'missing'; intervention: MissingExtensionIntervention };
 
 /** URLs found by title, so reopening a title does not search again. */
@@ -125,7 +127,11 @@ async function findEquivalent(target: DetailTarget, extensions: readonly Extensi
   if (found.status === 'missing') found = resolveCrossDeviceSource(saved, extensions, { ...context, catalog: await loadRepoEntries(type).catch(() => []) });
 
   if (found.status === 'ready') return { status: 'mapped', sourceId: found.resolvedSourceId, url: target.url };
-  if (found.status === 'deferred') return { status: 'deferred' };
+  const bridge = type === 'anime' ? 'Anime Bridge' : 'Suwayomi';
+  if (found.status === 'deferred') return { status: found.login ? 'login' : 'deferred', bridge };
+  // A PC cannot run the APK of a phone: the server may already have it, but it only says so with a session.
+  const blocked = type === 'anime' ? context.animeBridgeEnabled && context.animeBridgeBlocked : context.suwayomiEnabled && context.suwayomiBlocked;
+  if (found.status === 'missing' && blocked === 'login' && !context.isAndroid && target.sourceId.startsWith('apk-')) return { status: 'login', bridge };
   if (found.status === 'missing') {
     const { intervention } = found;
     if (!target.sourceId.startsWith('backup:')) return { status: 'missing', intervention };
@@ -165,6 +171,7 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
     extensionsError,
     extensionsLoading,
     isMobile,
+    navigate,
     openPlayback,
     openSettings,
     refreshExtensions,
@@ -450,6 +457,10 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
 
   const migrate = () => (onMigrate ? onMigrate(media) : searchInBrowse(media.title));
   const retrySource = () => void refreshExtensions(true).then(lookup.reload);
+  // With a session, it is of another server: signing in again does not help.
+  const signIn = session
+    ? { label: 'Abrir ajustes', onClick: () => openSettings('sync') }
+    : { label: 'Iniciar sesión', onClick: () => navigate('social') };
   const solveMissing = () => {
     if (lookup.data?.status === 'missing') requestSyncIntervention({ ...lookup.data.intervention, mediaIds: [mediaId] });
     else migrate();
@@ -576,7 +587,7 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
               <HeroAction icon={Share2} label="Compartir" disabled={!media.title} onClick={() => void share()} />
             </div>
 
-            {missing && <SourceBanner lookup={lookup.data} error={lookup.error} type={type} busy={lookup.loading} onSolve={solveMissing} onMigrate={migrate} onRetry={retrySource} />}
+            {missing && <SourceBanner lookup={lookup.data} error={lookup.error} type={type} busy={lookup.loading} signIn={signIn} onSolve={solveMissing} onMigrate={migrate} onRetry={retrySource} />}
 
             {servingExt && <CooldownCard source={servingExt} onRetry={retryPaused} className="mx-4 mt-4 md:mx-6" />}
 
@@ -690,8 +701,12 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
       )}
       {missing && missingNotice > 0 && (
         <Snackbar
-          message={lookup.data?.status === 'deferred' ? 'Suwayomi no responde' : 'Fuente no encontrada'}
-          action={lookup.data?.status === 'deferred' ? { label: 'Reintentar', onClick: retrySource } : { label: 'Resolver', onClick: solveMissing }}
+          message={
+            lookup.data?.status === 'login' ? `${lookup.data.bridge} necesita tu cuenta` : lookup.data?.status === 'deferred' ? `${lookup.data.bridge} no responde` : 'Fuente no encontrada'
+          }
+          action={
+            lookup.data?.status === 'login' ? signIn : lookup.data?.status === 'deferred' ? { label: 'Reintentar', onClick: retrySource } : { label: 'Resolver', onClick: solveMissing }
+          }
           className={showFab ? 'bottom-[calc(var(--safe-bottom)+84px)]' : 'bottom-[calc(var(--safe-bottom)+12px)]'}
         />
       )}
@@ -1021,6 +1036,7 @@ function SourceBanner({
   error,
   type,
   busy,
+  signIn,
   onSolve,
   onMigrate,
   onRetry,
@@ -1029,6 +1045,7 @@ function SourceBanner({
   error: string | null;
   type: MediaType;
   busy: boolean;
+  signIn: { label: string; onClick: () => void };
   onSolve: () => void;
   onMigrate: () => void;
   onRetry: () => void;
@@ -1036,7 +1053,10 @@ function SourceBanner({
   const retry = { label: 'Reintentar', icon: RotateCw, onClick: onRetry };
   const { title, text, action } = ((): { title: string; text: string; action: { label: string; icon?: LucideIcon; onClick: () => void } } => {
     if (error) return { title: 'No se pudo buscar una fuente equivalente', text: error, action: retry };
-    if (lookup?.status === 'deferred') return { title: 'Suwayomi no responde', text: 'Esta obra usa una extensión de tu servidor. Volverá a abrirse en cuanto conteste.', action: retry };
+    if (lookup?.status === 'deferred') return { title: `${lookup.bridge} no responde`, text: 'Esta obra usa una extensión de tu servidor. Volverá a abrirse en cuanto conteste.', action: retry };
+    if (lookup?.status === 'login') {
+      return { title: `${lookup.bridge} necesita tu cuenta`, text: 'Esta obra usa una extensión que se ejecuta en el servidor. Para abrirla hace falta una sesión de Comunidad en ese servidor.', action: signIn };
+    }
     if (lookup?.status === 'unmatched') {
       return { title: `${lookup.sourceName} no tiene esta obra`, text: 'Es la fuente equivalente de este dispositivo, pero no encontró el título.', action: { label: 'Buscar alternativa', onClick: onMigrate } };
     }

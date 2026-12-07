@@ -209,7 +209,7 @@ Para **añadir** una fuente integrada hay que tocar cuatro sitios: el archivo, s
 
 `HostGuard.kt` y `KeyedCalls.kt` existen dos veces y solo pueden diferir en la línea `package`. El test `the files shared with the Android plugin are the same`, en `LimitsTest.kt`, lo comprueba. Si cambias uno, copia el cambio al otro.
 
-> **Importante:** la CI **no ejecuta los tests de `anime-bridge`**. Este control solo funciona si lo lanzas tú: `cd sync-server/anime-bridge && ./gradlew test`.
+La CI lo ejecuta en el trabajo `anime-bridge-check`. Para comprobarlo antes de subir nada: `cd sync-server/anime-bridge && ./gradlew test`.
 
 Entre Rust, TypeScript y Kotlin no hay un control automático equivalente. Hay [diferencias conocidas](HOST_GUARD_AND_RATE_LIMITING.md#7-diferencias-conocidas-entre-implementaciones). Si reduces una, o creas otra, actualiza esa tabla en el mismo cambio.
 
@@ -308,7 +308,7 @@ gradle --no-daemon -Pandroid.useAndroidX=true compileDebugKotlin :testDebugUnitT
 
 ### 6.4 anime-bridge
 
-Con JDK 21 o posterior. **No está en la CI**, así que nadie más lo ejecutará por ti:
+Con JDK 21 o posterior. La CI también lo ejecuta, en el trabajo `anime-bridge-check` de [ci.yml](../.github/workflows/ci.yml):
 
 ```bash
 cd sync-server/anime-bridge

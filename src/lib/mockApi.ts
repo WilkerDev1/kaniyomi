@@ -23,7 +23,7 @@ import type {
   UpdateProgressEvent,
 } from '@shared/types';
 import { assertMockConfigured, getMockPreferences, mockConfigurableSource, setMockPreference } from './mockSourcePreferences';
-import { DEFAULT_SUWAYOMI_URL } from './socialClient';
+import { DEFAULT_ANIME_BRIDGE_URL, DEFAULT_SUWAYOMI_URL } from './socialClient';
 
 const wait = (ms = 280 + Math.random() * 320) => new Promise((r) => setTimeout(r, ms));
 
@@ -223,6 +223,9 @@ export function createMockApi(): KaniyomiApi {
     suwayomiEnabled: false,
     suwayomiUrl: DEFAULT_SUWAYOMI_URL,
     suwayomiToken: '',
+    animeBridgeEnabled: true,
+    animeBridgeUrl: DEFAULT_ANIME_BRIDGE_URL,
+    animeBridgeToken: '',
     userExtensionsDir: '~/.config/kaniyomi/extensions',
     proxyPort: 0,
   };
@@ -334,7 +337,7 @@ export function createMockApi(): KaniyomiApi {
 
   const api: KaniyomiApi = {
     async getAppInfo() {
-      return { name: 'Kaniyomi', version: '0.4.0', platform: 'web-preview', proxyBaseUrl: '', userExtensionsDir: settings.userExtensionsDir };
+      return { name: 'Kaniyomi', version: '0.4.1', platform: 'web-preview', proxyBaseUrl: '', userExtensionsDir: settings.userExtensionsDir };
     },
     async getSettings() { return settings; },
     async updateSettings(patch) { settings = { ...settings, ...patch }; return settings; },
@@ -390,7 +393,7 @@ export function createMockApi(): KaniyomiApi {
       await wait(200);
       const i = extensions.findIndex((e) => e.id === id);
       if (i < 0) return;
-      if (extensions[i].isBuiltIn) extensions[i].enabled = false;
+      if (extensions[i].isBuiltIn || extensions[i].sourceOrigin === 'aniyomi-bridge') extensions[i].enabled = false;
       else extensions.splice(i, 1);
       custom.delete(id);
     },
@@ -630,7 +633,7 @@ export function createMockApi(): KaniyomiApi {
     },
     async uninstallApkExtension(pkg) {
       await wait(200);
-      for (let i = extensions.length - 1; i >= 0; i--) if (extensions[i].apkPkg === pkg) extensions.splice(i, 1);
+      for (let i = extensions.length - 1; i >= 0; i--) if (extensions[i].sourceOrigin === 'apk' && extensions[i].apkPkg === pkg) extensions.splice(i, 1);
     },
     async listApkExtensions() {
       await wait(90);
@@ -654,6 +657,38 @@ export function createMockApi(): KaniyomiApi {
     async installSuwayomiExtension() {
       await wait(400);
       return { ok: false, error: 'Vista previa web: requiere la app de escritorio conectada a Suwayomi.' };
+    },
+    // Simulated like the APKs, so the flow can be seen.
+    async testAnimeBridge() {
+      await wait(600);
+      return { ok: true, version: 'kaniyomi-anime-bridge 0.1.0', sourceCount: extensions.filter((e) => e.sourceOrigin === 'aniyomi-bridge').length };
+    },
+    async installAnimeBridgeExtension(input) {
+      await wait(1200);
+      if (!input.apkUrl || !input.pkg) return { ok: false, pkg: input.pkg, sources: [], error: 'Falta la dirección o el paquete del APK.' };
+      const id = `aniyomi-bridge::${numericIdOf(input.pkg)}`;
+      const at = extensions.findIndex((e) => e.id === id);
+      const source: ExtensionMeta = {
+        id,
+        name: input.name ?? input.pkg,
+        type: 'anime',
+        lang: input.lang ?? 'all',
+        version: input.version ?? '1.0.0',
+        baseUrl: `https://${input.pkg.split('.').at(-1)}.example`,
+        iconUrl: input.iconUrl,
+        supportsLatest: true,
+        isBuiltIn: false,
+        enabled: extensions[at]?.enabled ?? true,
+        sourceOrigin: 'aniyomi-bridge',
+        apkPkg: input.pkg,
+      };
+      if (at >= 0) extensions[at] = source;
+      else extensions.push(source);
+      return { ok: true, pkg: input.pkg, sources: [{ ...source }] };
+    },
+    async uninstallAnimeBridgeExtension(pkg) {
+      await wait(400);
+      for (let i = extensions.length - 1; i >= 0; i--) if (extensions[i].sourceOrigin === 'aniyomi-bridge' && extensions[i].apkPkg === pkg) extensions.splice(i, 1);
     },
     async pingExtensions(extraTargets = []) {
       await wait(200);
@@ -680,7 +715,7 @@ export function createMockApi(): KaniyomiApi {
       const narrow = typeof window !== 'undefined' && window.matchMedia?.('(max-width: 839px)').matches;
       return {
         available: true,
-        currentVersion: '0.4.0',
+        currentVersion: '0.4.1',
         latestVersion: '0.5.0',
         releaseName: 'Kaniyomi v0.5.0 — Marea alta',
         publishedAt: new Date(Date.now() - 2 * 86_400_000).toISOString(),

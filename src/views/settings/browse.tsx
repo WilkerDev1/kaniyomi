@@ -86,6 +86,7 @@ export const browseScreen: ScreenDef = {
           onClick: () => app.navigate('extensions'),
         },
         { kind: 'action', icon: Cloud, title: 'Puente Suwayomi', subtitle: `${settings?.suwayomiEnabled ? 'Activado' : 'Desactivado'} · En Ajustes → Sincronización`, keywords: 'apk servidor', onClick: () => ctx.open('sync') },
+        { kind: 'action', icon: Cloud, title: 'Anime Bridge', subtitle: `${settings?.animeBridgeEnabled ? 'Activado' : 'Desactivado'} · En Ajustes → Sincronización`, keywords: 'apk servidor puente anime aniyomi', onClick: () => ctx.open('sync') },
         toggle(ctx, 'checkExtensionUpdates', 'Buscar actualizaciones de las extensiones'),
         numberChoice(ctx, 'healthProbeMinutes', 'Comprobar el estado de las fuentes', [0, 30, 60, 180], (n) => (n === 0 ? 'Solo manual (recomendado)' : n < 60 ? `Cada ${n} min` : n === 60 ? 'Cada hora' : `Cada ${n / 60} h`), {
           subtitle: 'Kaniyomi ya conoce el estado de cada fuente por tu uso normal, sin enviarle nada extra. Las comprobaciones automáticas añaden peticiones y solo se hacen con la ventana visible.',

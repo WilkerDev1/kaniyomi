@@ -235,6 +235,11 @@ jobs:
           # `init` always writes the Tauri launcher icon.
           cp -R src-tauri/icons/android/. src-tauri/gen/android/app/src/main/res/
       - run: npx tauri android build --apk --target aarch64 --ci
+      - name: Check that ART accepts the monitors of the APK
+        shell: bash
+        run: |
+          mapfile -d '' apks < <(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*-release-unsigned.apk' -print0)
+          python3 scripts/verify-dex-art-locks.py "${apks[@]}"
       - name: Collect unsigned ARM64 APK
         shell: bash
         run: |

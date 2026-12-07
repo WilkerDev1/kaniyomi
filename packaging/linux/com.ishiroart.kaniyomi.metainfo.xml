@@ -81,6 +81,18 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.4.1" date="2026-12-07" type="stable">
+      <url type="details">https://github.com/WilkerDev1/kaniyomi/releases/tag/v0.4.1</url>
+      <description>
+        <ul>
+          <li>Anime Bridge: use Aniyomi anime extensions on the PC, run by your Kaniyomi server</li>
+          <li>Fixed manga downloads from Suwayomi, which failed with HTTP 401</li>
+          <li>Browse shows where each external source runs: APK, Anime Bridge or Suwayomi</li>
+          <li>The session token of a bridge is no longer added to requests made by extensions</li>
+          <li>Android: fixed a crash that prevented installing and loading extension APKs</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.4.0" date="2026-12-06" type="stable">
       <url type="details">https://github.com/WilkerDev1/kaniyomi/releases/tag/v0.4.0</url>
       <description>

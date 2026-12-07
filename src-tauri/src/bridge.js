@@ -142,9 +142,12 @@
     removeExternalRepo: function (repoId) { return invoke('remove_external_repo', { repoId: repoId }); },
     fetchExternalRepoCatalog: function (repoId) { return invoke('fetch_external_repo_catalog', { repoId: repoId }); },
 
-    // Optional Suwayomi Bridge check & 1-click extension install + live health ping & host cooldowns
+    // Optional Suwayomi and Anime Bridge check & 1-click extension install + live health ping & host cooldowns
     testSuwayomiConnection: function (url, token) { return invoke('test_suwayomi_connection', { url: url, token: token || null }); },
     installSuwayomiExtension: function (pkgName) { return invoke('install_suwayomi_extension', { pkgName: pkgName }); },
+    testAnimeBridge: function (url, token) { return invoke('test_anime_bridge', { url: url || null, token: token || null }); },
+    installAnimeBridgeExtension: function (input) { return invoke('install_anime_bridge_extension', { input: input }); },
+    uninstallAnimeBridgeExtension: function (pkg) { return invoke('uninstall_anime_bridge_extension', { pkg: pkg }); },
     pingExtensions: function (extraTargets) { return invoke('ping_extensions', { extraTargets: extraTargets }); },
     getHostCooldowns: function () { return invoke('get_host_cooldowns'); },
     clearHostCooldown: function (host, mode) { return invoke('clear_host_cooldown', { host: host || null, mode: mode || null }); },

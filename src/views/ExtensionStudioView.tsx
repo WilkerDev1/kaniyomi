@@ -69,7 +69,7 @@ export function ExtensionStudioView({ active }: { active: boolean }) {
   const [filter, setFilter] = useState('');
   const [scaffoldOpen, setScaffoldOpen] = useState(false);
 
-  const native = useMemo(() => extensions.filter((e) => e.sourceOrigin !== 'suwayomi'), [extensions]);
+  const native = useMemo(() => extensions.filter((e) => e.sourceOrigin !== 'suwayomi' && e.sourceOrigin !== 'aniyomi-bridge'), [extensions]);
 
   useEffect(() => {
     if (studioTarget) setSelectedId(studioTarget);

@@ -1,12 +1,12 @@
 /**
  * Ajustes → Sincronización: Kaniyomi Sync account and server, what travels between devices, and
- * the Suwayomi bridge. The HTTP side lives in `@/lib/socialClient`; this file adds the choice of
+ * the Suwayomi and Anime bridges. The HTTP side lives in `@/lib/socialClient`; this file adds the choice of
  * what to sync, the round with the server (rules in `@/lib/syncResolver`) and the automatic sync
  * (`startAutoSync`, started by `SettingsView.tsx`).
  */
 import { useEffect, useState, useSyncExternalStore, type FormEvent, type ReactNode } from 'react';
 import { CircleCheck, RefreshCw } from 'lucide-react';
-import type { ExtensionMeta, ExternalRepoExtension, LibraryEntry, ProgressEntry } from '@shared/types';
+import type { AnimeBridgeStatus, ExtensionMeta, ExternalRepoExtension, LibraryEntry, ProgressEntry, SourceOrigin } from '@shared/types';
 import { clearSyncInterventions, openSyncInterventions, publishSyncInterventions, useSyncInterventions } from '@/components/SyncInterventionModal';
 import { M3Button, M3Dialog } from '@/components/m3';
 import { OutlinedField } from '@/components/social/SocialBits';
@@ -14,10 +14,13 @@ import { api, errorMessage, hasDesktopBridge, onProgressSaved, rawApi, syncAccou
 import { cn } from '@/lib/cn';
 import { formatCount, formatRelative, hostOf } from '@/lib/format';
 import {
+  DEFAULT_ANIME_BRIDGE_URL,
   DEFAULT_SUWAYOMI_URL,
   DEFAULT_SYNC_SERVER_URL,
   LAN_SUWAYOMI_URL,
   SocialApiError,
+  animeBridgeAccess,
+  animeBridgeTokenFor,
   checkServerHealth,
   collectLocalSyncData,
   fetchMe,
@@ -192,15 +195,27 @@ export function setSyncWatching(open: boolean): void {
 /** What `resolveCrossDeviceSource` needs to know about this device. */
 export async function sourceContextFor(extensions: readonly ExtensionMeta[]): Promise<SourceContext> {
   const [info, settings] = await Promise.all([api().getAppInfo(), api().getSettings()]);
-  const context: SourceContext = { isAndroid: /android/i.test(info.platform), suwayomiEnabled: settings.suwayomiEnabled };
-  if (!settings.suwayomiEnabled) return context;
-  if (extensions.some((e) => e.sourceOrigin === 'suwayomi')) return { ...context, suwayomiOnline: true };
-  // No sources listed: either the server has none or it does not answer.
-  const url = settings.suwayomiUrl;
-  const status = await api()
-    .testSuwayomiConnection(url, suwayomiTokenFor(url) || customSuwayomiToken(url))
-    .catch(() => ({ ok: false }));
-  return { ...context, suwayomiOnline: status.ok };
+  const { suwayomiEnabled, suwayomiUrl, animeBridgeEnabled, animeBridgeUrl } = settings;
+  const suwayomiToken = suwayomiTokenFor(suwayomiUrl) || customSuwayomiToken(suwayomiUrl);
+  const suwayomiBlocked = isSuwayomiBridgeUrl(suwayomiUrl) && !suwayomiToken ? 'login' : undefined;
+  const access = animeBridgeAccess(animeBridgeUrl);
+  // The bridges of a Kaniyomi server are not asked without a session: they would only answer 401.
+  // With no sources listed, either the server has none or it does not answer.
+  const online = async (origin: SourceOrigin, test: () => Promise<{ ok: boolean }>) =>
+    extensions.some((e) => e.sourceOrigin === origin) || (await test().catch(() => ({ ok: false }))).ok;
+  const [suwayomiOnline, animeBridgeOnline] = await Promise.all([
+    suwayomiEnabled && !suwayomiBlocked ? online('suwayomi', () => api().testSuwayomiConnection(suwayomiUrl, suwayomiToken)) : undefined,
+    animeBridgeEnabled && access !== 'login' ? online('aniyomi-bridge', () => api().testAnimeBridge(animeBridgeUrl, animeBridgeTokenFor(animeBridgeUrl))) : undefined,
+  ]);
+  return {
+    isAndroid: /android/i.test(info.platform),
+    suwayomiEnabled,
+    suwayomiOnline,
+    suwayomiBlocked,
+    animeBridgeEnabled,
+    animeBridgeOnline,
+    animeBridgeBlocked: access === 'ok' ? undefined : access,
+  };
 }
 
 interface Received {
@@ -847,27 +862,30 @@ function TokenDialog({ ctx, url, onClose }: { ctx: SettingsCtx; url: string; onC
   );
 }
 
-const validSuwayomiUrl = validUrl(DEFAULT_SUWAYOMI_URL);
+interface BridgeUrlProps {
+  title: string;
+  current: string;
+  fallback: string;
+  support?: string;
+  onSave: (url: string) => void;
+}
 
-function SuwayomiUrlDialog({ ctx, onClose }: { ctx: SettingsCtx; onClose: () => void }) {
-  const current = ctx.settings?.suwayomiUrl ?? '';
+function BridgeUrlDialog({ title, current, fallback, support, onSave, onClose }: BridgeUrlProps & { onClose: () => void }) {
   const [draft, setDraft] = useState(current);
-  const error = validSuwayomiUrl(draft);
+  const error = validUrl(fallback)(draft);
   const url = draft.trim().replace(/\/+$/, '');
   const save = () => {
     if (error || url === current) return;
-    void ctx.save({ suwayomiUrl: url }, 'URL guardada').then(() => {
-      if (ctx.settings?.suwayomiEnabled) return ctx.app.refreshExtensions(true);
-    });
+    onSave(url);
     onClose();
   };
   return (
     <M3Dialog
       open
       onClose={onClose}
-      title="URL del puente Suwayomi"
+      title={title}
       actions={[
-        ...(url !== DEFAULT_SUWAYOMI_URL ? [{ label: 'Restablecer', onClick: () => setDraft(DEFAULT_SUWAYOMI_URL) }] : []),
+        ...(url !== fallback ? [{ label: 'Restablecer', onClick: () => setDraft(fallback) }] : []),
         { label: 'Cancelar', onClick: onClose },
         { label: 'Guardar', onClick: save, disabled: Boolean(error) || url === current },
       ]}
@@ -879,25 +897,41 @@ function SuwayomiUrlDialog({ ctx, onClose }: { ctx: SettingsCtx; onClose: () => 
           autoFocus
           inputMode="url"
           value={draft}
-          placeholder={DEFAULT_SUWAYOMI_URL}
+          placeholder={fallback}
           onChange={setDraft}
           error={error}
-          support={`También puedes usar tu propio servidor, por ejemplo ${LAN_SUWAYOMI_URL} en tu red local.`}
+          support={support}
         />
       </DialogForm>
     </M3Dialog>
   );
 }
 
-function SuwayomiUrlRow({ ctx }: { ctx: SettingsCtx }) {
+function BridgeUrlRow({ disabled, ...props }: BridgeUrlProps & { disabled: boolean }) {
   const [open, setOpen] = useState(false);
   return (
     <>
-      <Row title="URL del puente Suwayomi" subtitle={ctx.settings?.suwayomiUrl || 'Sin configurar'} disabled={!ctx.settings} onClick={() => setOpen(true)} />
-      {open && <SuwayomiUrlDialog ctx={ctx} onClose={() => setOpen(false)} />}
+      <Row title={props.title} subtitle={props.current || 'Sin configurar'} disabled={disabled} onClick={() => setOpen(true)} />
+      {open && <BridgeUrlDialog {...props} onClose={() => setOpen(false)} />}
     </>
   );
 }
+
+const SuwayomiUrlRow = ({ ctx }: { ctx: SettingsCtx }) => (
+  <BridgeUrlRow
+    title="URL del puente Suwayomi"
+    current={ctx.settings?.suwayomiUrl ?? ''}
+    fallback={DEFAULT_SUWAYOMI_URL}
+    support={`También puedes usar tu propio servidor, por ejemplo ${LAN_SUWAYOMI_URL} en tu red local.`}
+    disabled={!ctx.settings}
+    onSave={(url) =>
+      // With its token in the same step: the core deletes the one of the previous address.
+      void ctx.save({ suwayomiUrl: url, suwayomiToken: suwayomiTokenFor(url) || customSuwayomiToken(url) }, 'URL guardada').then(() => {
+        if (ctx.settings?.suwayomiEnabled) return ctx.app.refreshExtensions(true);
+      })
+    }
+  />
+);
 
 function AuthRow({ ctx }: { ctx: SettingsCtx }) {
   const { session } = useSocial();
@@ -938,18 +972,15 @@ function AuthRow({ ctx }: { ctx: SettingsCtx }) {
   );
 }
 
-function SuwayomiTestRow({ ctx }: { ctx: SettingsCtx }) {
-  const { session } = useSocial();
-  const url = ctx.settings?.suwayomiUrl ?? '';
-  const token = suwayomiTokenFor(url, session) || customSuwayomiToken(url);
+function BridgeTestRow({ name, url, token, test }: { name: string; url: string; token: string; test: (url: string, token: string) => Promise<AnimeBridgeStatus> }) {
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<{ url: string; token: string; ok: boolean; text: string } | null>(null);
 
   const run = async () => {
     setBusy(true);
     try {
-      const r = await api().testSuwayomiConnection(url, token);
-      // The core answers «Suwayomi-Server v2.4.1 (Stable)».
+      const r = await test(url, token);
+      // The core answers «Suwayomi-Server v2.4.1 (Stable)» or «kaniyomi-anime-bridge 0.1.0».
       const version = r.version?.match(/v?\d+(?:\.\d+)+\S*/)?.[0] ?? r.version;
       const text = r.ok
         ? ['Conectado', version, r.sourceCount !== undefined && count(r.sourceCount, 'fuente', 'fuentes')].filter(Boolean).join(' · ')
@@ -965,7 +996,7 @@ function SuwayomiTestRow({ ctx }: { ctx: SettingsCtx }) {
   const shown = !busy && result?.url === url && result.token === token ? result : null;
   return (
     <Row
-      title="Probar conexión con Suwayomi"
+      title={`Probar conexión con ${name}`}
       subtitle={shown ? undefined : busy ? 'Conectando…' : 'Comprueba que el puente responde'}
       disabled={!url || busy}
       onClick={() => void run()}
@@ -978,6 +1009,70 @@ function SuwayomiTestRow({ ctx }: { ctx: SettingsCtx }) {
       )}
     </Row>
   );
+}
+
+function SuwayomiTestRow({ ctx }: { ctx: SettingsCtx }) {
+  const { session } = useSocial();
+  const url = ctx.settings?.suwayomiUrl ?? '';
+  return <BridgeTestRow name="Suwayomi" url={url} token={suwayomiTokenFor(url, session) || customSuwayomiToken(url)} test={(u, t) => api().testSuwayomiConnection(u, t)} />;
+}
+
+/* ───────────── Anime Bridge ───────────── */
+
+const AnimeBridgeUrlRow = ({ ctx }: { ctx: SettingsCtx }) => (
+  <BridgeUrlRow
+    title="URL de Anime Bridge"
+    current={ctx.settings?.animeBridgeUrl ?? ''}
+    fallback={DEFAULT_ANIME_BRIDGE_URL}
+    support="Es la dirección de tu servidor de Kaniyomi terminada en /aniyomi."
+    disabled={!ctx.settings}
+    onSave={(animeBridgeUrl) =>
+      // With its token in the same step: the session must never reach another server.
+      void ctx.save({ animeBridgeUrl, animeBridgeToken: animeBridgeTokenFor(animeBridgeUrl) }, 'URL guardada').then(() => {
+        if (ctx.settings?.animeBridgeEnabled) return ctx.app.refreshExtensions(true);
+      })
+    }
+  />
+);
+
+function AnimeBridgeAuthRow({ ctx }: { ctx: SettingsCtx }) {
+  const { session } = useSocial();
+  const [signingIn, setSigningIn] = useState(false);
+  const url = ctx.settings?.animeBridgeUrl ?? '';
+  const access = animeBridgeAccess(url, session);
+  if (access === 'login') {
+    // The login dialog signs in to the sync server: it only helps when the bridge is that server's.
+    const sameServer = hostOf(url) === hostOf(getServerUrl());
+    return (
+      <>
+        <Row
+          title="Cuenta"
+          subtitle={sameServer ? 'Inicia sesión para usar Anime Bridge' : `Pide una cuenta de ${hostOf(url)}, que no es tu servidor de sincronización`}
+          onClick={sameServer && !session ? () => setSigningIn(true) : undefined}
+        />
+        {signingIn && <LoginDialog ctx={ctx} onClose={() => setSigningIn(false)} />}
+      </>
+    );
+  }
+  return (
+    <Row
+      title="Cuenta"
+      subtitle={
+        access === 'admin'
+          ? 'Puedes ver anime con sus extensiones. Solo los administradores pueden instalarlas o quitarlas.'
+          : animeBridgeTokenFor(url, session)
+            ? 'Administrador: puedes instalar y quitar extensiones'
+            : 'Este servidor no pide una cuenta'
+      }
+      trailing={<CircleCheck size={20} aria-hidden className="shrink-0 text-jade" />}
+    />
+  );
+}
+
+function AnimeBridgeTestRow({ ctx }: { ctx: SettingsCtx }) {
+  const { session } = useSocial();
+  const url = ctx.settings?.animeBridgeUrl ?? '';
+  return <BridgeTestRow name="Anime Bridge" url={url} token={animeBridgeTokenFor(url, session)} test={(u, t) => api().testAnimeBridge(u, t)} />;
 }
 
 /* ───────────── screen ───────────── */
@@ -1060,6 +1155,27 @@ export const syncScreen: ScreenDef = {
         { kind: 'custom', title: 'Autenticación', keywords: 'suwayomi token bearer sesión cuenta', render: () => <AuthRow ctx={ctx} /> },
         { kind: 'custom', title: 'Probar conexión con Suwayomi', keywords: 'servidor puente fuentes', render: () => <SuwayomiTestRow ctx={ctx} /> },
         { kind: 'info', text: 'El puente comparte las extensiones de manga entre el PC y el móvil. En Android también puedes instalar APK de anime y manga sin él.' },
+      ]),
+      group('Anime Bridge (extensiones de anime en servidor)', [
+        {
+          kind: 'switch',
+          title: 'Activar Anime Bridge',
+          subtitle: 'Usa extensiones de anime de Aniyomi desde un servidor',
+          keywords: 'apk yuzono aniyomi servidor puente anime',
+          checked: settings?.animeBridgeEnabled ?? false,
+          disabled: !settings,
+          onChange: (v) => void ctx.save({ animeBridgeEnabled: v }).then(() => app.refreshExtensions(true)),
+        },
+        {
+          kind: 'custom',
+          title: 'URL de Anime Bridge',
+          subtitle: settings?.animeBridgeUrl,
+          keywords: 'servidor dirección puente anime',
+          render: () => <AnimeBridgeUrlRow ctx={ctx} />,
+        },
+        { kind: 'custom', title: 'Cuenta', keywords: 'anime bridge sesión administrador token', render: () => <AnimeBridgeAuthRow ctx={ctx} /> },
+        { kind: 'custom', title: 'Probar conexión con Anime Bridge', keywords: 'servidor puente fuentes anime', render: () => <AnimeBridgeTestRow ctx={ctx} /> },
+        { kind: 'info', text: 'Las extensiones instaladas en Anime Bridge aparecen en el PC y en el móvil de todas las cuentas del servidor. El vídeo se reproduce directamente desde cada sitio.' },
       ]),
     ];
   },

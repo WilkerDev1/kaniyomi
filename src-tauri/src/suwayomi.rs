@@ -5,9 +5,10 @@
 //! extra manga source with id `suwayomi:<sourceId>`. Media / chapter URLs for these sources are
 //! Suwayomi's numeric ids (as strings); page images are absolute URLs on the Suwayomi server.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use reqwest::Url;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -25,26 +26,141 @@ pub fn normalize_base_url(url: &str) -> String {
     u.trim_end_matches('/').to_string()
 }
 
-/// `(normalized base URL, bearer token)` of the Suwayomi bridge currently configured, if it
-/// needs a login. One slot is enough: the app talks to a single Suwayomi at a time.
-static BRIDGE_AUTH: std::sync::RwLock<Option<(String, String)>> = std::sync::RwLock::new(None);
+/// Base URL and bearer token of a configured bridge. Shared with [`crate::aniyomi`].
+pub(crate) struct BridgeAuth(RwLock<Option<(Url, String)>>);
 
-/// Registers (or, with an empty token, clears) the bearer token for the Suwayomi at `base`.
+impl BridgeAuth {
+    pub(crate) const fn new() -> Self {
+        Self(RwLock::new(None))
+    }
+
+    /// The base is kept without a token too, so that a 401 can be told apart from a site's.
+    pub(crate) fn set(&self, base: &str, token: &str) {
+        let next = Url::parse(base).ok().map(|base| (base, token.trim().to_owned()));
+        *self.0.write().unwrap_or_else(|p| p.into_inner()) = next;
+    }
+
+    pub(crate) fn contains(&self, url: &str) -> bool {
+        self.token_for(url).is_some()
+    }
+
+    /// Whether `url` is inside this bridge and its base is the `path` of a Kaniyomi server.
+    pub(crate) fn contains_at(&self, url: &str, path: &str) -> bool {
+        let guard = self.0.read().unwrap_or_else(|p| p.into_inner());
+        let (Some((base, _)), Ok(url)) = (guard.as_ref(), Url::parse(url)) else {
+            return false;
+        };
+        path_inside(base, &url).is_some() && crate::is_comunidad_bridge_path(base.as_str(), path)
+    }
+
+    pub(crate) fn authorization(&self, url: &str) -> Option<String> {
+        self.token_for(url).filter(|token| !token.is_empty()).map(|token| format!("Bearer {token}"))
+    }
+
+    fn token_for(&self, url: &str) -> Option<String> {
+        let guard = self.0.read().unwrap_or_else(|p| p.into_inner());
+        let (base, token) = guard.as_ref()?;
+        path_inside(base, &Url::parse(url).ok()?).map(|_| token.clone())
+    }
+
+    fn image_access(&self, url: &str) -> ImageAccess {
+        let guard = self.0.read().unwrap_or_else(|p| p.into_inner());
+        let (Some((base, token)), Ok(url)) = (guard.as_ref(), Url::parse(url)) else {
+            return ImageAccess::Plain;
+        };
+        if !path_inside(base, &url).is_some_and(is_image_path) {
+            ImageAccess::Plain
+        } else if !token.is_empty() {
+            ImageAccess::Authorized(format!("Bearer {token}"))
+        } else if needs_login(base.as_str(), token) {
+            ImageAccess::NeedsLogin
+        } else {
+            ImageAccess::Plain
+        }
+    }
+}
+
+/// The path of `url` below `base`, or `None` if it is not `base` nor something below it. Both are
+/// already parsed, which lowercases the host, drops the default port and resolves `..`, exactly as
+/// when the request is sent.
+fn path_inside<'a>(base: &Url, url: &'a Url) -> Option<&'a str> {
+    let same_origin = base.scheme() == url.scheme()
+        && base.host().is_some()
+        && base.host() == url.host()
+        && base.port_or_known_default() == url.port_or_known_default();
+    let rest = url.path().strip_prefix(base.path().trim_end_matches('/'))?;
+    (same_origin && (rest.is_empty() || rest.starts_with('/'))).then_some(rest)
+}
+
+/// Whether `path`, below the base of a Suwayomi, is one of the images it serves. Its REST API also
+/// installs and removes extensions with a plain GET, so nothing else may be asked for as an image.
+fn is_image_path(path: &str) -> bool {
+    let number = |segment: &str| !segment.is_empty() && segment.bytes().all(|b| b.is_ascii_digit());
+    let Some(path) = path.strip_prefix("/api/v1/") else {
+        return false;
+    };
+    match path.split('/').collect::<Vec<_>>()[..] {
+        ["manga", manga, "thumbnail"] => number(manga),
+        ["manga", manga, "chapter", chapter, "page", page] => number(manga) && number(chapter) && number(page),
+        ["extension", "icon", name] => is_plain_file_name(name),
+        _ => false,
+    }
+}
+
+/// Nothing encoded either: whoever receives it may decode it into a path.
+fn is_plain_file_name(segment: &str) -> bool {
+    !segment.is_empty() && segment != "." && !segment.contains("..") && !segment.contains(['%', '\\'])
+}
+
+/// One slot is enough: the app talks to a single Suwayomi at a time.
+static BRIDGE_AUTH: BridgeAuth = BridgeAuth::new();
+
+/// For the tests that set the global bridges, of any module.
+#[cfg(test)]
+pub(crate) static BRIDGE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Registers the Suwayomi at `base` and its bearer token, empty if it needs none.
 /// Called at startup and whenever the Suwayomi settings change.
 pub fn set_bridge_auth(base: &str, token: &str) {
-    let token = token.trim();
-    let next = (!token.is_empty()).then(|| (normalize_base_url(base), token.to_string()));
-    *BRIDGE_AUTH.write().unwrap_or_else(|p| p.into_inner()) = next;
+    BRIDGE_AUTH.set(&normalize_base_url(base), token);
 }
 
 /// `Authorization` value for `url`, only when it points inside the configured bridge — the
-/// token is never sent to any other host or path. Used for GraphQL calls and by the image
-/// proxy for covers and pages.
+/// token is never sent to any other host or path. Used for GraphQL calls, health checks and
+/// downloads. The image proxy uses [`image_access`].
 pub fn bridge_authorization(url: &str) -> Option<String> {
-    let guard = BRIDGE_AUTH.read().unwrap_or_else(|p| p.into_inner());
-    let (base, token) = guard.as_ref()?;
-    let inside = url.strip_prefix(base.as_str()).is_some_and(|rest| rest.starts_with('/'));
-    inside.then(|| format!("Bearer {token}"))
+    BRIDGE_AUTH.authorization(url)
+}
+
+/// How the image proxy has to ask for a URL.
+#[derive(Debug, PartialEq)]
+pub enum ImageAccess {
+    /// Not an image of the bridge, or the bridge needs no token.
+    Plain,
+    /// An image of the bridge, with its `Authorization` value.
+    Authorized(String),
+    /// An image of a Comunidad bridge, which would refuse it without a session.
+    NeedsLogin,
+}
+
+/// Only Suwayomi has images: the Anime Bridge links to those of the sites.
+pub fn image_access(url: &str) -> ImageAccess {
+    BRIDGE_AUTH.image_access(url)
+}
+
+/// Whether `base` is the Suwayomi of a Kaniyomi server, which answers 401 to everything without a
+/// session, and there is none. A Suwayomi of the LAN works without a token.
+pub fn needs_login(base: &str, token: &str) -> bool {
+    token.trim().is_empty() && crate::is_comunidad_bridge_path(&normalize_base_url(base), "/suwayomi")
+}
+
+/// Whether `url` belongs to the configured bridge, with or without a token.
+pub fn is_bridge_url(url: &str) -> bool {
+    BRIDGE_AUTH.contains(url)
+}
+
+pub fn is_comunidad_bridge_url(url: &str) -> bool {
+    BRIDGE_AUTH.contains_at(url, "/suwayomi")
 }
 
 pub fn is_suwayomi_source_id(id: &str) -> bool {
@@ -116,6 +232,12 @@ impl SuwayomiClient {
             Some(t) => Some(format!("Bearer {t}")),
             None => bridge_authorization(&endpoint),
         };
+        let login_needed = || {
+            format!("El puente Suwayomi de {base} exige una sesión de Kaniyomi: inicia sesión en Comunidad con una cuenta de ese servidor")
+        };
+        if authorization.is_none() && needs_login(&base, "") {
+            return Err(login_needed());
+        }
         let mut req = self
             .client
             .post(&endpoint)
@@ -139,9 +261,11 @@ impl SuwayomiClient {
                 }
             })?;
         if res.status() == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(format!(
-                "El puente Suwayomi de {base} exige una sesión de Kaniyomi: inicia sesión en Comunidad con una cuenta de ese servidor"
-            ));
+            return Err(if crate::is_comunidad_bridge_path(&base, "/suwayomi") {
+                login_needed()
+            } else {
+                crate::BRIDGE_TOKEN_REJECTED.into()
+            });
         }
         if !res.status().is_success() {
             return Err(format!("Suwayomi responded HTTP {}", res.status()));
@@ -478,9 +602,57 @@ mod tests {
         assert_eq!(SuwayomiClient::absolute(base, Some("")), None);
     }
 
-    /// One test owns the global bridge slot, so parallel tests cannot race on it.
+    #[test]
+    fn bridge_urls_are_compared_as_the_client_will_send_them() {
+        let bridge = BridgeAuth::new();
+        assert!(!bridge.contains("https://sync.example/suwayomi"));
+        for base in ["https://sync.example/suwayomi", "https://Sync.Example:443/suwayomi/"] {
+            bridge.set(base, "t");
+            for inside in [
+                "https://sync.example/suwayomi",
+                "https://sync.example/suwayomi/",
+                "https://sync.example/suwayomi?x=1",
+                "https://SYNC.example/suwayomi/api/v1/manga/7/thumbnail",
+                "HTTPS://sync.example:443/suwayomi/api/graphql",
+                "https://sync.example/api/../suwayomi/api/graphql",
+            ] {
+                assert_eq!(bridge.authorization(inside).as_deref(), Some("Bearer t"), "{base} {inside}");
+            }
+            for outside in [
+                "https://sync.example/",
+                "https://sync.example/api/sync/snapshot",
+                "https://sync.example/suwayomi-evil/api/graphql",
+                "https://sync.example/suwayomi/../api/sync/snapshot",
+                "https://sync.example/suwayomi/%2e%2E/api/sync/snapshot",
+                "https://sync.example/suwayomi\\..\\api",
+                "https://sync.example/Suwayomi/api/graphql",
+                "https://sync.example:8443/suwayomi/api/graphql",
+                "http://sync.example/suwayomi/api/graphql",
+                "http://sync.example:443/suwayomi/api/graphql",
+                "https://sync.example.evil.test/suwayomi/api/graphql",
+                "https://sync.example@evil.test/suwayomi/api/graphql",
+                "/suwayomi/api/graphql",
+                "",
+            ] {
+                assert_eq!(bridge.authorization(outside), None, "{base} {outside}");
+                assert!(!bridge.contains(outside), "{base} {outside}");
+            }
+        }
+        // Without a path, the whole origin is the bridge.
+        bridge.set("http://naski:4567", "t");
+        assert!(bridge.contains("http://naski:4567/") && bridge.contains("http://NASKI:4567/api/v1/x"));
+        assert!(!bridge.contains("http://naski/api/v1/x"));
+        // Without a token, it is still known which one it is.
+        bridge.set("http://naski:4567", "  ");
+        assert_eq!(bridge.authorization("http://naski:4567/api"), None);
+        assert!(bridge.contains("http://naski:4567/api"));
+        bridge.set("not a url", "t");
+        assert!(!bridge.contains("http://naski:4567/api"));
+    }
+
     #[tokio::test]
     async fn bridge_token_is_sent_only_inside_the_bridge() {
+        let _lock = BRIDGE_TEST_LOCK.lock().await;
         async fn gql(headers: axum::http::HeaderMap, Json(_): Json<Value>) -> (axum::http::StatusCode, Json<Value>) {
             match headers.get("authorization").and_then(|v| v.to_str().ok()) {
                 Some("Bearer s3cret") => (
@@ -513,7 +685,6 @@ mod tests {
         for other in [
             format!("{origin}/api/sync/snapshot"),
             format!("{base}-evil/api/graphql"),
-            base.clone(),
             "https://uploads.mangadex.org/covers/a.jpg".to_string(),
         ] {
             assert_eq!(bridge_authorization(&other), None, "{other}");

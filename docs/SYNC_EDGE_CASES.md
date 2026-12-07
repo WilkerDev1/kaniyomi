@@ -53,7 +53,7 @@ Protección contra vaciados:
 1. La misma fuente instalada → `ready`.
 2. El mismo id numérico como APK, en Suwayomi (manga) o en el puente de Anime → `auto-mapped`.
 3. La fuente nativa del mismo sitio **y el mismo idioma** → `auto-mapped`. Una fuente de MangaDex en francés no se convierte en `mangadex-en`.
-4. Suwayomi no responde → `deferred`. Sus fuentes desaparecen de la lista, pero eso no significa que falten.
+4. Suwayomi o Anime Bridge no responden → `deferred`. Sus fuentes desaparecen de la lista, pero eso no significa que falten. Sin sesión en Comunidad no se les pregunta, y el resultado lleva `login: true` para ofrecer «Iniciar sesión».
 5. Nada de lo anterior → `missing`, con las opciones posibles en este dispositivo.
 
 | Dispositivo | Manga | Anime |

@@ -38,6 +38,8 @@ export const DEFAULT_SYNC_SERVER = DEFAULT_SYNC_SERVER_URL;
 export const LAN_SYNC_SERVER_URL = 'http://naski:8787';
 /** Authenticated Suwayomi bridge on the production sync server (needs a Kaniyomi login). */
 export const DEFAULT_SUWAYOMI_URL = `${DEFAULT_SYNC_SERVER_URL}/suwayomi`;
+/** Authenticated Anime Bridge on the production sync server (needs a Kaniyomi login). */
+export const DEFAULT_ANIME_BRIDGE_URL = `${DEFAULT_SYNC_SERVER_URL}/aniyomi`;
 /** Suwayomi straight on the LAN / Tailscale (no login, only reachable at home). */
 export const LAN_SUWAYOMI_URL = 'http://naski:4567';
 
@@ -103,6 +105,26 @@ export function suwayomiTokenFor(url: string | undefined | null, session: AuthSe
   if (!session || !isSuwayomiBridgeUrl(url)) return '';
   const base = (url ?? '').trim().replace(/\/+$/, '').replace(/\/api\/graphql$/i, '');
   return base.toLowerCase() === `${normalizeServerUrl(session.serverUrl)}/suwayomi`.toLowerCase() ? session.token : '';
+}
+
+/** Same clean-up as the core (`aniyomi.rs`), which also reads '' as the default. */
+const animeBridgeBase = (url: string | undefined | null) =>
+  (url?.trim() || DEFAULT_ANIME_BRIDGE_URL).replace(/\/+$/, '').replace(/\/api(?:\/health)?$/i, '').replace(/\/+$/, '');
+
+/** Like `suwayomiTokenFor`, for the Anime Bridge (`<server>/aniyomi`). */
+export function animeBridgeTokenFor(url: string | undefined | null, session: AuthSession | null = state.session): string {
+  if (!session) return '';
+  return animeBridgeBase(url).toLowerCase() === `${normalizeServerUrl(session.serverUrl)}/aniyomi`.toLowerCase() ? session.token : '';
+}
+
+/**
+ * What this account may do with the Anime Bridge at `url`. A sync server's bridge needs a session there
+ * (`login`), and only its admins can change the extensions (others: `admin`). One without accounts is open.
+ */
+export function animeBridgeAccess(url: string | undefined | null, session: AuthSession | null = state.session): 'ok' | 'login' | 'admin' {
+  if (!/^https?:\/\/[^/]+\/aniyomi$/i.test(animeBridgeBase(url))) return 'ok';
+  if (!session || !animeBridgeTokenFor(url, session)) return 'login';
+  return session.user.role === 'admin' ? 'ok' : 'admin';
 }
 
 /* ───────────────────────── session store ───────────────────────── */

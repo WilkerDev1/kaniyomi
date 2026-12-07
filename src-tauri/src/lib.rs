@@ -6,6 +6,7 @@
 
 #[cfg(any(target_os = "android", test))]
 pub mod android;
+pub mod aniyomi;
 pub mod backup;
 pub mod db;
 pub mod downloads;
@@ -44,11 +45,12 @@ use serde_json::{json, Value};
 use tauri::{Emitter, Manager, RunEvent};
 use tokio::io::AsyncWriteExt;
 
+use crate::aniyomi::{is_aniyomi_bridge_source_id, AniyomiClient};
 use crate::db::{Database, SaveProgressInput};
 use crate::ext_host::{EventSink, ExtHost, DEFAULT_TIMEOUT};
 use crate::host_guard::{ClearMode, Cooldown, CooldownReason, HostGuard, TrafficClass};
 use crate::models::{
-    AppSettings, BackupCreateResult, BackupRestoreSummary, CategoryEntry, CustomExtensionRecord, ExternalRepoConfig,
+    AnimeBridgeStatus, AppSettings, BackupCreateResult, BackupRestoreSummary, CategoryEntry, CustomExtensionRecord, ExternalRepoConfig,
     ExternalRepoExtension, LibraryEntry, PingTarget, ProgressEntry, SuwayomiStatus,
 };
 use crate::suwayomi::{is_suwayomi_source_id, SuwayomiClient};
@@ -64,6 +66,7 @@ pub struct AppState {
     pub data_dir: PathBuf,
     pub ext_host: Arc<ExtHost>,
     pub suwayomi: SuwayomiClient,
+    pub aniyomi: AniyomiClient,
     pub http: reqwest::Client,
     pub guard: Arc<HostGuard>,
     probes: Probes,
@@ -81,6 +84,29 @@ impl AppState {
     fn user_dir(&self, settings: &AppSettings) -> PathBuf {
         expand_user_dir(&settings.user_extensions_dir, &self.default_user_dir)
     }
+}
+
+/// Whether `url` is the bridge a Kaniyomi server publishes at `expected_path` (`/suwayomi` or
+/// `/aniyomi`), which only answers to its accounts. Any other address is a server of the user.
+pub(crate) fn is_comunidad_bridge_path(url: &str, expected_path: &str) -> bool {
+    url::Url::parse(url.trim()).is_ok_and(|url| url.path().trim_end_matches('/').eq_ignore_ascii_case(expected_path))
+}
+
+/// For a 401 of a bridge that is not of a Kaniyomi server, where signing in to Comunidad does not help.
+pub(crate) const BRIDGE_TOKEN_REJECTED: &str =
+    "El servidor rechazó la autenticación (401). Revisa el token configurado en Ajustes.";
+
+/// The session token for a URL of one of the user's bridges, and only for those.
+fn bridge_authorization(url: &str) -> Option<reqwest::header::HeaderValue> {
+    let authorization = suwayomi::bridge_authorization(url).or_else(|| aniyomi::bridge_authorization(url))?;
+    let mut value = reqwest::header::HeaderValue::from_str(&authorization).ok()?;
+    value.set_sensitive(true);
+    Some(value)
+}
+
+fn set_bridge_auth(settings: &AppSettings) {
+    suwayomi::set_bridge_auth(&settings.suwayomi_url, &settings.suwayomi_token);
+    aniyomi::set_bridge_auth(&settings.anime_bridge_url, &settings.anime_bridge_token);
 }
 
 /// `~` / empty-string handling for `userExtensionsDir`.
@@ -161,8 +187,8 @@ async fn get_settings(state: tauri::State<'_, AppState>) -> CmdResult<AppSetting
 async fn update_settings(state: tauri::State<'_, AppState>, patch: Value) -> CmdResult<AppSettings> {
     let before = state.settings()?;
     let after = state.db.update_settings(&patch)?;
-    suwayomi::set_bridge_auth(&after.suwayomi_url, &after.suwayomi_token);
-    if before.suwayomi_url != after.suwayomi_url {
+    set_bridge_auth(&after);
+    if own_servers(&before) != own_servers(&after) {
         state.guard.set_own_servers(own_servers(&after));
         state.ext_host.sync_host_cooldowns().await;
     }
@@ -196,7 +222,31 @@ async fn open_extensions_folder(state: tauri::State<'_, AppState>) -> CmdResult<
 
 // ============================================================================ Extensions
 
-async fn collect_extensions(app: &tauri::AppHandle, state: &AppState, force_suwayomi: bool) -> CmdResult<Vec<Value>> {
+/// The sources of Suwayomi and of the Anime Bridge. One that is off, or that needs a session there is
+/// not, has none and is not asked.
+async fn bridge_extensions(
+    suwayomi: &SuwayomiClient,
+    aniyomi: &AniyomiClient,
+    settings: &AppSettings,
+    force: bool,
+) -> (CmdResult<Vec<Value>>, CmdResult<Vec<Value>>) {
+    let manga = async {
+        if !settings.suwayomi_enabled || suwayomi::needs_login(&settings.suwayomi_url, &settings.suwayomi_token) {
+            return Ok(Vec::new());
+        }
+        suwayomi.list_extension_metas(&settings.suwayomi_url, force).await
+    };
+    let anime = async {
+        if !settings.anime_bridge_enabled || aniyomi::needs_login(&settings.anime_bridge_url, &settings.anime_bridge_token) {
+            return Ok(Vec::new());
+        }
+        aniyomi.list_extensions(&settings.anime_bridge_url, &settings.anime_bridge_token, force).await
+    };
+    // At once, so that a server that is down makes the list wait only once.
+    tokio::join!(manga, anime)
+}
+
+async fn collect_extensions(app: &tauri::AppHandle, state: &AppState, force_bridges: bool) -> CmdResult<Vec<Value>> {
     let settings = state.settings()?;
     let states = state.db.get_extension_states()?;
     let native = state
@@ -217,10 +267,11 @@ async fn collect_extensions(app: &tauri::AppHandle, state: &AppState, force_suwa
         Err(e) => Some(e),
     };
 
-    if settings.suwayomi_enabled {
-        match state.suwayomi.list_extension_metas(&settings.suwayomi_url, force_suwayomi).await {
+    let (manga_bridge, anime_bridge) = bridge_extensions(&state.suwayomi, &state.aniyomi, &settings, force_bridges).await;
+    for (name, list) in [("suwayomi", manga_bridge), ("anime-bridge", anime_bridge)] {
+        match list {
             Ok(list) => out.extend(list),
-            Err(e) => log::warn!("[suwayomi] cannot list sources: {e}"),
+            Err(e) => log::warn!("[{name}] cannot list sources: {e}"),
         }
     }
     match apk_extension_metas(app, state, &states).await {
@@ -273,6 +324,9 @@ async fn toggle_extension(app: tauri::AppHandle, state: tauri::State<'_, AppStat
 async fn get_extension_source_code(state: tauri::State<'_, AppState>, id: String) -> CmdResult<Value> {
     if is_suwayomi_source_id(&id) {
         return Err("Suwayomi sources are compiled Kotlin extensions; there is no local source code to show".into());
+    }
+    if is_aniyomi_bridge_source_id(&id) {
+        return Err("Las fuentes del Puente de Anime son extensiones APK compiladas: no hay código fuente que mostrar".into());
     }
     state
         .ext_host
@@ -433,7 +487,9 @@ async fn uninstall_extension(state: tauri::State<'_, AppState>, id: String) -> C
     if id.trim().is_empty() {
         return Err("Extension id is required".into());
     }
-    if is_bundled_extension(&id) || is_suwayomi_source_id(&id) {
+    // The extensions of a bridge belong to all the users of the server, so here they are only hidden.
+    // `uninstall_anime_bridge_extension` is the one that removes the APK from the server.
+    if is_bundled_extension(&id) || is_suwayomi_source_id(&id) || is_aniyomi_bridge_source_id(&id) {
         return state.db.set_extension_enabled(&id, false);
     }
     let dir = state.user_dir(&state.settings()?);
@@ -720,6 +776,13 @@ async fn get_popular(app: tauri::AppHandle, state: tauri::State<'_, AppState>, s
             .fetch_source_manga(&s.suwayomi_url, &source_id, "POPULAR", i64::from(page), None)
             .await;
     }
+    if is_aniyomi_bridge_source_id(&source_id) {
+        let s = state.settings()?;
+        return state
+            .aniyomi
+            .browse(&s.anime_bridge_url, &s.anime_bridge_token, &source_id, aniyomi::Browse::Popular, page)
+            .await;
+    }
     host_op(&state, "getPopular", json!({ "sourceId": source_id, "page": page })).await
 }
 
@@ -738,6 +801,13 @@ async fn get_latest(app: tauri::AppHandle, state: tauri::State<'_, AppState>, so
         return state
             .suwayomi
             .fetch_source_manga(&s.suwayomi_url, &source_id, "LATEST", i64::from(page), None)
+            .await;
+    }
+    if is_aniyomi_bridge_source_id(&source_id) {
+        let s = state.settings()?;
+        return state
+            .aniyomi
+            .browse(&s.anime_bridge_url, &s.anime_bridge_token, &source_id, aniyomi::Browse::Latest, page)
             .await;
     }
     host_op(&state, "getLatest", json!({ "sourceId": source_id, "page": page })).await
@@ -767,6 +837,10 @@ async fn search(
             .fetch_source_manga(&s.suwayomi_url, &source_id, "SEARCH", i64::from(page), Some(&query))
             .await;
     }
+    if is_aniyomi_bridge_source_id(&source_id) {
+        let s = state.settings()?;
+        return state.aniyomi.search(&s.anime_bridge_url, &s.anime_bridge_token, &source_id, &query, page).await;
+    }
     host_op(&state, "search", json!({ "sourceId": source_id, "query": query, "page": page })).await
 }
 
@@ -782,6 +856,10 @@ async fn get_details(app: tauri::AppHandle, state: tauri::State<'_, AppState>, s
     if is_suwayomi_source_id(&source_id) {
         let s = state.settings()?;
         return state.suwayomi.get_details(&s.suwayomi_url, &source_id, &media_url).await;
+    }
+    if is_aniyomi_bridge_source_id(&source_id) {
+        let s = state.settings()?;
+        return state.aniyomi.detail(&s.anime_bridge_url, &s.anime_bridge_token, &source_id, &media_url).await;
     }
     host_op(&state, "getDetails", json!({ "sourceId": source_id, "mediaUrl": media_url })).await
 }
@@ -803,6 +881,10 @@ async fn get_chapters_or_episodes(
     if is_suwayomi_source_id(&source_id) {
         let s = state.settings()?;
         return state.suwayomi.get_chapters(&s.suwayomi_url, &source_id, &media_url).await;
+    }
+    if is_aniyomi_bridge_source_id(&source_id) {
+        let s = state.settings()?;
+        return state.aniyomi.episodes(&s.anime_bridge_url, &s.anime_bridge_token, &source_id, &media_url).await;
     }
     host_op(&state, "getChaptersOrEpisodes", json!({ "sourceId": source_id, "mediaUrl": media_url })).await
 }
@@ -897,6 +979,9 @@ async fn get_manga_pages(app: tauri::AppHandle, state: tauri::State<'_, AppState
         let s = state.settings()?;
         return state.suwayomi.get_pages(&s.suwayomi_url, &chapter_url).await;
     }
+    if is_aniyomi_bridge_source_id(&source_id) {
+        return Err("Las fuentes del Puente de Anime solo tienen anime".into());
+    }
     host_op(&state, "getMangaPages", json!({ "sourceId": source_id, "chapterUrl": chapter_url })).await
 }
 
@@ -916,6 +1001,10 @@ async fn get_anime_videos(app: tauri::AppHandle, state: tauri::State<'_, AppStat
     }
     if is_suwayomi_source_id(&source_id) {
         return Err("Suwayomi sources are manga-only".into());
+    }
+    if is_aniyomi_bridge_source_id(&source_id) {
+        let s = state.settings()?;
+        return state.aniyomi.videos(&s.anime_bridge_url, &s.anime_bridge_token, &source_id, &episode_url).await;
     }
     host_op(&state, "getAnimeVideos", json!({ "sourceId": source_id, "episodeUrl": episode_url })).await
 }
@@ -974,7 +1063,7 @@ async fn backend_source_test(app: tauri::AppHandle, state: tauri::State<'_, AppS
                     }
                 };
                 let started = Instant::now();
-                let content = if source_id.starts_with("apk-anime::") {
+                let content = if source_id.starts_with("apk-anime::") || is_aniyomi_bridge_source_id(source_id) {
                     get_anime_videos(app.clone(), state.clone(), source_id.clone(), url).await?
                 } else {
                     get_manga_pages(app.clone(), state.clone(), source_id.clone(), url).await?
@@ -994,7 +1083,7 @@ async fn backend_source_test(app: tauri::AppHandle, state: tauri::State<'_, AppS
 #[tauri::command]
 async fn run_extension_test(app: tauri::AppHandle, state: tauri::State<'_, AppState>, params: Value) -> CmdResult<Value> {
     let p: TestParams = serde_json::from_value(params.clone()).map_err(|e| format!("Invalid test parameters: {e}"))?;
-    if is_apk_source_id(&p.source_id) || is_suwayomi_source_id(&p.source_id)
+    if is_apk_source_id(&p.source_id) || is_suwayomi_source_id(&p.source_id) || is_aniyomi_bridge_source_id(&p.source_id)
         || native_sources::is_native_rust_source(&p.source_id)
     {
         return Ok(backend_source_test(app, state, &p).await);
@@ -1297,6 +1386,63 @@ async fn install_suwayomi_extension(state: tauri::State<'_, AppState>, pkg_name:
     }
 }
 
+// ============================================================================ Anime Bridge
+
+#[tauri::command]
+async fn test_anime_bridge(
+    state: tauri::State<'_, AppState>,
+    url: Option<String>,
+    token: Option<String>,
+) -> CmdResult<AnimeBridgeStatus> {
+    let url = match url.filter(|u| !u.trim().is_empty()) {
+        Some(u) => u,
+        None => state.settings()?.anime_bridge_url,
+    };
+    Ok(state.aniyomi.test_connection(&url, token.as_deref().unwrap_or_default()).await)
+}
+
+const ANIME_BRIDGE_DISABLED: &str = "Activa primero el Puente de Anime";
+
+#[tauri::command]
+async fn install_anime_bridge_extension(
+    state: tauri::State<'_, AppState>,
+    input: aniyomi::InstallRequest,
+) -> CmdResult<Value> {
+    let result: CmdResult<Vec<Value>> = async {
+        let settings = state.settings()?;
+        if !settings.anime_bridge_enabled {
+            return Err(ANIME_BRIDGE_DISABLED.into());
+        }
+        validate_apk_pkg(&input.pkg)?;
+        parse_apk_url(&input.apk_url)?;
+        let mut sources = state
+            .aniyomi
+            .install_extension(&settings.anime_bridge_url, &settings.anime_bridge_token, &input)
+            .await?;
+        let states = state.db.get_extension_states()?;
+        for meta in &mut sources {
+            let enabled = meta["id"].as_str().and_then(|id| states.get(id)).copied().unwrap_or(true);
+            meta["enabled"] = Value::Bool(enabled);
+        }
+        Ok(sources)
+    }
+    .await;
+    Ok(match result {
+        Ok(sources) => json!({ "ok": true, "pkg": input.pkg, "sources": sources }),
+        Err(error) => json!({ "ok": false, "pkg": input.pkg, "sources": [], "error": error }),
+    })
+}
+
+#[tauri::command]
+async fn uninstall_anime_bridge_extension(state: tauri::State<'_, AppState>, pkg: String) -> CmdResult<()> {
+    let settings = state.settings()?;
+    if !settings.anime_bridge_enabled {
+        return Err(ANIME_BRIDGE_DISABLED.into());
+    }
+    validate_apk_pkg(&pkg)?;
+    state.aniyomi.uninstall_extension(&settings.anime_bridge_url, &settings.anime_bridge_token, &pkg).await
+}
+
 // ============================================================================ Source health
 
 /// How long a health check speaks for its host.
@@ -1308,8 +1454,8 @@ const PROBES_AT_ONCE: usize = 3;
 const MANHWAWEB_API: &str = "https://api.manhwaweb.com/";
 
 /// Servers of the user that can be outside their LAN. The default one also hosts the sync service.
-fn own_servers(settings: &AppSettings) -> [&str; 2] {
-    [&settings.suwayomi_url, models::DEFAULT_SUWAYOMI_URL]
+fn own_servers(settings: &AppSettings) -> [&str; 3] {
+    [&settings.suwayomi_url, &settings.anime_bridge_url, models::DEFAULT_SUWAYOMI_URL]
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -1363,6 +1509,10 @@ struct ProbeTarget {
     url: url::Url,
     /// An API without a page at its root answers 404 there.
     allow_not_found: bool,
+    /// One of the services of the user's server. The others there may work when this one does not.
+    is_bridge: bool,
+    /// A bridge that would only answer 401, as nobody is signed in. It is not asked.
+    needs_login: bool,
 }
 
 impl ProbeTarget {
@@ -1376,6 +1526,8 @@ impl ProbeTarget {
         Some(Self {
             url: light.map_or_else(|| site.clone(), |url| url.parse().expect("valid URL")),
             allow_not_found: light == Some(MANHWAWEB_API),
+            is_bridge: false,
+            needs_login: false,
             site,
         })
     }
@@ -1383,22 +1535,32 @@ impl ProbeTarget {
     /// Suwayomi is the one that talks to the site, so only Suwayomi is asked.
     fn suwayomi(server: &str) -> Option<Self> {
         let server = format!("{}/", suwayomi::normalize_base_url(server));
-        Self::new(&server).map(|target| Self { allow_not_found: true, ..target })
+        Self::new(&server).map(|target| Self { allow_not_found: true, is_bridge: true, ..target })
+    }
+
+    /// Like Suwayomi, the Anime Bridge is the one that talks to the site.
+    fn anime_bridge(server: &str) -> Option<Self> {
+        Self::new(&aniyomi::health_url(server)).map(|target| Self { is_bridge: true, ..target })
     }
 
     fn host(&self) -> Option<String> {
         host_guard::normalize_host(&self.url)
     }
+
+    /// Targets with the same key share one check.
+    fn key(&self) -> Option<String> {
+        if self.is_bridge { Some(self.url.to_string()) } else { self.host() }
+    }
 }
 
-/// Recent health checks by host. Its lock is never held during a request.
+/// Recent health checks by [`ProbeTarget::key`]. Its lock is never held during a request.
 #[derive(Default)]
 struct Probes(Mutex<ProbeMemory>);
 
 #[derive(Default)]
 struct ProbeMemory {
     recent: HashMap<String, (Instant, ProbeOutcome)>,
-    /// One check at a time per host, so two at once ask only once.
+    /// One check at a time per key, so two at once ask only once.
     turns: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
     /// Times [`Probes::forget`] was called. What was being checked then is not remembered.
     forgotten: u64,
@@ -1416,6 +1578,9 @@ impl Probes {
         use futures_util::StreamExt;
 
         let paused = |target: &ProbeTarget| {
+            if target.needs_login {
+                return Some(ProbeOutcome::new("unknown", target.host(), "Inicia sesión en Comunidad para usar esta fuente"));
+            }
             [&target.site, &target.url].into_iter().find_map(|url| {
                 let key = guard.key_of(url)?;
                 let other = elsewhere.iter().find(|cooldown| cooldown.host == key).cloned();
@@ -1427,14 +1592,14 @@ impl Probes {
         // Languages and sources of one site share its check.
         let mut due = std::collections::BTreeMap::new();
         for (target, paused) in targets.iter().zip(&paused) {
-            if let (None, Some(host)) = (paused, target.host()) {
-                due.entry(host).or_insert_with(|| target.clone());
+            if let (None, Some(key)) = (paused, target.key()) {
+                due.entry(key).or_insert_with(|| target.clone());
             }
         }
         let checked: HashMap<_, _> = futures_util::stream::iter(due)
-            .map(|(host, target)| async move {
-                let outcome = self.check_host(client, guard, &host, &target).await;
-                (host, outcome)
+            .map(|(key, target)| async move {
+                let outcome = self.check_one(client, guard, &key, &target).await;
+                (key, outcome)
             })
             .buffer_unordered(PROBES_AT_ONCE)
             .collect()
@@ -1443,31 +1608,30 @@ impl Probes {
             .iter()
             .zip(paused)
             .map(|(target, paused)| {
-                let host = target.host().unwrap_or_default();
                 paused
-                    .or_else(|| checked.get(&host).cloned())
-                    .unwrap_or_else(|| ProbeOutcome::new("unknown", Some(host), "Sin comprobar"))
+                    .or_else(|| checked.get(&target.key()?).cloned())
+                    .unwrap_or_else(|| ProbeOutcome::new("unknown", target.host(), "Sin comprobar"))
             })
             .collect()
     }
 
-    async fn check_host(
+    async fn check_one(
         &self,
         client: &reqwest::Client,
         guard: &Arc<HostGuard>,
-        host: &str,
+        key: &str,
         target: &ProbeTarget,
     ) -> ProbeOutcome {
         let turn = {
             let mut memory = self.memory();
             memory.turns.retain(|_, turn| Arc::strong_count(turn) > 1);
-            memory.turns.entry(host.to_owned()).or_default().clone()
+            memory.turns.entry(key.to_owned()).or_default().clone()
         };
         let _turn = turn.lock().await;
         let forgotten = {
             let mut memory = self.memory();
             memory.recent.retain(|_, (until, _)| *until > Instant::now());
-            if let Some((_, outcome)) = memory.recent.get(host) {
+            if let Some((_, outcome)) = memory.recent.get(key) {
                 return outcome.clone();
             }
             memory.forgotten
@@ -1477,7 +1641,7 @@ impl Probes {
             let ttl = if outcome.http_status.is_some() { PROBE_TTL } else { UNREACHABLE_TTL };
             let mut memory = self.memory();
             if memory.forgotten == forgotten {
-                memory.recent.insert(host.to_owned(), (Instant::now() + ttl, outcome.clone()));
+                memory.recent.insert(key.to_owned(), (Instant::now() + ttl, outcome.clone()));
             }
         }
         outcome
@@ -1486,7 +1650,7 @@ impl Probes {
     fn forget(&self, host: Option<&str>) {
         let mut memory = self.memory();
         memory.forgotten += 1;
-        memory.recent.retain(|key, _| host.is_some_and(|host| host != key));
+        memory.recent.retain(|_, (_, outcome)| host.is_some() && outcome.host.as_deref() != host);
     }
 
     fn memory(&self) -> std::sync::MutexGuard<'_, ProbeMemory> {
@@ -1513,8 +1677,10 @@ async fn probe_url(client: &reqwest::Client, guard: &Arc<HostGuard>, target: &Pr
             .header(header::USER_AGENT, proxy::default_user_agent(&target.url))
             .header(header::ACCEPT, "text/html,application/json,*/*;q=0.8")
             .timeout(PROBE_TIMEOUT);
-        if let Some(authorization) = suwayomi::bridge_authorization(target.url.as_str()) {
-            request = request.header(header::AUTHORIZATION, authorization);
+        if target.is_bridge {
+            if let Some(authorization) = bridge_authorization(target.url.as_str()) {
+                request = request.header(header::AUTHORIZATION, authorization);
+            }
         }
         let started = Instant::now();
         let mut response = match request.send().await {
@@ -1568,25 +1734,31 @@ fn probe_targets(
     extensions: &[Value],
     extra: Vec<PingTarget>,
     disabled: impl Fn(&str) -> bool,
-    suwayomi_url: &str,
+    settings: &AppSettings,
 ) -> std::collections::BTreeMap<String, Option<ProbeTarget>> {
+    let target_of = |id: &str, origin: &Value, base_url: &str| {
+        if origin == "suwayomi" || is_suwayomi_source_id(id) {
+            let needs_login = suwayomi::needs_login(&settings.suwayomi_url, &settings.suwayomi_token);
+            ProbeTarget::suwayomi(&settings.suwayomi_url).map(|target| ProbeTarget { needs_login, ..target })
+        } else if origin == aniyomi::ANIYOMI_BRIDGE_ORIGIN || is_aniyomi_bridge_source_id(id) {
+            let needs_login = aniyomi::needs_login(&settings.anime_bridge_url, &settings.anime_bridge_token);
+            ProbeTarget::anime_bridge(&settings.anime_bridge_url).map(|target| ProbeTarget { needs_login, ..target })
+        } else {
+            ProbeTarget::new(base_url)
+        }
+    };
     let mut targets = std::collections::BTreeMap::new();
     for ext in extensions.iter().filter(|meta| meta["enabled"].as_bool().unwrap_or(true)) {
         let Some(id) = ext["id"].as_str() else { continue };
-        targets.entry(id.to_owned()).or_insert_with(|| {
-            if ext["sourceOrigin"] == "suwayomi" || is_suwayomi_source_id(id) {
-                ProbeTarget::suwayomi(suwayomi_url)
-            } else {
-                ProbeTarget::new(ext["baseUrl"].as_str().unwrap_or_default())
-            }
-        });
+        targets
+            .entry(id.to_owned())
+            .or_insert_with(|| target_of(id, &ext["sourceOrigin"], ext["baseUrl"].as_str().unwrap_or_default()));
     }
     for PingTarget { id, base_url } in extra {
         if id.is_empty() || disabled(&id) {
             continue;
         }
-        let target = if is_suwayomi_source_id(&id) { ProbeTarget::suwayomi(suwayomi_url) } else { ProbeTarget::new(&base_url) };
-        if let Some(target) = target {
+        if let Some(target) = target_of(&id, &Value::Null, &base_url) {
             targets.entry(id).or_default().get_or_insert(target);
         }
     }
@@ -1606,7 +1778,7 @@ async fn ping_extensions(
         &all,
         extra_targets.unwrap_or_default(),
         |id| states.get(id) == Some(&false),
-        &settings.suwayomi_url,
+        &settings,
     );
     let known: Vec<_> = targets.values().flatten().cloned().collect();
     let elsewhere = android_cooldowns(&app).await;
@@ -1783,7 +1955,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         AppSettings::defaults(default_user_dir.to_string_lossy().into_owned()),
     )?;
     let settings = db.get_settings()?;
-    suwayomi::set_bridge_auth(&settings.suwayomi_url, &settings.suwayomi_token);
+    set_bridge_auth(&settings);
     let guard = HostGuard::new(Some(&data_dir));
     guard.set_own_servers(own_servers(&settings));
     native_sources::init(guard.clone());
@@ -1860,6 +2032,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         data_dir,
         ext_host: ext_host.clone(),
         suwayomi: SuwayomiClient::new(),
+        aniyomi: AniyomiClient::new(),
         http,
         guard,
         probes: Probes::default(),
@@ -1973,6 +2146,9 @@ pub fn run() {
             fetch_external_repo_catalog,
             test_suwayomi_connection,
             install_suwayomi_extension,
+            test_anime_bridge,
+            install_anime_bridge_extension,
+            uninstall_anime_bridge_extension,
             ping_extensions,
             get_host_cooldowns,
             clear_host_cooldown,
@@ -2195,26 +2371,37 @@ mod tests {
     }
 
     #[test]
-    fn probe_targets_never_reach_the_sites_behind_suwayomi() {
+    fn probe_targets_never_reach_the_sites_behind_the_bridges() {
         let extensions = [
             json!({ "id": "suwayomi:1", "sourceOrigin": "suwayomi", "baseUrl": "https://content.test" }),
+            json!({ "id": "aniyomi-bridge::1", "sourceOrigin": "aniyomi-bridge", "baseUrl": "https://content.test" }),
             json!({ "id": "md-es", "baseUrl": "https://mangadex.org" }),
             json!({ "id": "mw", "baseUrl": "https://manhwaweb.com" }),
             json!({ "id": "off", "baseUrl": "https://off.test", "enabled": false }),
             json!({ "id": "empty", "baseUrl": "" }),
         ];
         let extra = |id: &str, url: &str| PingTarget { id: id.into(), base_url: url.into() };
+        let settings = AppSettings {
+            suwayomi_url: "https://mine.test/suwayomi".into(),
+            suwayomi_token: "t".into(),
+            anime_bridge_url: "https://mine.test/aniyomi/".into(),
+            ..AppSettings::defaults(String::new())
+        };
         let targets = probe_targets(
             &extensions,
             vec![
                 extra("suwayomi:2", "https://content.test"),
+                extra("aniyomi-bridge::2", "https://content.test"),
                 extra("empty", "https://late.test"),
                 extra("disabled", "https://disabled.test"),
                 extra("bad", "file:///etc/passwd"),
             ],
             |id| id == "disabled",
-            "https://mine.test/suwayomi",
+            &settings,
         );
+        let signed_out: Vec<_> =
+            targets.iter().filter(|(_, target)| target.as_ref().is_some_and(|target| target.needs_login)).map(|(id, _)| id.as_str()).collect();
+        assert_eq!(signed_out, ["aniyomi-bridge::1", "aniyomi-bridge::2"]);
         let urls: Vec<_> = targets
             .iter()
             .map(|(id, target)| (id.as_str(), target.as_ref().map_or("", |target| target.url.as_str())))
@@ -2222,6 +2409,8 @@ mod tests {
         assert_eq!(
             urls,
             [
+                ("aniyomi-bridge::1", "https://mine.test/aniyomi/api/health"),
+                ("aniyomi-bridge::2", "https://mine.test/aniyomi/api/health"),
                 ("empty", "https://late.test/"),
                 ("md-es", "https://api.mangadex.org/ping"),
                 ("mw", "https://api.manhwaweb.com/"),
@@ -2229,6 +2418,122 @@ mod tests {
                 ("suwayomi:2", "https://mine.test/suwayomi/"),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn each_bridge_of_a_server_has_its_own_check() {
+        use axum::{http::StatusCode, routing::any};
+        let site = ProbeSite::new(
+            axum::Router::new()
+                .route("/suwayomi/", any(|| async { StatusCode::NOT_FOUND }))
+                .route("/aniyomi/api/health", any(|| async { StatusCode::BAD_GATEWAY })),
+        )
+        .await;
+        let manga = ProbeTarget::suwayomi(&format!("{}/suwayomi", site.base)).unwrap();
+        let anime = ProbeTarget::anime_bridge(&format!("{}/aniyomi", site.base)).unwrap();
+        let host = anime.host();
+        let targets = [manga, anime.clone(), anime];
+        let check = || site.probes.check(&site.client, &site.guard, &targets, &[]);
+        for _ in 0..2 {
+            let statuses: Vec<_> = check().await.iter().map(|outcome| outcome.status).collect();
+            assert_eq!(statuses, ["online", "offline", "offline"]);
+        }
+        assert_eq!(site.asked().len(), 2);
+        site.probes.forget(Some("other.test"));
+        check().await;
+        assert!(site.asked().is_empty());
+        site.probes.forget(host.as_deref());
+        check().await;
+        assert_eq!(site.asked().len(), 2);
+    }
+
+    #[test]
+    fn only_the_bridges_of_a_kaniyomi_server_need_a_session() {
+        for url in ["https://k.test/suwayomi", "https://k.test/suwayomi/", " http://k.test:8787/suwayomi// "] {
+            assert!(is_comunidad_bridge_path(url, "/suwayomi"), "{url}");
+            assert!(!is_comunidad_bridge_path(url, "/aniyomi"), "{url}");
+        }
+        for url in ["http://192.168.1.5:4567", "https://k.test/suwayomi-2", "https://k.test/x/suwayomi", "https://suwayomi", "/suwayomi", ""] {
+            assert!(!is_comunidad_bridge_path(url, "/suwayomi"), "{url}");
+        }
+        assert!(suwayomi::needs_login("https://k.test/suwayomi/api/graphql", " ") && suwayomi::needs_login("", ""));
+        assert!(aniyomi::needs_login("https://k.test/aniyomi/api/health", "") && aniyomi::needs_login("", ""));
+        assert!(!suwayomi::needs_login("https://k.test/suwayomi", "t") && !suwayomi::needs_login("http://192.168.1.5:4567", ""));
+        assert!(!aniyomi::needs_login("https://k.test/aniyomi", "t") && !aniyomi::needs_login("http://192.168.1.5:4568", ""));
+    }
+
+    #[tokio::test]
+    async fn signed_out_bridges_are_never_asked_but_a_lan_server_is() {
+        use axum::{http::Uri, Json};
+        let _lock = suwayomi::BRIDGE_TEST_LOCK.lock().await;
+        let site = ProbeSite::new(axum::Router::new().fallback(|uri: Uri| async move {
+            Json(if uri.path().ends_with("/api/graphql") {
+                json!({ "data": { "sources": { "nodes": [{ "id": "1", "name": "Manga" }] } } })
+            } else {
+                json!([{ "id": "aniyomi-bridge::1", "name": "Anime" }])
+            })
+        }))
+        .await;
+        // Unlike `site.test`, this one is resolved without the client of the test.
+        let base = format!("http://127.0.0.1:{}", site.base.rsplit(':').next().unwrap());
+        let settings = |manga: &str, anime: &str, token: &str| {
+            let settings = AppSettings {
+                suwayomi_url: format!("{base}{manga}"),
+                suwayomi_token: token.into(),
+                anime_bridge_url: format!("{base}{anime}"),
+                anime_bridge_token: token.into(),
+                ..AppSettings::defaults(String::new())
+            };
+            set_bridge_auth(&settings);
+            settings
+        };
+        let (manga, anime) = (SuwayomiClient::new(), AniyomiClient::new());
+
+        for slash in ["", "/"] {
+            let signed_out = settings(&format!("/suwayomi{slash}"), &format!("/aniyomi{slash}"), "");
+            for force in [false, true] {
+                assert_eq!(bridge_extensions(&manga, &anime, &signed_out, force).await, (Ok(vec![]), Ok(vec![])));
+            }
+            let extra = ["suwayomi:1", "aniyomi-bridge::1"].map(|id| PingTarget { id: id.into(), base_url: String::new() });
+            let targets: Vec<_> = probe_targets(&[], extra.into(), |_| false, &signed_out).into_values().flatten().collect();
+            let health = site.probes.check(&site.client, &site.guard, &targets, &[]).await;
+            assert_eq!(health.len(), 2);
+            assert!(health.iter().all(|outcome| outcome.status == "unknown" && outcome.message.contains("Inicia sesión")));
+            // Nor by anything else the app asks for, which says what to do.
+            let error = manga.get_chapters(&signed_out.suwayomi_url, "suwayomi:1", "7").await.unwrap_err();
+            assert!(error.contains("inicia sesión en Comunidad"), "{error}");
+            let error = anime.episodes(&signed_out.anime_bridge_url, "", "aniyomi-bridge::1", "/a").await.unwrap_err();
+            assert!(error.contains("inicia sesión en Comunidad"), "{error}");
+        }
+        assert_eq!(site.asked(), [""; 0]);
+
+        for (open, paths) in [
+            (settings("", "", ""), ["GET /api/sources", "POST /api/graphql"]),
+            (settings("/suwayomi", "/aniyomi", "t"), ["GET /aniyomi/api/sources", "POST /suwayomi/api/graphql"]),
+        ] {
+            set_bridge_auth(&open);
+            let (manga, anime) = bridge_extensions(&manga, &anime, &open, true).await;
+            assert_eq!((manga.unwrap().len(), anime.unwrap().len()), (1, 1));
+            let mut asked = site.asked();
+            asked.sort();
+            assert_eq!(asked, paths);
+        }
+        suwayomi::set_bridge_auth("", "");
+        aniyomi::set_bridge_auth("", "");
+    }
+
+    #[test]
+    fn own_servers_include_both_bridges() {
+        let settings = AppSettings {
+            suwayomi_url: "https://manga.test/suwayomi".into(),
+            anime_bridge_url: "https://anime.test/aniyomi".into(),
+            ..AppSettings::defaults(String::new())
+        };
+        let guard = HostGuard::new(None);
+        guard.set_own_servers(own_servers(&settings));
+        let mut hosts = guard.own_hosts();
+        hosts.sort();
+        assert_eq!(hosts, ["anime.test", "kaniyomi.ishiroart.com", "manga.test"]);
     }
 
     #[test]

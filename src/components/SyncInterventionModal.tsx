@@ -144,7 +144,7 @@ export function useSyncInterventions() {
 export interface SyncInterventionModalProps {
   /** Opens the search for an equivalent in other sources. The popup closes first. */
   onMigrate: (item: MissingExtensionIntervention, query: string) => void;
-  /** Installs in the PC's Anime bridge and throws on failure. Without it that option is not offered. */
+  /** Installs in the Anime Bridge and throws on failure. Without it that option is not offered. */
   onInstallAnimeBridge?: (input: ApkExtensionInstallInput) => Promise<void>;
   /** Fresh list after an install, for the app context. */
   onExtensionsChanged?: (extensions: ExtensionMeta[]) => void;
@@ -182,7 +182,7 @@ async function install(item: MissingExtensionIntervention, action: SyncIntervent
     const res = await api().installSuwayomiExtension(action.pkg ?? '');
     if (!res.ok) throw new Error(errorMessage(res.error || `Suwayomi no pudo instalar ${item.extensionName}.`));
   } else {
-    if (!props.onInstallAnimeBridge) throw new Error('El puente de Anime no está disponible en este dispositivo.');
+    if (!props.onInstallAnimeBridge) throw new Error('Anime Bridge no está disponible: actívalo en Ajustes → Sincronización e inicia sesión como administrador.');
     await props.onInstallAnimeBridge(await findApk(item, action));
   }
 
@@ -278,13 +278,13 @@ const ICONS: Record<SyncInterventionItem['kind'], M3Icon> = {
 const WORKING: Partial<Record<SyncActionKind, string>> = {
   'install-apk': 'Descargando e instalando el APK…',
   'install-suwayomi': 'Instalando en Suwayomi…',
-  'install-anime-bridge': 'Instalando en el puente de Anime…',
+  'install-anime-bridge': 'Instalando en Anime Bridge…',
   merge: 'Combinando…',
 };
 
 const ORIGIN: Record<MissingExtensionIntervention['origin'], string> = {
   android: 'Viene de un dispositivo Android',
-  desktop: 'Viene de un ordenador con el puente de Anime',
+  desktop: 'Viene de un dispositivo con Anime Bridge',
   suwayomi: 'Viene de un dispositivo con Suwayomi',
   unknown: 'Viene de otro dispositivo',
 };

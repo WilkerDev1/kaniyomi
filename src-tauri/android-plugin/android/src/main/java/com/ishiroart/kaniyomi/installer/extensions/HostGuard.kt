@@ -289,7 +289,8 @@ class HostGuard internal constructor(
         }
     }
 
-    private inline fun waitUntil(host: String, call: Call, attempt: () -> Boolean) {
+    // Not inline: R8 keeps a standalone copy whose InlineMarker calls inside synchronized are rejected by ART.
+    private fun waitUntil(host: String, call: Call, attempt: () -> Boolean) {
         try {
             while (!attempt()) {
                 if (call.isCanceled()) throw IOException("Canceled")

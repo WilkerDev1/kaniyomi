@@ -94,13 +94,56 @@ test('sources',()=>{
   assert.deepEqual(kinds(R(ent('apk-manga::x.es.tumangaonline::9'),[],ctx())),['install-suwayomi*','migrate-search']);
   assert.deepEqual(kinds(R(ent('apk-manga::x.es.tumangaonline::9'),[],ctx({isAndroid:true,suwayomiEnabled:false}))),['install-apk*','migrate-search']);
   assert.deepEqual(kinds(R(ent('apk-anime::x.es.animemovil::9','anime'),[],ctx({animeBridgeEnabled:true}))),['install-anime-bridge*','migrate-search']);
-  const n=R(ent('apk-anime::x.es.animemovil::9','anime'),[],ctx()); assert.deepEqual(kinds(n),['migrate-search*']); assert.match(n.intervention.hint,/puente/);
+  const n=R(ent('apk-anime::x.es.animemovil::9','anime'),[],ctx()); assert.deepEqual(kinds(n),['migrate-search*']); assert.match(n.intervention.hint,/activa Anime Bridge/);
   assert.equal(R(ent('suwayomi:9'),[ext('mangadex-es')],ctx()).status,'deferred');
   const catalog=[{repoId:'',repoName:'',name:'Tachiyomi: TuManga',pkg:'x.es.tm',apk:'a.apk',apkUrl:'https://h/a.apk',lang:'es',version:'1',code:1,nsfw:false,type:'manga',sources:[{name:'TuManga',lang:'es',id:'9',baseUrl:''}]}];
   const c=R(ent('suwayomi:9'),[ext('mangadex-es')],ctx({isAndroid:true,suwayomiEnabled:false,catalog})); assert.equal(c.intervention.actions[0].apk.apkUrl,'https://h/a.apk'); assert.equal(c.intervention.extensionName,'TuManga');
   const r=run(L([]),{library:['a','b','c'].map(i=>lib(i,{sourceId:'apk-manga::x.es.tm::9'}))},{installedExtensions:[ext('mangadex-es')],context:ctx()});
   assert.equal(r.interventions.length,1); assert.equal((r.interventions[0] as any).titles.length,3);
   assert.equal(run(L([]),{library:[lib('a',{sourceId:'apk-manga::x.es.tm::9'})]},{installedExtensions:[ext('mangadex-es')],context:ctx(),snoozed:[r.interventions[0].id]}).interventions.length,0);
+});
+test('anime bridge',()=>{
+  const R=S.resolveCrossDeviceSource as any;
+  const kinds=(x:any)=>x.intervention.actions.map((a:any)=>a.kind+(a.primary?'*':''));
+  const apk=ent('apk-anime::x.es.foo::9','anime'), bridge=ent('aniyomi-bridge::9','anime'), others=[ext('jkanime-es','anime')];
+  const on=(o:any={})=>ctx({animeBridgeEnabled:true,animeBridgeOnline:true,...o});
+  const catalog=[{repoId:'',repoName:'',name:'Aniyomi: Foo',pkg:'x.es.foo',apk:'a.apk',apkUrl:'https://h/a.apk',iconUrl:'https://h/a.png',lang:'es',version:'1',code:1,nsfw:false,type:'anime',sources:[{name:'Foo',lang:'es',id:'9',baseUrl:''}]}];
+  // Android can use both places, and the phone goes first.
+  assert.deepEqual(kinds(R(apk,others,on({isAndroid:true}))),['install-apk*','install-anime-bridge','migrate-search']);
+  const found=R(bridge,others,on({catalog})); assert.deepEqual(kinds(found),['install-anime-bridge*','migrate-search']); assert.equal(found.intervention.actions[0].apk.iconUrl,'https://h/a.png');
+  assert.equal(R(bridge,[ext('apk-anime::x.es.foo::9','anime')],on({isAndroid:true})).resolvedSourceId,'apk-anime::x.es.foo::9');
+  // Unreachable is not uninstalled, but a phone can still install the APK.
+  const down=on({animeBridgeOnline:false});
+  assert.equal(R(bridge,others,down).status,'deferred'); assert.equal(R(apk,others,down).status,'deferred');
+  assert.equal(R(apk,others,{...down,isAndroid:true}).status,'missing');
+  assert.equal(R(bridge,others,ctx({animeBridgeEnabled:false,animeBridgeOnline:false})).status,'missing');
+  assert.equal(R(ent('suwayomi:9'),[ext('mangadex-es')],on({suwayomiOnline:true,animeBridgeOnline:false})).status,'missing');
+  // Without a session it cannot be asked, and only admins install.
+  const login=on({animeBridgeOnline:undefined,animeBridgeBlocked:'login'});
+  assert.equal(R(bridge,others,login).status,'deferred');
+  const l=R(apk,others,login); assert.deepEqual(kinds(l),['migrate-search*']); assert.match(l.intervention.hint,/inicia sesión/);
+  const m=R(apk,others,on({animeBridgeBlocked:'admin'})); assert.deepEqual(kinds(m),['migrate-search*']); assert.match(m.intervention.hint,/administrador/);
+});
+test('a bridge without a session asks to sign in instead of looking down',()=>{
+  const R=S.resolveCrossDeviceSource as any;
+  const kinds=(x:any)=>x.intervention.actions.map((a:any)=>a.kind);
+  const out=ctx({suwayomiBlocked:'login',animeBridgeEnabled:true,animeBridgeBlocked:'login'});
+  for(const [entry,others] of [[ent('suwayomi:9'),[ext('mangadex-es')]],[ent('aniyomi-bridge::9','anime'),[ext('jkanime-es','anime')]]] as const){
+    const signedOut=R(entry,others,out); assert.deepEqual([signedOut.status,signedOut.login],['deferred',true]); assert.match(signedOut.reason,/Inicia sesión/); assert.doesNotMatch(signedOut.reason,/no responde/);
+    const down=R(entry,others,ctx({suwayomiOnline:false,animeBridgeEnabled:true,animeBridgeOnline:false})); assert.deepEqual([down.status,down.login],['deferred',false]); assert.match(down.reason,/no responde/);
+  }
+  // Installing there would be refused too. A phone does not need it.
+  const pc=R(ent('apk-manga::x.es.foo::9'),[ext('mangadex-es')],out); assert.deepEqual(kinds(pc),['migrate-search']); assert.match(pc.intervention.hint,/inicia sesión/);
+  assert.deepEqual(kinds(R(ent('apk-manga::x.es.foo::9'),[ext('mangadex-es')],{...out,isAndroid:true})),['install-apk','migrate-search']);
+});
+test('the session only reaches the Anime Bridge of its own server',async()=>{
+  const {animeBridgeAccess:access,animeBridgeTokenFor:token,DEFAULT_ANIME_BRIDGE_URL:url}=await import('../src/lib/socialClient.ts');
+  const session=(role:string,serverUrl='https://kaniyomi.ishiroart.com')=>({token:'t',serverUrl,user:{id:'u',role}}) as any;
+  for(const same of [url,`${url}/`,`${url}/api/health`,' ']) assert.equal(token(same,session('member')),'t',same);
+  for(const other of [`${url}-evil`,'https://evil.test/aniyomi',url.replace('https:','http:'),url.replace('/aniyomi','/suwayomi')]) assert.equal(token(other,session('admin')),'',other);
+  assert.equal(token(url,null),'');
+  assert.deepEqual([access(url,null),access(url,session('admin','https://other.test')),access(url,session('member')),access(url,session('admin'))],['login','login','admin','ok']);
+  assert.equal(access('http://192.168.1.5:4568',null),'ok');
 });
 const C=(l:string,r:string,m:any={},o:any={})=>run(L([lib('a',{category:l,lastUpdatedAt:NOW-1*H,...o.l})]),{library:[lib('a',{category:r,lastUpdatedAt:NOW-2*H,...o.r})]},m);
 test('categories',()=>{

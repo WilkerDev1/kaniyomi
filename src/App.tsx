@@ -13,12 +13,12 @@ import { Spinner } from '@/components/ui';
 import { rawApi, syncAccount } from '@/lib/api';
 import { BACK_EXIT_PROMPT_EVENT, BACK_EXIT_WINDOW_MS, BACK_PRIORITY, installGlobalBackListener, useBackHandler } from '@/lib/backHandler';
 import { cn } from '@/lib/cn';
-import { useSocial } from '@/lib/socialClient';
+import { animeBridgeAccess, useSocial } from '@/lib/socialClient';
 import { LibraryView } from '@/views/LibraryView';
 import { UpdatesView, useScheduledLibraryRefresh } from '@/views/UpdatesView';
 import { BrowseView } from '@/views/BrowseView';
 import { DetailView } from '@/views/DetailView';
-import { ExtensionsView } from '@/views/ExtensionsView';
+import { ExtensionsView, installOnAnimeBridge } from '@/views/ExtensionsView';
 import { ExtensionStudioView } from '@/views/ExtensionStudioView';
 import { HistoryView } from '@/views/HistoryView';
 import { DownloadsView } from '@/views/DownloadsView';
@@ -85,10 +85,11 @@ function useShellBack() {
 
 function Shell() {
   const app = useApp();
-  const { view, detail, reader, player, isDesktop, isMobile, navigate, goBack, openSettings, openMigration, setMode, toast, refreshExtensions, bumpData } = app;
+  const { view, detail, reader, player, isDesktop, isMobile, navigate, goBack, openSettings, openMigration, setMode, toast, refreshExtensions, bumpData, settings } = app;
   const { downloadedOnly } = useMoreFlags();
   const { exitPrompt, hideExitPrompt } = useShellBack();
-  useSocial(); // `syncAccount()` follows the session
+  const { session } = useSocial(); // `syncAccount()` follows the session too
+  const canUseAnimeBridge = Boolean(settings?.animeBridgeEnabled) && animeBridgeAccess(settings?.animeBridgeUrl, session) === 'ok';
   useScheduledLibraryRefresh();
 
   // Keep visited views mounted so Explorar / Taller keep their state between hops.
@@ -219,6 +220,14 @@ function Shell() {
       <SyncInterventionModal
         account={syncAccount()}
         onMigrate={(item, query) => migrate({ type: item.type, title: query })}
+        onInstallAnimeBridge={
+          canUseAnimeBridge
+            ? async (input) => {
+                const res = await installOnAnimeBridge(input);
+                if (!res.ok) throw new Error(res.error);
+              }
+            : undefined
+        }
         onExtensionsChanged={() => void refreshExtensions()}
         onResolved={() => bumpData()}
       />

@@ -10,6 +10,7 @@
  *  - `useExtensionInstaller()`               → install / uninstall / import, owned by the host screen.
  *  - `LanguageFilterSheet`                   → the only language filter of Fuentes and Extensiones.
  *  - `RepoManagerDialog`, `SuwayomiDialog`   → dialogs of the `⋮` menu.
+ *  - `installOnAnimeBridge(input)`           → installs an anime APK on the server (no UI).
  *  - `openSourceInBrowse(sourceId, tab?)`    → asks BrowseView to open a source catalogue. The
  *    caller still has to `navigate('browse')`; it works even if BrowseView was never mounted.
  */
@@ -43,9 +44,9 @@ import {
   X,
   type LucideIcon,
 } from 'lucide-react';
-import type { ApkExtensionInstallResult, ExtensionHealth, ExtensionMeta, ExternalRepoConfig, ExternalRepoExtension, MediaType } from '@shared/types';
+import type { AnimeBridgeInstallInput, AnimeBridgeInstallResult, ApkExtensionInstallResult, ExtensionHealth, ExtensionMeta, ExternalRepoConfig, ExternalRepoExtension, MediaType } from '@shared/types';
 import { useApp } from '@/context/AppContext';
-import { DEFAULT_SUWAYOMI_URL, isSuwayomiBridgeUrl, suwayomiTokenFor, useSocial } from '@/lib/socialClient';
+import { DEFAULT_SUWAYOMI_URL, animeBridgeAccess, isSuwayomiBridgeUrl, suwayomiTokenFor, useSocial } from '@/lib/socialClient';
 import { api, errorMessage, isMobileRuntimeActive } from '@/lib/api';
 import { useApkInstallStage } from '@/lib/apkInstall';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
@@ -705,8 +706,10 @@ function hostKey(url: string): string {
   }
 }
 
-/** Sources that live outside Kaniyomi's own runtime: a Suwayomi server or an Android APK. */
-const isExternal = (e: ExtensionMeta) => e.sourceOrigin === 'suwayomi' || e.sourceOrigin === 'apk';
+/** Sources that run on a server for all its accounts: here they are only switched off. */
+const isOnServer = (e: ExtensionMeta) => e.sourceOrigin === 'suwayomi' || e.sourceOrigin === 'aniyomi-bridge';
+/** Sources that live outside Kaniyomi's own runtime: on a server or in an Android APK. */
+const isExternal = (e: ExtensionMeta) => isOnServer(e) || e.sourceOrigin === 'apk';
 const isNativeBuiltIn = (e: ExtensionMeta) => Boolean(e.isBuiltIn) && !isExternal(e);
 /** Extensions written in .ts / .js and imported by the user. */
 const isImported = (e: ExtensionMeta) => !e.isBuiltIn && !isExternal(e);
@@ -729,10 +732,10 @@ function nativeMatcher(extensions: ExtensionMeta[]): NativeMatcher {
   };
 }
 
-/** Repo entries not covered yet by an enabled native engine, an installed APK or a Suwayomi source. */
+/** Repo entries not covered yet by an enabled native engine, an APK (here or in Anime Bridge) or a Suwayomi source. */
 function notInstalled(entries: ExternalRepoExtension[], extensions: ExtensionMeta[], match: NativeMatcher): ExternalRepoExtension[] {
   const suwayomi = new Set(extensions.filter((e) => e.type === 'manga' && e.sourceOrigin === 'suwayomi').map((e) => parseSourceId(e.id).numericId));
-  const apks = new Set(extensions.filter((e) => e.sourceOrigin === 'apk').map((e) => e.apkPkg));
+  const apks = new Set(extensions.filter((e) => e.sourceOrigin === 'apk' || e.sourceOrigin === 'aniyomi-bridge').map((e) => e.apkPkg));
   return entries.filter((ext) => !apks.has(ext.pkg) && !(ext.type === 'manga' && ext.sources.some((s) => suwayomi.has(String(s.id)))) && !match(ext).some(isEnabled));
 }
 
@@ -777,6 +780,58 @@ function reloadCatalogs(): void {
   catalogCache.clear();
   catalogRequests.clear();
   repoVersionStore.set(repoVersionStore.get() + 1);
+}
+
+/** Downloads the indexes again and returns the newest entry of `pkg`. The lists on screen stay as they are. */
+async function freshRepoEntry(pkg: string, type: MediaType): Promise<ExternalRepoExtension | undefined> {
+  const repos = (await api().listExternalRepos()).filter((r) => r.enabled !== false && r.type === type);
+  const lists = await Promise.all(
+    repos.map(async ({ id }) => {
+      try {
+        const list = await api().fetchExternalRepoCatalog(id);
+        catalogCache.set(id, list);
+        return list;
+      } catch {
+        return [];
+      }
+    }),
+  );
+  return lists
+    .flat()
+    .filter((e) => e.pkg === pkg && e.apkUrl)
+    .sort((a, b) => b.code - a.code)[0];
+}
+
+/**
+ * Repositories delete the APK of the old version when they publish a new one, so an index read a while
+ * ago may point to a file that is gone (404). In that case it reads the index again and retries once.
+ */
+async function withFreshApk<I extends { pkg: string; apkUrl: string; iconUrl?: string }, R extends { ok: boolean; error?: string }>(
+  input: I,
+  type: MediaType,
+  install: (input: I) => Promise<R>,
+): Promise<R> {
+  const result = await install(input);
+  // «Cannot download extension APK: … (404 Not Found)» here, «No se pudo descargar el APK (HTTP 404)» in the bridge.
+  if (result.ok || !/\bAPK\b.*\b404\b/i.test(result.error ?? '')) return result;
+  const fresh = await freshRepoEntry(input.pkg, type).catch(() => undefined);
+  if (!fresh || fresh.apkUrl === input.apkUrl) return result;
+  const { apkUrl, version, iconUrl } = fresh;
+  return install({ ...input, apkUrl, version, iconUrl: iconUrl ?? input.iconUrl });
+}
+
+/** Installs an anime APK on the server. Failures, also an APK without sources, come back in `error`. */
+export function installOnAnimeBridge({ pkg, apkUrl, name, lang, version, iconUrl }: AnimeBridgeInstallInput): Promise<AnimeBridgeInstallResult> {
+  return withFreshApk({ pkg, apkUrl, name, lang, version, iconUrl }, 'anime', async (input) => {
+    const fail = (error: string): AnimeBridgeInstallResult => ({ ok: false, pkg, sources: [], error: stripCooldownPrefix(error) });
+    try {
+      const res = await api().installAnimeBridgeExtension(input);
+      if (!res.ok) return fail(res.error || 'Anime Bridge no dio más detalles.');
+      return res.sources.length > 0 ? res : fail('El APK no contiene ninguna fuente compatible.');
+    } catch (err) {
+      return fail(errorMessage(err));
+    }
+  });
 }
 
 /** Name of a Mihon / Aniyomi source id, if an already downloaded index knows it. */
@@ -906,18 +961,29 @@ const MAX_EXTENSION_BYTES = 512 * 1024;
 /**
  * How a repo entry gets installed here:
  *  - `native`   a built-in engine already covers the site: no APK, no account.
- *  - `apk`      Android loads the APK itself. With the bridge on, manga asks where to install it.
- *  - `suwayomi` the bridge runs it on a server (manga only).
+ *  - `apk`      Android loads the APK itself. With a bridge for its type on, it asks where to install it.
+ *  - `suwayomi`, `aniyomi-bridge` the bridge runs it on a server (manga and anime).
  *  - `none`     not on this device: explain the alternatives.
  */
-type InstallRoute = 'native' | 'apk' | 'suwayomi' | 'none';
+type InstallRoute = 'native' | 'apk' | 'suwayomi' | 'aniyomi-bridge' | 'none';
+
+type InstallPlace = 'phone' | 'server';
 
 type Notice =
   | { kind: 'where'; ext: ExternalRepoExtension }
   | { kind: 'apk'; ext: ExternalRepoExtension; reason?: string }
-  | { kind: 'apk-failed'; ext: ExternalRepoExtension; reason: string }
+  | { kind: 'apk-failed'; ext: ExternalRepoExtension; place: InstallPlace; reason: string }
   | { kind: 'uninstall'; ext: ExtensionMeta }
+  | { kind: 'uninstall-server'; ext: ExtensionMeta }
   | null;
+
+/** Why this account cannot install on the server, in words, and whether logging in would solve it. */
+interface ServerBlock {
+  hint: string;
+  login: boolean;
+}
+
+const bridgeName = (type: MediaType) => (type === 'anime' ? 'Anime Bridge' : 'Suwayomi');
 
 /**
  * Every install / uninstall path. Each one stores the list returned by the backend in the app
@@ -925,14 +991,31 @@ type Notice =
  */
 export function useExtensionInstaller() {
   const { extensions, setExtensions, settings, openSyncSettings, navigate, toast, isMobile, isDesktop, appInfo } = useApp();
-  useSocial(); // `bridgeNeedsLogin` follows the session
+  const { session } = useSocial(); // `serverBlock` follows it
   // `isDesktop` means «inside Tauri», phones included; the user agent answers before `appInfo` does.
   const isAndroid = appInfo?.platform.toLowerCase() === 'android' || (isDesktop && /android/i.test(navigator.userAgent));
   const match = useMemo(() => nativeMatcher(extensions), [extensions]);
-  const bridged = (ext: ExternalRepoExtension) => ext.type === 'manga' && Boolean(settings?.suwayomiEnabled);
-  /** The bridge of a Kaniyomi server rejects every call without a token; a plain Suwayomi does not need one. */
-  const bridgeNeedsLogin = Boolean(settings && isSuwayomiBridgeUrl(settings.suwayomiUrl) && !suwayomiTokenOf(settings.suwayomiUrl));
-  const routeOf = (ext: ExternalRepoExtension): InstallRoute => (match(ext).length > 0 ? 'native' : isAndroid ? 'apk' : bridged(ext) ? 'suwayomi' : 'none');
+  const bridged = (ext: { type: MediaType }) => Boolean(ext.type === 'manga' ? settings?.suwayomiEnabled : settings?.animeBridgeEnabled);
+  const serverBlock = (type: MediaType): ServerBlock | null => {
+    if (!settings) return null;
+    if (type === 'manga') {
+      // The bridge of a Kaniyomi server rejects every call without a token; a plain Suwayomi does not need one.
+      const needsLogin = isSuwayomiBridgeUrl(settings.suwayomiUrl) && !suwayomiTokenOf(settings.suwayomiUrl);
+      return needsLogin ? { hint: 'Inicia sesión en Comunidad para usarlo', login: true } : null;
+    }
+    const access = animeBridgeAccess(settings.animeBridgeUrl, session);
+    if (access === 'ok') return null;
+    if (access === 'admin') return { hint: 'Solo administradores pueden instalar en el servidor', login: false };
+    return session
+      ? { hint: `Tu sesión de Comunidad no es de ${hostOf(settings.animeBridgeUrl)}`, login: false }
+      : { hint: 'Inicia sesión en Comunidad para instalar en el servidor', login: true };
+  };
+  const routeOf = (ext: ExternalRepoExtension): InstallRoute => {
+    if (match(ext).length > 0) return 'native';
+    if (isAndroid) return 'apk';
+    if (!bridged(ext)) return 'none';
+    return ext.type === 'manga' ? 'suwayomi' : serverBlock('anime') ? 'none' : 'aniyomi-bridge';
+  };
   const hideNsfw = usePreference('hideNsfwSources');
   const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
   const [notice, setNotice] = useState<Notice>(null);
@@ -1007,11 +1090,13 @@ export function useExtensionInstaller() {
   const installApk = async (ext: ExternalRepoExtension) => {
     const name = repoDisplayName(ext.name);
     const { apkUrl, pkg, type, lang, version, iconUrl } = ext;
-    const res = await api()
-      .installApkExtension({ apkUrl, pkg, name, type, lang, version, iconUrl })
-      .catch((err): ApkExtensionInstallResult => ({ ok: false, installed: false, sources: [], error: errorMessage(err) }));
+    const res = await withFreshApk({ apkUrl, pkg, name, type, lang, version, iconUrl }, type, (input) =>
+      api()
+        .installApkExtension(input)
+        .catch((err): ApkExtensionInstallResult => ({ ok: false, installed: false, sources: [], error: errorMessage(err) })),
+    );
     if (!res.ok || res.sources.length === 0) {
-      setNotice({ kind: 'apk-failed', ext, reason: stripCooldownPrefix(res.error || res.message || 'El APK no contiene ninguna fuente compatible.') });
+      setNotice({ kind: 'apk-failed', ext, place: 'phone', reason: stripCooldownPrefix(res.error || res.message || 'El APK no contiene ninguna fuente compatible.') });
       return;
     }
     const ids = new Set(res.sources.map((e) => e.id));
@@ -1049,6 +1134,36 @@ export function useExtensionInstaller() {
     announce(added, `${name} instalada en Fuentes Manga`);
   };
 
+  const installAnimeOnServer = async (ext: ExternalRepoExtension) => {
+    const name = repoDisplayName(ext.name);
+    const res = await installOnAnimeBridge(ext);
+    if (!res.ok) {
+      setNotice({ kind: 'apk-failed', ext, place: 'server', reason: res.error ?? '' });
+      return;
+    }
+    const ids = new Set(res.sources.map((e) => e.id));
+    const listed = (await reload()).some((e) => ids.has(e.id));
+    if (!listed) {
+      toast(`Anime Bridge instaló ${name}, pero todavía no publica sus fuentes. Recarga en unos segundos.`, 'info');
+      return;
+    }
+    // Switched off on this device before.
+    const disabled = res.sources.filter((e) => !isEnabled(e));
+    if (disabled.length > 0) await enable(disabled);
+    announce(res.sources, `${name} instalada en Anime Bridge (${res.sources.length === 1 ? '1 fuente' : `${res.sources.length} fuentes`})`);
+  };
+
+  const installAt = (ext: ExternalRepoExtension, place: InstallPlace) =>
+    run(ext.pkg, () => (place === 'phone' ? installApk(ext) : ext.type === 'manga' ? installOnSuwayomi(ext) : installAnimeOnServer(ext)));
+
+  /** Where else an anime extension that is already installed can go. */
+  const otherPlace = (ext: ExtensionMeta): InstallPlace | null => {
+    if (ext.type !== 'anime' || !ext.apkPkg) return null;
+    const missingFrom = (origin: ExtensionMeta['sourceOrigin']) => !extensions.some((e) => e.sourceOrigin === origin && e.apkPkg === ext.apkPkg);
+    if (ext.sourceOrigin === 'aniyomi-bridge') return isAndroid && missingFrom('apk') ? 'phone' : null;
+    return ext.sourceOrigin === 'apk' && bridged(ext) && missingFrom('aniyomi-bridge') ? 'server' : null;
+  };
+
   const installRepoEntry = (ext: ExternalRepoExtension) =>
     run(ext.pkg, async () => {
       const route = routeOf(ext);
@@ -1056,6 +1171,7 @@ export function useExtensionInstaller() {
       else if (route === 'apk' && bridged(ext)) setNotice({ kind: 'where', ext });
       else if (route === 'apk') await installApk(ext);
       else if (route === 'suwayomi') await installOnSuwayomi(ext);
+      else if (route === 'aniyomi-bridge') await installAnimeOnServer(ext);
       else setNotice({ kind: 'apk', ext });
     });
 
@@ -1088,25 +1204,39 @@ export function useExtensionInstaller() {
       toast(isNativeBuiltIn(ext) ? `${ext.name} desinstalada. La tienes en Disponibles.` : `${ext.name} desactivada`);
     });
 
-  /** Sources that leave together with `ext`: one APK may publish one per language. */
-  const siblings = (ext: ExtensionMeta) => (ext.apkPkg ? extensions.filter((e) => e.apkPkg === ext.apkPkg) : [ext]);
+  /** Sources that leave together with `ext`: one APK may publish one per language. Its copy in the other place stays. */
+  const siblings = (ext: ExtensionMeta) => (ext.apkPkg ? extensions.filter((e) => e.apkPkg === ext.apkPkg && e.sourceOrigin === ext.sourceOrigin) : [ext]);
+  const unpin = (gone: ExtensionMeta[]) => pinnedStore.set(pinnedStore.get().filter((id) => !gone.some((e) => e.id === id)));
 
   const uninstall = (ext: ExtensionMeta) =>
     run(ext.id, async () => {
-      const gone = new Set(siblings(ext).map((e) => e.id));
+      const gone = siblings(ext);
       if (ext.sourceOrigin !== 'apk') await api().uninstallExtension(ext.id);
       else if (ext.apkPkg) await api().uninstallApkExtension(ext.apkPkg);
       else throw new Error(`No se sabe de qué APK viene ${ext.name}. Recarga las extensiones e inténtalo de nuevo.`);
       await reload();
-      pinnedStore.set(pinnedStore.get().filter((id) => !gone.has(id)));
+      unpin(gone);
       toast(`${ext.name} desinstalada`);
     });
 
-  /** APKs and imported files are deleted (confirmed first); the rest are only switched off. */
+  /** For every account of the server, unlike `disable`. */
+  const uninstallFromServer = (ext: ExtensionMeta) =>
+    run(ext.id, async () => {
+      const gone = siblings(ext);
+      if (!ext.apkPkg) throw new Error(`No se sabe de qué APK viene ${ext.name}. Recarga las extensiones e inténtalo de nuevo.`);
+      await api().uninstallAnimeBridgeExtension(ext.apkPkg);
+      await reload();
+      unpin(gone);
+      toast(`${ext.name} desinstalada del servidor`);
+    });
+  const canUninstallFromServer = (ext: ExtensionMeta) => ext.sourceOrigin === 'aniyomi-bridge' && Boolean(ext.apkPkg) && !serverBlock('anime');
+
+  /** APKs and imported files are deleted (confirmed first); the rest are only switched off on this device. */
   const remove = (ext: ExtensionMeta) => {
-    if (isNativeBuiltIn(ext) || ext.sourceOrigin === 'suwayomi') void disable(ext);
+    if (isNativeBuiltIn(ext) || isOnServer(ext)) void disable(ext);
     else setNotice({ kind: 'uninstall', ext });
   };
+  const removeFromServer = (ext: ExtensionMeta) => setNotice({ kind: 'uninstall-server', ext });
 
   const pickFile = () => fileRef.current?.click();
   const close = () => setNotice(null);
@@ -1151,6 +1281,36 @@ export function useExtensionInstaller() {
         Tu biblioteca y tu progreso se conservan.
       </M3Dialog>
       <M3Dialog
+        open={notice?.kind === 'uninstall-server'}
+        onClose={close}
+        icon={Trash2}
+        title={`¿Desinstalar ${notice?.kind === 'uninstall-server' ? notice.ext.name : ''} del servidor?`}
+        actions={
+          notice?.kind === 'uninstall-server' && (
+            <>
+              <M3Button onClick={close}>Cancelar</M3Button>
+              <M3Button
+                variant="danger"
+                onClick={() => {
+                  close();
+                  void uninstallFromServer(notice.ext);
+                }}
+              >
+                Desinstalar para todos
+              </M3Button>
+            </>
+          )
+        }
+      >
+        {notice?.kind === 'uninstall-server' && (
+          <p>
+            Se quitará de Anime Bridge para todas las cuentas y dispositivos del servidor
+            {siblings(notice.ext).length > 1 && `, con sus ${siblings(notice.ext).length} fuentes`}. Si solo quieres dejar de verla aquí, usa «Desactivar».
+            Las bibliotecas y el progreso se conservan.
+          </p>
+        )}
+      </M3Dialog>
+      <M3Dialog
         open={notice?.kind === 'apk-failed'}
         onClose={close}
         icon={TriangleAlert}
@@ -1159,21 +1319,21 @@ export function useExtensionInstaller() {
           notice?.kind === 'apk-failed' && (
             <>
               <M3Button onClick={close}>Cerrar</M3Button>
-              {bridged(notice.ext) && !bridgeNeedsLogin && (
+              {notice.place === 'phone' && bridged(notice.ext) && !serverBlock(notice.ext.type) && (
                 <M3Button
                   onClick={() => {
                     close();
-                    void run(notice.ext.pkg, () => installOnSuwayomi(notice.ext));
+                    void installAt(notice.ext, 'server');
                   }}
                 >
-                  Usar Suwayomi
+                  {notice.ext.type === 'manga' ? 'Usar Suwayomi' : 'Instalar en Anime Bridge'}
                 </M3Button>
               )}
               <M3Button
                 variant="tonal"
                 onClick={() => {
                   close();
-                  void run(notice.ext.pkg, () => installApk(notice.ext));
+                  void installAt(notice.ext, notice.place);
                 }}
               >
                 Reintentar
@@ -1183,30 +1343,37 @@ export function useExtensionInstaller() {
         }
       >
         <p>
-          Kaniyomi no pudo descargar o cargar este APK. Comprueba tu conexión; si vuelve a fallar, la extensión no es compatible con esta versión.
+          {notice?.kind === 'apk-failed' && notice.place === 'server'
+            ? 'Anime Bridge no pudo instalar esta extensión en el servidor.'
+            : 'Kaniyomi no pudo descargar o cargar este APK. Comprueba tu conexión; si vuelve a fallar, la extensión no es compatible con esta versión.'}
         </p>
         {notice?.kind === 'apk-failed' && <NoticeReason>{notice.reason}</NoticeReason>}
       </M3Dialog>
       <WhereDialog
         ext={notice?.kind === 'where' ? notice.ext : null}
-        needsLogin={bridgeNeedsLogin}
+        block={notice?.kind === 'where' ? serverBlock(notice.ext.type) : null}
         onClose={close}
         onLogin={() => {
           close();
           navigate('social');
         }}
-        onPick={(ext, where) => {
+        onPick={(ext, place) => {
           close();
-          void run(ext.pkg, () => (where === 'phone' ? installApk(ext) : installOnSuwayomi(ext)));
+          void installAt(ext, place);
         }}
       />
       <ApkNotice
         notice={notice?.kind === 'apk' ? notice : null}
+        block={notice?.kind === 'apk' && bridged(notice.ext) ? serverBlock(notice.ext.type) : null}
         builtIn={extensions.filter((e) => e.type === 'anime' && isNativeBuiltIn(e)).map((e) => e.name)}
         onClose={close}
         onSettings={() => {
           close();
           openSyncSettings();
+        }}
+        onLogin={() => {
+          close();
+          navigate('social');
         }}
         onImport={() => {
           close();
@@ -1216,7 +1383,7 @@ export function useExtensionInstaller() {
     </>
   );
 
-  return { busy, routeOf, installNative, installRepoEntry, pickFile, disable, remove, ui };
+  return { busy, routeOf, serverBlock, otherPlace, installNative, installRepoEntry, installAt, pickFile, disable, remove, canUninstallFromServer, removeFromServer, ui };
 }
 
 export type ExtensionInstaller = ReturnType<typeof useExtensionInstaller>;
@@ -1225,29 +1392,36 @@ function NoticeReason({ children }: { children: ReactNode }) {
   return <p className="mt-3 rounded-xl bg-(--md-on-surface)/6 px-3.5 py-2.5 text-[13px] break-words">{children}</p>;
 }
 
-/** Android with the bridge on: a manga APK can run on the phone or on the server. */
+/** Android with the bridge of its type on: an APK can run on the phone or on the server. */
 function WhereDialog({
   ext,
-  needsLogin,
+  block,
   onClose,
   onLogin,
   onPick,
 }: {
   ext: ExternalRepoExtension | null;
-  /** Suwayomi is configured but rejects us until the user logs in. */
-  needsLogin: boolean;
+  /** The bridge is on, but it would reject us. */
+  block: ServerBlock | null;
   onClose: () => void;
   onLogin: () => void;
-  onPick: (ext: ExternalRepoExtension, where: 'phone' | 'suwayomi') => void;
+  onPick: (ext: ExternalRepoExtension, place: InstallPlace) => void;
 }) {
+  const type = ext?.type ?? 'manga';
   const options = [
-    { where: 'phone', icon: Smartphone, title: 'En este teléfono (APK local)', detail: 'Funciona offline y sin depender del servidor', disabled: false },
     {
-      where: 'suwayomi',
+      place: 'phone',
+      icon: Smartphone,
+      title: 'En este teléfono (APK local)',
+      detail: type === 'anime' ? 'Recomendado · No depende del servidor' : 'Funciona offline y sin depender del servidor',
+      disabled: false,
+    },
+    {
+      place: 'server',
       icon: Cloud,
-      title: 'En Suwayomi (Móvil + PC)',
-      detail: needsLogin ? 'Inicia sesión en Comunidad para usarlo' : 'Disponible también en tu PC',
-      disabled: needsLogin,
+      title: `En ${bridgeName(type)} (Móvil + PC)`,
+      detail: block?.hint ?? 'Disponible en Móvil + PC para todas las cuentas del servidor',
+      disabled: block !== null,
     },
   ] as const;
   return (
@@ -1258,26 +1432,14 @@ function WhereDialog({
       actions={
         <>
           <M3Button onClick={onClose}>Cancelar</M3Button>
-          {needsLogin && <M3Button onClick={onLogin}>Iniciar sesión</M3Button>}
+          {block?.login && <M3Button onClick={onLogin}>Iniciar sesión</M3Button>}
         </>
       }
     >
       <ul className="flex flex-col gap-2">
-        {options.map(({ where, icon: Icon, title, detail, disabled }) => (
-          <li key={where}>
-            <button
-              type="button"
-              disabled={disabled}
-              onClick={() => ext && onPick(ext, where)}
-              className="group flex min-h-18 w-full items-center gap-4 rounded-2xl border border-(--md-outline-variant) px-4 py-3 text-left transition-colors enabled:hover:bg-(--md-on-surface)/8 enabled:active:bg-(--md-on-surface)/12"
-            >
-              <Icon size={24} aria-hidden className="shrink-0 text-(--md-primary) group-disabled:text-(--md-on-surface) group-disabled:opacity-38" />
-              {/* The reason stays at full contrast: it is what explains the disabled option. */}
-              <span className="flex min-w-0 flex-col gap-0.5">
-                <span className="text-[15.5px] text-(--md-on-surface) group-disabled:opacity-38">{title}</span>
-                <span className="text-[13px] leading-[18px] text-(--md-on-surface-variant)">{detail}</span>
-              </span>
-            </button>
+        {options.map(({ place, ...option }) => (
+          <li key={place}>
+            <OptionCard {...option} onClick={() => ext && onPick(ext, place)} />
           </li>
         ))}
       </ul>
@@ -1285,19 +1447,43 @@ function WhereDialog({
   );
 }
 
+function OptionCard({ icon: Icon, title, detail, disabled, loading, onClick }: { icon: LucideIcon; title: string; detail: string; disabled?: boolean; loading?: boolean; onClick: () => void }) {
+  const Glyph = loading ? LoaderCircle : Icon;
+  return (
+    <button
+      type="button"
+      disabled={disabled || loading}
+      onClick={onClick}
+      className="group flex min-h-18 w-full items-center gap-4 rounded-2xl border border-(--md-outline-variant) px-4 py-3 text-left transition-colors enabled:hover:bg-(--md-on-surface)/8 enabled:active:bg-(--md-on-surface)/12"
+    >
+      <Glyph size={24} aria-hidden className={cn('shrink-0 text-(--md-primary) group-disabled:text-(--md-on-surface) group-disabled:opacity-38', loading && 'animate-spin')} />
+      {/* The reason stays at full contrast: it is what explains the disabled option. */}
+      <span className="flex min-w-0 flex-col gap-0.5">
+        <span className="text-[15.5px] text-(--md-on-surface) group-disabled:opacity-38">{title}</span>
+        <span className="text-[13px] leading-[18px] text-(--md-on-surface-variant)">{detail}</span>
+      </span>
+    </button>
+  );
+}
+
 /** PC only: what to do with an Android APK that cannot be installed here. */
 function ApkNotice({
   notice,
+  block,
   builtIn,
   onClose,
   onSettings,
+  onLogin,
   onImport,
 }: {
   notice: { ext: ExternalRepoExtension; reason?: string } | null;
+  /** Why the bridge would reject us; null when it is off or it would not. */
+  block: ServerBlock | null;
   /** Names of the anime sources that ship with Kaniyomi. */
   builtIn: string[];
   onClose: () => void;
   onSettings: () => void;
+  onLogin: () => void;
   onImport: () => void;
 }) {
   const manga = notice?.ext.type === 'manga';
@@ -1312,9 +1498,13 @@ function ApkNotice({
           <M3Button icon={FileCode2} onClick={onImport}>
             Importar .ts/.js
           </M3Button>
-          {manga && (
+          {!manga && block?.login ? (
+            <M3Button variant="tonal" onClick={onLogin}>
+              Iniciar sesión
+            </M3Button>
+          ) : (
             <M3Button variant="tonal" onClick={onSettings}>
-              Ajustes de Suwayomi
+              Ajustes de {manga ? 'Suwayomi' : 'Anime Bridge'}
             </M3Button>
           )}
         </>
@@ -1326,10 +1516,18 @@ function ApkNotice({
           Comunidad si tu servidor lo pide. Las fuentes nativas integradas funcionan sin él.
         </p>
       ) : (
-        <p>
-          En Kaniyomi para Android se instala con un toque, pero los APK de anime no funcionan en el PC. Aquí puedes usar las fuentes de anime
-          integradas{builtIn.length > 0 && ` (${builtIn.join(', ')})`} o importar una extensión .ts/.js.
-        </p>
+        <>
+          <p>
+            En Kaniyomi para Android se instala con un toque. En el PC la ejecuta Anime Bridge, en tu servidor:{' '}
+            {block
+              ? 'un administrador tiene que instalarla allí, y entonces aparecerá aquí sola.'
+              : 'actívalo en Ajustes → Sincronización e inicia sesión en Comunidad.'}
+          </p>
+          {block && <NoticeReason>{block.hint}</NoticeReason>}
+          <p className="mt-3">
+            Sin él puedes usar las fuentes de anime integradas{builtIn.length > 0 && ` (${builtIn.join(', ')})`} o importar una extensión .ts/.js.
+          </p>
+        </>
       )}
       {notice?.reason && <NoticeReason>El puente está activado, pero no responde: {notice.reason}</NoticeReason>}
     </M3Dialog>
@@ -1403,6 +1601,9 @@ export function ExtensionsPanel({
   const hiddenNsfw = matching.length - repoList.length;
 
   const info = infoId ? extensions.find((e) => e.id === infoId) : undefined;
+  // Without its repository there is no APK to install in the other place.
+  const infoEntry = info?.apkPkg ? catalog.entries.find((e) => e.pkg === info.apkPkg) : undefined;
+  const otherPlace = info && infoEntry ? installer.otherPlace(info) : null;
 
   return (
     <div className="mx-auto w-full max-w-[920px] pb-10">
@@ -1436,6 +1637,7 @@ export function ExtensionsPanel({
               ext={ext}
               health={extensionHealth[ext.id]}
               busy={installer.busy.has(ext.id)}
+              installing={installer.busy.has(ext.apkPkg ?? '')}
               onInfo={() => setInfoId(ext.id)}
               onOpen={() => onOpenSource(ext.id)}
               onSettings={() => onSourceSettings(ext.id)}
@@ -1523,6 +1725,26 @@ export function ExtensionsPanel({
         onToggle={(on) => {
           if (info) void (on ? installer.installNative(info) : installer.disable(info));
         }}
+        other={
+          otherPlace &&
+          infoEntry && {
+            place: otherPlace,
+            block: otherPlace === 'server' ? installer.serverBlock('anime') : null,
+            busy: installer.busy.has(infoEntry.pkg),
+            onInstall: () => {
+              setInfoId(null);
+              void installer.installAt(infoEntry, otherPlace);
+            },
+          }
+        }
+        onRemoveFromServer={
+          info && installer.canUninstallFromServer(info)
+            ? () => {
+                setInfoId(null);
+                installer.removeFromServer(info);
+              }
+            : undefined
+        }
       />
     </div>
   );
@@ -1554,6 +1776,25 @@ function RowSkeletons() {
       ))}
     </div>
   );
+}
+
+/** Where a source that is not native runs. The same one can be installed on the phone and on the server. */
+export const externalOrigin = ({ sourceOrigin }: ExtensionMeta): string | undefined =>
+  sourceOrigin === 'apk' ? 'APK' : sourceOrigin === 'aniyomi-bridge' ? 'Anime Bridge' : sourceOrigin === 'suwayomi' ? 'Suwayomi' : undefined;
+
+/** Name for screen readers, where two sources with the same name must not sound the same. */
+export const spokenName = (ext: ExtensionMeta) => {
+  const origin = externalOrigin(ext);
+  return origin ? `${ext.name} (${origin})` : ext.name;
+};
+
+function Badge({ children }: { children: ReactNode }) {
+  return <span className="inline-flex h-[18px] shrink-0 items-center rounded-full border border-(--md-outline-variant) px-1.5 text-[11px] font-medium">{children}</span>;
+}
+
+export function OriginBadge({ ext }: { ext: ExtensionMeta }) {
+  const origin = externalOrigin(ext);
+  return origin ? <Badge>{origin}</Badge> : null;
 }
 
 function ExtensionRow({
@@ -1597,9 +1838,7 @@ function ExtensionRow({
           ) : (
             <span className="max-w-full truncate">{meta}</span>
           )}
-          {badge && !progress && (
-            <span className="inline-flex h-[18px] shrink-0 items-center rounded-full border border-(--md-outline-variant) px-1.5 text-[11px] font-medium">{badge}</span>
-          )}
+          {badge && !progress && <Badge>{badge}</Badge>}
           {flag && <span className="shrink-0 text-(--md-error)">{flag}</span>}
           <HealthPill health={health} />
         </span>
@@ -1623,6 +1862,7 @@ function ExtensionRow({
 
 function originLabel(ext: ExtensionMeta): string {
   if (ext.sourceOrigin === 'suwayomi') return 'Instalada (Suwayomi)';
+  if (ext.sourceOrigin === 'aniyomi-bridge') return `${ext.version} · Anime Bridge`;
   return isImported(ext) ? `${ext.version} · Importada` : ext.version;
 }
 
@@ -1630,6 +1870,7 @@ function InstalledRow({
   ext,
   health,
   busy,
+  installing,
   onInfo,
   onOpen,
   onSettings,
@@ -1639,6 +1880,8 @@ function InstalledRow({
   ext: ExtensionMeta;
   health?: ExtensionHealth;
   busy: boolean;
+  /** Being installed in its other place (phone or server). */
+  installing: boolean;
   onInfo: () => void;
   onOpen: () => void;
   onSettings: () => void;
@@ -1646,15 +1889,17 @@ function InstalledRow({
   onRemove: () => void;
 }) {
   const on = isEnabled(ext);
-  const suwayomi = ext.sourceOrigin === 'suwayomi';
-  const apk = ext.sourceOrigin === 'apk';
+  const server = isOnServer(ext);
+  const apk = ext.sourceOrigin === 'apk' || ext.sourceOrigin === 'aniyomi-bridge';
+  const stage = useApkInstallStage(ext.apkPkg, installing);
   return (
     <ExtensionRow
       glyph={<SourceGlyph ext={ext} />}
       name={ext.name}
       nsfw={ext.nsfw}
       meta={`${originLabel(ext)} · ${langName(ext.lang)}`}
-      badge={apk ? 'APK' : undefined}
+      badge={ext.sourceOrigin === 'apk' ? 'APK' : ext.sourceOrigin === 'aniyomi-bridge' ? 'Servidor' : undefined}
+      progress={installing ? (stage ?? 'Instalando…') : null}
       flag={on ? undefined : 'DESACTIVADA'}
       health={on ? health : undefined}
       onClick={onInfo}
@@ -1674,11 +1919,11 @@ function InstalledRow({
             </M3Button>
           )}
           {ext.configurable && <M3IconButton icon={Settings} size={19} label={`Ajustes de ${ext.name}`} onClick={onSettings} />}
-          {(on || !suwayomi) && (
+          {(on || !server) && (
             <M3IconButton
-              icon={suwayomi ? Power : Trash2}
+              icon={server ? Power : Trash2}
               size={19}
-              label={suwayomi ? `Desactivar ${ext.name}` : `Desinstalar ${ext.name}`}
+              label={server ? `Desactivar ${ext.name}` : `Desinstalar ${ext.name}`}
               spinning={busy && on}
               disabled={busy}
               onClick={onRemove}
@@ -1690,7 +1935,7 @@ function InstalledRow({
   );
 }
 
-const ROUTE_BADGE: Record<InstallRoute, string | undefined> = { native: undefined, apk: undefined, suwayomi: 'Vía Suwayomi', none: 'APK Android' };
+const ROUTE_BADGE: Record<InstallRoute, string | undefined> = { native: undefined, apk: undefined, suwayomi: 'Vía Suwayomi', 'aniyomi-bridge': 'Vía Anime Bridge', none: undefined };
 
 function RepoRow({ ext, busy, route, onInstall }: { ext: ExternalRepoExtension; busy: boolean; route: InstallRoute; onInstall: () => void }) {
   const { imageUrl, toast } = useApp();
@@ -1698,15 +1943,15 @@ function RepoRow({ ext, busy, route, onInstall }: { ext: ExternalRepoExtension; 
   const stage = useApkInstallStage(ext.pkg, busy);
   return (
     <ExtensionRow
-      progress={stage}
+      progress={stage ?? (busy && route === 'aniyomi-bridge' ? 'Instalando en Anime Bridge…' : null)}
       glyph={<GlyphImage src={ext.iconUrl ? imageUrl(ext.iconUrl) : ''} name={name} className="size-10 rounded-lg text-[13px]" />}
       name={name}
       nsfw={ext.nsfw}
       meta={`${ext.version} · ${langName(ext.lang)}${route === 'native' ? ' · Motor nativo' : ''}`}
-      badge={route === 'none' && ext.type === 'manga' ? 'Requiere Suwayomi' : ROUTE_BADGE[route]}
+      badge={route === 'none' ? `Requiere ${bridgeName(ext.type)}` : ROUTE_BADGE[route]}
       trailing={
         <>
-          {ext.apkUrl && (route === 'suwayomi' || route === 'none') && (
+          {ext.apkUrl && route !== 'native' && route !== 'apk' && (
             <M3IconButton
               icon={ExternalLink}
               size={18}
@@ -1736,6 +1981,8 @@ function ExtensionInfoDialog({
   onOpen,
   onSettings,
   onToggle,
+  other,
+  onRemoveFromServer,
 }: {
   ext?: ExtensionMeta;
   busy: boolean;
@@ -1743,6 +1990,10 @@ function ExtensionInfoDialog({
   onOpen: () => void;
   onSettings: () => void;
   onToggle: (on: boolean) => void;
+  /** The place it can also be installed in. */
+  other: { place: InstallPlace; block: ServerBlock | null; busy: boolean; onInstall: () => void } | null | undefined;
+  /** Only for admins of the server it runs on. */
+  onRemoveFromServer?: () => void;
 }) {
   const { extensionHealth, inspectExtension, isMobile, toast } = useApp();
   const health = ext && isEnabled(ext) ? extensionHealth[ext.id] : undefined;
@@ -1752,6 +2003,8 @@ function ExtensionInfoDialog({
   const on = isEnabled(ext);
   const rows: Array<[string, string]> = [
     ['Versión', ext.sourceOrigin === 'suwayomi' ? 'Gestionada por Suwayomi' : ext.version],
+    ...(ext.sourceOrigin === 'apk' ? [['Instalada en', 'Este teléfono (APK)'] as [string, string]] : []),
+    ...(ext.sourceOrigin === 'aniyomi-bridge' ? [['Instalada en', 'Servidor (Anime Bridge)'] as [string, string]] : []),
     ['Idioma', langName(ext.lang)],
     ['Sitio', hostOf(ext.baseUrl) || 'Sin URL'],
     ['Estado', on ? healthLabel(health, now) : 'Desactivada'],
@@ -1800,6 +2053,21 @@ function ExtensionInfoDialog({
         Mostrar en Fuentes
         <Switch checked={on} disabled={busy} onChange={onToggle} label={`Mostrar ${ext.name} en Fuentes`} />
       </div>
+      {(other || onRemoveFromServer) && (
+        <div className="mt-4 flex flex-col gap-2">
+          {other && (
+            <OptionCard
+              icon={other.place === 'phone' ? Smartphone : Cloud}
+              title={other.place === 'phone' ? 'Instalar también en este teléfono' : 'Instalar también en Anime Bridge'}
+              detail={other.block?.hint ?? (other.place === 'phone' ? 'Como APK local: no depende del servidor' : 'Disponible también en tu PC')}
+              disabled={other.block !== null}
+              loading={other.busy}
+              onClick={other.onInstall}
+            />
+          )}
+          {onRemoveFromServer && <OptionCard icon={Trash2} title="Desinstalar del servidor" detail="La quita para todas las cuentas. Para dejar de verla solo aquí, desactívala" disabled={busy} onClick={onRemoveFromServer} />}
+        </div>
+      )}
     </M3Dialog>
   );
 }
@@ -1921,7 +2189,7 @@ function SuwayomiDialogBody({ onClose }: { onClose: () => void }) {
   const save = async (suwayomiEnabled: boolean) => {
     setBusy('save');
     try {
-      await updateSettings({ suwayomiEnabled, suwayomiUrl: url.trim() });
+      await updateSettings({ suwayomiEnabled, suwayomiUrl: url.trim(), suwayomiToken: suwayomiTokenOf(url) });
       await refreshExtensions(true);
       toast(suwayomiEnabled ? 'Puente Suwayomi activado' : 'Puente Suwayomi desactivado', 'success');
     } finally {

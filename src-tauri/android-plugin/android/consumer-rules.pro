@@ -42,6 +42,15 @@
     rx.internal.util.atomic.LinkedQueueNode consumerNode;
 }
 
+# Compiler markers that do nothing. R8 leaves them in the standalone copies of inline functions, and
+# ART rejects the class if one is inside a monitor block without a catch-all.
+-assumenosideeffects class kotlin.jvm.internal.InlineMarker {
+    public static void finallyStart(int);
+    public static void finallyEnd(int);
+    public static void mark(int);
+    public static void mark(java.lang.String);
+}
+
 # Optional or compile-only dependencies of the libraries above.
 -dontwarn sun.misc.**
 -dontwarn org.jspecify.annotations.**

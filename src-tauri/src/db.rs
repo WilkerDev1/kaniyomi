@@ -277,11 +277,16 @@ impl Database {
     // ------------------------------------------------------------------ settings
 
     pub fn get_settings(&self) -> DbResult<AppSettings> {
-        let stored: Vec<(String, String)> = self.with(|c| {
-            let mut stmt = c.prepare("SELECT key, value FROM settings")?;
+        self.read_settings(&self.conn.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    fn read_settings(&self, conn: &Connection) -> DbResult<AppSettings> {
+        let read = || {
+            let mut stmt = conn.prepare("SELECT key, value FROM settings")?;
             let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            rows.collect()
-        })?;
+            rows.collect::<rusqlite::Result<Vec<(String, String)>>>()
+        };
+        let stored = read().map_err(sql_err)?;
         let mut merged = match serde_json::to_value(&self.defaults) {
             Ok(Value::Object(m)) => m,
             _ => Map::new(),
@@ -305,11 +310,15 @@ impl Database {
         serde_json::from_value(Value::Object(merged)).map_err(|e| format!("Invalid settings: {e}"))
     }
 
+    /// A bridge token only goes to the server it was saved for: changing the address of a bridge
+    /// without giving its new token also deletes the old one, in the same transaction.
     pub fn update_settings(&self, patch: &Value) -> DbResult<AppSettings> {
         let Some(patch) = patch.as_object() else {
             return Err("updateSettings: patch must be an object".into());
         };
-        let current = self.get_settings()?;
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = conn.unchecked_transaction().map_err(sql_err)?;
+        let current = self.read_settings(&tx)?;
         let mut merged = match serde_json::to_value(&current) {
             Ok(Value::Object(m)) => m,
             _ => Map::new(),
@@ -325,19 +334,38 @@ impl Database {
             merged.insert(key.clone(), value.clone());
             changes.push((key.clone(), value.to_string()));
         }
-        let validated: AppSettings = serde_json::from_value(Value::Object(merged))
+        let mut validated: AppSettings = serde_json::from_value(Value::Object(merged))
             .map_err(|e| format!("Invalid setting value: {e}"))?;
-        self.with(|c| {
-            let tx = c.unchecked_transaction()?;
-            for (k, v) in &changes {
-                tx.execute(
-                    "INSERT INTO settings (key, value) VALUES (?1, ?2)
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    params![k, v],
-                )?;
+        let moved = {
+            use crate::{aniyomi, suwayomi};
+            [
+                (
+                    "suwayomiToken",
+                    suwayomi::normalize_base_url(&current.suwayomi_url) != suwayomi::normalize_base_url(&validated.suwayomi_url),
+                    &mut validated.suwayomi_token,
+                ),
+                (
+                    "animeBridgeToken",
+                    aniyomi::normalize_base_url(&current.anime_bridge_url) != aniyomi::normalize_base_url(&validated.anime_bridge_url),
+                    &mut validated.anime_bridge_token,
+                ),
+            ]
+        };
+        for (key, moved, token) in moved {
+            if moved && patch.get(key).map_or(true, Value::is_null) {
+                token.clear();
+                changes.push((key.into(), Value::String(String::new()).to_string()));
             }
-            tx.commit()
-        })?;
+        }
+        for (k, v) in &changes {
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![k, v],
+            )
+            .map_err(sql_err)?;
+        }
+        tx.commit().map_err(sql_err)?;
         Ok(validated)
     }
 
@@ -1436,6 +1464,41 @@ mod tests {
         assert!(db.update_settings(&json!({ "nope": 1 })).is_err());
         assert!(db.update_settings(&json!({ "proxyPort": "abc" })).is_err());
         assert_eq!(db.get_settings().unwrap().proxy_port, 47821);
+    }
+
+    #[test]
+    fn a_bridge_token_never_outlives_the_address_it_was_saved_for() {
+        let db = db();
+        let tokens = |s: &AppSettings| (s.suwayomi_token.clone(), s.anime_bridge_token.clone());
+        let update = |patch: Value| {
+            let returned = db.update_settings(&patch).unwrap();
+            assert_eq!(returned, db.get_settings().unwrap(), "{patch}");
+            tokens(&returned)
+        };
+        let pair = |manga: &str, anime: &str| (manga.to_owned(), anime.to_owned());
+        let sign_in = json!({ "suwayomiToken": "m", "animeBridgeToken": "a" });
+
+        assert_eq!(update(sign_in.clone()), pair("m", "a"));
+        // The same server, or something else.
+        assert_eq!(update(json!({ "suwayomiUrl": format!("{DEFAULT_SUWAYOMI_URL}/"), "readerMode": "single" })), pair("m", "a"));
+        // Each bridge loses only its own.
+        assert_eq!(update(json!({ "suwayomiUrl": "https://other.test/suwayomi" })), pair("", "a"));
+        assert_eq!(update(sign_in.clone()), pair("m", "a"));
+        assert_eq!(update(json!({ "animeBridgeUrl": "https://other.test/aniyomi" })), pair("m", ""));
+        // `null` is the same as not giving it.
+        assert_eq!(update(sign_in), pair("m", "a"));
+        assert_eq!(update(json!({ "suwayomiUrl": "http://192.168.1.5:4567", "suwayomiToken": null })), pair("", "a"));
+        // With the new address comes its token.
+        assert_eq!(
+            update(json!({
+                "suwayomiUrl": "https://new.test/suwayomi", "suwayomiToken": "m2",
+                "animeBridgeUrl": "https://new.test/aniyomi", "animeBridgeToken": "a2",
+            })),
+            pair("m2", "a2")
+        );
+        // A patch that is refused changes neither.
+        assert!(db.update_settings(&json!({ "suwayomiUrl": "https://bad.test/suwayomi", "proxyPort": "x" })).is_err());
+        assert_eq!(tokens(&db.get_settings().unwrap()), pair("m2", "a2"));
     }
 
     #[test]

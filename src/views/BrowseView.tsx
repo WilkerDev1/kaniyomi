@@ -41,10 +41,12 @@ import {
   M3Tabs,
   M3TopBar,
   openSourceStore,
+  OriginBadge,
   pinnedStore,
   RepoManagerDialog,
   SectionHeader,
   SourceGlyph,
+  spokenName,
   SuwayomiDialog,
   useExtensionInstaller,
   useLangFilterActive,
@@ -316,20 +318,21 @@ function SourcesPanel({
                       <span className="truncate text-[15.5px] text-(--md-on-surface)">{ext.name}</span>
                       <span className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-[12.5px] text-(--md-on-surface-variant)">
                         <span className="max-w-full truncate">{langName(ext.lang)}</span>
+                        <OriginBadge ext={ext} />
                         {ext.nsfw && <span className="shrink-0 text-(--md-error)">+18</span>}
                         <HealthPill health={extensionHealth[ext.id]} />
                       </span>
                     </span>
                   </button>
                   {ext.supportsLatest && (
-                    <M3Button label={`Últimos de ${ext.name}`} onClick={() => onOpen(ext.id, 'latest')}>
+                    <M3Button label={`Últimos de ${spokenName(ext)}`} onClick={() => onOpen(ext.id, 'latest')}>
                       Últimos
                     </M3Button>
                   )}
                   <button
                     type="button"
                     aria-pressed={isPinned}
-                    aria-label={isPinned ? `Desfijar ${ext.name}` : `Fijar ${ext.name}`}
+                    aria-label={`${isPinned ? 'Desfijar' : 'Fijar'} ${spokenName(ext)}`}
                     title={isPinned ? 'Desfijar' : 'Fijar'}
                     onClick={() => pinnedStore.set(isPinned ? pinned.filter((id) => id !== ext.id) : [...pinned, ext.id])}
                     className={cn('flex size-11 shrink-0 items-center justify-center rounded-full hover:bg-(--md-on-surface)/8', isPinned ? 'text-(--md-primary)' : 'text-(--md-on-surface-variant)')}
@@ -454,7 +457,7 @@ function CatalogScreen({
           title={source.name}
           subtitle={
             <span className="flex items-center gap-1.5">
-              {langName(source.lang)} <HealthPill health={extensionHealth[source.id]} />
+              {langName(source.lang)} <OriginBadge ext={source} /> <HealthPill health={extensionHealth[source.id]} />
             </span>
           }
           onBack={onBack}
@@ -464,7 +467,7 @@ function CatalogScreen({
         </M3TopBar>
       )}
       <M3Tabs<CatalogTab>
-        label={`Catálogo de ${source.name}`}
+        label={`Catálogo de ${spokenName(source)}`}
         value={tab}
         onChange={setTab}
         tabs={[
@@ -612,12 +615,13 @@ function GlobalSearchScreen({
           rows.map((source) => {
             const result = results[source.id];
             return (
-              <section key={source.id} aria-label={source.name}>
+              <section key={source.id} aria-label={spokenName(source)}>
                 <button type="button" onClick={() => onOpenSource(source.id, submitted)} className="flex min-h-14 w-full items-center gap-3 px-4 text-left hover:bg-(--md-on-surface)/4 focus-visible:-outline-offset-2">
                   <span className="flex min-w-0 flex-1 flex-col">
                     <span className="truncate text-[15.5px] text-(--md-on-surface)">{source.name}</span>
                     <span className="flex items-center gap-1.5 text-[12.5px] text-(--md-on-surface-variant)">
                       {langName(source.lang)} · {source.type === 'anime' ? 'Anime' : 'Manga'}
+                      <OriginBadge ext={source} />
                       {result?.status === 'paused' && extensionHealth[source.id]?.status === 'cooldown' && <HealthPill health={extensionHealth[source.id]} />}
                     </span>
                   </span>
@@ -633,11 +637,11 @@ function GlobalSearchScreen({
                   <div className="flex items-center gap-2 px-4 pb-2 text-[13px] text-(--md-on-surface-variant)">
                     <span className="line-clamp-2 min-w-0 flex-1 break-words">{result.error}</span>
                     {source.configurable && needsSettings(result.error) ? (
-                      <M3Button icon={Settings} label={`Abrir los ajustes de ${source.name}`} onClick={() => onSettings(source.id)}>
+                      <M3Button icon={Settings} label={`Abrir los ajustes de ${spokenName(source)}`} onClick={() => onSettings(source.id)}>
                         Ajustes
                       </M3Button>
                     ) : (
-                      <M3Button icon={RefreshCw} label={`Reintentar en ${source.name}`} onClick={() => void retry(source.id)}>
+                      <M3Button icon={RefreshCw} label={`Reintentar en ${spokenName(source)}`} onClick={() => void retry(source.id)}>
                         Reintentar
                       </M3Button>
                     )}

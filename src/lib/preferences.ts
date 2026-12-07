@@ -385,6 +385,8 @@ export const BACKEND_SETTING_KEYS = [
   'playerAutoNext',
   'suwayomiEnabled',
   'suwayomiUrl',
+  'animeBridgeEnabled',
+  'animeBridgeUrl',
   'userExtensionsDir',
   'proxyPort',
 ] as const satisfies ReadonlyArray<keyof AppSettings>;

@@ -69,7 +69,7 @@ const PRIVACY = `Kaniyomi guarda tu biblioteca, tu historial y tus preferencias 
 
 - **Kaniyomi Sync y Comunidad.** Solo si inicias sesión: tu biblioteca, progreso, repositorios y perfil se envían al servidor que hayas configurado.
 - **AniList y MyAnimeList.** Solo si los conectas: reciben el progreso de las obras que vinculas. Los tokens se guardan en este dispositivo.
-- **Suwayomi.** Solo si lo activas: las peticiones pasan por el servidor que indiques.
+- **Suwayomi y Anime Bridge.** Vienen activados, pero los del servidor de Kaniyomi solo se usan cuando inicias sesión en Comunidad. Si indicas la dirección de un servidor propio, se usa directamente. Ejecutan extensiones en el servidor, que ve lo que buscas y las obras que abres con ellas. Las páginas de manga de Suwayomi pasan por el servidor; el vídeo no: llega a tu dispositivo directamente desde cada sitio. Puedes desactivarlos en Ajustes → Sincronización.
 
 ### Tus datos
 
