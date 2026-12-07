@@ -7,8 +7,11 @@ import type { Community, useFriendActions } from './useCommunity';
 
 const plural = (n: number, one: string, many: string) => `${formatCount(n)} ${n === 1 ? one : many}`;
 
-/** Second line for someone who is not reading right now. The @handle lives in their profile. */
-export function librarySummary(user: UserProfile): string {
+/** Second line for a friend: what they are on right now, or else their library. The @handle lives in their profile. */
+export function friendStatus(user: UserProfile): string {
+  const activity = user.currentlyActive;
+  // The server keeps the last title forever; only a recent one is «now».
+  if (activity && isLive(activity)) return `${activity.type === 'manga' ? 'Leyendo' : 'Viendo'} ${activity.title}`;
   if (user.shareStats === false) return 'Estadísticas privadas';
   return `${plural(user.stats.mangaInLibrary, 'manga', 'mangas')} · ${plural(user.stats.animeInLibrary, 'anime', 'animes')}`;
 }
@@ -71,19 +74,15 @@ export function FriendsTab({
         <section className={grouped ? undefined : 'pt-2'}>
           {grouped && <M3SectionHeader>Tus amigos</M3SectionHeader>}
           <div className="grid min-[840px]:grid-cols-2">
-            {accepted.map((f) => {
-              const activity = f.user.currentlyActive;
-              const live = isLive(activity);
-              return (
-                <M3ListItem
-                  key={f.friendshipId}
-                  leading={<Avatar url={f.user.avatarUrl} name={f.user.displayName} size={48} live={live} />}
-                  title={f.user.displayName}
-                  subtitle={live && activity ? `${activity.type === 'manga' ? 'Leyendo' : 'Viendo'} ${activity.title}` : librarySummary(f.user)}
-                  onClick={() => openProfile(f)}
-                />
-              );
-            })}
+            {accepted.map((f) => (
+              <M3ListItem
+                key={f.friendshipId}
+                leading={<Avatar url={f.user.avatarUrl} name={f.user.displayName} size={48} live={isLive(f.user.currentlyActive)} />}
+                title={f.user.displayName}
+                subtitle={friendStatus(f.user)}
+                onClick={() => openProfile(f)}
+              />
+            ))}
           </div>
         </section>
       )}

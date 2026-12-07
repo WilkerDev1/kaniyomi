@@ -20,8 +20,9 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import java.util.concurrent.ConcurrentHashMap
 
-/** Hosters queried, and videos resolved, at once. */
+/** Requests for hosters and for their videos that a source gets at once. */
 private const val HOSTER_PARALLELISM = 6
 
 /** Seasons whose episodes are requested at once. */
@@ -36,15 +37,25 @@ private val TRANSPORT_HEADERS =
 /** Maps the bridge's API to an Aniyomi [AnimeSource]. The `id` is the one that the source computes. */
 internal class AnimeCalls(private val items: ItemStore) {
 
-    suspend fun popular(id: Long, source: AnimeSource, page: Int): MediaPage = list(id, source, source.getPopularAnime(page))
+    /** By source, so that a slow one does not hold up the others. */
+    private val hosterPermits = ConcurrentHashMap<Long, Semaphore>()
+
+    /**
+     * Every user shares the address of the server, so the same request is sent once for all of them.
+     * Details and episodes of a title never overlap, which extensions may not expect.
+     */
+    private val calls = KeyedCalls()
+
+    suspend fun popular(id: Long, source: AnimeSource, page: Int): MediaPage =
+        calls.shared("popular\n$id\n$page") { list(id, source, source.getPopularAnime(page)) }
 
     suspend fun latest(id: Long, source: AnimeSource, page: Int): MediaPage {
         if (!source.supportsLatest) throw badRequest("La fuente no tiene lista de recientes")
-        return list(id, source, source.getLatestUpdates(page))
+        return calls.shared("latest\n$id\n$page") { list(id, source, source.getLatestUpdates(page)) }
     }
 
     suspend fun search(id: Long, source: AnimeSource, query: String, page: Int): MediaPage =
-        list(id, source, source.getSearchAnime(page, query, source.getFilterList()))
+        calls.shared("search\n$id\n$page\n$query") { list(id, source, source.getSearchAnime(page, query, source.getFilterList())) }
 
     private fun list(id: Long, source: AnimeSource, page: AnimesPage): MediaPage {
         val animes = page.animes.distinctBy { it.url }
@@ -52,7 +63,9 @@ internal class AnimeCalls(private val items: ItemStore) {
         return MediaPage(animes.map { toItem(id, source, it) }, page.hasNextPage)
     }
 
-    suspend fun details(id: Long, source: AnimeSource, url: String): MediaItem = toItem(id, source, fetchDetails(id, source, url))
+    suspend fun details(id: Long, source: AnimeSource, url: String): MediaItem = calls.shared("details\n$id\n$url") {
+        calls.oneAtATime("$id\n$url") { toItem(id, source, fetchDetails(id, source, url)) }
+    }
 
     private suspend fun fetchDetails(id: Long, source: AnimeSource, url: String): SAnime {
         val known = restoreAnime(id, url)
@@ -62,7 +75,11 @@ internal class AnimeCalls(private val items: ItemStore) {
         return anime
     }
 
-    suspend fun episodes(id: Long, source: AnimeSource, url: String): List<ChapterOrEpisode> {
+    suspend fun episodes(id: Long, source: AnimeSource, url: String): List<ChapterOrEpisode> = calls.shared("episodes\n$id\n$url") {
+        calls.oneAtATime("$id\n$url") { fetchEpisodes(id, source, url) }
+    }
+
+    private suspend fun fetchEpisodes(id: Long, source: AnimeSource, url: String): List<ChapterOrEpisode> {
         val anime = restoreAnime(id, url)
         val seasons = if (hasSeasons(id, source, anime)) {
             source.getAnimeSeasonUpdate(anime, emptyList(), fetchDetails = false, fetchSeasons = true).seasons
@@ -110,16 +127,20 @@ internal class AnimeCalls(private val items: ItemStore) {
         return attempt { fetchDetails(id, source, anime.url) }.getOrNull()?.fetch_type == FetchType.Seasons
     }
 
-    suspend fun videos(id: Long, source: AnimeSource, url: String): List<VideoSource> {
+    suspend fun videos(id: Long, source: AnimeSource, url: String): List<VideoSource> =
+        calls.shared("videos\n$id\n$url") { fetchVideos(id, source, url) }
+
+    private suspend fun fetchVideos(id: Long, source: AnimeSource, url: String): List<VideoSource> {
         val episode = restoreEpisode(id, url)
         val http = source as? AnimeHttpSource ?: throw badRequest("La fuente no ofrece videos por internet")
         val hosters = hosters(http, episode)
 
         // Lazy hosters are slow or rate limited: only worth it when there is nothing else.
         val (lazy, eager) = hosters.partition { it.lazy }
-        var results = eager.mapParallel(HOSTER_PARALLELISM) { attempt { videosOf(http, it) } }
+        val permits = hosterPermits.getOrPut(id) { Semaphore(HOSTER_PARALLELISM) }
+        var results = eager.mapAsync { attempt { videosOf(http, it, permits) } }
         if (results.all { it.getOrNull().isNullOrEmpty() }) {
-            results = results + lazy.mapParallel(HOSTER_PARALLELISM) { attempt { videosOf(http, it) } }
+            results = results + lazy.mapAsync { attempt { videosOf(http, it, permits) } }
         }
         val found = results.flatMap { it.getOrNull().orEmpty() }
         val playable = found.filter { (_, video) -> isReachable(video.videoUrl) }
@@ -145,14 +166,19 @@ internal class AnimeCalls(private val items: ItemStore) {
             listOf(Hoster(hosterName = Hoster.NO_HOSTER_LIST, videoList = source.getVideoList(episode), internalData = ""))
         }
 
-    /** Videos of [hoster] with their final url. Those that cannot be resolved are dropped. */
-    private suspend fun videosOf(source: AnimeHttpSource, hoster: Hoster): List<Pair<Hoster, Video>> {
-        val videos = hoster.videoList ?: source.getVideoList(hoster)
-        val resolved = source.run { videos.sortVideos() }.mapParallel(HOSTER_PARALLELISM) { video ->
+    /**
+     * Videos of [hoster] with their final url. Those that cannot be resolved are dropped. Each step takes
+     * one of the [permits] and none is kept between them, as the videos of every hoster share them.
+     */
+    private suspend fun videosOf(source: AnimeHttpSource, hoster: Hoster, permits: Semaphore): List<Pair<Hoster, Video>> {
+        val videos = hoster.videoList ?: permits.withPermit { source.getVideoList(hoster) }
+        val resolved = source.run { videos.sortVideos() }.mapAsync { video ->
             attempt {
-                // The old constructor stores a missing url as "null", see Video.
-                val withUrl = if (video.videoUrl == "null") video.also { it.videoUrl = source.getVideoUrl(it) } else video
-                if (withUrl.initialized) withUrl else source.resolveVideo(withUrl)
+                permits.withPermit {
+                    // The old constructor stores a missing url as "null", see Video.
+                    val withUrl = if (video.videoUrl == "null") video.also { it.videoUrl = source.getVideoUrl(it) } else video
+                    if (withUrl.initialized) withUrl else source.resolveVideo(withUrl)
+                }
             }
         }
         val usable = resolved.mapNotNull { it.getOrNull() }.filter { it.videoUrl.isNotBlank() && it.videoUrl != "null" }
@@ -297,6 +323,10 @@ private inline fun orEmpty(read: () -> String): String = try {
 } catch (_: UninitializedPropertyAccessException) {
     ""
 }
+
+/** Like [map], running all at once and keeping the order. */
+private suspend fun <T, R> List<T>.mapAsync(transform: suspend (T) -> R): List<R> =
+    coroutineScope { map { async { transform(it) } }.awaitAll() }
 
 /** Like [map], running up to [parallelism] at once and keeping the order. */
 private suspend fun <T, R> List<T>.mapParallel(parallelism: Int, transform: suspend (T) -> R): List<R> = coroutineScope {

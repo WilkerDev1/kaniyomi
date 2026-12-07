@@ -22,6 +22,7 @@ import { PosterCard, PosterGrid, PosterSkeleton } from '@/components/PosterCard'
 import { Button, ErrorState, Spinner } from '@/components/ui';
 import {
   baseLang,
+  CooldownCard,
   enabledLangsStore,
   ExtensionsPanel,
   HealthDot,
@@ -50,7 +51,7 @@ import {
   useStore,
   type CatalogTab,
 } from './ExtensionsView';
-import { MigrateView, useMultiSearch } from './MigrateView';
+import { MigrateView, PausedResult, useMultiSearch } from './MigrateView';
 import { SourceSettingsScreen } from './SourceSettingsScreen';
 
 export { HealthDot, HealthPill, SourceGlyph };
@@ -175,7 +176,7 @@ export function BrowseView({ active, initialTab }: { active: boolean; initialTab
               items={[
                 { label: 'Filtrar idiomas', onClick: () => setDialog('filter') },
                 { label: 'Repositorios de extensiones', onClick: () => setDialog('repos') },
-                { label: pingingHealth ? 'Probando conexión…' : 'Probar conexión (Ping)', onClick: () => void pingAllExtensions() },
+                { label: pingingHealth ? 'Probando conexión…' : 'Probar conexión', onClick: () => void pingAllExtensions() },
                 { label: 'Puente Suwayomi', onClick: () => setDialog('suwayomi') },
                 { label: 'Importar .ts/.js', onClick: installer.pickFile },
               ]}
@@ -313,8 +314,8 @@ function SourcesPanel({
                     <SourceGlyph ext={ext} />
                     <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                       <span className="truncate text-[15.5px] text-(--md-on-surface)">{ext.name}</span>
-                      <span className="flex min-w-0 items-center gap-1.5 text-[12.5px] text-(--md-on-surface-variant)">
-                        <span className="truncate">{langName(ext.lang)}</span>
+                      <span className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-[12.5px] text-(--md-on-surface-variant)">
+                        <span className="max-w-full truncate">{langName(ext.lang)}</span>
                         {ext.nsfw && <span className="shrink-0 text-(--md-error)">+18</span>}
                         <HealthPill health={extensionHealth[ext.id]} />
                       </span>
@@ -440,6 +441,8 @@ function CatalogScreen({
     ...(source.configurable ? [{ label: 'Ajustes de la fuente', onClick: onSettings }] : []),
     ...(/^https?:/.test(source.baseUrl) ? [{ label: 'Abrir sitio web', onClick: () => void api().openExternalUrl(source.baseUrl).catch((e) => toast(errorMessage(e), 'error')) }] : []),
   ];
+  const paused = extensionHealth[source.id]?.status === 'cooldown';
+  const nextPage = list.items.length === 0 ? 1 : list.page + 1;
   const wayOut = source.configurable && needsSettings(list.error) ? settingsWayOut(onSettings) : undefined;
 
   return (
@@ -471,10 +474,12 @@ function CatalogScreen({
         ]}
       />
       <div ref={scrollRef} className="k-scroll min-h-0 flex-1 overflow-y-auto p-4 pb-10">
+        {/* Retrying asks for exactly what is missing: the pause lets a single request through. */}
+        <CooldownCard source={source} onRetry={idle ? undefined : () => fetchPage(nextPage)} className="mx-auto mb-4 max-w-[640px]" />
         {idle ? (
           <p className="py-16 text-center text-[14.5px] text-(--md-on-surface-variant)">Escribe un título para buscarlo en {source.name}.</p>
         ) : list.error && list.items.length === 0 ? (
-          <ErrorState {...wayOut} message={list.error} onRetry={() => void fetchPage(1)} />
+          !paused && <ErrorState {...wayOut} message={list.error} onRetry={() => void fetchPage(1)} />
         ) : list.items.length === 0 && (list.loading || list.page === 0) ? (
           <PosterGrid>
             {Array.from({ length: 18 }).map((_, i) => (
@@ -503,7 +508,7 @@ function CatalogScreen({
             <div ref={sentinelRef} className="h-px" />
             <div className="mt-6 flex justify-center">
               {list.error ? (
-                <ErrorState {...wayOut} compact message={list.error} onRetry={() => void fetchPage(list.page + 1)} />
+                !paused && <ErrorState {...wayOut} compact message={list.error} onRetry={() => void fetchPage(list.page + 1)} />
               ) : (
                 list.hasNextPage && (
                   <M3Button variant="tonal" loading={list.loading} onClick={() => void fetchPage(list.page + 1)}>
@@ -538,7 +543,7 @@ function GlobalSearchScreen({
   onBack: () => void;
   onOpenSource: (id: string, query: string) => void;
 }) {
-  const { extensions, openDetail } = useApp();
+  const { extensions, extensionHealth, openDetail } = useApp();
   const [{ hideNsfwSources }] = usePreferences();
   const pinned = useStore(pinnedStore);
   const enabledLangs = useStore(enabledLangsStore);
@@ -560,7 +565,7 @@ function GlobalSearchScreen({
   useEffect(() => {
     if (seen.current === reconfigured.count) return;
     seen.current = reconfigured.count;
-    if (results[reconfigured.sourceId]) retry(reconfigured.sourceId);
+    if (results[reconfigured.sourceId]) void retry(reconfigured.sourceId);
   }, [reconfigured, results, retry]);
 
   const rows = useMemo(() => {
@@ -611,8 +616,9 @@ function GlobalSearchScreen({
                 <button type="button" onClick={() => onOpenSource(source.id, submitted)} className="flex min-h-14 w-full items-center gap-3 px-4 text-left hover:bg-(--md-on-surface)/4 focus-visible:-outline-offset-2">
                   <span className="flex min-w-0 flex-1 flex-col">
                     <span className="truncate text-[15.5px] text-(--md-on-surface)">{source.name}</span>
-                    <span className="text-[12.5px] text-(--md-on-surface-variant)">
+                    <span className="flex items-center gap-1.5 text-[12.5px] text-(--md-on-surface-variant)">
                       {langName(source.lang)} · {source.type === 'anime' ? 'Anime' : 'Manga'}
+                      {result?.status === 'paused' && extensionHealth[source.id]?.status === 'cooldown' && <HealthPill health={extensionHealth[source.id]} />}
                     </span>
                   </span>
                   <ArrowRight size={20} className="shrink-0 text-(--md-on-surface-variant)" aria-hidden />
@@ -621,6 +627,8 @@ function GlobalSearchScreen({
                   <div className="px-4 py-3">
                     <Spinner size={20} />
                   </div>
+                ) : result.status === 'paused' ? (
+                  <PausedResult source={source} retry={retry} />
                 ) : result.status === 'error' ? (
                   <div className="flex items-center gap-2 px-4 pb-2 text-[13px] text-(--md-on-surface-variant)">
                     <span className="line-clamp-2 min-w-0 flex-1 break-words">{result.error}</span>
@@ -629,7 +637,7 @@ function GlobalSearchScreen({
                         Ajustes
                       </M3Button>
                     ) : (
-                      <M3Button icon={RefreshCw} label={`Reintentar en ${source.name}`} onClick={() => retry(source.id)}>
+                      <M3Button icon={RefreshCw} label={`Reintentar en ${source.name}`} onClick={() => void retry(source.id)}>
                         Reintentar
                       </M3Button>
                     )}

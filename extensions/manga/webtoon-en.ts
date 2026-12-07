@@ -1,7 +1,11 @@
 import { KaniyomiMangaSource, cleanText, parseChapterNumber, parseDate, type CheerioAPI } from '../../packages/extension-sdk';
+import { delay } from '../../packages/extension-sdk/base';
 import type { ChapterOrEpisode, MangaPageImage, MediaItem, MediaPage } from '../../shared/types';
 
 const PAGE_SIZE = 30;
+/** 10 episodes each, far more than the longest series. Only stops a pagination that never ends. */
+const MAX_EPISODE_PAGES = 300;
+const PAGE_DELAY_MS = 150;
 
 export class WebtoonEnSource extends KaniyomiMangaSource {
   readonly id = 'webtoon-en';
@@ -85,6 +89,11 @@ export class WebtoonEnSource extends KaniyomiMangaSource {
       const hasNext = $('.paginate a.pg_next, .paginate a.pg_page')
         .toArray().some((el) => Number(new URL($(el).attr('href') || '#', url).searchParams.get('page')) > page);
       if (!hasNext || chapters.size === countBefore) break;
+      if (page === MAX_EPISODE_PAGES) {
+        console.warn(`WEBTOON: stopped after ${page} pages of ${canonical.href}`);
+        break;
+      }
+      await delay(PAGE_DELAY_MS);
     }
     return [...chapters.values()];
   }

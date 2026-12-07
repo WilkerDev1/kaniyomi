@@ -11,6 +11,8 @@ export class TrackerError extends Error {
     readonly provider: TrackerProviderId,
     readonly status?: number,
     readonly body?: unknown,
+    /** How long the service asked to wait. */
+    readonly retryAfterMs?: number,
   ) {
     super(message);
     this.name = 'TrackerError';
@@ -39,9 +41,23 @@ export function resolveFetch(custom?: FetchLike): FetchLike {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** Longest pause worth waiting for inside a request. */
+const MAX_RETRY_WAIT = 60_000;
+
+/** `Retry-After` (seconds or an HTTP date) as milliseconds from `now`; `undefined` if missing or invalid. */
+export function parseRetryAfter(value: string | null | undefined, now = Date.now()): number | undefined {
+  const text = value?.trim() ?? '';
+  if (/^\d+$/.test(text)) return Number(text) * 1000;
+  // `Date.parse` also accepts things like "-5", so ask for the weekday every HTTP date starts with.
+  if (!/^(?:mon|tue|wed|thu|fri|sat|sun)/i.test(text)) return undefined;
+  const at = Date.parse(/(?:GMT|UTC)$/i.test(text) ? text : `${text} GMT`);
+  return Number.isNaN(at) ? undefined : Math.max(at - now, 0);
+}
+
 /**
- * Performs a request, retrying on 429 (`Retry-After` seconds, capped at 60s),
- * and returns parsed JSON. Throws `TrackerError` on non-2xx.
+ * Performs a request, retrying on 429 after its `Retry-After`, and returns parsed JSON.
+ * Throws `TrackerError` on non-2xx, also when the pause is longer than a minute: asking
+ * sooner would only make it longer.
  */
 export async function requestJson<T>(
   provider: TrackerProviderId,
@@ -52,9 +68,10 @@ export async function requestJson<T>(
 ): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     const res = await fetchFn(url, init);
-    if (res.status === 429 && attempt < maxRetries) {
-      const retryAfter = Number(res.headers.get('retry-after'));
-      await sleep(Math.min(Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 2000, 60_000));
+    const retryAfter = parseRetryAfter(res.headers.get('retry-after'));
+    if (res.status === 429 && attempt < maxRetries && (retryAfter ?? 0) <= MAX_RETRY_WAIT) {
+      await res.body?.cancel();
+      await sleep(retryAfter || 2000);
       continue;
     }
     const text = await res.text();
@@ -72,6 +89,7 @@ export async function requestJson<T>(
         provider,
         res.status,
         body,
+        retryAfter,
       );
     }
     return body as T;

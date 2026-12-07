@@ -25,13 +25,15 @@ Kaniyomi lleva la experiencia de Mihon y Aniyomi a todas tus pantallas. La bibli
 
 - 🖥️ **Escritorio Linux y Windows**: Rust + Tauri v2, SQLite integrado y sin dependencias del sistema (rustls, sin OpenSSL). Se distribuye como AppImage, `.deb`, NSIS y MSI.
 - 📱 **Android**: Rust + Tauri v2 con una interfaz fiel a Aniyomi/Mihon. El móvil se centra en leer y ver; el Taller Dev (Extension Studio) solo está en el escritorio.
-- 🧩 **9 extensiones ES/EN integradas** (5 de manga y 4 de anime):
-  - Manga: MangaDex (ES), MangaDex (EN), ManhwaWeb (ES), Mangapill (EN), MangaKatana (EN)
-  - Anime: AnimeAV1 (ES), JKAnime (ES), TioAnime (ES), Miruro (EN)
+- 🧩 **13 extensiones ES/EN integradas** (8 de manga y 5 de anime):
+  - Manga: MangaDex (ES y EN), MANGA Plus (ES y EN), ManhwaWeb (ES), Mangapill (EN), MangaKatana (EN), WEBTOON (EN)
+  - Anime: AnimeAV1 (ES), JKAnime (ES), TioAnime (ES), Miruro (EN), AnimeHeaven (EN)
 - 📦 **Repositorios externos compatibles**:
   - Tiendas Mihon `index.pb` (v2, comprimidas con gzip, como la de Keiyoushi)
   - Repos clásicos Tachiyomi/Aniyomi `index.min.json` (como el de Yuzono)
   - **Puente Suwayomi** con token *Bearer* para usar APKs de Mihon. El token solo se envía al host del puente.
+- 🛡️ **Respeto a los sitios**: límites por dominio, pausas automáticas cuando un sitio pide calma y ningún ping de fondo por defecto. Kaniyomi no salta CAPTCHAs ni Cloudflare: te ofrece abrir el sitio en el navegador o cambiar de fuente.
+- 🗝️ **Tú decides qué lees**: instala y activa las fuentes que quieras. El filtro +18 es opcional y avisa cuando oculta algo.
 - 👥 **Comunidad multiusuario, sin chat**: perfiles, favoritos, comparación de estadísticas y la opción de compartir extensiones y mangas con tus amigos y clubes.
 - 📊 **Seguimiento con AniList y MyAnimeList**.
 - 🔄 **Actualizaciones automáticas dentro de la app**: las notas de cada versión se muestran en un aviso al estilo Mihon/Aniyomi.
@@ -70,7 +72,7 @@ npm run dev
 # Compilar los paquetes de release (AppImage, .deb, NSIS, MSI)
 npm run build
 
-# Probar las extensiones integradas contra los sitios reales
+# Probar las extensiones integradas contra los sitios reales (muchas peticiones: úsalo con moderación)
 npm run test:extensions
 
 # Tests del backend Rust (src-tauri)
@@ -93,7 +95,7 @@ Otros scripts útiles: `npm run typecheck`, `npm run test:sync` (Sync Server) y 
 | `src-tauri/` | Backend Rust Tauri v2: SQLite (`rusqlite`), proxy local `/image`·`/stream`·`/fetch`, parsers `index.pb`/`index.min.json`, puente Suwayomi y auto-updater Ed25519 |
 | `src-tauri/android-plugin/` | Plugin nativo Tauri v2 (`kaniyomi-android-installer`, Kotlin + Rust) para instalar APKs desde dentro de Android con `FileProvider` y `REQUEST_INSTALL_PACKAGES` |
 | `runtime/` | Host de extensiones para escritorio (`ext-host.ts` / `ext-host.mjs`) por JSON-RPC |
-| `extensions/` | 9 extensiones integradas ES/EN (5 de manga y 4 de anime) + 7 extractores de vídeo |
+| `extensions/` | 13 extensiones integradas ES/EN (8 de manga y 5 de anime) + extractores de vídeo |
 | `packages/extension-sdk/` | SDK para escribir extensiones en TypeScript |
 | `packages/mobile-runtime/` | Runtime de extensiones para Android/WebView (cero Node/Bun, enruta HTTP vía `/fetch`) |
 | `packages/trackers/` | Clientes de seguimiento para AniList y MyAnimeList |
@@ -101,14 +103,16 @@ Otros scripts útiles: `npm run typecheck`, `npm run test:sync` (Sync Server) y 
 | `scripts/` | Generación de claves offline, firma y publicación de releases, instalador de escritorio Linux y pruebas de extensiones |
 | `packaging/` | Lanzador `.desktop`, metainfo de AppStream y notas de cada release |
 | `tests/` | Verificación de contratos de API/URLs y smoke tests contra producción |
-| `docs/` | Arquitectura, operación, publicación/firma, guía de extensiones y hoja de ruta |
+| `docs/` | Arquitectura, límites por sitio, operación, publicación/firma, guía de extensiones, mantenimiento para agentes y hoja de ruta |
 
 ## Documentación
 
 - 🏗️ [Arquitectura del sistema](docs/ARCHITECTURE.md): capas frontend/Rust/Android, proxy `/fetch`, rutas de datos y modelo de seguridad.
 - 🚀 [Operación, despliegue y mantenimiento](docs/OPERATIONS_AND_DEPLOYMENT.md): servidor `kaniyomi-sync` + Suwayomi, altas con invitación, QA y resolución de problemas.
 - 🔐 [Publicación y firma de releases](docs/RELEASE_AND_SIGNING.md): claves locales offline, GitHub Actions CI/CD, verificación Ed25519/APK e instalación por plataforma.
-- 📘 [Guía de desarrollo de extensiones](docs/EXTENSION_DEV_GUIDE.md): de Mihon/Aniyomi (Kotlin) a Kaniyomi (TypeScript), paso a paso.
+- 📘 [Guía de desarrollo de extensiones](docs/EXTENSION_DEV_GUIDE.md): de Mihon/Aniyomi (Kotlin) a Kaniyomi (TypeScript), con filtros, ajustes y un ejemplo completo con tests.
+- 🛡️ [HostGuard y límites por sitio](docs/HOST_GUARD_AND_RATE_LIMITING.md): salud pasiva de las fuentes, políticas de pausa, descargas y actualización de la biblioteca.
+- 🤖 [Manual de mantenimiento para agentes](docs/AGENT_MAINTENANCE_GUIDE.md): reglas, diagnóstico de fuentes rotas, cambios de dominio y verificación obligatoria.
 - 🗺️ [Auditoría de Aniyomi y hoja de ruta hacia Rust](docs/ANIYOMI_AUDIT_AND_RUST_ROADMAP.md).
 - 🗄️ [Sync Server y Comunidad](sync-server/README.md): API REST, Docker Compose y despliegue.
 - 📱 [Runtime móvil de extensiones](packages/mobile-runtime/README.md) y [Plugin instalador Android](src-tauri/android-plugin/README.md).

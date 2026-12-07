@@ -3,6 +3,9 @@ package eu.kanade.tachiyomi.network
 
 import android.content.Context
 import android.webkit.WebSettings
+import com.ishiroart.kaniyomi.installer.extensions.HostGuard
+import com.ishiroart.kaniyomi.installer.extensions.HostGuardNetworkInterceptor
+import com.ishiroart.kaniyomi.installer.extensions.HostGuardPrecheckInterceptor
 import eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor
 import eu.kanade.tachiyomi.network.interceptor.UncaughtExceptionInterceptor
 import eu.kanade.tachiyomi.network.interceptor.UserAgentInterceptor
@@ -16,7 +19,7 @@ class NetworkHelper(private val context: Context) {
 
     val cookieJar = MemoryCookieJar()
 
-    /** Keiyoushi's extensions refuse to run unless it has these three interceptors, checked by name. */
+    /** Keiyoushi's extensions refuse to run unless it has the first three interceptors, checked by name. */
     val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .cookieJar(cookieJar)
@@ -33,6 +36,8 @@ class NetworkHelper(private val context: Context) {
             .addInterceptor(UncaughtExceptionInterceptor())
             .addInterceptor(UserAgentInterceptor(::defaultUserAgentProvider))
             .addInterceptor(CloudflareInterceptor())
+            .addInterceptor(HostGuardPrecheckInterceptor(HostGuard.shared))
+            .addNetworkInterceptor(HostGuardNetworkInterceptor(HostGuard.shared))
             .build()
     }
 

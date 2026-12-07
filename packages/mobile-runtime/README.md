@@ -1,7 +1,7 @@
 # Mobile extension runtime
 
-`createMobileExtensionRuntime(() => proxyBaseUrl)` lazily creates the nine
-built-in sources from the existing manga and anime registries. Source methods
+`createMobileExtensionRuntime(() => proxyBaseUrl)` lazily creates the 13
+built-in sources (8 manga and 5 anime) from the existing manga and anime registries. Source methods
 and their shared video extractors execute in the WebView on Android and on
 desktop. Cheerio's browser entry point handles HTML parsing. The extensions
 use Web APIs for base64 and text decoding, so the runtime needs no Node or Bun

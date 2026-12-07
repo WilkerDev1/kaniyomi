@@ -19,6 +19,9 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y e
 - **Ajustes → Sincronización**: cuenta, servidor, puente Suwayomi, asuntos por revisar y registro de lo resuelto, en una sola pantalla.
 - **Token propio para Suwayomi**: se guarda junto a la dirección de tu servidor y nunca se envía a otro.
 - **Novedades a un toque** desde la campana de la biblioteca en el móvil.
+- **Regulador de dominios (`HostGuard`) y salud pasiva**: adiós al ping automático cada 60 s; el estado de cada fuente se deduce de tu uso real (con comprobación manual opcional), respetando límites por dominio, `Retry-After`, `X-RateLimit-Retry-After` y pausas automáticas (*cooldown*) ante `429` o retos de Cloudflare/MangaDex, con botón «Reintentar ahora» y «Limpiar enfriamiento» en Ajustes avanzados.
+- **Descargas y Novedades reguladas al estilo Mihon/Komikku**: máximo 1 capítulo activo por dominio (2 páginas a la vez), reanudación conservando páginas ya descargadas, *single-flight* en portadas (`/image`) y corte rápido (*circuit breaker*) en Novedades si un sitio entra en pausa.
+- **Documentación SRE y de desarrollo**: nuevas guías en `docs/` sobre `HostGuard` y regulación de dominios, mantenimiento para agentes y creación de extensiones con filtros avanzados.
 
 ### Cambiado
 
@@ -45,6 +48,11 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y e
 - Las vistas previas de los temas cambian al momento cuando el sistema pasa de claro a oscuro.
 - Textos con más contraste en los temas Midnight Dusk, Lavender, Nord, Teal y Monocromo.
 - Los lectores de pantalla pueden recuperar los controles ocultos del lector y del reproductor, y usar la barra de tiempo del vídeo.
+- **Android: el botón Atrás y los márgenes de pantalla siguen funcionando** tras cambiar el tamaño de texto o la paleta del sistema, y el teclado en pantalla ya no tapa el botón «Guardar» en los diálogos.
+- **Reabrir un capítulo ya terminado ya no lo marca como no leído.**
+- **Biblioteca +18**: si el filtro +18 oculta obras añadidas a tu biblioteca, ahora se muestra un aviso claro con acceso directo para mostrarlas (preservando la libertad total de elegir tus fuentes).
+- **Fechas anteriores a 2001** (como títulos antiguos en AniZone) ya se muestran con el año correcto.
+- **Comunidad**: el feed distingue «creó el club» de «se unió», las notas usan coma decimal (`9,5`), la tarjeta de sesión en directo no se corta en móvil y la barra del líder llena el 100 %.
 
 ### Seguridad
 

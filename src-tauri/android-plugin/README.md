@@ -101,12 +101,16 @@ dispatches `kaniyomi:android-back` on `window` when that function is missing or 
 the page calls `minimize_app`, which sends the app to the background. Outside Android
 `minimize_app` does nothing.
 
+Android replaces the activity, and its WebView, when the text size or the color palette change, and the
+page starts again. Tauri only passes the first WebView to a plugin's `load`, so this one also takes them
+from `onWebViewHistoryChanged`.
+
 ## System bars
 
 The page is drawn behind the status and navigation bars. `AndroidInstaller::set_system_bars(dark)`
 gives them light icons over a dark page and dark icons over a light one. The plugin also writes their
 sizes to `--native-inset-top`, `-right`, `-bottom` and `-left` on `<html>`, because `env(safe-area-inset-*)`
-does not include the navigation bar in many WebViews. Outside Android it does nothing.
+does not include the navigation bar in many WebViews, and what the keyboard covers to `--native-inset-ime`. Outside Android it does nothing.
 
 ## Aniyomi / Mihon extensions
 

@@ -28,12 +28,15 @@ const MAX_REQUEST_BODY: usize = 4 * 1024 * 1024;
 
 const FORWARDED_REQUEST_HEADERS: [HeaderName; 4] =
     [header::CONTENT_TYPE, header::ACCEPT, header::IF_NONE_MATCH, header::IF_MODIFIED_SINCE];
-const FORWARDED_RESPONSE_HEADERS: [HeaderName; 5] = [
+const FORWARDED_RESPONSE_HEADERS: [HeaderName; 7] = [
     header::CONTENT_TYPE,
     header::CACHE_CONTROL,
     header::ETAG,
     header::LAST_MODIFIED,
     header::CONTENT_DISPOSITION,
+    // When a site can be used again, and why not now (`<until ms>;<reason>`).
+    header::RETRY_AFTER,
+    HeaderName::from_static("x-kaniyomi-cooldown"),
 ];
 
 #[derive(Clone)]
@@ -201,7 +204,11 @@ mod tests {
                 format!("PNG:{}", q.unwrap_or_default()),
             )
         }
-        let app = Router::new().route("/api/graphql", post(gql)).route("/api/v1/manga/7/thumbnail", get(thumb));
+        let limited = || async { (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "90")], "slow down") };
+        let app = Router::new()
+            .route("/api/graphql", post(gql))
+            .route("/api/v1/manga/7/thumbnail", get(thumb))
+            .route("/api/v1/limited", get(limited));
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
@@ -256,6 +263,9 @@ mod tests {
         assert_eq!(headers[header::CONTENT_TYPE], "image/png");
         assert!(headers.get(header::SET_COOKIE).is_none());
         assert_eq!(body, "PNG:fetchedAt=9");
+
+        let (status, headers, _) = call(&app, "GET", "/suwayomi/api/v1/limited", Some(TOKEN), "").await;
+        assert_eq!((status, headers[header::RETRY_AFTER].to_str().unwrap()), (StatusCode::TOO_MANY_REQUESTS, "90"));
 
         // Upstream 404s pass through; the WebUI and other paths are never proxied.
         let (status, _, _) = call(&app, "GET", "/suwayomi/api/v1/manga/8/thumbnail", Some(TOKEN), "").await;

@@ -57,7 +57,7 @@ npm run build:ext-host
 npm run typecheck
 npm run build:renderer
 
-# 2. Verificar contratos estrictos (paridad de 35 métodos API, 9 extensiones, URLs por defecto)
+# 2. Verificar contratos estrictos (paridad de la API, 13 extensiones integradas, URLs por defecto)
 npx tsx tests/verify-contracts.mts --strict
 
 # 3. Smoke test en vivo contra producción (https://kaniyomi.ishiroart.com)
@@ -68,10 +68,19 @@ KANIYOMI_OFFLINE=1 cargo test --manifest-path src-tauri/Cargo.toml
 cargo test --manifest-path src-tauri/android-plugin/Cargo.toml
 npm run test:sync
 
-# 5. Trackers (AniList / MAL) y pruebas en vivo de las 9 extensiones integradas
+# 5. Salud de fuentes y límites por sitio (sin red)
+npx tsx tests/source-health.test.mts
+npx tsx tests/host-guard.test.mts
+
+# 6. anime-bridge (JDK 21+). La CI no lo ejecuta
+(cd sync-server/anime-bridge && ./gradlew test)
+
+# 7. Trackers (AniList / MAL) y pruebas EN VIVO de las 13 extensiones integradas
 npm run test:trackers
 npm run test:extensions
 ```
+
+> **Nota:** `npm run test:extensions` hace varias peticiones reales a cada sitio. Ejecútalo como mucho una vez antes de publicar, no para diagnosticar ni en bucle. Para una fuente rota, sigue el [manual de mantenimiento](AGENT_MAINTENANCE_GUIDE.md#2-playbook-1-diagnosticar-una-extensión-rota), que también tiene la [lista completa de verificación](AGENT_MAINTENANCE_GUIDE.md#6-playbook-5-verificación-obligatoria).
 
 Consulta [`tests/README.md`](../tests/README.md) para más detalles sobre cada verificación.
 
@@ -129,6 +138,11 @@ Guarda una copia cifrada y sin conexión de `/home/<usuario>/.config/kaniyomi-si
 
 ### Windows: aviso de SmartScreen
 - Como los binarios se firman con Ed25519/GPG (sin certificado comercial Authenticode de pago), Windows SmartScreen puede mostrar *"Windows protegió su PC"*. Pulsa **Más información → Ejecutar de todas formas**.
+
+### Una fuente aparece «En pausa» o con «Bloqueo Cloudflare»
+- Es el comportamiento previsto: el sitio ha pedido calma o exige una verificación, y Kaniyomi deja de insistir. Espera, abre el sitio en el navegador o cambia de fuente en **Explorar → Migrar**.
+- En `anime-bridge`, todos los usuarios salen por la IP del servidor, así que una pausa afecta a todos. La respuesta `429` indica la espera en `Retry-After`.
+- Más detalles en [HostGuard: diagnóstico rápido](HOST_GUARD_AND_RATE_LIMITING.md#8-diagnóstico-rápido).
 
 ### GitHub Releases / Auto-updater devuelve 404
 - El repositorio `WilkerDev1/kaniyomi` debe permanecer **público** para que tanto los enlaces de descarga directa como `https://api.github.com/repos/WilkerDev1/kaniyomi/releases/latest` funcionen sin token de GitHub.

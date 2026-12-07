@@ -6,7 +6,7 @@ import { useApp } from '@/context/AppContext';
 import { api, errorMessage } from '@/lib/api';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { useAsync } from '@/lib/hooks';
-import { formatPreferredDate, usePreferences, type Preferences } from '@/lib/preferences';
+import { HIDDEN_NSFW_HINT, formatPreferredDate, usePreferences, type Preferences } from '@/lib/preferences';
 import { cn } from '@/lib/cn';
 import { formatNumber, itemShort, normalizeTs } from '@/lib/format';
 import { Cover } from '@/components/Cover';
@@ -247,7 +247,7 @@ export function M3Dialog({
   }, []);
 
   return createPortal(
-    <div className="fixed inset-0 z-[70] flex items-center justify-center p-6">
+    <div className="fixed inset-0 z-[70] flex items-center justify-center px-6 pt-[calc(24px+var(--visible-top))] pb-[calc(24px+var(--visible-bottom))]">
       <div className="absolute inset-0 animate-fade-in bg-black/60" onClick={onClose} />
       <form
         role="dialog"
@@ -257,13 +257,13 @@ export function M3Dialog({
           e.preventDefault();
           if (!confirmDisabled) onConfirm();
         }}
-        className="relative flex w-full max-w-[400px] animate-fade-up flex-col gap-4 rounded-[28px] bg-[var(--md-surface-container-high)] p-6 text-[var(--md-on-surface)] shadow-float"
+        className="relative flex max-h-full w-full max-w-[400px] animate-fade-up flex-col gap-4 rounded-[28px] bg-[var(--md-surface-container-high)] p-6 text-[var(--md-on-surface)] shadow-float"
       >
-        <h2 id={titleId} className="font-sans text-[24px] leading-8 font-normal tracking-normal">
+        <h2 id={titleId} className="shrink-0 font-sans text-[24px] leading-8 font-normal tracking-normal">
           {title}
         </h2>
-        <div className="text-[14px] leading-5 text-[var(--md-on-surface-variant)]">{children}</div>
-        <div className="flex justify-end gap-2 pt-2">
+        <div className="k-scroll -mx-6 min-h-0 overflow-y-auto px-6 text-[14px] leading-5 text-[var(--md-on-surface-variant)]">{children}</div>
+        <div className="flex shrink-0 justify-end gap-2 pt-2">
           <M3TextButton onClick={onClose} autoFocus={focusCancel}>
             Cancelar
           </M3TextButton>
@@ -300,7 +300,7 @@ function entrySubtitle(entry: ProgressEntry): string {
 }
 
 export function HistoryView({ active = true, onBack }: SubScreenProps) {
-  const { dataVersion, bumpData, toast, openDetail } = useApp();
+  const { dataVersion, bumpData, extensionById, toast, openDetail } = useApp();
   const [prefs] = usePreferences();
   const [tab, setTab] = useMediaTab();
   const [query, setQuery] = useState<string | null>(null);
@@ -359,7 +359,7 @@ export function HistoryView({ active = true, onBack }: SubScreenProps) {
         category === 'Por defecto' ? undefined : category,
       );
       library.setData((prev) => new Set(prev).add(entry.mediaId));
-      toast(`«${entry.mediaTitle}» añadido a tu biblioteca`, 'success');
+      toast(`«${entry.mediaTitle}» añadido a tu biblioteca${extensionById(entry.sourceId)?.nsfw && !prefs.showNsfw ? HIDDEN_NSFW_HINT : ''}`, 'success');
       bumpData();
     } catch (err) {
       toast(`No se pudo añadir: ${errorMessage(err)}`, 'error');

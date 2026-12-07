@@ -40,6 +40,7 @@ dependencies {
     implementation("com.android.tools.build:apksig:8.13.2")
 
     testImplementation(kotlin("test-junit5"))
+    testImplementation("com.squareup.okhttp3:mockwebserver3:$okhttp")
     testImplementation("com.android.tools:r8:9.5.34")
 }
 

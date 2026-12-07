@@ -9,8 +9,9 @@ import type {
 import type { MobileExtensionRuntime } from '../../packages/mobile-runtime';
 import { createMockApi } from './mockApi';
 import { getPreferences } from './preferences';
-import { bumpImageCacheGeneration } from './proxy';
+import { bumpImageCacheGeneration, isOfflineFileUrl } from './proxy';
 import { getSession } from './socialClient';
+import { sourceHealth, stripCooldownPrefix } from './sourceHealth';
 import { parseSourceId, queuePendingOp, recordTombstone } from './syncResolver';
 
 let mockInstance: KaniyomiApi | null = null;
@@ -66,6 +67,26 @@ const SOURCE_METHODS = [
   'getMangaPages',
   'getAnimeVideos',
 ] as const;
+
+/** Pages and videos are often hosted by someone other than the source. */
+const THIRD_PARTY_METHODS: ReadonlySet<string> = new Set(['getMangaPages', 'getAnimeVideos']);
+
+/** Pages or videos answered from a finished download: the source was not contacted. */
+const isOfflineCopy = (result: unknown): boolean =>
+  Array.isArray(result) && result.some((r: { url?: string; imageUrl?: string } | null) => isOfflineFileUrl(r?.imageUrl ?? r?.url ?? ''));
+
+/** Runs a call to a source and records how it went. This is where passive health comes from. */
+async function observed<T>(method: string, sourceId: string, call: () => Promise<T>): Promise<T> {
+  const token = sourceHealth.begin(sourceId, THIRD_PARTY_METHODS.has(method));
+  try {
+    const result = await call();
+    if (!isOfflineCopy(result)) sourceHealth.succeeded(token);
+    return result;
+  } catch (err) {
+    sourceHealth.failed(token, err);
+    throw err;
+  }
+}
 
 let proxyBaseUrl = '';
 let platformProbe: Promise<boolean> | null = null;
@@ -312,11 +333,15 @@ function runtimeAware(base: KaniyomiApi): Partial<KaniyomiApi> {
     },
     runExtensionTest: async (params) => {
       const runtime = await runtimeFor(params.sourceId);
-      return runtime ? runRuntimeTest(runtime, params) : base.runExtensionTest(params);
+      const result = await (runtime ? runRuntimeTest(runtime, params) : base.runExtensionTest(params));
+      return result.error ? { ...result, error: stripCooldownPrefix(result.error) } : result;
     },
+    listDownloads: async () => (await base.listDownloads()).map((t) => (t.error ? { ...t, error: stripCooldownPrefix(t.error) } : t)),
     pingExtensions: async (extraTargets = []) => {
       const runtime = await activeRuntime(base);
-      const targets = new Map([...(runtime?.getPingTargets() ?? []), ...extraTargets].map((t) => [t.id, t]));
+      // Nothing is sent to hosts in cooldown or seen a moment ago.
+      const own = (runtime?.getPingTargets() ?? []).filter((t) => sourceHealth.probePlan([t.id]).due.length > 0);
+      const targets = new Map([...own, ...extraTargets].map((t) => [t.id, t]));
       const health = await base.pingExtensions([...targets.values()]);
       return [...new Map(health.map((h) => [h.id, h])).values()];
     },
@@ -335,7 +360,7 @@ function runtimeAware(base: KaniyomiApi): Partial<KaniyomiApi> {
   const routed = out as Record<string, AnyFn>;
   for (const method of SOURCE_METHODS) {
     const native = (...args: unknown[]) => (base[method] as unknown as AnyFn).apply(base, args);
-    routed[method] = async (...args) => {
+    const call: AnyFn = async (...args) => {
       const [sourceId, itemUrl] = args as [string, string];
       const runtime = await runtimeFor(sourceId);
       if (!runtime) return native(...args);
@@ -349,6 +374,7 @@ function runtimeAware(base: KaniyomiApi): Partial<KaniyomiApi> {
       }
       return (runtime[method] as unknown as AnyFn)(...args);
     };
+    routed[method] = (...args) => observed(method, args[0] as string, () => call(...args));
   }
   return out;
 }
@@ -420,10 +446,9 @@ export function api(): KaniyomiApi {
   return wrapped.api;
 }
 
-/** Cleans Electron IPC noise: "Error invoking remote method 'x': Error: msg" → "msg". */
+/** Cleans IPC noise ("Error invoking remote method 'x': Error: msg" → "msg") and the `[cooldown …]` prefix. */
 export function errorMessage(err: unknown): string {
-  const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : JSON.stringify(err);
-  return raw
+  return stripCooldownPrefix(err)
     .replace(/^Error invoking remote method '[^']+':\s*/i, '')
     .replace(/^(Type)?Error:\s*/i, '')
     .trim() || 'Error desconocido';

@@ -133,6 +133,9 @@ async fn serve(
         Ok(false) => return json_error(StatusCode::NOT_FOUND, "APK image is no longer registered"),
         Err(err) => {
             log::debug!("[apk image] {}: {err}", q.source);
+            if let Some(cooldown) = Cooldown::parse(&err.to_string()) {
+                return Reply::cooldown(&cooldown).into_response();
+            }
             return json_error(
                 StatusCode::BAD_GATEWAY,
                 "The APK source could not load the image",

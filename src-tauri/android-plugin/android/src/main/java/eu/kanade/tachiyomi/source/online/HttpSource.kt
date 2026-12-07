@@ -1,6 +1,7 @@
 // Adapted from Aniyomi and Mihon (Apache-2.0) and modified for Kaniyomi. See NOTICE.
 package eu.kanade.tachiyomi.source.online
 
+import com.ishiroart.kaniyomi.installer.extensions.MediaRequest
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.NetworkHelper
 import eu.kanade.tachiyomi.network.asObservableSuccess
@@ -404,7 +405,11 @@ abstract class HttpSource : CatalogueSource {
     )
     protected open fun imageUrlParse(response: Response): String = throw UnsupportedOperationException()
 
-    open suspend fun getImage(page: Page): Response = client.newCall(imageRequest(page)).awaitSuccess()
+    open suspend fun getImage(page: Page): Response {
+        // Not every image has a url that looks like one, see HostGuard.
+        val request = imageRequest(page).newBuilder().tag(MediaRequest::class.java, MediaRequest).build()
+        return client.newCall(request).awaitSuccess()
+    }
 
     /**
      * Returns the request for getting the source image. Override only if it's needed to override

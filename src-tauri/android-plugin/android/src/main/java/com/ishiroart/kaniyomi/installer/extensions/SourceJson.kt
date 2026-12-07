@@ -72,6 +72,10 @@ internal inline fun orEmpty(read: () -> String): String = try {
 internal fun memoOf(state: JSONObject): JsonObject? =
     state.text("memo")?.let { Json.parseToJsonElement(it) as? JsonObject }
 
+/** Like [map], running all at once and keeping the order. */
+internal suspend fun <T, R> List<T>.mapAsync(transform: suspend (T) -> R): List<R> =
+    coroutineScope { map { async { transform(it) } }.awaitAll() }
+
 /** Like [map], running up to [parallelism] at once and keeping the order. */
 internal suspend fun <T, R> List<T>.mapParallel(parallelism: Int, transform: suspend (T) -> R): List<R> =
     coroutineScope {

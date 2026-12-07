@@ -1,7 +1,8 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useApp } from '@/context/AppContext';
 import { cn } from '@/lib/cn';
 import { hashHue } from '@/lib/format';
+import { jitter, normalizeHost, sourceHealth } from '@/lib/sourceHealth';
 
 interface CoverProps {
   url?: string;
@@ -13,6 +14,37 @@ interface CoverProps {
   eager?: boolean;
 }
 
+/** How long after a failed load a cooldown of its host still explains it: the event may come later. */
+const COOLDOWN_GRACE_MS = 5000;
+
+/** Calls `retry` once, shortly after the cooldown that made the image fail ends. Nothing is sent before. */
+function useRetryAfterCooldown(url: string | undefined, failed: boolean, retry: () => void) {
+  useEffect(() => {
+    const host = failed ? normalizeHost(url) : '';
+    if (!host) return;
+    const failedAt = Date.now();
+    let paused = false;
+    let timer: number | undefined;
+    const check = () => {
+      if (sourceHealth.cooldownForHost(host)) {
+        paused ||= Date.now() - failedAt < COOLDOWN_GRACE_MS;
+        window.clearTimeout(timer); // paused again before the retry: keep waiting
+        timer = undefined;
+      } else if (paused && timer === undefined) {
+        timer = window.setTimeout(retry, jitter(300, 1200));
+      }
+    };
+    check();
+    // Fires on `kaniyomi:host-health` and when a cooldown expires.
+    const unsubscribe = sourceHealth.subscribe(check);
+    return () => {
+      unsubscribe();
+      window.clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [url, failed]);
+}
+
 /** Proxied cover image with a typographic fallback. */
 export function Cover({ url, headers, sourceId, title, className, imgClassName }: CoverProps) {
   const { imageUrl, isDesktop, appInfo } = useApp();
@@ -22,14 +54,20 @@ export function Cover({ url, headers, sourceId, title, className, imgClassName }
   const resolvedSrc = url && proxyReady ? imageUrl(url, headers, sourceId) : '';
 
   const [failed, setFailed] = useState(false);
+  const [retried, setRetried] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [prevSrc, setPrevSrc] = useState(resolvedSrc);
   // Reset during render whenever the final proxied src changes.
   if (resolvedSrc !== prevSrc) {
     setPrevSrc(resolvedSrc);
     setFailed(false);
+    setRetried(false);
     setLoaded(false);
   }
+  useRetryAfterCooldown(url, failed && !retried, () => {
+    setRetried(true);
+    setFailed(false);
+  });
 
   const src = !failed ? resolvedSrc : '';
   // WebKitGTK: adding `relative` next to a caller's `absolute` collapses the box to 0 height.

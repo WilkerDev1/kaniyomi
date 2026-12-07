@@ -3,7 +3,7 @@
  *
  * EN: Anime extensions collect the embed URLs of an episode (VOE, Streamtape…)
  *     and call `extractVideos()` / `extractAll()`. The registry picks the right
- *     extractor by URL, runs them in parallel and swallows per-server failures
+ *     extractor by URL, runs a few at a time and swallows per-server failures
  *     (a dead mirror must never break the whole episode).
  *
  *     Only hosts that work over plain HTTP are included — no CAPTCHA or
@@ -26,12 +26,13 @@
  *
  * ES: Las extensiones reúnen los embeds del episodio y llaman a
  *     `extractVideos()` / `extractAll()`. El registro elige el extractor por URL,
- *     los ejecuta en paralelo y tolera fallos individuales.
+ *     los ejecuta de tres en tres y tolera fallos individuales.
  *
  * Adding a new host / Añadir un host nuevo:
  *   1. Create `extensions/extractors/myhost.ts` exporting a `VideoExtractor`.
  *   2. Add it to `EXTRACTORS` below (before `hlsGenericExtractor`).
  */
+import { mapLimit } from '../../packages/extension-sdk/base';
 import type { VideoSource } from '../../shared/types';
 import { hlsGenericExtractor } from './hls-generic';
 import { mixdropExtractor } from './mixdrop';
@@ -107,6 +108,9 @@ export async function extractVideos(url: string, options: ExtractorOptions = {})
   }
 }
 
+/** Servers asked at once: an episode can list a dozen mirrors. */
+const MAX_CONCURRENT = 3;
+
 export interface EmbedRef {
   url: string;
   /** e.g. "SUB", "DUB", "Latino". */
@@ -114,12 +118,12 @@ export interface EmbedRef {
 }
 
 /**
- * Runs many embeds in parallel and returns every source found, keeping the
+ * Runs many embeds, three at a time, and returns every source found, keeping the
  * input order (so a site's preferred server stays first).
  */
 export async function extractAll(embeds: EmbedRef[], options: ExtractorOptions = {}): Promise<VideoSource[]> {
-  const results = await Promise.all(
-    embeds.map((e) => extractVideos(e.url, { ...options, prefix: e.prefix ?? options.prefix })),
+  const results = await mapLimit(embeds, MAX_CONCURRENT, (e) =>
+    extractVideos(e.url, { ...options, prefix: e.prefix ?? options.prefix }),
   );
   // De-duplicate identical URLs (sites sometimes list the same mirror twice).
   const seen = new Set<string>();

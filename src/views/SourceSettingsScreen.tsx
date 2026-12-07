@@ -232,9 +232,14 @@ function DialogMessage({ children }: { children?: ReactNode }) {
 }
 
 function Problem({ children }: { children: string | null }) {
+  const ref = useRef<HTMLParagraphElement>(null);
+  // With the keyboard open there may be no room left for it under the field.
+  useEffect(() => {
+    if (children) ref.current?.scrollIntoView({ block: 'nearest' });
+  }, [children]);
   return (
     children && (
-      <p role="alert" className="text-[13px] leading-[18px] break-words text-md-error">
+      <p ref={ref} role="alert" className="text-[13px] leading-[18px] break-words text-md-error">
         {children}
       </p>
     )

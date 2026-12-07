@@ -142,10 +142,12 @@
     removeExternalRepo: function (repoId) { return invoke('remove_external_repo', { repoId: repoId }); },
     fetchExternalRepoCatalog: function (repoId) { return invoke('fetch_external_repo_catalog', { repoId: repoId }); },
 
-    // Optional Suwayomi Bridge check & 1-click extension install + live health ping
+    // Optional Suwayomi Bridge check & 1-click extension install + live health ping & host cooldowns
     testSuwayomiConnection: function (url, token) { return invoke('test_suwayomi_connection', { url: url, token: token || null }); },
     installSuwayomiExtension: function (pkgName) { return invoke('install_suwayomi_extension', { pkgName: pkgName }); },
     pingExtensions: function (extraTargets) { return invoke('ping_extensions', { extraTargets: extraTargets }); },
+    getHostCooldowns: function () { return invoke('get_host_cooldowns'); },
+    clearHostCooldown: function (host, mode) { return invoke('clear_host_cooldown', { host: host || null, mode: mode || null }); },
 
     // Built-in Mihon/Aniyomi-style auto-updater (progress: 'kaniyomi:update-progress' DOM events)
     checkForUpdates: function () { return invoke('check_for_updates'); },
@@ -160,7 +162,7 @@
   });
 
   // Backend events → DOM events (best effort; requires the core event plugin, enabled by default).
-  var EVENTS = ['kaniyomi:extensions-changed', 'kaniyomi:ext-host-ready', 'kaniyomi:update-progress', 'kaniyomi:download-progress', 'kaniyomi:apk-install-progress'];
+  var EVENTS = ['kaniyomi:extensions-changed', 'kaniyomi:ext-host-ready', 'kaniyomi:update-progress', 'kaniyomi:download-progress', 'kaniyomi:apk-install-progress', 'kaniyomi:host-health'];
   function subscribe() {
     var i = internals();
     if (!i || typeof i.transformCallback !== 'function') return false;

@@ -9,6 +9,11 @@
  *   stdout ← { "id": 1, "error": { "message": "..." } } on failure
  *   stdout ← { "event": "extensionsChanged", ... }      unsolicited notifications
  *
+ * Site cooldowns go both ways (see `hostGuard.ts`), without ids:
+ *
+ *   stdin  → { "method": "syncHostCooldowns", "params": { "cooldowns": [...], "ownHosts": [...] } }
+ *   stdout ← { "event": "hostCooldown", "cooldown": { ... } } / { "event": "hostCleared", "host": "..." }
+ *
  * stdout carries ONLY protocol messages: console.log/info/debug/warn are redirected to stderr.
  *
  * Loads built-in extensions from `extensions/manga/index.ts` (`createMangaExtensions`) and
@@ -26,6 +31,7 @@ import readline from 'node:readline';
 import util from 'node:util';
 import module from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { HostGuard } from './hostGuard';
 
 // ───────────────────────────────────────────────────────────────────────────── stdout hygiene
 
@@ -697,7 +703,14 @@ function shutdown(code = 0): never {
   process.exit(code);
 }
 
+const hostGuard = new HostGuard({
+  onCooldown: (cooldown) => send({ event: 'hostCooldown', cooldown }),
+  onCleared: (host) => send({ event: 'hostCleared', host }),
+});
+
 async function main(): Promise<void> {
+  // Before any extension can keep a reference to the original.
+  globalThis.fetch = hostGuard.wrap(globalThis.fetch);
   await loadSdk();
   installVirtualModules();
   ready = (async () => {
@@ -724,6 +737,11 @@ async function main(): Promise<void> {
     if (msg.method === 'shutdown') {
       if (msg.id != null) send({ id: msg.id, result: { ok: true } });
       setTimeout(() => shutdown(0), 10);
+      return;
+    }
+    if (msg.method === 'syncHostCooldowns') {
+      // Not through handle(): the requests after this line have to find it done.
+      hostGuard.sync(msg.params?.cooldowns ?? [], msg.params?.ownHosts ?? []);
       return;
     }
     const id = msg.id;

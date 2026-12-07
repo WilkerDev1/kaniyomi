@@ -10,6 +10,7 @@ import {
   Bell,
   Compass,
   EllipsisVertical,
+  Eye,
   LayoutGrid,
   LayoutList,
   ListFilter,
@@ -27,6 +28,7 @@ import { api, errorMessage } from '@/lib/api';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { useAsync } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
+import { formatCount } from '@/lib/format';
 import { usePreference, usePreferences, type LibraryDisplayMode, type LibrarySort } from '@/lib/preferences';
 import { Cover } from '@/components/Cover';
 import {
@@ -94,6 +96,8 @@ const ALL_TAB = '\u0000all';
 const filterStore = createStoredStore<LibraryFilters>('library.filters', NO_FILTERS);
 /** `librarySort` is a shared preference; «sin leer» and the direction only exist here. */
 const sortStore = createStoredStore<{ byUnread: boolean; reversed: boolean }>('library.sort', { byUnread: false, reversed: false });
+/** How many titles hidden by the +18 filter the notice had when it was dismissed. */
+const nsfwNoticeStore = createStoredStore<Partial<Record<LibraryMediaType, number>>>('library.nsfwNotice', {});
 const categoryStore = createStoredStore<Partial<Record<LibraryMediaType, string>>>('library.category', {});
 
 const TITLES: Record<LibraryMediaType, string> = { all: 'Biblioteca', anime: 'Anime', manga: 'Manga' };
@@ -103,12 +107,13 @@ export function LibraryView({ active, mediaType, downloadedOnly, onManageCategor
   const { dataVersion, bumpData, extensionById, extensions, extensionsLoading, isMobile, mode, navigate, openDetail, openSettings, openUpdates, searchInBrowse, toast } = app;
   const type = mediaType ?? mode;
   const onlyDownloaded = useDownloadedOnly(downloadedOnly);
-  const [prefs] = usePreferences();
+  const [prefs, setPrefs] = usePreferences();
   const showNsfw = usePreference('showNsfw');
   const filters = filterStore.use();
   const sort = sortStore.use();
   const sortKey: SortKey = sort.byUnread ? 'unread' : prefs.librarySort;
   const selectedTab = categoryStore.use()[type] ?? ALL_TAB;
+  const dismissedNsfw = nsfwNoticeStore.use()[type] ?? 0;
   const refresh = useLibraryRefresh();
 
   const [query, setQuery] = useState<string | null>(null);
@@ -129,14 +134,11 @@ export function LibraryView({ active, mediaType, downloadedOnly, onManageCategor
   const known = useKnownItems();
 
   /* ───── data ───── */
-  const entries = useMemo(() => {
+  const { entries, hiddenNsfw } = useMemo(() => {
     const hidden = new Set((categories.data ?? []).filter((c) => c.hidden).map((c) => `${c.type}|${c.name}`));
-    return (library.data ?? []).filter(
-      (e) =>
-        (type === 'all' || e.type === type) &&
-        (showNsfw || !extensionById(e.sourceId)?.nsfw) &&
-        !hidden.has(`${e.type}|${categoryName(e.category)}`),
-    );
+    const all = (library.data ?? []).filter((e) => (type === 'all' || e.type === type) && !hidden.has(`${e.type}|${categoryName(e.category)}`));
+    const entries = showNsfw ? all : all.filter((e) => !extensionById(e.sourceId)?.nsfw);
+    return { entries, hiddenNsfw: all.length - entries.length };
   }, [library.data, categories.data, type, showNsfw, extensionById]);
 
   const checkedIds = useMemo(() => entries.filter((e) => known[e.mediaId]).map((e) => e.mediaId), [entries, known]);
@@ -224,6 +226,11 @@ export function LibraryView({ active, mediaType, downloadedOnly, onManageCategor
     { label: 'Quitar de la biblioteca', icon: Trash2, danger: true, onClick: () => setRemoving(e) },
   ];
 
+  const revealNsfw = () => setPrefs({ showNsfw: true });
+  const hiddenNsfwText = hiddenNsfw === 1 ? 'Hay 1 obra oculta por el filtro +18' : `Hay ${formatCount(hiddenNsfw)} obras ocultas por el filtro +18`;
+  /** Dismissed, it comes back when another title gets hidden. An empty library always says why. */
+  const nsfwNotice = entries.length > 0 && hiddenNsfw > dismissedNsfw;
+
   const filtering = filters.downloaded !== 0 || filters.unread !== 0 || filters.completed !== 0;
   const noSources = extensionsLoading && extensions.length === 0;
   const loading = !library.data && !library.error;
@@ -289,6 +296,16 @@ export function LibraryView({ active, mediaType, downloadedOnly, onManageCategor
         />
       )}
 
+      {nsfwNotice && (
+        <div role="status" className="flex shrink-0 items-center gap-1 border-b border-(--m-outline-variant) py-1 pr-1 pl-4">
+          <p className="min-w-0 flex-1 text-[14px] leading-5">{hiddenNsfwText}</p>
+          <M3Button tone="text" onClick={revealNsfw}>
+            Mostrar
+          </M3Button>
+          <BarButton icon={X} label="Descartar aviso" onClick={() => nsfwNoticeStore.set({ ...nsfwNoticeStore.get(), [type]: hiddenNsfw })} />
+        </div>
+      )}
+
       <div ref={scroller} className="k-scroll min-h-0 flex-1 overflow-y-auto">
         {library.error ? (
           <KaomojiEmpty face="(>_<)" title={`No se pudo leer la biblioteca: ${library.error}`}>
@@ -304,6 +321,15 @@ export function LibraryView({ active, mediaType, downloadedOnly, onManageCategor
               </div>
             ))}
           </div>
+        ) : entries.length === 0 && hiddenNsfw > 0 ? (
+          <KaomojiEmpty face={face} title={`${hiddenNsfwText}. Puedes volver a ocultarlas en Ajustes → Explorar.`}>
+            <M3Button icon={Eye} onClick={revealNsfw}>
+              {hiddenNsfw === 1 ? 'Mostrar obra' : 'Mostrar obras'}
+            </M3Button>
+            <M3Button tone="text" onClick={() => openSettings('browse')}>
+              Abrir ajuste
+            </M3Button>
+          </KaomojiEmpty>
         ) : entries.length === 0 ? (
           <KaomojiEmpty face={face} title="Tu biblioteca está vacía">
             <M3Button icon={Compass} onClick={() => navigate('browse')}>

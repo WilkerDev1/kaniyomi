@@ -179,4 +179,28 @@ impl<R: Runtime> AndroidInstaller<R> {
             .await
             .map_err(Into::into)
     }
+
+    /// Active per-host cooldowns tracked by the Android OkHttp HostGuard.
+    pub async fn host_cooldowns(&self) -> crate::Result<Vec<HostCooldownInfo>> {
+        let res: HostCooldownList = self
+            .0
+            .run_mobile_plugin_async("hostCooldowns", ())
+            .await?;
+        Ok(res.cooldowns)
+    }
+
+    /// Clears or allows a single trial for an Android OkHttp HostGuard cooldown.
+    pub async fn clear_host_cooldown(
+        &self,
+        host: Option<String>,
+        mode: Option<String>,
+    ) -> crate::Result<()> {
+        self.0
+            .run_mobile_plugin_async::<serde_json::Value>(
+                "clearHostCooldown",
+                ClearHostCooldownRequest { host, mode },
+            )
+            .await?;
+        Ok(())
+    }
 }

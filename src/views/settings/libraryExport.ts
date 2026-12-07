@@ -1,6 +1,6 @@
 /** «Exportar → Lista de biblioteca»: JSON, CSV or plain text. */
 import type { LibraryEntry } from '@shared/types';
-import { statusLabel, typeLabel } from '@/lib/format';
+import { normalizeTs, statusLabel, typeLabel } from '@/lib/format';
 
 export type ExportFormat = 'csv' | 'json' | 'txt';
 export type ExportColumn = 'type' | 'author' | 'status' | 'category' | 'source' | 'url' | 'addedAt';
@@ -33,7 +33,7 @@ function cell(e: LibraryEntry, column: ExportColumn, sourceName: (id: string) =>
     case 'url':
       return e.url;
     case 'addedAt':
-      return e.addedAt ? new Date(e.addedAt < 1e12 ? e.addedAt * 1000 : e.addedAt).toISOString().slice(0, 10) : '';
+      return e.addedAt ? new Date(normalizeTs(e.addedAt)).toISOString().slice(0, 10) : '';
   }
 }
 

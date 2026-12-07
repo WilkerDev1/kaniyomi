@@ -36,7 +36,7 @@ import { toggleChapterBookmark, useBookmarks } from '@/lib/bookmarks';
 import { useAsync, useStoredState } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
 import { formatNumber, itemNoun, itemShort, normalizeTs, sortItemsAsc, statusLabel } from '@/lib/format';
-import { formatPreferredDate, getPreferences, usePreferences, type ChapterSwipeAction } from '@/lib/preferences';
+import { HIDDEN_NSFW_HINT, formatPreferredDate, getPreferences, usePreferences, type ChapterSwipeAction } from '@/lib/preferences';
 import { useSocial } from '@/lib/socialClient';
 import { normalizeTitle, resolveCrossDeviceSource, type MissingExtensionIntervention } from '@/lib/syncResolver';
 import { useTrackers } from '@/lib/trackerStore';
@@ -44,7 +44,7 @@ import { Cover } from '@/components/Cover';
 import { requestSyncIntervention } from '@/components/SyncInterventionModal';
 import { TrackerBar } from '@/components/TrackerBar';
 import { RecommendModal } from '@/components/social/RecommendModal';
-import { knownSourceName, loadRepoEntries } from './ExtensionsView';
+import { CooldownCard, HealthPill, knownSourceName, loadRepoEntries } from './ExtensionsView';
 import { sourceContextFor } from './settings/sync';
 import {
   BarButton,
@@ -160,6 +160,7 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
     closeDetail,
     dataVersion,
     extensionById,
+    extensionHealth,
     extensions,
     extensionsError,
     extensionsLoading,
@@ -186,7 +187,25 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
   const missing = !canFetch && !extensionsLoading && (extensions.length === 0 || Boolean(lookup.data ?? lookup.error));
 
   const details = useAsync(async () => api().getDetails(sourceId, sourceUrl), [sourceId, sourceUrl], canFetch);
-  const chapters = useAsync(async () => api().getChaptersOrEpisodes(sourceId, sourceUrl), [sourceId, sourceUrl], canFetch);
+  /** Chapters already fetched by «Reintentar ahora», so the reload that shows them does not ask again. */
+  const fetched = useRef<ChapterOrEpisode[] | null>(null);
+  const chapters = useAsync(
+    async () => {
+      const ready = fetched.current;
+      fetched.current = null;
+      return ready ?? api().getChaptersOrEpisodes(sourceId, sourceUrl);
+    },
+    [sourceId, sourceUrl],
+    canFetch,
+  );
+  const health = servingExt ? extensionHealth[servingExt.id] : undefined;
+  const paused = health?.status === 'cooldown';
+  /** The pause lets one request through: the chapters go first and the rest only if it worked. */
+  const retryPaused = async () => {
+    fetched.current = await api().getChaptersOrEpisodes(sourceId, sourceUrl);
+    chapters.reload();
+    if (details.error || !details.data) details.reload();
+  };
 
   const media: MediaItem = useMemo(() => {
     const seed = target.seed ?? {};
@@ -393,7 +412,7 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
   const addToLibrary = (category: string) =>
     run(
       () => api().addToLibrary(media, categoryValue(category)),
-      `«${media.title}» añadido a ${categoryValue(category) === category ? category : 'tu biblioteca'}`,
+      `«${media.title}» añadido a ${categoryValue(category) === category ? category : 'tu biblioteca'}${ext?.nsfw && !prefs.showNsfw ? HIDDEN_NSFW_HINT : ''}`,
     );
 
   const toggleLibrary = () => {
@@ -528,6 +547,11 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
                     {servingExt?.name ?? (lookup.data?.status === 'missing' ? lookup.data.intervention.extensionName : target.sourceId.replace(/^backup:/, ''))}
                   </span>
                 </p>
+                {health && (
+                  <p className="flex">
+                    <HealthPill health={health} />
+                  </p>
+                )}
               </div>
             </div>
 
@@ -554,6 +578,8 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
 
             {missing && <SourceBanner lookup={lookup.data} error={lookup.error} type={type} busy={lookup.loading} onSolve={solveMissing} onMigrate={migrate} onRetry={retrySource} />}
 
+            {servingExt && <CooldownCard source={servingExt} onRetry={retryPaused} className="mx-4 mt-4 md:mx-6" />}
+
             <Synopsis
               text={media.description}
               genres={media.genres ?? []}
@@ -563,7 +589,7 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
               onGenre={searchInBrowse}
             />
 
-            {details.error && (
+            {details.error && !paused && (
               <p className="px-4 pt-2 text-[13px] text-(--m-error) md:px-6">No se pudieron cargar los datos: {details.error}</p>
             )}
 
@@ -593,7 +619,7 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
               )}
             </div>
 
-            {chapters.error && (
+            {chapters.error && !paused && (
               <div className="flex flex-wrap items-center gap-2 px-4 pb-2 md:px-6">
                 <p className="min-w-0 flex-1 text-[13px] leading-5 text-(--m-error)">
                   No se pudieron cargar los {noun}: {chapters.error}
@@ -619,7 +645,9 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
                   ? 'Nada coincide con los filtros'
                   : missing
                     ? `Aquí verás los ${noun} cuando haya una fuente para esta obra.`
-                    : `Sin ${noun}`}
+                    : paused
+                      ? `Los ${noun} se podrán cargar cuando termine la pausa.`
+                      : `Sin ${noun}`}
               </div>
             ) : (
               <ul>

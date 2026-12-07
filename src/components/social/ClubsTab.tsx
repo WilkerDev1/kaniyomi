@@ -94,9 +94,9 @@ export function PartyCard({ party, place, isHost, watch }: { party: WatchPartySt
   return (
     <article className="flex flex-col gap-4 rounded-[28px] bg-md-primary-container p-5 text-md-on-primary-container">
       <div className="flex flex-col gap-1">
-        <p className="flex items-center gap-2 text-title-small">
-          <Radio size={18} aria-hidden="true" className="shrink-0" />
-          <span className="min-w-0 truncate">
+        <p className="flex items-start gap-2 text-title-small">
+          <Radio size={18} aria-hidden="true" className="mt-px shrink-0" />
+          <span className="line-clamp-2 min-w-0 text-balance break-words">
             {isHost ? 'Estás viendo' : `${party.hostDisplayName} está viendo`}
             {place && ` en ${place}`}
           </span>

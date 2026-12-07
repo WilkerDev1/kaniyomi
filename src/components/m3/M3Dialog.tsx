@@ -27,7 +27,10 @@ export interface M3DialogProps {
   className?: string;
 }
 
-/** Basic dialog: 28px radius, `surface-container-high`, 280–560px wide. */
+/**
+ * Basic dialog: 28px radius, `surface-container-high`, 280–560px wide. It stays above the on-screen
+ * keyboard: when it does not fit, the body scrolls and the actions remain visible.
+ */
 export function M3Dialog({ open, onClose, title, icon: Icon, children, actions, flush, className }: M3DialogProps) {
   const ref = useModalLayer(open, onClose);
   useBackHandler(open, BACK_PRIORITY.MODAL, () => {
@@ -37,7 +40,7 @@ export function M3Dialog({ open, onClose, title, icon: Icon, children, actions, 
   const titleId = useId();
   if (!open) return null;
   return createPortal(
-    <div className="fixed inset-0 z-[75] flex items-center justify-center px-6 pt-[calc(24px+var(--m3-safe-top))] pb-[calc(24px+var(--m3-safe-bottom))]">
+    <div className="fixed inset-0 z-[75] flex items-center justify-center px-6 pt-[calc(24px+var(--visible-top))] pb-[calc(24px+var(--visible-bottom))]">
       <div className="absolute inset-0 animate-fade-in bg-md-scrim/50" onClick={onClose} />
       <div
         ref={ref}

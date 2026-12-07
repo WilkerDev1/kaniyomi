@@ -1106,7 +1106,7 @@ pub fn create_group(conn: &mut Connection, me: &str, input: &CreateGroupInput, n
         "INSERT INTO group_members (group_id, user_id, role, joined_at) VALUES (?1, ?2, 'owner', ?3)",
         params![id, me, now],
     )?;
-    insert_activity(&tx, me, &NewActivity { kind: "joined_group", note: Some(&name), ..Default::default() }, now)?;
+    insert_activity(&tx, me, &NewActivity { kind: "created_group", note: Some(&name), ..Default::default() }, now)?;
     let g = group_for_member(&tx, &id, me)?;
     tx.commit()?;
     Ok(g)
@@ -1402,6 +1402,27 @@ mod tests {
         db.with_conn(|c| update_profile(c, &a, &ProfilePatch { share_activity: Some(false), ..Default::default() }))
             .unwrap();
         assert!(db.with_conn(|c| profile(c, &a, &b)).unwrap().currently_active.is_none());
+    }
+
+    #[test]
+    fn founding_and_joining_a_group_are_different_events() {
+        let db = Db::open_in_memory().unwrap();
+        let (a, b) = (user(&db, "alice"), user(&db, "bob"));
+        let input = CreateGroupInput { name: "Club Seinen".into(), description: String::new() };
+        db.with_conn(|c| {
+            let g = create_group(c, &a, &input, NOW)?;
+            join_group(c, &b, &g.invite_code, NOW + 1)?;
+            // Neither a repeated join nor the owner using their own code adds another event.
+            join_group(c, &b, &g.invite_code, NOW + 2)?;
+            join_group(c, &a, &g.invite_code, NOW + 3)?;
+            for (who, kind) in [(&a, "created_group"), (&b, "joined_group")] {
+                let feed = activity_feed(c, who)?;
+                let events: Vec<_> = feed.iter().map(|e| (e.kind.as_str(), e.note.as_deref())).collect();
+                assert_eq!(events, [(kind, Some("Club Seinen"))]);
+            }
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

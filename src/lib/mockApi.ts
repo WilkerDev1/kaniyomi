@@ -460,8 +460,9 @@ export function createMockApi(): KaniyomiApi {
     },
     async getProgressForMedia(mediaId) { return [...progress.values()].filter((p) => p.mediaId === mediaId); },
     async saveProgress(entry) {
-      const full: ProgressEntry = { ...entry, updatedAt: Date.now() };
-      progress.set(`${entry.mediaId}|${entry.itemUrl}`, full);
+      const key = `${entry.mediaId}|${entry.itemUrl}`;
+      const full: ProgressEntry = { ...entry, completed: entry.completed || Boolean(progress.get(key)?.completed), updatedAt: Date.now() };
+      progress.set(key, full);
       const lib = library.get(entry.mediaId);
       if (lib) lib.lastUpdatedAt = Date.now();
       return full;
@@ -665,8 +666,13 @@ export function createMockApi(): KaniyomiApi {
         httpStatus: 200,
         message: 'Activa · 42 ms',
         checkedAt: now,
+        source: 'probe' as const,
       }));
     },
+    async getHostCooldowns() {
+      return [];
+    },
+    async clearHostCooldown() {},
 
     // Built-in updater (preview): pretends a signed v0.5.0 exists so the dialog can be designed.
     async checkForUpdates(): Promise<UpdateInfo> {

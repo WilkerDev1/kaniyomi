@@ -1,6 +1,8 @@
 import { useState } from 'react';
+import { M3Dialog } from '@/components/m3/M3Dialog';
 import { api, errorMessage } from '@/lib/api';
 import { resetPreferences } from '@/lib/preferences';
+import { sourceHealth } from '@/lib/sourceHealth';
 import { dateStamp, downloadText } from './backups';
 import { openExtensionsFolder } from './browse';
 import { CORE_SUPPORT } from './coreSupport';
@@ -53,6 +55,51 @@ function ResetRow({ ctx }: { ctx: SettingsCtx }) {
           configuración de mpv.
         </ConfirmDialog>
       )}
+    </>
+  );
+}
+
+const COOLDOWN_TITLE = 'Limpiar enfriamiento de fuentes';
+
+/** The settings screen re-renders with every health change, so the count is always current. */
+function CooldownRow({ ctx }: { ctx: SettingsCtx }) {
+  const [asking, setAsking] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const hosts = sourceHealth.activeCooldowns().map((c) => c.host);
+  const close = () => setAsking(false);
+  const clear = async () => {
+    close();
+    setBusy(true);
+    try {
+      await api().clearHostCooldown(undefined, 'reset');
+      const requestedAt = Date.now();
+      sourceHealth.replaceCooldowns(await api().getHostCooldowns(), requestedAt);
+      ctx.app.toast('Fuentes reanudadas', 'success');
+    } catch (err) {
+      ctx.app.toast(`No se pudo limpiar: ${errorMessage(err)}`, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <Row
+        title={COOLDOWN_TITLE}
+        subtitle={hosts.length === 0 ? 'Ninguna fuente en pausa' : `${hosts.length === 1 ? '1 sitio en pausa' : `${hosts.length} sitios en pausa`}: ${hosts.slice(0, 3).join(', ')}${hosts.length > 3 ? '…' : ''}`}
+        disabled={hosts.length === 0 || busy}
+        onClick={() => setAsking(true)}
+      />
+      <M3Dialog
+        open={asking}
+        onClose={close}
+        title="¿Reanudar las fuentes en pausa?"
+        actions={[
+          { label: 'Cancelar', onClick: close },
+          { label: 'Reanudar', onClick: () => void clear() },
+        ]}
+      >
+        Kaniyomi dejó de enviarles peticiones porque te estaban limitando o bloqueando. Insistir antes de tiempo puede alargar el bloqueo de tu IP. Lo más seguro es esperar a que la pausa termine sola.
+      </M3Dialog>
     </>
   );
 }
@@ -114,6 +161,13 @@ export const advancedScreen: ScreenDef = {
           validate: validPort,
           info: 'El proxy reenvía imágenes y vídeo con las cabeceras de cada fuente. 0 = automático. Se aplica al reiniciar la aplicación.',
           onSave: (v) => void ctx.save({ proxyPort: Number(v || 0) }, 'Puerto guardado. Reinicia Kaniyomi para aplicarlo'),
+        },
+        {
+          kind: 'custom',
+          title: COOLDOWN_TITLE,
+          subtitle: 'Reanuda las fuentes en pausa',
+          keywords: 'cooldown pausa bloqueo cloudflare 429 ip',
+          render: () => <CooldownRow ctx={ctx} />,
         },
       ]),
       group('Extensiones', [

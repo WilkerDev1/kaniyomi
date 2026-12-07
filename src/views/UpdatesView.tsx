@@ -51,6 +51,7 @@ import { useAsync } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
 import { formatNumber, formatRelative, formatTime, itemShort, normalizeTs, sortItemsAsc } from '@/lib/format';
 import { FREQUENCY_MS, formatPreferredDate, getPreferences, usePreference } from '@/lib/preferences';
+import { classifyError, hostGate, isDeviceOffline, sourceHealth, stripCooldownPrefix } from '@/lib/sourceHealth';
 import { Cover } from '@/components/Cover';
 
 /* ═════════════════════════ Material 3 tokens ═════════════════════════ */
@@ -190,7 +191,8 @@ async function reloadDownloads(): Promise<void> {
   }
 }
 
-function upsertDownload(task: DownloadTask): void {
+function upsertDownload(patch: DownloadTask): void {
+  const task = patch.error ? { ...patch, error: stripCooldownPrefix(patch.error) } : patch;
   const s = downloads.get();
   const tasks = s.tasks ?? [];
   const exists = tasks.some((t) => t.id === task.id);
@@ -247,6 +249,9 @@ async function startDownload(media: DownloadableMedia, item: { url: string; name
     else resolving.delete(key);
     downloads.set({ ...downloads.get(), resolving });
   };
+  /** Tapping twenty chapters in a row must not open twenty requests: they wait for their turn. */
+  const resolve = <T,>(job: () => Promise<T>) =>
+    hostGate.run(sourceHealth.hostOfSource(media.sourceId), job, { guard: () => sourceHealth.assertNotPaused(media.sourceId) });
   setResolving(true);
   try {
     const base = {
@@ -259,11 +264,11 @@ async function startDownload(media: DownloadableMedia, item: { url: string; name
       itemName: item.name,
     };
     if (media.type === 'manga') {
-      const pages = await api().getMangaPages(media.sourceId, item.url);
+      const pages = await resolve(() => api().getMangaPages(media.sourceId, item.url));
       if (!pages.length) throw new Error('La fuente no devolvió páginas para este capítulo');
       upsertDownload(await api().enqueueDownload({ ...base, pages, headers: pages[0].headers }));
     } else {
-      const videos = await api().getAnimeVideos(media.sourceId, item.url);
+      const videos = await resolve(() => api().getAnimeVideos(media.sourceId, item.url));
       if (!videos.length) throw new Error('La fuente no devolvió vídeos para este episodio');
       const video = pickVideo(videos);
       upsertDownload(await api().enqueueDownload({ ...base, videoUrl: video.url, headers: video.headers }));
@@ -353,6 +358,11 @@ const FIRST_CHECK_WINDOW = 30 * DAY;
 const FEED_WINDOW = 90 * DAY;
 const FEED_LIMIT = 600;
 const SOURCE_TIMEOUT = 45_000;
+const MAX_PARALLEL_HOSTS = 5;
+/** From here on an update takes minutes, because requests to the same site are spaced. */
+const MANY_TITLES = 60;
+/** Unanswered requests in a row after which a site is left for the next update. */
+const MAX_SILENT = 3;
 
 /** What the last check of a title saw. Item URLs are kept as short hashes to stay small. */
 interface KnownItems {
@@ -383,13 +393,15 @@ interface RefreshState {
   running: boolean;
   done: number;
   total: number;
+  /** Why this run is slow, while it lasts. */
+  notice: string | null;
   /** Result line shown in the snackbar once finished. */
   message: string | null;
 }
 
 const knownStore = createStoredStore<Record<string, KnownItems>>('updates.known.v1', {});
 const feedStore = createStoredStore<UpdatesFeed>('updates.feed.v1', { items: [], last: {} });
-const refreshStore = createStore<RefreshState>({ running: false, done: 0, total: 0, message: null });
+const refreshStore = createStore<RefreshState>({ running: false, done: 0, total: 0, notice: null, message: null });
 
 export const useKnownItems = knownStore.use;
 export const useLibraryRefresh = refreshStore.use;
@@ -482,17 +494,109 @@ export function recordItems(entry: LibraryEntry, items: ChapterOrEpisode[]): voi
   addToFeed(fresh, now);
 }
 
-function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const timer = window.setTimeout(() => reject(new Error('La fuente tardó demasiado en responder')), ms);
-    promise.then(resolve, reject).finally(() => window.clearTimeout(timer));
+interface UpdateRun {
+  learned: Record<string, KnownItems>;
+  found: FeedItem[];
+  /** Titles whose chapters were read. */
+  checked: number;
+  /** Requests a site answered, whatever the answer was: the device is online. */
+  reached: number;
+  /** Nobody answered: the site or the device is offline. */
+  silent: number;
+  failed: number;
+  /** Not asked because their site is in cooldown. */
+  deferred: number;
+  /** The device lost its connection half way. */
+  offline: boolean;
+}
+
+/**
+ * Asks for the chapters of every title, 5 sites at once and one title at a time in each, with a random
+ * pause in between. A site that starts refusing is left alone for the rest of the run.
+ */
+async function checkTitles(targets: LibraryEntry[], now: number, onProgress: (checked: number) => void): Promise<UpdateRun> {
+  const run: UpdateRun = { learned: {}, found: [], checked: 0, reached: 0, silent: 0, failed: 0, deferred: 0, offline: false };
+  const byHost = new Map<string, LibraryEntry[]>();
+  for (const e of targets) {
+    const host = sourceHealth.hostOfSource(e.sourceId);
+    const list = byHost.get(host);
+    if (list) list.push(e);
+    else byHost.set(host, [e]);
+  }
+
+  const checkHost = async (host: string, entries: LibraryEntry[]) => {
+    let silentInARow = 0;
+    for (const [i, entry] of entries.entries()) {
+      const left = entries.length - i;
+      if (run.offline || isDeviceOffline()) {
+        run.offline = true;
+        return;
+      }
+      try {
+        const items = await hostGate.run(host, () => api().getChaptersOrEpisodes(entry.sourceId, entry.url), {
+          timeoutMs: SOURCE_TIMEOUT,
+          guard: () => sourceHealth.assertNotPaused(entry.sourceId),
+        });
+        run.checked += 1;
+        run.reached += 1;
+        silentInARow = 0;
+        if (items.length) {
+          const { known, fresh } = diffItems(entry, items, knownStore.get()[entry.mediaId], now);
+          run.learned[entry.mediaId] = known;
+          run.found.push(...fresh);
+        }
+      } catch (err) {
+        const { kind } = classifyError(err);
+        if (kind === 'cooldown' || kind === 'blocked') {
+          // A pause that began during this run: the site did answer.
+          if (kind === 'blocked' || (sourceHealth.cooldownForSource(entry.sourceId)?.since ?? 0) >= now) run.reached += 1;
+          run.deferred += left;
+          onProgress(left);
+          return;
+        }
+        if (kind === 'network') {
+          run.silent += 1;
+          silentInARow += 1;
+          if (silentInARow >= MAX_SILENT) {
+            run.silent += left - 1;
+            onProgress(left);
+            return;
+          }
+        } else {
+          if (kind !== 'other') run.reached += 1;
+          run.failed += 1;
+          silentInARow = 0;
+        }
+      }
+      onProgress(1);
+    }
+  };
+
+  // The longest first: they decide how long the whole update takes.
+  const hosts = [...byHost].sort((a, b) => b[1].length - a[1].length);
+  await runPool(hosts, MAX_PARALLEL_HOSTS, async ([host, entries]) => {
+    await checkHost(host, entries);
+    // A request that timed out here may still be running: the next site waits for it.
+    await hostGate.whenIdle(host);
   });
+  return run;
+}
+
+/** Tells why a big update is slow, or null when none of its sites has that many titles. */
+function slowNotice(targets: LibraryEntry[]): string | null {
+  const counts = new Map<string, { n: number; name: string }>();
+  for (const { sourceId } of targets) {
+    const host = sourceHealth.hostOfSource(sourceId);
+    counts.set(host, { n: (counts.get(host)?.n ?? 0) + 1, name: sourceHealth.nameOf(sourceId) ?? host });
+  }
+  const most = [...counts.values()].sort((a, b) => b.n - a.n)[0];
+  return most && most.n > MANY_TITLES ? `${most.n} títulos son de ${most.name}. Kaniyomi espacia las peticiones para proteger la fuente, así que tardará un poco.` : null;
 }
 
 /** Checks every library title of `type` for new chapters / episodes. One run at a time, app-wide. */
 export async function refreshLibrary(type: MediaType | 'all', hasSource: (sourceId: string) => boolean): Promise<void> {
   if (refreshStore.get().running) return;
-  refreshStore.set({ running: true, done: 0, total: 0, message: null });
+  refreshStore.set({ running: true, done: 0, total: 0, notice: null, message: null });
   let message: string;
   try {
     const library = await api().getLibrary();
@@ -502,50 +606,45 @@ export async function refreshLibrary(type: MediaType | 'all', hasSource: (source
     // Like Aniyomi, finished titles are only read once.
     const targets = reachable.filter((e) => !(before[e.mediaId] && (e.status === 'COMPLETED' || e.status === 'CANCELLED')));
     const missing = ofType.length - reachable.length;
-    refreshStore.set({ ...refreshStore.get(), total: targets.length });
+    refreshStore.set({ ...refreshStore.get(), total: targets.length, notice: slowNotice(targets) });
 
     const now = Date.now();
-    const learned: Record<string, KnownItems> = {};
-    const found: FeedItem[] = [];
-    let failed = 0;
-
-    // Sources run in parallel, each one with at most two requests in flight.
-    const bySource = new Map<string, LibraryEntry[]>();
-    targets.forEach((e) => bySource.set(e.sourceId, [...(bySource.get(e.sourceId) ?? []), e]));
-    await runPool([...bySource.values()], 5, (entries) =>
-      runPool(entries, 2, async (entry) => {
-        try {
-          const items = await withTimeout(api().getChaptersOrEpisodes(entry.sourceId, entry.url), SOURCE_TIMEOUT);
-          if (items.length) {
-            const { known, fresh } = diffItems(entry, items, knownStore.get()[entry.mediaId], now);
-            learned[entry.mediaId] = known;
-            found.push(...fresh);
-          }
-        } catch {
-          failed += 1;
-        }
-        const s = refreshStore.get();
-        refreshStore.set({ ...s, done: s.done + 1 });
-      }),
-    );
+    const { learned, found, checked, reached, silent, failed, deferred, offline } = await checkTitles(targets, now, (n) => {
+      const s = refreshStore.get();
+      refreshStore.set({ ...s, done: s.done + n });
+    });
 
     const alive = new Set(library.map((e) => e.mediaId));
     knownStore.set(Object.fromEntries(Object.entries({ ...knownStore.get(), ...learned }).filter(([id]) => alive.has(id))));
     addToFeed(found, now);
-    const last = { ...feedStore.get().last };
-    if (type !== 'manga') last.anime = now;
-    if (type !== 'anime') last.manga = now;
-    feedStore.set({ ...feedStore.get(), last });
+    // Without connection, or with every site in cooldown, nothing was checked: the next automatic update must not wait for days.
+    const noConnection = offline || (reached === 0 && silent > 0);
+    if (!noConnection && (checked + failed > 0 || targets.length === 0)) {
+      const last = { ...feedStore.get().last };
+      if (type !== 'manga') last.anime = now;
+      if (type !== 'anime') last.manga = now;
+      feedStore.set({ ...feedStore.get(), last });
+    }
 
+    const nothing = targets.length > 0 && checked === 0;
     message = [
       !ofType.length
         ? 'Tu biblioteca está vacía'
+        : noConnection
+          ? nothing
+            ? 'Sin conexión: no se actualizó la biblioteca'
+            : 'Se perdió la conexión: actualización incompleta'
+          : '',
+      !ofType.length || nothing
+        ? ''
         : found.length === 0
           ? 'Sin novedades'
           : found.length === 1
             ? '1 novedad'
             : `${found.length} novedades`,
+      deferred ? `${deferred} ${deferred === 1 ? 'aplazado' : 'aplazados'} (en pausa)` : '',
       missing ? `${missing} sin fuente instalada` : '',
+      !noConnection && silent ? `${silent} sin respuesta` : '',
       failed ? `${failed} con error` : '',
     ]
       .filter(Boolean)
@@ -553,11 +652,11 @@ export async function refreshLibrary(type: MediaType | 'all', hasSource: (source
   } catch (err) {
     message = `No se pudo actualizar: ${errorMessage(err)}`;
   }
-  refreshStore.set({ running: false, done: 0, total: 0, message });
+  refreshStore.set({ running: false, done: 0, total: 0, notice: null, message });
   window.setTimeout(() => {
     const s = refreshStore.get();
     if (!s.running && s.message === message) refreshStore.set({ ...s, message: null });
-  }, 4500);
+  }, 6000);
 }
 
 /**
@@ -571,6 +670,7 @@ export function useScheduledLibraryRefresh(): void {
   useEffect(() => {
     if (!every || !ready) return;
     const check = () => {
+      if (isDeviceOffline()) return;
       const { anime = 0, manga = 0 } = feedStore.get().last;
       if (Date.now() - Math.min(anime, manga) >= every) void refreshLibrary('all', (id) => Boolean(extensionById(id)));
     };
@@ -795,14 +895,17 @@ export function RefreshSnackbar() {
     return (
       <Snackbar
         message={
-          <span className="flex items-center justify-between gap-3">
-            Actualizando biblioteca…
-            {refresh.total > 0 && (
-              <span className="pr-2 tabular-nums opacity-70">
-                {refresh.done}/{refresh.total}
-              </span>
-            )}
-          </span>
+          <>
+            <span className="flex items-center justify-between gap-3">
+              Actualizando biblioteca…
+              {refresh.total > 0 && (
+                <span className="pr-2 tabular-nums opacity-70">
+                  {refresh.done}/{refresh.total}
+                </span>
+              )}
+            </span>
+            {refresh.notice && <span className="mt-0.5 block pr-2 text-[12.5px] leading-[18px] opacity-80">{refresh.notice}</span>}
+          </>
         }
       />
     );

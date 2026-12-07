@@ -105,7 +105,7 @@ data class UninstallResult(val ok: Boolean = true, val pkg: String)
 data class UrlRequest(val url: String = "")
 
 @Serializable
-data class ErrorBody(val ok: Boolean = false, val error: String)
+data class ErrorBody(val ok: Boolean = false, val error: String, val retryAfterSec: Long? = null)
 
 @Serializable
 data class ExtensionInfo(

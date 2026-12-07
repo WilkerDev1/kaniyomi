@@ -32,7 +32,7 @@ import javax.crypto.Cipher
 import javax.crypto.spec.SecretKeySpec
 import kotlin.time.Duration.Companion.minutes
 
-/** Does what published extensions do, against a site on localhost whose port is in `fixture.port`. */
+/** Does what published extensions do, against a site whose port is in `fixture.port`, on localhost unless `fixture.host` says otherwise. */
 class Factory : AnimeSourceFactory {
     override fun createSources(): List<AnimeSource> = listOf(FixtureSource("es"), FixtureSource("en"))
 }
@@ -42,7 +42,7 @@ private data class EpisodeDto(val path: String, val title: String)
 
 class FixtureSource(override val lang: String) : AnimeHttpSource(), ConfigurableAnimeSource {
     override val name = "Fixture"
-    override val baseUrl = "http://localhost:" + System.getProperty("fixture.port")
+    override val baseUrl = "http://" + System.getProperty("fixture.host", "localhost") + ":" + System.getProperty("fixture.port")
     override val supportsLatest = lang == "es"
 
     private val json: Json by injectLazy()

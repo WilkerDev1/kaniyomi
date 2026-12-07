@@ -75,6 +75,15 @@
   --m3-safe-bottom: var(--safe-bottom);
   --m3-safe-left: var(--safe-left);
   --m3-safe-right: var(--safe-right);
+  /* For layers with text fields: what to leave free above and below so that nothing is under the
+     system bars or the on-screen keyboard (see src/lib/visibleArea.ts). Some WebViews shrink the
+     visual viewport for the keyboard and some do not, so its size also comes from SystemBars.kt. */
+  --visible-top: calc(var(--safe-top) + var(--viewport-top, 0px));
+  --visible-bottom: max(
+    var(--safe-bottom),
+    var(--viewport-bottom, 0px),
+    var(--native-inset-ime, 0px) - var(--viewport-top, 0px)
+  );
 
   /* Height of the bottom navigation bar while one is mounted (excluding the inset). */
   --m3-nav-height: 0px;

@@ -181,7 +181,29 @@ export interface ScaffoldExtensionInput {
   baseUrl: string;
 }
 
-export type ExtensionHealthState = 'online' | 'degraded' | 'offline' | 'unknown';
+export type CooldownReason = 'rate_limited' | 'challenge' | 'blocked';
+
+export interface HostCooldown {
+  host: string;
+  until: number;
+  reason: CooldownReason;
+  strikes: number;
+  httpStatus?: number;
+  message?: string;
+}
+
+export interface HostHealthEvent {
+  host: string;
+  cooldown?: HostCooldown;
+  cleared?: boolean;
+  status?: ExtensionHealthState;
+  httpStatus?: number;
+  latencyMs?: number;
+  message?: string;
+  checkedAt?: number;
+}
+
+export type ExtensionHealthState = 'online' | 'degraded' | 'cooldown' | 'offline' | 'unknown';
 
 export interface ExtensionHealth {
   id: string;
@@ -190,6 +212,10 @@ export interface ExtensionHealth {
   httpStatus?: number;
   message?: string;
   checkedAt: number;
+  cooldownUntil?: number;
+  cooldownReason?: CooldownReason;
+  host?: string;
+  source?: 'passive' | 'probe';
 }
 
 export interface UpdateInfo {
@@ -444,6 +470,7 @@ export interface KaniyomiApi {
   setLibraryCategory(mediaId: string, category: string): Promise<LibraryEntry>;
   getHistory(limit?: number): Promise<ProgressEntry[]>;
   getProgressForMedia(mediaId: string): Promise<ProgressEntry[]>;
+  /** An item already `completed` stays so, even when saved as not completed. To undo it: `deleteHistoryEntry`. */
   saveProgress(entry: Omit<ProgressEntry, 'updatedAt'>): Promise<ProgressEntry>;
   deleteHistoryEntry(mediaId: string, itemUrl?: string): Promise<void>;
   clearHistory(type?: MediaType): Promise<void>;
@@ -509,10 +536,12 @@ export interface KaniyomiApi {
   removeExternalRepo(repoId: string): Promise<void>;
   fetchExternalRepoCatalog(repoId: string): Promise<ExternalRepoExtension[]>;
 
-  // Optional Suwayomi Bridge check & 1-click extension install + live health ping
+  // Optional Suwayomi Bridge check & 1-click extension install + live health ping & host cooldowns
   testSuwayomiConnection(url: string, token?: string): Promise<{ ok: boolean; version?: string; sourceCount?: number; error?: string }>;
   installSuwayomiExtension(pkgName: string): Promise<{ ok: boolean; name?: string; error?: string }>;
   pingExtensions(extraTargets?: PingTarget[]): Promise<ExtensionHealth[]>;
+  getHostCooldowns(): Promise<HostCooldown[]>;
+  clearHostCooldown(host?: string, mode?: 'trial' | 'reset'): Promise<void>;
 
   // Built-in Mihon/Aniyomi-style auto-updater (Desktop Linux/Windows + Android)
   checkForUpdates(): Promise<UpdateInfo>;

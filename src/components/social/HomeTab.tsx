@@ -9,7 +9,7 @@ import { Cover } from '@/components/Cover';
 import { IconCheck, IconClose, M3Button, M3IconButton, M3KaomojiEmpty, M3ListItem, M3SectionHeader, m3Ripple } from '@/components/m3';
 import { InstallButton, describeExtension, useInstallSharedExtension, type ExtensionInstaller } from './ExtensionShare';
 import type { ProfileTarget } from './FriendProfileModal';
-import { librarySummary } from './FriendsTab';
+import { friendStatus } from './FriendsTab';
 import { Avatar, ClubMark, Group, LoadingRows, RatingTag, isLive } from './SocialBits';
 import { buildFeed, friendlyError, splitMediaId, useSaveToLibrary, type Community, type FeedItem } from './useCommunity';
 
@@ -65,8 +65,9 @@ export function HomeTab({
 
   const avatarOf = (userId: string) => people.accepted.find((f) => f.user.id === userId)?.user.avatarUrl;
 
+  // Each column brings its own 16px gutters, so headings line up with the bars above and the other tabs.
   return (
-    <div className="mx-auto grid w-full max-w-5xl min-[840px]:grid-cols-[minmax(0,1fr)_272px] min-[840px]:gap-6 min-[840px]:px-4 min-[840px]:pt-2 lg:grid-cols-[minmax(0,1fr)_320px]">
+    <div className="mx-auto grid w-full max-w-5xl min-[840px]:grid-cols-[minmax(0,1fr)_304px] min-[840px]:pt-2 lg:grid-cols-[minmax(0,1fr)_352px]">
       <div className="flex w-full min-w-0 flex-col pb-6">
         {people.accepted.length > 0 && <FriendStrip community={community} onProfile={onProfile} />}
 
@@ -92,13 +93,13 @@ export function HomeTab({
         {people.accepted.length > 0 && (
           <>
             <M3SectionHeader>Amigos</M3SectionHeader>
-            <Group>
+            <Group className="mx-4">
               {people.accepted.slice(0, 6).map((f) => (
                 <M3ListItem
                   key={f.friendshipId}
                   leading={<Avatar url={f.user.avatarUrl} name={f.user.displayName} live={isLive(f.user.currentlyActive)} />}
                   title={<span className="line-clamp-1">{f.user.displayName}</span>}
-                  subtitle={<span className="line-clamp-1">{f.user.currentlyActive?.title ?? librarySummary(f.user)}</span>}
+                  subtitle={<span className="line-clamp-1">{friendStatus(f.user)}</span>}
                   onClick={() => onProfile({ username: f.user.username, seed: f.user, friendship: f })}
                 />
               ))}
@@ -108,7 +109,7 @@ export function HomeTab({
         {(clubs.data?.length ?? 0) > 0 && (
           <>
             <M3SectionHeader>Clubes</M3SectionHeader>
-            <Group>
+            <Group className="mx-4">
               {clubs.data!.slice(0, 4).map((g) => (
                 <M3ListItem key={g.id} leading={<ClubMark name={g.name} size={40} />} title={<span className="line-clamp-1">{g.name}</span>} onClick={() => onClub(g)} />
               ))}
@@ -183,7 +184,7 @@ function ForYou({ shares, community, saver, onProfile }: { shares: DirectMediaSh
       >
         Para ti
       </M3SectionHeader>
-      <ul className="flex flex-col gap-2 px-4 min-[840px]:px-0">
+      <ul className="flex flex-col gap-2 px-4">
         {shown.map((s) => (
           <li key={s.id}>
             <WorkCard
@@ -284,6 +285,10 @@ function sentence(ev: ActivityEvent, finished: number) {
       return <>{name} guardó {title}</>;
     case 'recommended':
       return <>{name} recomendó {title}</>;
+    case 'created_group':
+      if (!ev.note) return <>{name} creó un club</>;
+      // Many clubs are already called «Club …».
+      return <>{name} creó {/^club\b/i.test(ev.note) ? '' : 'el club '}<strong className="font-medium">{ev.note}</strong></>;
     case 'joined_group':
       return ev.note ? <>{name} se unió a <strong className="font-medium">{ev.note}</strong></> : <>{name} se unió a un club</>;
     default:
@@ -311,7 +316,7 @@ function FeedRow({
   const target = splitMediaId(ev.mediaId);
   if (ev.kind === 'recommended' && target && ev.mediaTitle) {
     return (
-      <div className="px-4 py-1 min-[840px]:px-0">
+      <div className="px-4 py-1">
         <WorkCard
           media={{ id: ev.mediaId!, ...target, type: ev.mediaType ?? 'manga', title: ev.mediaTitle, thumbnailUrl: ev.thumbnailUrl }}
           from={ev}

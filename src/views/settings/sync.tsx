@@ -716,7 +716,7 @@ function ServerDialog({ ctx, onClose }: { ctx: SettingsCtx; onClose: () => void 
     setHealth({
       url,
       ok: ours,
-      text: ours ? ['En línea', r.version && `v${r.version}`, `${ms} ms`].filter(Boolean).join(' · ') : r.ok ? 'Responde, pero no es un servidor de Kaniyomi' : (r.error ?? 'El servidor no responde'),
+      text: ours ? ['En línea', r.version && `v${r.version}`, `${ms} ms`].filter(Boolean).join(' · ') : r.ok ? 'Responde, pero no es un servidor de Kaniyomi' : (r.error ? errorMessage(r.error) : 'El servidor no responde'),
     });
     setBusy(false);
   };
@@ -953,7 +953,7 @@ function SuwayomiTestRow({ ctx }: { ctx: SettingsCtx }) {
       const version = r.version?.match(/v?\d+(?:\.\d+)+\S*/)?.[0] ?? r.version;
       const text = r.ok
         ? ['Conectado', version, r.sourceCount !== undefined && count(r.sourceCount, 'fuente', 'fuentes')].filter(Boolean).join(' · ')
-        : (r.error ?? 'El servidor no responde');
+        : (r.error ? errorMessage(r.error) : 'El servidor no responde');
       setResult({ url, token, ok: r.ok, text });
     } catch (e) {
       setResult({ url, token, ok: false, text: errorMessage(e) });

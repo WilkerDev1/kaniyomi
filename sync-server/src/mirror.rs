@@ -5,16 +5,16 @@
 //!   atomically (tmp + rename), so clients always get a complete file even
 //!   while GitHub is down.
 //! * `apk/…` and `icon/…` under a mirrored repo are fetched lazily on first
-//!   request and cached forever (legacy `index.min.json` repos resolve them
+//!   request, once for everyone who is waiting, and cached forever (legacy `index.min.json` repos resolve them
 //!   relative to the index URL, so pointing a client at the mirror just works).
 //! * `custom/index.json` is generated on the fly from `<data>/custom-extensions`
 //!   (Kaniyomi TS/JS extensions and `.apk` files) in the Aniyomi
 //!   `index.min.json` array format the desktop app already parses.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
-use std::time::{Duration, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use axum::body::Body;
@@ -30,6 +30,8 @@ use crate::db::now_ms;
 pub const CUSTOM_NAME: &str = "custom";
 const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 const META_FILE: &str = ".meta.json";
+/// How long an APK or icon that could not be fetched is not asked for again.
+const FAILED_ASSET_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrackedFile {
@@ -123,6 +125,7 @@ pub struct Mirror {
     status: RwLock<BTreeMap<String, BTreeMap<String, FileStatus>>>,
     last_refresh_at: RwLock<Option<i64>>,
     refreshing: tokio::sync::Mutex<()>,
+    assets: Arc<AssetFetches>,
 }
 
 enum FetchOutcome {
@@ -154,6 +157,7 @@ impl Mirror {
             status: RwLock::new(status),
             last_refresh_at: RwLock::new(None),
             refreshing: tokio::sync::Mutex::new(()),
+            assets: Arc::default(),
         })
     }
 
@@ -217,7 +221,7 @@ impl Mirror {
         let now = now_ms();
         st.last_checked_at = Some(now);
         let prev = dest.exists().then(|| st.clone());
-        match self.fetch_to_file(&url, &dest, prev.as_ref()).await {
+        match fetch_to_file(&self.client, &url, &dest, prev.as_ref()).await {
             Ok(FetchOutcome::NotModified) => {
                 st.last_success_at = Some(now);
                 st.error = None;
@@ -257,71 +261,6 @@ impl Mirror {
         if let Ok(bytes) = serde_json::to_vec_pretty(&meta) {
             let _ = write_atomic(&dir.join(META_FILE), &bytes).await;
         }
-    }
-
-    /// Streams `url` to `dest` atomically. JSON payloads are validated first so an
-    /// HTML error page never replaces a good cached index.
-    async fn fetch_to_file(&self, url: &str, dest: &Path, prev: Option<&FileStatus>) -> Result<FetchOutcome> {
-        let mut req = self.client.get(url);
-        if let Some(p) = prev {
-            if let Some(etag) = &p.etag {
-                req = req.header(header::IF_NONE_MATCH, etag);
-            }
-            if let Some(lm) = &p.last_modified {
-                req = req.header(header::IF_MODIFIED_SINCE, lm);
-            }
-        }
-        let mut resp = req.send().await.with_context(|| format!("GET {url}"))?;
-        match resp.status() {
-            reqwest::StatusCode::NOT_MODIFIED => return Ok(FetchOutcome::NotModified),
-            reqwest::StatusCode::NOT_FOUND => return Ok(FetchOutcome::NotFound),
-            s if !s.is_success() => bail!("upstream HTTP {s}"),
-            _ => {}
-        }
-        if resp.content_length().is_some_and(|l| l > MAX_DOWNLOAD_BYTES) {
-            bail!("upstream file larger than {MAX_DOWNLOAD_BYTES} bytes");
-        }
-        let hv = |h: header::HeaderName| resp.headers().get(h).and_then(|v| v.to_str().ok()).map(String::from);
-        let etag = hv(header::ETAG);
-        let last_modified = hv(header::LAST_MODIFIED);
-
-        if let Some(parent) = dest.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        let tmp = tmp_path(dest);
-        let mut out = tokio::fs::File::create(&tmp).await?;
-        let mut size: u64 = 0;
-        let result: Result<()> = async {
-            while let Some(chunk) = resp.chunk().await? {
-                size += chunk.len() as u64;
-                if size > MAX_DOWNLOAD_BYTES {
-                    bail!("upstream file larger than {MAX_DOWNLOAD_BYTES} bytes");
-                }
-                out.write_all(&chunk).await?;
-            }
-            out.flush().await?;
-            out.sync_all().await?;
-            Ok(())
-        }
-        .await;
-        drop(out);
-        if let Err(e) = result {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(e);
-        }
-        if size == 0 {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            bail!("upstream returned an empty body");
-        }
-        if dest.extension().is_some_and(|e| e == "json") {
-            let bytes = tokio::fs::read(&tmp).await?;
-            if serde_json::from_slice::<Value>(&bytes).is_err() {
-                let _ = tokio::fs::remove_file(&tmp).await;
-                bail!("upstream returned invalid JSON");
-            }
-        }
-        tokio::fs::rename(&tmp, dest).await?;
-        Ok(FetchOutcome::Updated { size, etag, last_modified })
     }
 
     pub fn status_json(&self) -> Value {
@@ -392,10 +331,8 @@ impl Mirror {
                 }
             } else if self.cfg.cache_assets && segments.len() == 2 && matches!(segments[0], "apk" | "icon") {
                 let url = format!("{}/{}", source.base_url, joined);
-                match self.fetch_to_file(&url, &local, None).await {
-                    Ok(FetchOutcome::Updated { .. }) | Ok(FetchOutcome::NotModified) => {}
-                    Ok(FetchOutcome::NotFound) => return error(StatusCode::NOT_FOUND, "not found upstream"),
-                    Err(e) => return error(StatusCode::BAD_GATEWAY, &format!("{e:#}")),
+                if let Err(e) = self.assets.clone().fetch(self.client.clone(), url, local.clone()).await {
+                    return error(e.status, &e.message);
                 }
             } else {
                 return error(StatusCode::NOT_FOUND, "not found");
@@ -426,6 +363,136 @@ impl Mirror {
             _ => error(StatusCode::NOT_FOUND, "not found"),
         }
     }
+}
+
+/// `apk/…` and `icon/…` files being fetched, or that could not be.
+///
+/// Many clients ask for the same ones at once, when a repo is updated or a
+/// catalogue is opened: upstream gets one request for all of them.
+#[derive(Default)]
+struct AssetFetches {
+    /// URL → held while it is being fetched.
+    running: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    failed: Mutex<HashMap<String, FailedAsset>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct FailedAsset {
+    at: Instant,
+    status: StatusCode,
+    message: String,
+}
+
+impl AssetFetches {
+    fn recent_failure(&self, url: &str) -> Option<FailedAsset> {
+        self.failed.lock().unwrap().get(url).filter(|f| f.at.elapsed() < FAILED_ASSET_TTL).cloned()
+    }
+
+    async fn fetch(self: Arc<Self>, client: reqwest::Client, url: String, dest: PathBuf) -> Result<(), FailedAsset> {
+        // A task of its own: it must finish even if the client that asked first leaves.
+        let task = tokio::spawn(async move {
+            let gate = self.running.lock().unwrap().entry(url.clone()).or_default().clone();
+            let result = {
+                let _running = gate.lock().await;
+                if dest.is_file() {
+                    Ok(())
+                } else if let Some(failure) = self.recent_failure(&url) {
+                    Err(failure)
+                } else {
+                    self.fetch_now(&client, &url, &dest).await
+                }
+            };
+            let mut running = self.running.lock().unwrap();
+            // Only the map and this task have it: nobody else is waiting.
+            if Arc::strong_count(&gate) == 2 {
+                running.remove(&url);
+            }
+            result
+        });
+        task.await.unwrap_or_else(|e| {
+            Err(FailedAsset { at: Instant::now(), status: StatusCode::INTERNAL_SERVER_ERROR, message: e.to_string() })
+        })
+    }
+
+    async fn fetch_now(&self, client: &reqwest::Client, url: &str, dest: &Path) -> Result<(), FailedAsset> {
+        let (status, message) = match fetch_to_file(client, url, dest, None).await {
+            Ok(FetchOutcome::Updated { .. } | FetchOutcome::NotModified) => return Ok(()),
+            Ok(FetchOutcome::NotFound) => (StatusCode::NOT_FOUND, "not found upstream".to_string()),
+            Err(e) => (StatusCode::BAD_GATEWAY, format!("{e:#}")),
+        };
+        let failure = FailedAsset { at: Instant::now(), status, message };
+        let mut failed = self.failed.lock().unwrap();
+        if failed.len() >= 256 {
+            failed.retain(|_, f| f.at.elapsed() < FAILED_ASSET_TTL);
+        }
+        failed.insert(url.to_string(), failure.clone());
+        Err(failure)
+    }
+}
+
+/// Streams `url` to `dest` atomically. JSON payloads are validated first so an
+/// HTML error page never replaces a good cached index.
+async fn fetch_to_file(client: &reqwest::Client, url: &str, dest: &Path, prev: Option<&FileStatus>) -> Result<FetchOutcome> {
+    let mut req = client.get(url);
+    if let Some(p) = prev {
+        if let Some(etag) = &p.etag {
+            req = req.header(header::IF_NONE_MATCH, etag);
+        }
+        if let Some(lm) = &p.last_modified {
+            req = req.header(header::IF_MODIFIED_SINCE, lm);
+        }
+    }
+    let mut resp = req.send().await.with_context(|| format!("GET {url}"))?;
+    match resp.status() {
+        reqwest::StatusCode::NOT_MODIFIED => return Ok(FetchOutcome::NotModified),
+        reqwest::StatusCode::NOT_FOUND => return Ok(FetchOutcome::NotFound),
+        s if !s.is_success() => bail!("upstream HTTP {s}"),
+        _ => {}
+    }
+    if resp.content_length().is_some_and(|l| l > MAX_DOWNLOAD_BYTES) {
+        bail!("upstream file larger than {MAX_DOWNLOAD_BYTES} bytes");
+    }
+    let hv = |h: header::HeaderName| resp.headers().get(h).and_then(|v| v.to_str().ok()).map(String::from);
+    let etag = hv(header::ETAG);
+    let last_modified = hv(header::LAST_MODIFIED);
+
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let tmp = tmp_path(dest);
+    let mut out = tokio::fs::File::create(&tmp).await?;
+    let mut size: u64 = 0;
+    let result: Result<()> = async {
+        while let Some(chunk) = resp.chunk().await? {
+            size += chunk.len() as u64;
+            if size > MAX_DOWNLOAD_BYTES {
+                bail!("upstream file larger than {MAX_DOWNLOAD_BYTES} bytes");
+            }
+            out.write_all(&chunk).await?;
+        }
+        out.flush().await?;
+        out.sync_all().await?;
+        Ok(())
+    }
+    .await;
+    drop(out);
+    if let Err(e) = result {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e);
+    }
+    if size == 0 {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        bail!("upstream returned an empty body");
+    }
+    if dest.extension().is_some_and(|e| e == "json") {
+        let bytes = tokio::fs::read(&tmp).await?;
+        if serde_json::from_slice::<Value>(&bytes).is_err() {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            bail!("upstream returned invalid JSON");
+        }
+    }
+    tokio::fs::rename(&tmp, dest).await?;
+    Ok(FetchOutcome::Updated { size, etag, last_modified })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -880,5 +947,87 @@ export class MangapillEnSource extends KaniyomiMangaSource {
         assert_eq!(r.status(), StatusCode::OK);
         let r = m.serve("custom", "apk/mangapill-en.ts", &HeaderMap::new()).await;
         assert_eq!(r.status(), StatusCode::OK);
+    }
+
+    /// Fake upstream that counts its requests and takes a while to answer them.
+    async fn slow_upstream() -> (String, Arc<Mutex<Vec<String>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| async move {
+            log.lock().unwrap().push(uri.path().to_string());
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            match uri.path() {
+                "/icon/ok.png" => (StatusCode::OK, "PNG"),
+                "/icon/down.png" => (StatusCode::SERVICE_UNAVAILABLE, ""),
+                _ => (StatusCode::NOT_FOUND, ""),
+            }
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        (url, seen)
+    }
+
+    fn asset_mirror(dir: &Path, upstream: &str) -> Arc<Mirror> {
+        let cfg = MirrorConfig {
+            enabled: false,
+            root: dir.join("mirror"),
+            custom_dir: dir.join("custom"),
+            interval_mins: 60,
+            cache_assets: true,
+            sources: vec![MirrorSource::new("repo", upstream, "index.min.json")],
+        };
+        Arc::new(Mirror::new(cfg).unwrap())
+    }
+
+    async fn serve_many(m: &Arc<Mirror>, path: &'static str, clients: usize) -> Vec<StatusCode> {
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..clients {
+            let m = m.clone();
+            tasks.spawn(async move { m.serve("repo", path, &HeaderMap::new()).await.status() });
+        }
+        tasks.join_all().await
+    }
+
+    #[tokio::test]
+    async fn assets_are_fetched_once_for_everyone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, seen) = slow_upstream().await;
+        let m = asset_mirror(dir.path(), &url);
+        assert_eq!(serve_many(&m, "icon/ok.png", 20).await, [StatusCode::OK; 20]);
+        assert_eq!(*seen.lock().unwrap(), ["/icon/ok.png"]);
+        assert!(m.assets.running.lock().unwrap().is_empty());
+        assert!(m.assets.failed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_assets_are_not_asked_for_again_for_a_while() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, seen) = slow_upstream().await;
+        let m = asset_mirror(dir.path(), &url);
+        for (path, status) in [("icon/none.png", StatusCode::NOT_FOUND), ("icon/down.png", StatusCode::BAD_GATEWAY)] {
+            seen.lock().unwrap().clear();
+            assert_eq!(serve_many(&m, path, 10).await, [status; 10]);
+            assert_eq!(serve_many(&m, path, 1).await, [status]);
+            assert_eq!(seen.lock().unwrap().len(), 1, "{path}");
+
+            let key = format!("{url}/{path}");
+            let Some(expired) = Instant::now().checked_sub(FAILED_ASSET_TTL) else { continue };
+            m.assets.failed.lock().unwrap().get_mut(&key).unwrap().at = expired;
+            serve_many(&m, path, 1).await;
+            assert_eq!(seen.lock().unwrap().len(), 2, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fetch_goes_on_when_the_client_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, seen) = slow_upstream().await;
+        let m = asset_mirror(dir.path(), &url);
+        let headers = HeaderMap::new();
+        let left = tokio::time::timeout(Duration::from_millis(50), m.serve("repo", "icon/ok.png", &headers)).await;
+        assert!(left.is_err());
+        assert_eq!(serve_many(&m, "icon/ok.png", 3).await, [StatusCode::OK; 3]);
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 }

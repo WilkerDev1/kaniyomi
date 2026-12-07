@@ -74,6 +74,7 @@ class AnimeBridge internal constructor(
     init {
         // Android's default provider. Extensions ask for "AES/CBC/PKCS7Padding", which the JDK lacks.
         if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) Security.addProvider(BouncyCastleProvider())
+        HostGuard.shared.persistTo(dataDir.resolve("host-cooldowns.json").toFile())
         val app = BridgeApplication(dataDir)
         Injekt.addSingleton<Application>(app)
         Injekt.addSingleton<NetworkHelper>(NetworkHelper(app))

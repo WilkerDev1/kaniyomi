@@ -67,7 +67,7 @@ export function ClubScreen({ club, active, me, onProfile }: { club: SocialGroup;
   const extensions = [...(detail.sharedExtensions ?? [])].sort((a, b) => b.createdAt - a.createdAt);
 
   return (
-    <div className="mx-auto grid w-full max-w-5xl gap-x-6 pb-8 min-[840px]:grid-cols-[minmax(0,1fr)_300px] min-[840px]:px-4 lg:grid-cols-[minmax(0,1fr)_360px]">
+    <div className="mx-auto grid w-full max-w-5xl gap-x-6 pb-8 min-[840px]:grid-cols-[minmax(0,1fr)_300px] min-[840px]:pr-4 lg:grid-cols-[minmax(0,1fr)_360px]">
       <div className="flex min-w-0 flex-col">
         <div className="flex flex-col gap-4 px-4 pt-1 pb-2">
           {detail.group.description && <p className="text-body-large break-words text-md-on-surface">{detail.group.description}</p>}
@@ -200,9 +200,10 @@ function Ranking({ members, me, onProfile }: { members: GroupMember[]; me: UserP
                     <span className="shrink-0 text-body-medium text-md-on-surface-variant tabular-nums">{hidden ? 'Privado' : `${countFmt.format(value)}${unit}`}</span>
                   </span>
                   {!hidden && (
-                    <span aria-hidden="true" className="flex h-2 gap-1">
+                    // The bar never shrinks to fit the gap: at 100% the rest of the track is clipped away.
+                    <span aria-hidden="true" className="flex h-2 gap-1 overflow-hidden">
                       <span
-                        className={cn('min-w-2 rounded-full transition-[width] duration-500 ease-m3-decelerate', m.user.id === me.id ? 'bg-md-primary' : 'bg-md-on-surface/30')}
+                        className={cn('min-w-2 shrink-0 rounded-full transition-[width] duration-500 ease-m3-decelerate', m.user.id === me.id ? 'bg-md-primary' : 'bg-md-on-surface/30')}
                         style={{ width: `${(value / top) * 100}%` }}
                       />
                       <span className="min-w-0 flex-1 rounded-full bg-md-on-surface/12" />

@@ -34,6 +34,9 @@ jobs:
       - run: npx tsx tests/theme-contrast.test.mts
       - run: npx tsx tests/proxy-fetch.test.mts
       - run: npx tsx tests/source-settings.test.mts
+      - run: npx tsx tests/format.test.mts
+      - run: npx tsx tests/source-health.test.mts
+      - run: npx tsx tests/host-guard.test.mts
       - run: npm run test:trackers
         env:
           OFFLINE: '1'
@@ -113,3 +116,19 @@ jobs:
       - name: Compile and test the Android plugin
         working-directory: src-tauri/android-plugin/android
         run: gradle --no-daemon -Pandroid.useAndroidX=true compileDebugKotlin :testDebugUnitTest
+
+  # Also checks that its copies of `HostGuard.kt` and `KeyedCalls.kt` match those of the Android plugin.
+  anime-bridge-check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Test the anime bridge
+        working-directory: sync-server/anime-bridge
+        run: ./gradlew --no-daemon test

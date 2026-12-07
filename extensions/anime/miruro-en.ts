@@ -26,6 +26,7 @@
  *  - "Latest" = currently airing shows sorted by popularity (`status=RELEASING`).
  */
 import { KaniyomiAnimeSource, cleanText } from '../../packages/extension-sdk';
+import { delay, mapLimit } from '../../packages/extension-sdk/base';
 import type { ChapterOrEpisode, MediaItem, MediaPage, MediaStatus, SubtitleTrack, VideoSource } from '../../shared/types';
 import { hlsSources, label } from '../extractors';
 import { fetchSvelteKitData } from './lib/sveltekit';
@@ -89,6 +90,10 @@ const TRACK_LABELS: Record<string, string> = { ssub: 'SUB', sub: 'SUB (hardsub)'
 
 /** Playlists validated per track (ssub / sub / dub) — keeps getVideoList fast. */
 const MAX_PER_TRACK = 4;
+const MAX_CHECKS_AT_ONCE = 3;
+
+/** Between the pages walked to reach a cursor we do not have. */
+const CURSOR_DELAY_MS = 300;
 
 export class MiruroEnSource extends KaniyomiAnimeSource {
   readonly id = 'miruro-en';
@@ -138,6 +143,7 @@ export class MiruroEnSource extends KaniyomiAnimeSource {
       result = data as MiruroSearchPage;
       if (result.nextCursor) this.cursors.set(`${key}|${current + 1}`, result.nextCursor);
       else if (current < page) return { items: [], hasNextPage: false };
+      if (current < page) await delay(CURSOR_DELAY_MS);
     }
 
     const items: MediaItem[] = (result.items ?? []).map((it) => {
@@ -268,23 +274,21 @@ export class MiruroEnSource extends KaniyomiAnimeSource {
     }
 
     // Keep a few candidates of EACH track (SUB, hardsub, DUB) so dubs are not
-    // crowded out, then validate them in parallel (dead CDNs are dropped).
+    // crowded out, then validate them a few at a time (dead CDNs are dropped).
     const perTrack = new Map<string, number>();
     const selected = candidates.filter((c) => {
       const n = perTrack.get(c.track) ?? 0;
       perTrack.set(c.track, n + 1);
       return n < MAX_PER_TRACK;
     });
-    const checked = await Promise.all(
-      selected.map(async (c) => {
-        try {
-          const [hls] = await hlsSources(c.url, { headers: c.headers, server: c.server });
-          return { ...hls, quality: `${c.quality} · ${hls.quality.split(' · ').pop()}`, subtitles: c.subtitles };
-        } catch {
-          return null;
-        }
-      }),
-    );
+    const checked = await mapLimit(selected, MAX_CHECKS_AT_ONCE, async (c) => {
+      try {
+        const [hls] = await hlsSources(c.url, { headers: c.headers, server: c.server });
+        return { ...hls, quality: `${c.quality} · ${hls.quality.split(' · ').pop()}`, subtitles: c.subtitles };
+      } catch {
+        return null;
+      }
+    });
     return checked.filter((v): v is NonNullable<typeof v> => v !== null);
   }
 }

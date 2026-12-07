@@ -14,7 +14,7 @@ import java.lang.ref.WeakReference
  *  - Icon color. Android picks it from the system's dark mode, but the theme belongs to the page.
  *  - Bar sizes. Until recently `env(safe-area-inset-*)` in a WebView only covered the display
  *    cutout: the navigation bar counted as 0. They are written to `--native-inset-*`, which
- *    `src/index.css` combines with `env()`.
+ *    `src/index.css` combines with `env()`. `--native-inset-ime` is what the keyboard covers.
  *
  * Everything runs on the UI thread.
  */
@@ -38,8 +38,7 @@ internal class SystemBars {
     fun setDark(activity: Activity, dark: Boolean) {
         this.dark = dark
         restore(activity)
-        // The page that calls this may have loaded after the last insets were sent.
-        webView.get()?.let { view -> ViewCompat.getRootWindowInsets(view)?.let { sendInsets(view, it) } }
+        sendCurrentInsets()
     }
 
     /** A new activity starts with the colors of the system. */
@@ -52,11 +51,18 @@ internal class SystemBars {
         }
     }
 
+    /** For a page that loaded after Android announced them. */
+    fun sendCurrentInsets() {
+        val view = webView.get() ?: return
+        ViewCompat.getRootWindowInsets(view)?.let { sendInsets(view, it) }
+    }
+
     private fun sendInsets(view: WebView, insets: WindowInsetsCompat) {
         val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
         // The page uses `width=device-width`, so a CSS pixel is a dp.
         val density = view.resources.displayMetrics.density
-        val css = listOf("top" to bars.top, "right" to bars.right, "bottom" to bars.bottom, "left" to bars.left)
+        val ime = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+        val css = listOf("top" to bars.top, "right" to bars.right, "bottom" to bars.bottom, "left" to bars.left, "ime" to ime)
             .joinToString("") { (side, px) -> "s.setProperty('--native-inset-$side','${px / density}px');" }
         view.evaluateJavascript("(function(){var r=document.documentElement;if(!r)return;var s=r.style;$css})()", null)
     }

@@ -10,7 +10,7 @@ Kaniyomi es un ecosistema multiplataforma de lectura de manga y reproducción de
 flowchart TB
   subgraph Client["App Kaniyomi (Linux · Windows · Android)"]
     UI["Frontend React 19 + Tailwind v4<br/>(src/)"]
-    Bridge["Bridge window.kaniyomi<br/>(src-tauri/src/bridge.js · 35 comandos)"]
+    Bridge["Bridge window.kaniyomi<br/>(src-tauri/src/bridge.js)"]
     MobileRT["Runtime Móvil sin Node/Bun<br/>(packages/mobile-runtime/)"]
     Core["Núcleo Rust Tauri v2<br/>(src-tauri/src/)"]
     DB[("SQLite local<br/>(rusqlite bundled)")]
@@ -62,7 +62,7 @@ flowchart TB
 - **Comunidad sin chat (`src/views/SocialView.tsx` y `src/components/social/`):** perfiles personalizables, amigos por código, favoritos, comparación de estadísticas, envío directo de mangas/animes, compartición de extensiones en 1 clic, clubes/grupos y Watch Party.
 
 ### 2.2 Contrato IPC (`shared/types.ts` ↔ `src-tauri/src/bridge.js` ↔ `src-tauri/src/lib.rs`)
-- Todos los métodos de `KaniyomiApi` (35 comandos) se declaran en [shared/types.ts](../shared/types.ts).
+- Todos los métodos de `KaniyomiApi` (más de 60) se declaran en [shared/types.ts](../shared/types.ts).
 - [bridge.js](../src-tauri/src/bridge.js) se inyecta como `initialization_script` en el WebView antes de cualquier script de React y expone `window.kaniyomi.*` invocando los comandos `snake_case` de Tauri.
 - [mockApi.ts](../src/lib/mockApi.ts) implementa exactamente la misma interfaz para previsualizar el frontend en navegador puro (`npm run dev:web`).
 - La paridad exacta entre los 4 archivos se verifica automáticamente en CI/local con [`tests/verify-contracts.mts`](../tests/verify-contracts.mts) y el test unitario Rust `bridge_covers_every_kaniyomi_api_method`.
@@ -71,7 +71,10 @@ flowchart TB
 
 | Módulo | Responsabilidad |
 |---|---|
-| `lib.rs` | Arranque Tauri v2, 35 comandos IPC, `resolve_root` (dev, AppImage/deb, portable, `~/.local/bin` + `~/.local/share/kaniyomi`), monitor de salud de extensiones cada 60 s. |
+| `lib.rs` | Arranque Tauri v2, comandos IPC, `resolve_root` (dev, AppImage/deb, portable, `~/.local/bin` + `~/.local/share/kaniyomi`) y comprobación de fuentes bajo demanda. No hay pings al arrancar ni cada 60 s: la salud se deduce del uso. |
+| `host_guard.rs` | Límites y pausas por host para todo el tráfico a terceros: turnos por clase, `Retry-After`, detección de desafíos sin resolverlos y persistencia en `host-cooldowns.json`. Ver [HostGuard](HOST_GUARD_AND_RATE_LIMITING.md). |
+| `native_sources.rs` | Fuentes nativas de MangaDex y MANGA Plus (ES/EN). Tienen prioridad sobre sus versiones TypeScript. |
+| `downloads.rs` | Cola de descargas: un elemento por sitio, reintentos progresivos, reanudación por página y espera cuando el sitio está en pausa. |
 | `db.rs` | Base de datos SQLite embebida (`rusqlite` compilado desde fuente): biblioteca, historial/progreso por capítulo/episodio, repositorios externos, estado de extensiones y ajustes. |
 | `proxy.rs` | Servidor HTTP local en `127.0.0.1:47821` (fallback a puerto efímero) con Axum + `reqwest` (`rustls`, sin OpenSSL): `/health`, `/image`, `/stream` (rewriting de `.m3u8` + passthrough `Range`/`206`) y `/fetch` (cliente HTTP sin CORS para móvil con soporte `redirect: "follow" \| "manual" \| "error"`, decodificación de charset y límite de 16 MiB). |
 | `ext_host.rs` | Proceso persistente JSON-RPC por stdin/stdout en escritorio (detecta `KANIYOMI_JS_RUNTIME`, `bun`, `node` del sistema o `<root>/runtime/bin/node` embebido). |
@@ -87,11 +90,13 @@ flowchart TB
 - En escritorio compila como no-op sin afectar Linux ni Windows.
 
 ### 2.5 Extensiones y ejecución multiplataforma
-- **9 fuentes integradas ES/EN (`extensions/`):**
-  - **Manga (5):** `mangadex-es`, `manhwaweb-es`, `mangadex-en`, `mangapill-en`, `mangakatana-en`.
-  - **Anime (4):** `animeav1-es`, `jkanime-es`, `tioanime-es`, `miruro-en` + 7 extractores de vídeo compartidos (`extensions/anime/extractors.ts`).
+- **13 fuentes integradas ES/EN (`extensions/`):**
+  - **Manga (8):** `mangadex-es`, `mangaplus-es`, `manhwaweb-es`, `mangadex-en`, `mangaplus-en`, `mangapill-en`, `mangakatana-en`, `webtoon-en`.
+  - **Anime (5):** `animeav1-es`, `jkanime-es`, `tioanime-es`, `miruro-en`, `animeheaven-en` + extractores de vídeo compartidos ([`extensions/extractors/`](../extensions/extractors/index.ts)).
 - **En escritorio:** corren en `runtime/dist/ext-host.mjs` (o `runtime/ext-host.ts` en dev) con soporte de extensiones de usuario en disco y hot-reload desde el Taller Dev.
 - **En Android (y como fallback en escritorio sin Node/Bun):** corren dentro del WebView mediante [`packages/mobile-runtime/`](../packages/mobile-runtime/README.md) usando `cheerio` en modo browser y reenviando peticiones HTTP externas a `POST http://127.0.0.1:47821/fetch` para evitar CORS y preservar `Referer`, `User-Agent`, `Cookie` y `redirect: "manual"`.
+- **Extensiones APK de Mihon/Aniyomi (Android):** se ejecutan en el plugin nativo con su propio cliente OkHttp, también regulado por HostGuard.
+- **Contenido +18:** `nsfw` es un metadato de cada fuente que alimenta un filtro de visibilidad opcional. El usuario lo controla, y la interfaz avisa de cuánto queda oculto.
 
 ---
 
@@ -113,3 +118,14 @@ flowchart TB
 3. **Aislamiento del proxy `/fetch`:** Solo acepta peticiones sin cabecera `Origin` (clientes nativos) o desde orígenes propios de Tauri/loopback (`tauri://localhost`, `http(s)://tauri.localhost`, `127.0.0.1`, `localhost`), evitando que sitios web externos abusen del proxy local.
 4. **Aislamiento del token Suwayomi:** El `Authorization: Bearer` de sesión únicamente se adjunta a peticiones dirigidas al prefijo del puente Suwayomi configurado, nunca a terceros ni CDNs externos.
 5. **Control de acceso del servidor Sync:** El registro en `kaniyomi-sync` funciona mediante códigos de invitación y el proxy `/suwayomi` exige sesión válida (`401` sin token).
+6. **Respeto a los sitios de terceros:** Kaniyomi no resuelve ni evita CAPTCHAs, Cloudflare Turnstile ni otras barreras anti-bot. Cuando detecta una, pausa el host y ofrece abrir el sitio en el navegador o cambiar de fuente.
+
+---
+
+## Documentación relacionada
+
+- [HostGuard: límites por sitio y salud de las fuentes](HOST_GUARD_AND_RATE_LIMITING.md)
+- [Guía de desarrollo de extensiones](EXTENSION_DEV_GUIDE.md)
+- [Manual de mantenimiento para agentes](AGENT_MAINTENANCE_GUIDE.md)
+- [Operación, despliegue y mantenimiento](OPERATIONS_AND_DEPLOYMENT.md) · [Publicación y firma de releases](RELEASE_AND_SIGNING.md)
+- [Casos límite de la sincronización](SYNC_EDGE_CASES.md) · [Auditoría de Aniyomi y hoja de ruta hacia Rust](ANIYOMI_AUDIT_AND_RUST_ROADMAP.md)

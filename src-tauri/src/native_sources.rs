@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
-use std::sync::{Mutex as StdMutex, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -24,13 +24,16 @@ use serde_json::{json, Value};
 use tokio::sync::{Mutex, Semaphore};
 use url::Url;
 
+use crate::host_guard::{self, HostGuard, TrafficClass};
+
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 const BROWSER_UA: &str =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
 // MangaDex rejects API clients that pretend to be a browser, so it gets an honest app UA.
-const MD_UA: &str = "Kaniyomi/0.3.0 (desktop manga reader; MangaDex API v5 client)";
+pub(crate) const MANGADEX_UA: &str =
+    concat!("Kaniyomi/", env!("CARGO_PKG_VERSION"), " (desktop manga reader; MangaDex API v5 client)");
 const MD_BASE: &str = "https://mangadex.org";
 const MD_API: &str = "https://api.mangadex.org";
 const MD_COVERS: &str = "https://uploads.mangadex.org/covers";
@@ -156,9 +159,15 @@ pub fn list_native_rust_extensions() -> Vec<Value> {
     SOURCES.iter().map(SourceDef::meta).collect()
 }
 
+static ENGINE: OnceLock<NativeSourceEngine> = OnceLock::new();
+
+/// Makes the sources share the limits of the rest of the app. Call it before using them.
+pub fn init(guard: Arc<HostGuard>) {
+    let _ = ENGINE.set(NativeSourceEngine::new(guard));
+}
+
 fn engine() -> &'static NativeSourceEngine {
-    static ENGINE: OnceLock<NativeSourceEngine> = OnceLock::new();
-    ENGINE.get_or_init(NativeSourceEngine::new)
+    ENGINE.get_or_init(NativeSourceEngine::default)
 }
 
 /// Most popular titles → `MediaPage`. `page` is 1-based.
@@ -233,26 +242,28 @@ pub struct NativeSourceEngine {
     mp_session: String,
     mp_es: MangaPlusCache,
     mp_en: MangaPlusCache,
+    guard: Arc<HostGuard>,
 }
 
 impl Default for NativeSourceEngine {
     fn default() -> Self {
-        Self::new()
+        Self::new(HostGuard::new(None))
     }
 }
 
 impl NativeSourceEngine {
-    pub fn new() -> Self {
-        Self::with_endpoints(MD_API, MP_API)
+    pub fn new(guard: Arc<HostGuard>) -> Self {
+        Self::with_endpoints(MD_API, MP_API, guard)
     }
 
-    fn with_endpoints(md_api: &str, mp_api: &str) -> Self {
+    fn with_endpoints(md_api: &str, mp_api: &str, guard: Arc<HostGuard>) -> Self {
         Self {
             md_api: md_api.to_owned(),
             mp_api: mp_api.to_owned(),
             mp_session: anonymous_session(),
             mp_es: MangaPlusCache::default(),
             mp_en: MangaPlusCache::default(),
+            guard,
         }
     }
 
@@ -359,11 +370,11 @@ impl NativeSourceEngine {
     async fn md_json(&self, http: &reqwest::Client, path: &str, params: &[(&str, &str)]) -> Result<Value, String> {
         let url = api_url(&self.md_api, path, params)?;
         let headers = [
-            ("User-Agent", MD_UA),
+            ("User-Agent", MANGADEX_UA),
             ("Referer", "https://mangadex.org/"),
             ("Accept", "application/json"),
         ];
-        let body = fetch_bytes(http, url, &headers).await?;
+        let body = fetch_bytes(http, &self.guard, url, &headers).await?;
         serde_json::from_slice(&body).map_err(|e| format!("MangaDex returned invalid JSON: {e}"))
     }
 
@@ -455,7 +466,7 @@ impl NativeSourceEngine {
             ("Origin", MP_BASE),
             ("Session-Token", self.mp_session.as_str()),
         ];
-        fetch_bytes(http, url, &headers).await
+        fetch_bytes(http, &self.guard, url, &headers).await
     }
 
     fn mp_cache(&self, src: &SourceDef) -> &MangaPlusCache {
@@ -499,7 +510,13 @@ fn api_url(base: &str, path: &str, params: &[(&str, &str)]) -> Result<Url, Strin
     Ok(url)
 }
 
-async fn fetch_bytes(http: &reqwest::Client, url: Url, headers: &[(&str, &str)]) -> Result<Vec<u8>, String> {
+async fn fetch_bytes(
+    http: &reqwest::Client,
+    guard: &Arc<HostGuard>,
+    url: Url,
+    headers: &[(&str, &str)],
+) -> Result<Vec<u8>, String> {
+    let permit = guard.acquire(&url, TrafficClass::Document).await?;
     let mut req = http.get(url.clone()).timeout(REQUEST_TIMEOUT);
     for (name, value) in headers {
         req = req.header(*name, *value);
@@ -508,8 +525,12 @@ async fn fetch_bytes(http: &reqwest::Client, url: Url, headers: &[(&str, &str)])
         let reason = if e.is_timeout() { "timed out".to_owned() } else { e.without_url().to_string() };
         format!("Request to {} failed: {reason}", url.host_str().unwrap_or("the source"))
     };
-    let res = req.send().await.map_err(failed)?;
+    let mut res = req.send().await.map_err(failed)?;
     let status = res.status();
+    let error_page = if status.is_success() { Vec::new() } else { host_guard::error_prefix(&mut res).await };
+    if let Some(cooldown) = permit.observe(res.url(), status.as_u16(), res.headers(), &error_page) {
+        return Err(cooldown.into());
+    }
     if !status.is_success() {
         return Err(format!(
             "HTTP {} {} for {url}",
@@ -693,7 +714,7 @@ fn extract_uuid(url: &str) -> Result<String, String> {
 }
 
 fn md_image_headers() -> Value {
-    json!({ "Referer": "https://mangadex.org/", "User-Agent": MD_UA })
+    json!({ "Referer": "https://mangadex.org/", "User-Agent": MANGADEX_UA })
 }
 
 fn md_collection(json: &Value) -> Result<&Vec<Value>, String> {
@@ -1241,7 +1262,6 @@ pub fn spawn_prefetch_pages(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const MANGA: &str = "77bee52c-d2d6-44ad-a33a-1734c1fe696a";
@@ -1492,7 +1512,7 @@ mod tests {
                 "genres": ["Action"],
                 "status": "ONGOING",
                 "lang": "es",
-                "headers": { "Referer": "https://mangadex.org/", "User-Agent": MD_UA }
+                "headers": { "Referer": "https://mangadex.org/", "User-Agent": MANGADEX_UA }
             })
         );
     }
@@ -1543,12 +1563,34 @@ mod tests {
         assert!(extract_uuid("https://mangadex.org/title/1").is_err());
     }
 
+    /// Every language of MangaDex asks from the same address, so they share its pause.
+    #[tokio::test]
+    async fn a_rate_limit_stops_every_later_request() {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = requests.clone();
+        let base = serve(move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            (429, Vec::new())
+        });
+        let base = Url::parse(&base.await).unwrap();
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], base.port().unwrap()));
+        let http = reqwest::Client::builder().resolve("api.test", addr).build().unwrap();
+        let guard = HostGuard::new(None);
+        let url = Url::parse(&format!("http://api.test:{}/manga", addr.port())).unwrap();
+        for _ in 0..3 {
+            let error = fetch_bytes(&http, &guard, url.clone(), &[]).await.unwrap_err();
+            assert!(error.contains(&format!("[cooldown host=api.test:{} until=", addr.port())), "{error}");
+            assert!(error.contains("reason=rate_limited]"), "{error}");
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
     #[tokio::test]
     async fn mangadex_requests_and_responses_end_to_end() {
         let base = serve(|head| {
             let q = query(&head);
             let lower = head.to_lowercase();
-            assert!(lower.contains("user-agent: kaniyomi/0.3.0"), "{head}");
+            assert!(lower.contains(concat!("user-agent: kaniyomi/", env!("CARGO_PKG_VERSION"), " ")), "{head}");
             assert!(!lower.contains("mozilla"), "{head}");
             let path = head.split([' ', '?']).nth(1).unwrap();
             let body = if path == "/manga" {
@@ -1576,7 +1618,7 @@ mod tests {
             (200, body.to_string().into_bytes())
         })
         .await;
-        let engine = NativeSourceEngine::with_endpoints(&base, "http://127.0.0.1:9");
+        let engine = NativeSourceEngine::with_endpoints(&base, "http://127.0.0.1:9", HostGuard::new(None));
         let (http, id) = (http(), "mangadex-es");
 
         let popular = engine.get_popular(&http, id, 2).await.unwrap();
@@ -1599,7 +1641,7 @@ mod tests {
             json!({
                 "index": 1,
                 "imageUrl": "https://node.mangadex.network/data/h/2.png",
-                "headers": { "Referer": "https://mangadex.org/", "User-Agent": MD_UA }
+                "headers": { "Referer": "https://mangadex.org/", "User-Agent": MANGADEX_UA }
             })
         );
 
@@ -1635,7 +1677,7 @@ mod tests {
             (200, json!({ "result": "ok", "data": data, "total": 8 }).to_string().into_bytes())
         })
         .await;
-        let engine = NativeSourceEngine::with_endpoints(&base, "http://127.0.0.1:9");
+        let engine = NativeSourceEngine::with_endpoints(&base, "http://127.0.0.1:9", HostGuard::new(None));
         let chapters = engine.get_chapters(&http(), "mangadex-es", MANGA).await.unwrap();
         let names: Vec<_> = chapters.as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
         assert_eq!(names, ["Vol.2 Ch.10.5", "Vol.1 Ch.3", "Ch.3 - A & B", "Oneshot"]);
@@ -1898,7 +1940,7 @@ mod tests {
             (200, success(25, len(1, all)))
         })
         .await;
-        let engine = NativeSourceEngine::with_endpoints("http://127.0.0.1:9", &base);
+        let engine = NativeSourceEngine::with_endpoints("http://127.0.0.1:9", &base, HostGuard::new(None));
         let (http, id) = (http(), "mangaplus-es");
 
         assert!(engine.get_popular(&http, id, 1).await.unwrap_err().starts_with("HTTP 500"));

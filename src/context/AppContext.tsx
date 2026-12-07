@@ -3,9 +3,11 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from 'react';
 import type {
@@ -13,6 +15,7 @@ import type {
   ChapterOrEpisode,
   ExtensionHealth,
   ExtensionMeta,
+  HostHealthEvent,
   KaniyomiApi,
   MediaItem,
   MediaType,
@@ -25,6 +28,7 @@ import { buildApkCoverUrl, buildProxyImageUrl, buildProxyStreamUrl } from '@/lib
 import { sortItemsAsc } from '@/lib/format';
 import { getPreferences, usePreference } from '@/lib/preferences';
 import { suwayomiTokenFor, useSocial } from '@/lib/socialClient';
+import { isDeviceOffline, MANUAL_PING_GAP_MS, sourceHealth } from '@/lib/sourceHealth';
 import type { SettingsSection } from '@/views/settings/model';
 import { customSuwayomiToken, onSyncApplied, setSyncWatching } from '@/views/settings/sync';
 
@@ -131,9 +135,15 @@ interface AppContextValue {
   setExtensions: (list: ExtensionMeta[]) => void;
   refreshExtensions: (hardReload?: boolean) => Promise<void>;
   extensionById: (id: string) => ExtensionMeta | undefined;
+  /** What normal use and manual checks have shown of each installed source. */
   extensionHealth: Record<string, ExtensionHealth>;
   pingingHealth: boolean;
+  /** «Probar conexión». Skips hosts in cooldown or seen a moment ago, and tells the user the result. */
   pingAllExtensions: () => Promise<void>;
+  /** Hosts whose «Reintentar ahora» is under way. */
+  trialHosts: ReadonlySet<string>;
+  /** Lets one request through a cooldown. `attempt` is that request; by default, the popular titles. */
+  retryPausedSource: (sourceId: string, attempt?: () => Promise<unknown>) => Promise<void>;
 
   view: ViewKey;
   navigate: (view: ViewKey) => void;
@@ -191,6 +201,32 @@ interface AppContextValue {
 
 const AppContext = createContext<AppContextValue | null>(null);
 
+/** Reads the cooldowns the core is applying. Local call: nothing is sent to any site. */
+async function syncCooldowns(): Promise<void> {
+  const requestedAt = Date.now();
+  try {
+    sourceHealth.replaceCooldowns((await api().getHostCooldowns()) ?? [], requestedAt);
+  } catch {
+    /* the events and the errors of each call still report them */
+  }
+}
+
+const HEALTH_SUMMARY = [
+  ['online', 'activa', 'activas'],
+  ['cooldown', 'en pausa', 'en pausa'],
+  ['degraded', 'con restricciones', 'con restricciones'],
+  ['offline', 'sin conexión', 'sin conexión'],
+  ['unknown', 'sin datos', 'sin datos'],
+] as const;
+
+function summarizeHealth(ids: readonly string[]): string {
+  const states = ids.map((id) => sourceHealth.health(id).status);
+  return HEALTH_SUMMARY.flatMap(([status, one, many]) => {
+    const n = states.filter((s) => s === status).length;
+    return n ? [`${n} ${n === 1 ? one : many}`] : [];
+  }).join(' · ');
+}
+
 export function AppProvider({ children }: { children: ReactNode }) {
   const isDesktop = hasDesktopBridge();
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
@@ -198,9 +234,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [extensions, setExtensions] = useState<ExtensionMeta[]>([]);
   const [extensionsLoading, setExtensionsLoading] = useState(true);
   const [extensionsError, setExtensionsError] = useState<string | null>(null);
-  const [extensionHealth, setExtensionHealth] = useState<Record<string, ExtensionHealth>>({});
+  const extensionHealth = useSyncExternalStore(sourceHealth.subscribe, sourceHealth.getSnapshot);
   const [pingingHealth, setPingingHealth] = useState(false);
   const pingInFlight = useRef(false);
+  const lastPingAt = useRef(0);
+  const [trialHosts, setTrialHosts] = useState<ReadonlySet<string>>(new Set());
+  const trials = useRef(new Set<string>());
   // «Manga» unless Ajustes → Biblioteca says to start in Anime.
   const [view, setView] = useState<Screen>(homeScreen);
   const [mode, setModeState] = useState<ModeFilter>(() => getPreferences().libraryStartMode);
@@ -208,7 +247,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const backStack = useRef<Screen[]>([]);
   /** Tabs visited since the home library, most recent last. Each appears once. */
   const tabTrail = useRef<Screen[]>([]);
-  const pingInterval = usePreference('pingInterval');
+  const healthProbeMinutes = usePreference('healthProbeMinutes');
   const reducedMotion = usePreference('reducedMotion');
   const [detail, setDetail] = useState<DetailTarget | null>(null);
   const [reader, setReader] = useState<PlaybackSession | null>(null);
@@ -250,37 +289,109 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [],
   );
 
-  const pingAllExtensions = useCallback(async () => {
-    if (pingInFlight.current) return;
-    pingInFlight.current = true;
-    setPingingHealth(true);
-    try {
-      const list = await api().pingExtensions();
-      const map: Record<string, ExtensionHealth> = {};
-      for (const h of list) map[h.id] = h;
-      setExtensionHealth(map);
-    } catch {
-      /* non-fatal background health check */
-    } finally {
-      pingInFlight.current = false;
-      setPingingHealth(false);
-    }
-  }, []);
+  // Before paint, so the first requests of a screen already know which host they depend on.
+  useLayoutEffect(() => sourceHealth.setSources(extensions), [extensions]);
+  const enabledIds = useRef<string[]>([]);
+  enabledIds.current = extensions.filter((e) => e.enabled !== false && /^https?:/i.test(e.baseUrl)).map((e) => e.id);
+
+  const checkHealth = useCallback(
+    async (manual: boolean) => {
+      const say = (message: string, tone?: Toast['tone']) => manual && toast(message, tone);
+      if (pingInFlight.current) return;
+      if (isDeviceOffline()) {
+        say('Sin conexión a internet. Se mantiene el último estado conocido de cada fuente.');
+        return;
+      }
+      const ids = enabledIds.current;
+      if (ids.length === 0) {
+        say('No hay fuentes activas que comprobar');
+        return;
+      }
+      if (Date.now() - lastPingAt.current < MANUAL_PING_GAP_MS || sourceHealth.probePlan(ids).due.length === 0) {
+        say(`Sin comprobar de nuevo, para no saturar las fuentes. Último estado: ${summarizeHealth(ids)}`);
+        return;
+      }
+      pingInFlight.current = true;
+      lastPingAt.current = Date.now();
+      setPingingHealth(true);
+      try {
+        const reached = sourceHealth.mergeProbe(await api().pingExtensions());
+        await syncCooldowns();
+        say(reached ? `Fuentes: ${summarizeHealth(ids)}` : 'Ninguna fuente respondió: parece un problema de tu conexión. Se mantiene el último estado conocido.');
+      } catch (err) {
+        say(`No se pudo comprobar el estado: ${errorMessage(err)}`, 'error');
+      } finally {
+        pingInFlight.current = false;
+        setPingingHealth(false);
+      }
+    },
+    [toast],
+  );
+  const pingAllExtensions = useCallback(() => checkHealth(true), [checkHealth]);
+
+  const retryPausedSource = useCallback(
+    async (sourceId: string, attempt: () => Promise<unknown> = () => api().getPopular(sourceId, 1)) => {
+      const host = sourceHealth.cooldownForSource(sourceId)?.host;
+      if (host && trials.current.has(host)) return;
+      if (isDeviceOffline()) {
+        toast('Sin conexión a internet');
+        return;
+      }
+      const mark = (on: boolean) => {
+        if (!host) return;
+        if (on) trials.current.add(host);
+        else trials.current.delete(host);
+        setTrialHosts(new Set(trials.current));
+      };
+      const name = sourceHealth.nameOf(sourceId) ?? 'La fuente';
+      mark(true);
+      try {
+        if (host) await api().clearHostCooldown(host, 'trial');
+        // Its result reaches `sourceHealth` like that of any other request.
+        await attempt().catch(() => undefined);
+        await syncCooldowns();
+        const { status } = sourceHealth.health(sourceId);
+        if (status === 'online') toast(`${name} vuelve a responder`, 'success');
+        else if (status === 'cooldown') toast(`${name} sigue sin aceptar peticiones. La pausa continúa.`);
+        else toast(`${name} todavía no responde bien. Inténtalo más tarde.`);
+      } catch (err) {
+        toast(`No se pudo reintentar: ${errorMessage(err)}`, 'error');
+      } finally {
+        mark(false);
+      }
+    },
+    [toast],
+  );
 
   useEffect(() => {
     api().getAppInfo().then(setAppInfo).catch((e) => toast(`No se pudo leer la info de la app: ${errorMessage(e)}`, 'error'));
     api().getSettings().then(setSettings).catch((e) => toast(`No se pudieron cargar los ajustes: ${errorMessage(e)}`, 'error'));
-    void refreshExtensions().then(() => pingAllExtensions());
-  }, [refreshExtensions, pingAllExtensions, toast]);
+    void refreshExtensions();
+  }, [refreshExtensions, toast]);
 
-  // Automatic extension health ping (Ajustes → Explorar y Extensiones). 0 = solo manual.
+  // Passive health: the core announces what it sees of each host while the app is used normally.
   useEffect(() => {
-    if (!pingInterval) return;
+    const onHostHealth = (e: Event) => sourceHealth.applyEvent((e as CustomEvent<HostHealthEvent | undefined>).detail);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') sourceHealth.refresh(); // timers stop while the device sleeps
+    };
+    window.addEventListener('kaniyomi:host-health', onHostHealth);
+    document.addEventListener('visibilitychange', onVisible);
+    void syncCooldowns();
+    return () => {
+      window.removeEventListener('kaniyomi:host-health', onHostHealth);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, []);
+
+  // Optional automatic check (Ajustes → Explorar). Off by default: 0 = solo manual.
+  useEffect(() => {
+    if (!healthProbeMinutes) return;
     const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') void pingAllExtensions();
-    }, pingInterval * 1000);
+      if (document.visibilityState === 'visible' && !isDeviceOffline()) void checkHealth(false);
+    }, healthProbeMinutes * 60_000);
     return () => window.clearInterval(timer);
-  }, [pingInterval, pingAllExtensions]);
+  }, [healthProbeMinutes, checkHealth]);
 
   // Reduced motion (Ajustes → Apariencia) toggles a root class consumed by index.css.
   useEffect(() => {
@@ -610,6 +721,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
     extensionHealth,
     pingingHealth,
     pingAllExtensions,
+    trialHosts,
+    retryPausedSource,
     view,
     navigate,
     goBack,

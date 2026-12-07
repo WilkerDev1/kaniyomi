@@ -52,9 +52,12 @@ export function statusTone(status?: MediaStatus): 'jade' | 'amber' | 'danger' | 
   }
 }
 
-/** Accepts seconds or milliseconds timestamps. */
+/**
+ * Accepts seconds or milliseconds timestamps. The limit is the year 2286 in seconds and April 1970 in
+ * milliseconds (September 1969 when negative), so only milliseconds in between are misread.
+ */
 export function normalizeTs(ts: number): number {
-  return ts < 1e12 ? ts * 1000 : ts;
+  return Math.abs(ts) < 1e10 ? ts * 1000 : ts;
 }
 
 const dateFmt = new Intl.DateTimeFormat('es', { day: '2-digit', month: 'short', year: 'numeric' });

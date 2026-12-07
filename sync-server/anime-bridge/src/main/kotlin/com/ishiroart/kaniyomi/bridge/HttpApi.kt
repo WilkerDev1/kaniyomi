@@ -44,20 +44,29 @@ class HttpApi(private val bridge: AnimeBridge, address: InetSocketAddress) {
         workers.shutdownNow()
     }
 
-    private class Response(val status: Int, val json: String)
+    private class Response(val status: Int, val json: String, val headers: Map<String, String> = emptyMap())
 
     private fun handle(exchange: HttpExchange) = exchange.use {
         val response = try {
             route(exchange)
         } catch (e: Throwable) {
             val error = describeError(e)
-            if (e !is BridgeException || e.cause != null) log.warn("${exchange.requestMethod} ${exchange.requestURI.rawPath} failed", e)
-            Response(error.status, ApiJson.encodeToString(ErrorBody(error = error.message.orEmpty())))
+            if (error.status == 429) {
+                log.warn("${exchange.requestMethod} ${exchange.requestURI.rawPath}: ${error.message}") // Nothing broke.
+            } else if (e !is BridgeException || e.cause != null) {
+                log.warn("${exchange.requestMethod} ${exchange.requestURI.rawPath} failed", e)
+            }
+            val headers = buildMap {
+                error.retryAfterSec?.let { put("Retry-After", "$it") }
+                error.cooldown?.let { put("X-Kaniyomi-Cooldown", it) }
+            }
+            Response(error.status, ApiJson.encodeToString(ErrorBody(error = error.message.orEmpty(), retryAfterSec = error.retryAfterSec)), headers)
         }
         try {
             val bytes = response.json.toByteArray()
             exchange.responseHeaders["Content-Type"] = "application/json; charset=utf-8"
             exchange.responseHeaders["Cache-Control"] = "no-store"
+            response.headers.forEach { (name, value) -> exchange.responseHeaders[name] = value }
             if (exchange.requestMethod == "HEAD") {
                 exchange.sendResponseHeaders(response.status, -1)
             } else {

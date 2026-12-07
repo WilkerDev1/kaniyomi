@@ -96,11 +96,14 @@ internal class ApkPackage private constructor(
                     val entry = zip.getEntry("AndroidManifest.xml") ?: throw IOException("No manifest")
                     if (entry.size > MAX_MANIFEST_BYTES) throw IOException("The manifest is too big")
                     BinaryManifest.parse(zip.getInputStream(entry).use { it.readNBytes(MAX_MANIFEST_BYTES.toInt()) })
+                        // `ZipFile` does not check the CRC, so a damaged manifest may still parse. A bad name in
+                        // it is the fault of the file, not of the request.
+                        .also { checkPkg(it.pkg) }
                 }
             } catch (e: Exception) {
                 throw BridgeException(422, "El archivo descargado no es un APK válido", e)
             }
-            val pkg = checkPkg(manifest.pkg)
+            val pkg = manifest.pkg
             val classes = (manifest.metaData["$FEATURE.class"] as? String).orEmpty()
                 .split(';')
                 .map { it.trim() }

@@ -16,15 +16,18 @@
 //!                                               extensions (Android) — see [`fetch`] below.
 //! ```
 //!
+//! Requests to content sites go through [`HostGuard`]. A host in cooldown is not contacted: `/image` and
+//! `/stream` answer 429 or 503 with `Retry-After` and `X-Kaniyomi-Cooldown: <until ms>;<reason>`.
+//!
 //! `headers` is `base64url(JSON.stringify(Record<string,string>))`; standard base64, with or
 //! without padding (and with `+` mangled into a space by form decoding) is accepted too.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, RawQuery, State};
@@ -34,6 +37,7 @@ use axum::routing::{any, get};
 use axum::Router;
 use base64::Engine;
 use bytes::{Bytes, BytesMut};
+use futures_util::future::{BoxFuture, FutureExt, Shared, WeakShared};
 use futures_util::StreamExt;
 use regex::Regex;
 use serde::Deserialize;
@@ -48,10 +52,15 @@ mod apk_images;
 #[cfg(target_os = "android")]
 pub(crate) use apk_images::ApkImages;
 
+use crate::host_guard::{self, Cooldown, HostGuard, TrafficClass};
 pub use crate::models::DEFAULT_PROXY_PORT;
+use crate::native_sources::MANGADEX_UA;
 
 pub const DEFAULT_UA: &str =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+
+/// Milliseconds and reason of the cooldown that stopped a request: `<until>;<reason>`.
+const COOLDOWN_HEADER: HeaderName = HeaderName::from_static("x-kaniyomi-cooldown");
 
 /// Hard cap for buffered playlists (real playlists are a few KB to a few MB).
 const MAX_PLAYLIST_BYTES: usize = 32 * 1024 * 1024;
@@ -301,11 +310,60 @@ fn guess_media_type(u: &str) -> Option<&'static str> {
 
 // ----------------------------------------------------------------------------- server state
 
+type ImageFlight = Shared<BoxFuture<'static, Reply>>;
+
 struct ProxyState {
     client: reqwest::Client,
     client_no_redirect: reqwest::Client,
     base_url: String,
     data_dir: Option<PathBuf>,
+    guard: Arc<HostGuard>,
+    /// Images being downloaded, by cache key. A flight ends when nobody waits for it any more.
+    flights: Mutex<HashMap<String, WeakShared<BoxFuture<'static, Reply>>>>,
+    /// Images that do not exist, so scrolling does not ask for them again and again.
+    missing: Mutex<HashMap<String, (Instant, Reply)>>,
+}
+
+impl ProxyState {
+    fn new(client: reqwest::Client, base_url: String, data_dir: Option<PathBuf>, guard: Arc<HostGuard>) -> Self {
+        Self {
+            client,
+            client_no_redirect: build_no_redirect_client(),
+            base_url,
+            data_dir,
+            guard,
+            flights: Mutex::default(),
+            missing: Mutex::default(),
+        }
+    }
+
+    /// Joins the download of an image, or starts it.
+    fn image_flight(self: &Arc<Self>, request: ImageRequest) -> ImageFlight {
+        let mut flights = self.flights.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(flight) = flights.get(&request.key).and_then(WeakShared::upgrade) {
+            return flight;
+        }
+        flights.retain(|_, flight| flight.upgrade().is_some());
+        let key = request.key.clone();
+        let state = self.clone();
+        let flight = async move { state.fetch_image(request).await }.boxed().shared();
+        if let Some(weak) = flight.downgrade() {
+            flights.insert(key, weak);
+        }
+        flight
+    }
+
+    fn known_missing(&self, key: &str) -> Option<Reply> {
+        let missing = self.missing.lock().unwrap_or_else(|e| e.into_inner());
+        let (at, reply) = missing.get(key)?;
+        (at.elapsed() < MISSING_IMAGE_TTL).then(|| reply.clone())
+    }
+
+    fn remember_missing(&self, key: String, reply: Reply) {
+        let mut missing = self.missing.lock().unwrap_or_else(|e| e.into_inner());
+        missing.retain(|_, (at, _)| at.elapsed() < MISSING_IMAGE_TTL);
+        missing.insert(key, (Instant::now(), reply));
+    }
 }
 
 pub struct ProxyHandle {
@@ -328,11 +386,12 @@ impl Drop for ProxyHandle {
     }
 }
 
-pub fn build_client() -> reqwest::Client {
+/// Client for content sites. It does not follow redirects to hosts in cooldown nor to anti-bot pages.
+pub fn build_client(guard: &Arc<HostGuard>) -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(20))
         .pool_idle_timeout(Duration::from_secs(60))
-        .redirect(reqwest::redirect::Policy::limited(10))
+        .redirect(host_guard::redirect_policy(guard.clone()))
         .build()
         .expect("reqwest client")
 }
@@ -349,16 +408,21 @@ fn build_no_redirect_client() -> reqwest::Client {
 /// Binds `127.0.0.1:<preferred>` (default 47821) and falls back to an ephemeral port.
 /// Must be called from within a Tokio runtime.
 pub async fn start(preferred_port: u16) -> std::io::Result<ProxyHandle> {
-    start_with_data_dir(preferred_port, None).await
+    start_with_data_dir(preferred_port, None, HostGuard::new(None)).await
 }
 
-pub async fn start_with_data_dir(preferred_port: u16, data_dir: Option<PathBuf>) -> std::io::Result<ProxyHandle> {
-    start_with_routes(preferred_port, data_dir, Router::new()).await
+pub async fn start_with_data_dir(
+    preferred_port: u16,
+    data_dir: Option<PathBuf>,
+    guard: Arc<HostGuard>,
+) -> std::io::Result<ProxyHandle> {
+    start_with_routes(preferred_port, data_dir, guard, Router::new()).await
 }
 
 pub(crate) async fn start_with_routes(
     preferred_port: u16,
     data_dir: Option<PathBuf>,
+    guard: Arc<HostGuard>,
     extra_routes: Router,
 ) -> std::io::Result<ProxyHandle> {
     let port = if preferred_port == 0 { DEFAULT_PROXY_PORT } else { preferred_port };
@@ -371,12 +435,7 @@ pub(crate) async fn start_with_routes(
     };
     let port = listener.local_addr()?.port();
     let base_url = format!("http://127.0.0.1:{port}");
-    let state = Arc::new(ProxyState {
-        client: build_client(),
-        client_no_redirect: build_no_redirect_client(),
-        base_url: base_url.clone(),
-        data_dir,
-    });
+    let state = Arc::new(ProxyState::new(build_client(&guard), base_url.clone(), data_dir, guard));
     let app = router(state).merge(extra_routes);
     let (tx, rx) = oneshot::channel::<()>();
     tokio::spawn(async move {
@@ -411,6 +470,47 @@ fn router(state: Arc<ProxyState>) -> Router {
 
 // ----------------------------------------------------------------------------- responses
 
+/// A complete answer that several requests can share.
+#[derive(Clone)]
+struct Reply {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Bytes,
+}
+
+impl Reply {
+    fn error(status: StatusCode, msg: &str) -> Self {
+        let mut headers = HeaderMap::new();
+        apply_cors(&mut headers);
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        Self { status, headers, body: serde_json::json!({ "ok": false, "error": msg }).to_string().into() }
+    }
+
+    fn cooldown(cooldown: &Cooldown) -> Self {
+        let status = StatusCode::from_u16(cooldown.proxy_status()).expect("valid status");
+        let mut reply = Self::error(status, &cooldown.to_string());
+        apply_cooldown(&mut reply.headers, cooldown);
+        reply
+    }
+}
+
+impl IntoResponse for Reply {
+    fn into_response(self) -> Response {
+        (self.status, self.headers, Body::from(self.body)).into_response()
+    }
+}
+
+fn apply_cooldown(headers: &mut HeaderMap, cooldown: &Cooldown) {
+    headers.insert(header::RETRY_AFTER, HeaderValue::from(cooldown.retry_after_secs()));
+    if let Ok(value) = HeaderValue::from_str(&cooldown.header_value()) {
+        headers.insert(COOLDOWN_HEADER, value);
+    }
+}
+
 fn apply_cors(h: &mut HeaderMap) {
     h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     h.insert(
@@ -423,7 +523,9 @@ fn apply_cors(h: &mut HeaderMap) {
     );
     h.insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static("Content-Length, Content-Range, Accept-Ranges, Content-Type, X-Kaniyomi-Cache"),
+        HeaderValue::from_static(
+            "Content-Length, Content-Range, Accept-Ranges, Content-Type, Retry-After, X-Kaniyomi-Cache, X-Kaniyomi-Cooldown",
+        ),
     );
     h.insert(
         HeaderName::from_static("cross-origin-resource-policy"),
@@ -444,7 +546,7 @@ fn json_response(status: StatusCode, body: serde_json::Value) -> Response {
 }
 
 fn json_error(status: StatusCode, msg: &str) -> Response {
-    json_response(status, serde_json::json!({ "ok": false, "error": msg }))
+    Reply::error(status, msg).into_response()
 }
 
 async fn health() -> Response {
@@ -490,9 +592,21 @@ fn parse_request(method: &Method, query: Option<&str>) -> Result<ProxyQuery, Res
     })
 }
 
-fn upstream_headers(custom: &BTreeMap<String, String>, accept: &str) -> HeaderMap {
+/// For requests that do not bring their own. MangaDex rejects clients that pretend to be a browser.
+pub(crate) fn default_user_agent(url: &Url) -> &'static str {
+    let mangadex = url.host_str().is_some_and(|host| {
+        host == "mangadex.org" || host.ends_with(".mangadex.org") || host.ends_with(".mangadex.network")
+    });
+    if mangadex {
+        MANGADEX_UA
+    } else {
+        DEFAULT_UA
+    }
+}
+
+fn upstream_headers(target: &Url, custom: &BTreeMap<String, String>, accept: &str) -> HeaderMap {
     let mut h = HeaderMap::new();
-    h.insert(header::USER_AGENT, HeaderValue::from_static(DEFAULT_UA));
+    h.insert(header::USER_AGENT, HeaderValue::from_static(default_user_agent(target)));
     h.insert(header::ACCEPT, HeaderValue::from_str(accept).unwrap_or(HeaderValue::from_static("*/*")));
     h.insert(
         header::ACCEPT_LANGUAGE,
@@ -503,6 +617,9 @@ fn upstream_headers(custom: &BTreeMap<String, String>, accept: &str) -> HeaderMa
         if FORBIDDEN_REQUEST_HEADERS.contains(&lower.as_str()) || lower.starts_with("proxy-") {
             continue;
         }
+        if lower == "user-agent" && v.trim().is_empty() {
+            continue;
+        }
         if let (Ok(name), Ok(value)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_bytes(v.as_bytes())) {
             h.insert(name, value);
         }
@@ -510,22 +627,20 @@ fn upstream_headers(custom: &BTreeMap<String, String>, accept: &str) -> HeaderMa
     h
 }
 
-fn upstream_error(err: &reqwest::Error) -> Response {
+fn upstream_error(err: &reqwest::Error) -> Reply {
     if err.is_timeout() {
-        json_error(StatusCode::GATEWAY_TIMEOUT, "Upstream request timed out")
+        Reply::error(StatusCode::GATEWAY_TIMEOUT, "Upstream request timed out")
     } else {
-        json_error(StatusCode::BAD_GATEWAY, &format!("Proxy error: {err}"))
+        Reply::error(StatusCode::BAD_GATEWAY, &format!("Proxy error: {err}"))
     }
 }
 
-fn status_error(upstream: &reqwest::Response) -> Response {
-    let s = upstream.status();
+fn status_error(s: StatusCode, upstream: &HeaderMap) -> Reply {
     let status = match s.as_u16() {
-        404 => StatusCode::NOT_FOUND,
-        416 => StatusCode::RANGE_NOT_SATISFIABLE,
+        404 | 410 | 416 | 429 | 503 => s,
         _ => StatusCode::BAD_GATEWAY,
     };
-    let mut res = json_error(
+    let mut reply = Reply::error(
         status,
         &format!(
             "Upstream responded {} {}",
@@ -533,12 +648,25 @@ fn status_error(upstream: &reqwest::Response) -> Response {
             s.canonical_reason().unwrap_or("")
         ),
     );
-    if status == StatusCode::RANGE_NOT_SATISFIABLE {
-        if let Some(cr) = upstream.headers().get(header::CONTENT_RANGE) {
-            res.headers_mut().insert(header::CONTENT_RANGE, cr.clone());
-        }
+    let kept = match status.as_u16() {
+        416 => header::CONTENT_RANGE,
+        429 | 503 => header::RETRY_AFTER,
+        _ => return reply,
+    };
+    if let Some(value) = upstream.get(&kept) {
+        reply.headers.insert(kept, value.clone());
     }
-    res
+    reply
+}
+
+/// Reports a failed answer to the guard and turns it into ours.
+async fn refused(permit: &host_guard::Permit, mut upstream: reqwest::Response) -> Reply {
+    let body = host_guard::error_prefix(&mut upstream).await;
+    let status = upstream.status();
+    match permit.observe(upstream.url(), status.as_u16(), upstream.headers(), &body) {
+        Some(cooldown) => Reply::cooldown(&cooldown),
+        None => status_error(status, upstream.headers()),
+    }
 }
 
 /// APK images are reached by normal WebView image requests and by Rust's own preloader.
@@ -582,86 +710,102 @@ async fn image(
         Ok(key) => key,
         Err(error) => return json_error(StatusCode::BAD_REQUEST, &error),
     };
-    if let Ok(parsed) = Url::parse(&q.target) {
-        if let Some(host) = parsed.host_str() {
-            let h = host.to_ascii_lowercase();
-            let has_ua = req_headers.keys().any(|k| k.eq_ignore_ascii_case("user-agent"));
-            if !has_ua
-                && (h == "mangadex.org"
-                    || h.ends_with(".mangadex.org")
-                    || h.ends_with(".mangadex.network"))
-            {
-                req_headers.insert(
-                    "user-agent".into(),
-                    "Kaniyomi/0.3.0 (desktop manga reader; MangaDex API v5 client)".into(),
-                );
-            }
-        }
+    let Ok(target) = Url::parse(&q.target) else {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid image URL");
+    };
+    // Saved rows have the app version that stored them. The current one goes out, and the cache key
+    // does not depend on either.
+    if req_headers.get("user-agent").is_some_and(|ua| ua.trim().is_empty() || ua.starts_with("Kaniyomi/")) {
+        req_headers.remove("user-agent");
     }
     // Covers and pages served through an authenticated Suwayomi bridge need the session token.
     if let Some(auth) = crate::suwayomi::bridge_authorization(&q.target) {
         req_headers.insert("authorization".into(), auth);
     }
-    let cache_path = st.data_dir.as_ref().map(|data_dir| {
-        let input = serde_json::to_vec(&(&q.target, &req_headers, &xor_key)).expect("serializable image key");
-        let digest = format!("{:x}", Sha256::digest(input));
-        data_dir.join("cache").join(format!("{digest}.cache"))
-    });
+    let input = serde_json::to_vec(&(&q.target, &req_headers, &xor_key)).expect("serializable image key");
+    let key = format!("{:x}", Sha256::digest(input));
+    let cache_path = st.data_dir.as_ref().map(|dir| dir.join("cache").join(format!("{key}.cache")));
     if let Some(path) = &cache_path {
         if let Some(hit) = cached_image(path, &method).await {
             return hit;
         }
     }
-    let req = st
-        .client
-        .get(&q.target)
-        .headers(upstream_headers(&req_headers, &accept))
-        .header(header::ACCEPT_ENCODING, "identity")
-        .timeout(Duration::from_secs(45));
-    let upstream = match req.send().await {
-        Ok(r) => r,
-        Err(e) => return upstream_error(&e),
-    };
-    if !upstream.status().is_success() {
-        return status_error(&upstream);
-    }
-    if let Some(ct) = upstream
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-    {
-        if matches!(mime_of(ct).as_str(), "text/html" | "application/xhtml+xml") {
-            return json_error(
-                StatusCode::BAD_GATEWAY,
-                "Upstream returned HTML instead of an image",
-            );
+    let mut reply = match st.known_missing(&key) {
+        Some(reply) => reply,
+        None => {
+            let headers = upstream_headers(&target, &req_headers, &accept);
+            st.image_flight(ImageRequest { key, target, headers, xor_mask, cache_path }).await
         }
+    };
+    if method == Method::HEAD {
+        reply.body = Bytes::new();
     }
-    let content_type = upstream
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .cloned()
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| HeaderValue::from_static(guess_image_type(&q.target)));
-    let mut out = image_headers(content_type.clone());
-    if upstream
-        .headers()
-        .get_all(header::CONTENT_ENCODING)
-        .iter()
-        .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
-    {
-        return json_error(StatusCode::BAD_GATEWAY, "Upstream returned an unsupported image encoding");
-    }
-    if let Some(len) = upstream.headers().get(header::CONTENT_LENGTH) {
-        out.insert(header::CONTENT_LENGTH, len.clone());
-    }
-    if let Some(lm) = upstream.headers().get(header::LAST_MODIFIED) {
-        out.insert(header::LAST_MODIFIED, lm.clone());
-    }
-    let cache_path = cache_path.filter(|_| upstream.status() == StatusCode::OK);
-    let body = if method == Method::HEAD {
-        Body::empty()
-    } else {
+    reply.into_response()
+}
+
+struct ImageRequest {
+    key: String,
+    target: Url,
+    headers: HeaderMap,
+    xor_mask: Option<Vec<u8>>,
+    cache_path: Option<PathBuf>,
+}
+
+impl ProxyState {
+    async fn fetch_image(&self, request: ImageRequest) -> Reply {
+        let ImageRequest { key, target, headers, xor_mask, cache_path } = request;
+        let permit = match self.guard.acquire(&target, TrafficClass::Image).await {
+            Ok(permit) => permit,
+            Err(cooldown) => return Reply::cooldown(&cooldown),
+        };
+        let upstream = self
+            .client
+            .get(target.clone())
+            .headers(headers)
+            .header(header::ACCEPT_ENCODING, "identity")
+            .timeout(Duration::from_secs(45))
+            .send()
+            .await;
+        let upstream = match upstream {
+            Ok(r) => r,
+            Err(e) => return upstream_error(&e),
+        };
+        let status = upstream.status();
+        if !status.is_success() {
+            let reply = refused(&permit, upstream).await;
+            if matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE) {
+                self.remember_missing(key, reply.clone());
+            }
+            return reply;
+        }
+        if let Some(cooldown) = permit.observe(upstream.url(), status.as_u16(), upstream.headers(), &[]) {
+            return Reply::cooldown(&cooldown);
+        }
+        let bad_gateway = |msg: &str| Reply::error(StatusCode::BAD_GATEWAY, msg);
+        let content_type = upstream
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .cloned()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| HeaderValue::from_static(guess_image_type(target.as_str())));
+        if content_type
+            .to_str()
+            .is_ok_and(|ct| matches!(mime_of(ct).as_str(), "text/html" | "application/xhtml+xml"))
+        {
+            return bad_gateway("Upstream returned HTML instead of an image");
+        }
+        if upstream
+            .headers()
+            .get_all(header::CONTENT_ENCODING)
+            .iter()
+            .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
+        {
+            return bad_gateway("Upstream returned an unsupported image encoding");
+        }
+        let mut out = image_headers(content_type.clone());
+        if let Some(lm) = upstream.headers().get(header::LAST_MODIFIED) {
+            out.insert(header::LAST_MODIFIED, lm.clone());
+        }
         let mut stream = upstream.bytes_stream();
         let mut bytes = BytesMut::new();
         while let Some(chunk) = stream.next().await {
@@ -670,30 +814,28 @@ async fn image(
                 Err(err) => return upstream_error(&err),
             };
             if bytes.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
-                return json_error(StatusCode::BAD_GATEWAY, "Upstream image exceeds the size limit");
+                return bad_gateway("Upstream image exceeds the size limit");
             }
             bytes.extend_from_slice(&chunk);
         }
+        drop(permit);
         if let Some(key) = xor_mask {
             apply_xor_mask(&mut bytes, &key);
         }
         if looks_like_html(&bytes) {
-            return json_error(StatusCode::BAD_GATEWAY, "Upstream returned HTML instead of an image");
+            return bad_gateway("Upstream returned HTML instead of an image");
         }
-        if let Some(path) = cache_path {
+        if let Some(path) = cache_path.filter(|_| status == StatusCode::OK) {
             if let Err(err) = store_cached_image(&path, &bytes, &content_type).await {
                 log::debug!("[proxy] Could not cache image: {err}");
             }
         }
         set_length(&mut out, bytes.len() as u64);
-        Body::from(bytes.freeze())
-    };
-    let mut res = Response::new(body);
-    *res.status_mut() = StatusCode::OK;
-    *res.headers_mut() = out;
-    res
+        Reply { status: StatusCode::OK, headers: out, body: bytes.freeze() }
+    }
 }
 
+const MISSING_IMAGE_TTL: Duration = Duration::from_secs(60);
 pub(crate) const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 
 fn parse_xor_key(hex_key: &str) -> Result<Vec<u8>, String> {
@@ -820,6 +962,7 @@ fn valid_download_path(path: &str) -> bool {
                     .iter()
                     .any(|reserved| component.eq_ignore_ascii_case(reserved))
                 && !component.ends_with(".partial")
+                && !component.ends_with("_tmp")
                 && !component.ends_with(".removed")
         })
 }
@@ -1028,10 +1171,17 @@ async fn stream(
         Ok(q) => q,
         Err(res) => return res,
     };
+    let Ok(target) = Url::parse(&q.target) else {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid media URL");
+    };
+    let permit = match st.guard.acquire(&target, TrafficClass::Media).await {
+        Ok(permit) => permit,
+        Err(cooldown) => return Reply::cooldown(&cooldown).into_response(),
+    };
     let encoded_headers = encode_headers(&q.headers);
     let looks_like_playlist = is_hls_by_url(&q.target);
 
-    let mut headers = upstream_headers(&q.headers, "*/*");
+    let mut headers = upstream_headers(&target, &q.headers, "*/*");
     // Playlists are always fetched whole (they are rewritten); media keeps Range semantics.
     if !looks_like_playlist {
         if let Some(range) = req_headers.get(header::RANGE) {
@@ -1042,12 +1192,15 @@ async fn stream(
     let send = st.client.request(upstream_method, &q.target).headers(headers).send();
     let upstream = match tokio::time::timeout(Duration::from_secs(30), send).await {
         Ok(Ok(r)) => r,
-        Ok(Err(e)) => return upstream_error(&e),
+        Ok(Err(e)) => return upstream_error(&e).into_response(),
         Err(_) => return json_error(StatusCode::GATEWAY_TIMEOUT, "Upstream request timed out"),
     };
     let status = upstream.status();
     if !status.is_success() {
-        return status_error(&upstream);
+        return refused(&permit, upstream).await.into_response();
+    }
+    if let Some(cooldown) = permit.observe(upstream.url(), status.as_u16(), upstream.headers(), &[]) {
+        return Reply::cooldown(&cooldown).into_response();
     }
 
     let final_url = upstream.url().clone();
@@ -1118,7 +1271,7 @@ async fn stream(
                 head_len += chunk.len();
                 head.push(chunk);
             }
-            Some(Err(e)) => return upstream_error(&e),
+            Some(Err(e)) => return upstream_error(&e).into_response(),
             None => {
                 finished = true;
                 break;
@@ -1142,7 +1295,7 @@ async fn stream(
                         }
                         buf.extend_from_slice(&c);
                     }
-                    Err(e) => return upstream_error(&e),
+                    Err(e) => return upstream_error(&e).into_response(),
                 }
             }
         }
@@ -1203,6 +1356,9 @@ async fn stream(
 // * An upstream HTTP error (404, 500, …) is still a successful proxy round-trip: HTTP 200 with
 //   `ok: false` and the real `status`. Transport failures answer 502 (504 on timeout) with
 //   `status: 0` and an `error` string.
+// * A host in cooldown is not contacted. It is reported like an upstream 429 / 503, whose headers have
+//   `retry-after` and `x-kaniyomi-cooldown` and whose body is the `[cooldown …]` message. The answer
+//   that starts a cooldown gets the same headers and body.
 // * Browsers attach `Origin` to every cross-origin POST: only the app's own origins
 //   (`tauri://localhost`, `http(s)://tauri.localhost`, loopback hosts — the Vite dev server)
 //   plus `KANIYOMI_FETCH_ALLOWED_ORIGINS` (comma separated) are accepted, so a random website
@@ -1298,6 +1454,37 @@ fn fetch_failure(status: StatusCode, url: &str, msg: &str) -> Response {
             "error": msg,
         }),
     )
+}
+
+fn fetch_cooldown(
+    url: &str,
+    status: u16,
+    mut headers: BTreeMap<String, String>,
+    set_cookies: Vec<String>,
+    cooldown: &Cooldown,
+) -> Response {
+    headers.remove("content-length");
+    headers.remove("content-encoding");
+    headers.insert("content-type".into(), "text/plain; charset=utf-8".into());
+    headers.insert("retry-after".into(), cooldown.retry_after_secs().to_string());
+    headers.insert(COOLDOWN_HEADER.as_str().into(), cooldown.header_value());
+    let reason = StatusCode::from_u16(status).ok().and_then(|s| s.canonical_reason());
+    let mut res = fetch_json(
+        StatusCode::OK,
+        serde_json::json!({
+            "ok": false,
+            "status": status,
+            "statusText": reason.unwrap_or(""),
+            "url": url,
+            "headers": headers,
+            "setCookies": set_cookies,
+            "body": cooldown.to_string(),
+            "bodyEncoding": "utf8",
+            "error": cooldown.to_string(),
+        }),
+    );
+    apply_cooldown(res.headers_mut(), cooldown);
+    res
 }
 
 fn fetch_preflight() -> Response {
@@ -1455,7 +1642,10 @@ async fn fetch(
         .find(|(k, _)| k.eq_ignore_ascii_case("accept"))
         .map(|(_, v)| v.clone())
         .unwrap_or_else(|| "*/*".into());
-    let mut headers = upstream_headers(&custom, &accept);
+    let Ok(target_url) = Url::parse(&target) else {
+        return fetch_failure(StatusCode::BAD_REQUEST, &target, "Invalid URL");
+    };
+    let mut headers = upstream_headers(&target_url, &custom, &accept);
     if !custom.keys().any(|k| k.eq_ignore_ascii_case("authorization")) {
         if let Some(auth) = crate::suwayomi::bridge_authorization(&target) {
             if let Ok(v) = HeaderValue::from_str(&auth) {
@@ -1503,56 +1693,80 @@ async fn fetch(
             )
         }
     };
+    let ranged = headers.contains_key(header::RANGE);
     let mut builder = http_client.request(upstream_method, &target).headers(headers);
     if let Some(p) = payload {
         builder = builder.body(p);
     }
-    let reject_redirect = redirect_mode == "error";
-    let exchange = async {
-        let upstream = builder.send().await.map_err(|e| (upstream_status(&e), format!("Upstream request failed: {e}")))?;
-        let status = upstream.status();
-        if reject_redirect && status.is_redirection() {
-            return Err((StatusCode::BAD_GATEWAY, format!("Upstream redirected ({status}) with redirect=\"error\"")));
-        }
-        let final_url = upstream.url().to_string();
-        let (resp_headers, set_cookies) = response_headers(upstream.headers());
-        let content_type = upstream
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        if let Some(len) = upstream.content_length() {
-            if len as usize > MAX_FETCH_BODY_BYTES && !is_head {
-                return Err((StatusCode::BAD_GATEWAY, too_large_message()));
-            }
-        }
-        let mut buf = BytesMut::new();
-        if !is_head {
-            let mut stream = upstream.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(|e| (upstream_status(&e), format!("Upstream body failed: {e}")))?;
-                if buf.len() + chunk.len() > MAX_FETCH_BODY_BYTES {
-                    return Err((StatusCode::BAD_GATEWAY, too_large_message()));
-                }
-                buf.extend_from_slice(&chunk);
-            }
-        }
-        Ok::<_, (StatusCode, String)>((status, final_url, resp_headers, set_cookies, content_type, buf.freeze()))
+    // Extensions also check playlists and videos, where a 403 is an expired link and not a block.
+    let class = if ranged || is_hls_by_url(&target) || guess_media_type(&target).is_some() {
+        TrafficClass::Media
+    } else {
+        TrafficClass::Document
     };
-    let (status, final_url, resp_headers, set_cookies, content_type, bytes) =
-        match tokio::time::timeout(Duration::from_millis(timeout_ms), exchange).await {
-            Ok(Ok(parts)) => parts,
-            Ok(Err((code, msg))) => return fetch_failure(code, &target, &msg),
-            Err(_) => {
-                return fetch_failure(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    &target,
-                    &format!("Upstream request timed out after {timeout_ms} ms"),
-                )
-            }
+    let permit = match st.guard.acquire(&target_url, class).await {
+        Ok(permit) => permit,
+        Err(cooldown) => return fetch_cooldown(&target, cooldown.proxy_status(), BTreeMap::new(), vec![], &cooldown),
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let timed_out = || (StatusCode::GATEWAY_TIMEOUT, format!("Upstream request timed out after {timeout_ms} ms"));
+    let sent = match tokio::time::timeout_at(deadline, builder.send()).await {
+        Ok(sent) => sent.map_err(|e| (upstream_status(&e), format!("Upstream request failed: {e}"))),
+        Err(_) => Err(timed_out()),
+    };
+    let mut upstream = match sent {
+        Ok(upstream) => upstream,
+        Err((code, msg)) => return fetch_failure(code, &target, &msg),
+    };
+    let status = upstream.status();
+    let mut failure = None;
+    // How much of the body to read. An answer that will be refused still has to be recognised.
+    let mut limit = if is_head { 0 } else { MAX_FETCH_BODY_BYTES };
+    if redirect_mode == "error" && status.is_redirection() {
+        failure = Some((StatusCode::BAD_GATEWAY, format!("Upstream redirected ({status}) with redirect=\"error\"")));
+        limit = 0;
+    } else if upstream.content_length().is_some_and(|len| len > limit as u64) && !is_head {
+        failure = Some((StatusCode::BAD_GATEWAY, too_large_message()));
+        limit = if status.is_success() { 0 } else { host_guard::BODY_PREFIX };
+    }
+    let mut buf = BytesMut::new();
+    if limit > 0 {
+        loop {
+            let error = match tokio::time::timeout_at(deadline, upstream.chunk()).await {
+                Ok(Ok(Some(chunk))) if buf.len() + chunk.len() <= limit => {
+                    buf.extend_from_slice(&chunk);
+                    continue;
+                }
+                Ok(Ok(Some(chunk))) => {
+                    buf.extend_from_slice(&chunk[..limit - buf.len()]);
+                    (StatusCode::BAD_GATEWAY, too_large_message())
+                }
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => (upstream_status(&e), format!("Upstream body failed: {e}")),
+                Err(_) => timed_out(),
+            };
+            failure.get_or_insert(error);
+            break;
+        }
+    }
+    // Also when the body failed: a 429 counts all the same.
+    let cooldown = permit.observe(upstream.url(), status.as_u16(), upstream.headers(), &buf);
+    let final_url = upstream.url().to_string();
+    let (resp_headers, set_cookies) = response_headers(upstream.headers());
+    if let Some(cooldown) = cooldown {
+        // A redirect that was not followed means nothing to whoever asked to follow them.
+        let code = if status.is_client_error() || status.is_server_error() || redirect_mode == "manual" {
+            status.as_u16()
+        } else {
+            cooldown.proxy_status()
         };
-    let (body, encoding) = encode_fetch_body(&bytes, &content_type);
+        return fetch_cooldown(&final_url, code, resp_headers, set_cookies, &cooldown);
+    }
+    if let Some((code, msg)) = failure {
+        return fetch_failure(code, &target, &msg);
+    }
+    let content_type = upstream.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let (body, encoding) = encode_fetch_body(&buf, content_type);
     fetch_json(
         StatusCode::OK,
         serde_json::json!({
@@ -1660,7 +1874,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, cdn).await.unwrap() });
 
         let dir = tempfile::tempdir().unwrap();
-        let proxy = start_with_data_dir(0, Some(dir.path().into())).await.unwrap();
+        let proxy = start_with_data_dir(0, Some(dir.path().into()), HostGuard::new(None)).await.unwrap();
         let client = reqwest::Client::new();
         let image_url =
             |headers: &str| build_proxy_url(&proxy.base_url, "image", &format!("http://{addr}/page.webp"), headers);
@@ -1723,6 +1937,204 @@ mod tests {
         }
     }
 
+    /// Serves `cdn` as `cdn.test`, because local addresses are never limited. Returns its base URL, the
+    /// proxy's and the guard.
+    async fn guarded_proxy(cdn: Router, dir: Option<PathBuf>) -> (String, String, Arc<HostGuard>) {
+        let serve = |app: Router| async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            addr
+        };
+        let cdn = serve(cdn).await;
+        let guard = HostGuard::new(None);
+        let client = |policy| reqwest::Client::builder().resolve("cdn.test", cdn).redirect(policy).build().unwrap();
+        let following = client(host_guard::redirect_policy(guard.clone()));
+        let mut state = ProxyState::new(following, "http://127.0.0.1".into(), dir, guard.clone());
+        state.client_no_redirect = client(reqwest::redirect::Policy::none());
+        let proxy = serve(router(Arc::new(state))).await;
+        (format!("http://cdn.test:{}", cdn.port()), format!("http://{proxy}"), guard)
+    }
+
+    #[tokio::test]
+    async fn images_share_downloads_and_a_site_gets_five_at_once() {
+        let (requests, active, most) = <(Arc<AtomicU64>, Arc<AtomicU64>, Arc<AtomicU64>)>::default();
+        let cdn = Router::new().route(
+            "/{name}",
+            get({
+                let (requests, most) = (requests.clone(), most.clone());
+                move || async move {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    most.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    ([(header::CONTENT_TYPE, "image/png")], "png")
+                }
+            }),
+        );
+        let (cdn, proxy, _) = guarded_proxy(cdn, None).await;
+        let client = reqwest::Client::new();
+        let get_image = |name: String| {
+            let request = client.get(build_proxy_url(&proxy, "image", &format!("{cdn}/{name}"), ""));
+            async move { request.send().await.unwrap().text().await.unwrap() }
+        };
+        let same = futures_util::future::join_all((0..50).map(|_| get_image("cover.png".into()))).await;
+        assert!(same.iter().all(|body| body == "png"));
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        futures_util::future::join_all((0..15).map(|n| get_image(format!("{n}.png")))).await;
+        assert_eq!(requests.load(Ordering::SeqCst), 16);
+        assert_eq!(most.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_image_does_not_block_the_next_request() {
+        let requests = Arc::new(AtomicU64::new(0));
+        let seen = requests.clone();
+        let cdn = Router::new().route(
+            "/a.png",
+            get(move || async move {
+                if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                    std::future::pending::<()>().await;
+                }
+                ([(header::CONTENT_TYPE, "image/png")], "png")
+            }),
+        );
+        let (cdn, proxy, _) = guarded_proxy(cdn, None).await;
+        let url = build_proxy_url(&proxy, "image", &format!("{cdn}/a.png"), "");
+        let client = reqwest::Client::new();
+        assert!(client.get(&url).timeout(Duration::from_millis(200)).send().await.is_err());
+        // The server notices the closed connection a moment later.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let response = client.get(&url).timeout(Duration::from_secs(5)).send().await.unwrap();
+        assert_eq!(response.text().await.unwrap(), "png");
+    }
+
+    #[tokio::test]
+    async fn missing_images_and_cooldowns_are_not_asked_for_again() {
+        let requests = Arc::new(AtomicU64::new(0));
+        let seen = requests.clone();
+        let cdn = Router::new()
+            .route("/ok.png", get(|| async { ([(header::CONTENT_TYPE, "image/png")], "png") }))
+            .route("/hotlink.png", get(|| async { StatusCode::FORBIDDEN }))
+            .route("/expired.m3u8", get(|| async { (StatusCode::FORBIDDEN, [(header::SERVER, "cloudflare")]) }))
+            .route(
+                "/limited.png",
+                get(|| async { (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "120")]) }),
+            )
+            .layer(axum::middleware::from_fn(move |request: axum::extract::Request, next: axum::middleware::Next| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                next.run(request)
+            }));
+        let dir = tempfile::tempdir().unwrap();
+        let (cdn, proxy, guard) = guarded_proxy(cdn, Some(dir.path().into())).await;
+        let client = reqwest::Client::new();
+        let ask = |kind: &str, name: &str| {
+            client.get(build_proxy_url(&proxy, kind, &format!("{cdn}/{name}"), "")).send()
+        };
+        let count = || requests.load(Ordering::SeqCst);
+
+        for _ in 0..3 {
+            assert_eq!(ask("image", "gone.png").await.unwrap().status(), 404);
+        }
+        assert_eq!(count(), 1);
+        assert_eq!(ask("image", "ok.png").await.unwrap().status(), 200);
+        for _ in 0..4 {
+            assert!(!ask("image", "hotlink.png").await.unwrap().status().is_success());
+            let playlist = serde_json::json!({ "url": format!("{cdn}/expired.m3u8") });
+            assert_eq!(post_fetch(&client, &proxy, playlist).await.1["status"], 403);
+        }
+        assert!(guard.cooldowns().is_empty());
+
+        let before = count();
+        for (kind, name) in [("image", "limited.png"), ("image", "other.png"), ("stream", "video.mp4")] {
+            let response = ask(kind, name).await.unwrap();
+            assert_eq!(response.status(), 429, "{name}");
+            let wait: i64 = response.headers()[header::RETRY_AFTER].to_str().unwrap().parse().unwrap();
+            assert!((110..=120).contains(&wait), "{wait}");
+            let mark = response.headers()["x-kaniyomi-cooldown"].to_str().unwrap().to_owned();
+            assert_eq!(mark, guard.cooldowns()[0].header_value());
+            assert!(mark.ends_with(";rate_limited"));
+        }
+        assert_eq!(count(), before + 1);
+        // What is on disk does not need the site.
+        let cached = ask("image", "ok.png").await.unwrap();
+        assert_eq!((cached.status().as_u16(), &cached.headers()["x-kaniyomi-cache"]), (200, &"HIT".parse().unwrap()));
+
+        let (status, envelope) = post_fetch(&client, &proxy, serde_json::json!({ "url": format!("{cdn}/api") })).await;
+        assert_eq!((status, envelope["status"].as_u64()), (200, Some(429)));
+        assert_eq!(envelope["ok"], false);
+        assert_eq!(envelope["headers"]["x-kaniyomi-cooldown"], guard.cooldowns()[0].header_value());
+        assert!(envelope["body"].as_str().unwrap().starts_with("[cooldown host=cdn.test:"), "{envelope}");
+        assert_eq!(count(), before + 1);
+    }
+
+    #[tokio::test]
+    async fn fetch_learns_from_answers_whose_body_fails() {
+        let limited = |body: Body| (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "120")], body);
+        let first = || futures_util::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b"slow down"))]);
+        let cdn = Router::new()
+            .route("/stalled", get(move || async move {
+                limited(Body::from_stream(first().chain(futures_util::stream::pending())))
+            }))
+            .route("/broken", get(move || async move {
+                let cut = futures_util::stream::once(async {
+                    // Late enough for the headers to leave first.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    Err(std::io::Error::other("cut"))
+                });
+                limited(Body::from_stream(first().chain(cut)))
+            }))
+            .route("/huge", get(move || async move { limited(Body::from(vec![b'x'; MAX_FETCH_BODY_BYTES + 1])) }))
+            .route("/gate", get(|| async { (StatusCode::FOUND, [(header::LOCATION, "/edge/challenge")]) }));
+        let (cdn, proxy, guard) = guarded_proxy(cdn, None).await;
+        let client = reqwest::Client::new();
+        for path in ["stalled", "broken", "huge", "gate"] {
+            let ask = serde_json::json!({
+                "url": format!("{cdn}/{path}"),
+                "timeoutMs": 1000,
+                "redirect": if path == "gate" { "error" } else { "follow" },
+            });
+            let (_, envelope) = post_fetch(&client, &proxy, ask).await;
+            assert!(envelope["body"].as_str().unwrap().starts_with("[cooldown host=cdn.test:"), "{path}: {envelope}");
+            assert_eq!(guard.cooldowns().len(), 1, "{path}");
+            guard.clear(None, host_guard::ClearMode::Reset);
+        }
+    }
+
+    #[tokio::test]
+    async fn anti_bot_redirects_are_not_followed() {
+        let challenged = Arc::new(AtomicU64::new(0));
+        let seen = challenged.clone();
+        let cdn = Router::new()
+            .route("/manga", get(|| async { (StatusCode::FOUND, [(header::LOCATION, "/edge/challenge?to=/manga")]) }))
+            .route(
+                "/edge/challenge",
+                get(move || async move {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    "verify"
+                }),
+            );
+        let (cdn, proxy, guard) = guarded_proxy(cdn, None).await;
+        let client = reqwest::Client::new();
+        let (_, envelope) = post_fetch(&client, &proxy, serde_json::json!({ "url": format!("{cdn}/manga") })).await;
+        assert!(envelope["body"].as_str().unwrap().contains("reason=challenge]"), "{envelope}");
+        assert_eq!(guard.cooldowns().len(), 1);
+        assert_eq!(challenged.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_user_agent_is_always_sent() {
+        let ua = |target: &str, custom: &[(&str, &str)]| {
+            let custom = custom.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect();
+            upstream_headers(&Url::parse(target).unwrap(), &custom, "*/*")[header::USER_AGENT].clone()
+        };
+        assert_eq!(ua("https://site.test/a", &[]), DEFAULT_UA);
+        assert_eq!(ua("https://site.test/a", &[("User-Agent", "  ")]), DEFAULT_UA);
+        assert_eq!(ua("https://site.test/a", &[("user-agent", "Mine/1")]), "Mine/1");
+        assert_eq!(ua("https://uploads.mangadex.org/covers/a.jpg", &[]), MANGADEX_UA);
+    }
+
     #[tokio::test]
     async fn stream_rejects_active_documents() {
         let documents = [
@@ -1772,7 +2184,7 @@ mod tests {
             std::os::unix::fs::symlink(dir.path().join("outside.mp4"), root.join("escape.mp4")).unwrap();
             std::os::unix::fs::symlink(root.join("queue.json"), root.join("alias.mp4")).unwrap();
         }
-        let proxy = start_with_data_dir(0, Some(dir.path().into())).await.unwrap();
+        let proxy = start_with_data_dir(0, Some(dir.path().into()), HostGuard::new(None)).await.unwrap();
         let client = reqwest::Client::new();
         let path = |relative: &str| offline_file_url(&proxy.base_url, relative);
         let url = path("anime/id/video.mp4");

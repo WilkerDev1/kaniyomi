@@ -31,6 +31,7 @@ Elige el archivo de tu dispositivo (los archivos `.sig`, `.asc`, `SHA256SUMS.txt
 - **Sigue en el PC lo que empezaste en el móvil**: si una obra usa una fuente que no tienes, se abre con la equivalente. Si no la hay, la ficha te dice cómo resolverlo.
 - **El botón Atrás funciona como esperas en Android**: cierra una cosa cada vez y pide una segunda pulsación antes de salir.
 - **Comunidad rediseñada**: Inicio, Amigos y Clubes.
+- **Regulador de dominios (`HostGuard`) y salud pasiva**: Kaniyomi ya no manda pings automáticos cada minuto; deduce el estado de tus fuentes con tu uso normal, regula descargas (1 capítulo por sitio, reanudando sin perder páginas), portadas y Novedades por dominio, y pausa automáticamente un sitio ante `429` o retos de Cloudflare para proteger tu IP.
 
 ### ⚙️ Ajustes
 
@@ -48,6 +49,8 @@ Elige el archivo de tu dispositivo (los archivos `.sig`, `.asc`, `SHA256SUMS.txt
 - Android: al instalar una extensión se indica qué está haciendo (descargar, verificar la firma, cargar las fuentes).
 - Textos con más contraste en varios temas.
 - Los sitios protegidos por una comprobación de Cloudflare lo dicen con claridad (siguen sin poder abrirse).
+- Android: el botón Atrás y los márgenes se mantienen tras cambiar tamaño de texto o colores del sistema, y el teclado ya no tapa los botones de los diálogos.
+- Reabrir un capítulo ya completado ya no lo marca como no leído, las fechas anteriores a 2001 se muestran bien y la biblioteca avisa si el filtro `+18` oculta obras guardadas.
 
 ### 🔒 Seguridad
 

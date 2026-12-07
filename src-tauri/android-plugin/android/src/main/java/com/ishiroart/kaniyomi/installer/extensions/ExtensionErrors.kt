@@ -15,6 +15,8 @@ internal class ApkExtensionException(message: String, cause: Throwable? = null) 
 internal fun describeExtensionError(error: Throwable): String {
     // Reflection, OkHttp and RxJava wrap the interesting error.
     val chain = generateSequence(error) { it.cause }.take(8).toList()
+    // The prefix is for the rest of Kaniyomi, which shows when the site can be used again.
+    chain.firstNotNullOfOrNull { it as? HostCooldownException }?.let { return "[cooldown ${it.details}] ${it.message}" }
     chain.firstNotNullOfOrNull(::describeKnown)?.let { return it }
     val root = chain.last()
     return "La extensión falló: ${root.message?.takeIf { it.isNotBlank() } ?: root.javaClass.simpleName}"

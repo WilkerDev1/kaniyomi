@@ -12,6 +12,7 @@
  */
 import { useCallback, useSyncExternalStore } from 'react';
 import type { AppSettings, NativePlayRequest } from '@shared/types';
+import { normalizeTs } from './format';
 
 /* ───────────────────────── types ───────────────────────── */
 
@@ -67,8 +68,8 @@ export type PlayerAudio = 'sub' | 'dub';
 /** `'off'` or the first preferred language code. */
 export type SubtitleLang = string;
 export type SubtitleSize = 'small' | 'normal' | 'large';
-/** Seconds between automatic extension health pings; 0 = manual only. */
-export type PingInterval = 30 | 60 | 180 | 0;
+/** Minutes between automatic source checks. 0 = only when the user asks. */
+export type HealthProbeMinutes = 0 | 30 | 60 | 180;
 
 export interface Preferences {
   /* Apariencia */
@@ -163,7 +164,8 @@ export interface Preferences {
   showNsfw: boolean;
   checkExtensionUpdates: boolean;
   globalSearchConcurrent: number;
-  pingInterval: PingInterval;
+  /** Replaces `pingInterval` (seconds): a new name, so values saved by older versions are dropped. */
+  healthProbeMinutes: HealthProbeMinutes;
 
   /* Datos y almacenamiento */
   autoBackupFrequency: AutoBackupFrequency;
@@ -276,7 +278,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   showNsfw: false,
   checkExtensionUpdates: true,
   globalSearchConcurrent: 5,
-  pingInterval: 60,
+  healthProbeMinutes: 0,
 
   autoBackupFrequency: '12h',
   lastBackupAt: null,
@@ -351,7 +353,7 @@ const ENUMS: { [K in keyof Preferences]?: ReadonlyArray<Preferences[K]> } = {
   decoderPixelFormat: ['auto', 'yuv420p', 'rgb888'],
   decoderDebanding: ['none', 'cpu', 'gpu'],
   audioChannels: ['auto', 'stereo', 'mono', '5.1'],
-  pingInterval: [0, 30, 60, 180],
+  healthProbeMinutes: [0, 30, 60, 180],
   autoBackupFrequency: ['off', '6h', '12h', '24h', '48h', 'weekly'],
   dohProvider: ['none', 'cloudflare', 'google', 'adguard'],
   gridDensity: ['compact', 'normal', 'wide'],
@@ -620,12 +622,15 @@ export function resolveReaderBackground(value: ReaderBackground = current.reader
   return READER_BACKGROUNDS.find((b) => b.value === value)?.color ?? '#000000';
 }
 
+/** Added to «añadido a tu biblioteca» when the title comes from a +18 source and `showNsfw` is off. */
+export const HIDDEN_NSFW_HINT = '. No se verá ahí mientras ocultes el contenido +18.';
+
 const pad = (n: number) => String(n).padStart(2, '0');
 
 /** Formats a date with «Formato de fecha» and «Marcas de tiempo relativas». Accepts s or ms. */
 export function formatPreferredDate(ts: number, p: Pick<Preferences, 'dateFormat' | 'relativeTimestamps'> = current, now = Date.now()): string {
   if (!ts) return '';
-  const d = new Date(ts < 1e12 ? ts * 1000 : ts);
+  const d = new Date(normalizeTs(ts));
   if (p.relativeTimestamps) {
     const day = (x: Date) => Date.UTC(x.getFullYear(), x.getMonth(), x.getDate()) / 86_400_000;
     const delta = day(new Date(now)) - day(d);

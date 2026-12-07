@@ -36,9 +36,6 @@ import java.util.concurrent.CopyOnWriteArrayList
 
 internal const val TAG = "KaniyomiApkExt"
 
-/** A source kept waiting longer than this is reported as failed. */
-private const val CALL_TIMEOUT_MS = 120_000L
-
 private const val ANIME_PREFIX = "apk-anime::"
 private const val MANGA_PREFIX = "apk-manga::"
 
@@ -51,6 +48,18 @@ private class LoadedExtension(val candidate: ApkCandidate, val sources: Map<Long
 
 /** The settings of the source [id] while they are on screen. */
 private class OpenPreferences(val id: String, val screen: SourcePreferenceScreen)
+
+/** Runs [block] in [scope], and stops waiting for it after [timeoutMs]. */
+internal suspend fun <T> withinTime(scope: CoroutineScope, timeoutMs: Long, block: suspend () -> T): T {
+    // Not a child of the timeout: an extension stuck in blocking code cannot be cancelled.
+    val work = scope.async { runCatching { block() } }
+    val result = withTimeoutOrNull(timeoutMs) { work.await() }
+    if (result == null) {
+        work.cancel()
+        throw ApkExtensionException("La extensión tardó demasiado en responder")
+    }
+    return result.getOrThrow()
+}
 
 /**
  * Runs Aniyomi (anime) and Mihon (manga) extension APKs inside the app.
@@ -81,6 +90,7 @@ internal class ApkExtensionHost private constructor(app: Application) {
     )
 
     init {
+        HostGuard.shared.persistTo(File(app.filesDir, "host-cooldowns.json"))
         val network = NetworkHelper(app)
         Injekt.addSingleton<Application>(app)
         Injekt.addSingleton<NetworkHelper>(network)
@@ -103,26 +113,22 @@ internal class ApkExtensionHost private constructor(app: Application) {
 
     /**
      * Runs [block] off the main thread and always calls exactly one of the callbacks: extensions
-     * may throw anything, or block for ever.
+     * may throw anything, or block for ever. Without [timeoutMs], [block] must limit its own time.
      */
-    fun <T : Any> run(onSuccess: (T) -> Unit, onError: (String) -> Unit, block: suspend ApkExtensionHost.() -> T) {
+    fun <T : Any> run(
+        onSuccess: (T) -> Unit,
+        onError: (String) -> Unit,
+        timeoutMs: Long? = CALL_TIMEOUT_MS,
+        block: suspend ApkExtensionHost.() -> T,
+    ) {
         scope.launch {
-            // Not a child of the timeout: an extension stuck in blocking code cannot be cancelled.
-            val work = scope.async {
-                try {
-                    Result.success(block())
-                } catch (e: Throwable) {
-                    Log.e(TAG, "Extension call failed", e)
-                    Result.failure(e)
-                }
+            val result = try {
+                Result.success(if (timeoutMs == null) block() else withinTime(scope, timeoutMs) { block() })
+            } catch (e: Throwable) {
+                Log.e(TAG, "Extension call failed", e)
+                Result.failure(e)
             }
-            val result = withTimeoutOrNull(CALL_TIMEOUT_MS) { work.await() }
-            if (result == null) {
-                work.cancel()
-                onError("La extensión tardó demasiado en responder")
-            } else {
-                result.fold(onSuccess) { onError(describeExtensionError(it)) }
-            }
+            result.fold(onSuccess) { onError(describeExtensionError(it)) }
         }
     }
 
@@ -228,7 +234,26 @@ internal class ApkExtensionHost private constructor(app: Application) {
         }
 
     suspend fun writeImage(sourceId: String, kind: String, key: String, file: File): JSONObject =
-        JSONObject().put("found", images.write(sourceId, findSource(sourceId), kind, key, file))
+        JSONObject().put("found", images.write(sourceId, withinTime(scope, CALL_TIMEOUT_MS) { findSource(sourceId) }, kind, key, file))
+
+    /** A `HostCooldown[]` of `shared/types.ts`. */
+    fun hostCooldowns() = JSONArray().also { array ->
+        for (cooldown in HostGuard.shared.cooldowns()) {
+            array.put(
+                JSONObject()
+                    .put("host", cooldown.host)
+                    .put("until", cooldown.until)
+                    .put("reason", cooldown.reason.id)
+                    .put("strikes", cooldown.strikes)
+                    .putOpt("httpStatus", cooldown.httpStatus)
+                    .put("message", cooldown.message),
+            )
+        }
+    }
+
+    /** With the [mode] `trial`, only lets one request through. Without a [host], for all of them. */
+    fun clearHostCooldown(host: String?, mode: String) =
+        if (mode == "trial") HostGuard.shared.grantTrial(host) else HostGuard.shared.reset(host)
 
     /**
      * Settings of a source, as a `SourcePreference[]`. With [refresh], those of the screen that is
@@ -425,6 +450,9 @@ internal class ApkExtensionHost private constructor(app: Application) {
     }
 
     companion object {
+        /** A source kept waiting longer than this is reported as failed. */
+        const val CALL_TIMEOUT_MS = 120_000L
+
         @Volatile
         private var instance: ApkExtensionHost? = null
 

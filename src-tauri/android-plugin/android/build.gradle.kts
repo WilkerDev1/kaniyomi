@@ -91,6 +91,7 @@ dependencies {
     implementation("org.nanohttpd:nanohttpd:2.3.1")
 
     testImplementation("junit:junit:4.13.2")
+    testImplementation("com.squareup.okhttp3:mockwebserver3:$okhttp")
     // Only for the tests that need real Android classes (@RunWith(RobolectricTestRunner::class)).
     testImplementation("org.robolectric:robolectric:4.14.1")
 }

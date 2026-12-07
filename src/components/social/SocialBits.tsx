@@ -204,12 +204,16 @@ export function PosterRow({ items, onOpened }: { items: LibraryEntry[]; onOpened
   );
 }
 
+/** «9,5», but «10» rather than «10,0». */
+const ratingFmt = new Intl.NumberFormat('es', { maximumFractionDigits: 1 });
+
 export function RatingTag({ value }: { value?: number }) {
   if (!value) return null;
+  const score = ratingFmt.format(value);
   return (
-    <span className="inline-flex shrink-0 items-center gap-1 text-label-large text-md-on-surface" aria-label={`Nota: ${value} de 10`}>
+    <span className="inline-flex shrink-0 items-center gap-1 text-label-large text-md-on-surface" aria-label={`Nota: ${score} de 10`}>
       <Star size={14} fill="currentColor" strokeWidth={0} aria-hidden="true" className="text-md-primary" />
-      {value}
+      {score}
     </span>
   );
 }

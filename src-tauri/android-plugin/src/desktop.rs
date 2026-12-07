@@ -109,4 +109,18 @@ impl<R: Runtime> AndroidInstaller<R> {
         req.validate()?;
         Err(crate::Error::UnsupportedPlatform)
     }
+
+    /// Graceful fallback: no Android-side cooldowns outside Android.
+    pub async fn host_cooldowns(&self) -> crate::Result<Vec<HostCooldownInfo>> {
+        Ok(Vec::new())
+    }
+
+    /// Graceful fallback: no-op outside Android.
+    pub async fn clear_host_cooldown(
+        &self,
+        _host: Option<String>,
+        _mode: Option<String>,
+    ) -> crate::Result<()> {
+        Ok(())
+    }
 }

@@ -8,13 +8,14 @@
  * (BrowseView's root), so the host must not put `relative` on the scroller that wraps this view.
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowDownAZ, ArrowDown01, ArrowUp, Eye, RefreshCw, TriangleAlert } from 'lucide-react';
+import { ArrowDown, ArrowDownAZ, ArrowDown01, ArrowUp, Eye, RefreshCw, Search, TriangleAlert } from 'lucide-react';
 import type { ChapterOrEpisode, ExtensionMeta, LibraryEntry, MediaItem, MediaType, ProgressEntry } from '@shared/types';
 import { useApp } from '@/context/AppContext';
 import { api, errorMessage, rawApi } from '@/lib/api';
 import { bindTracker, bindingsFor, unbindTracker } from '@/lib/trackerStore';
 import { useAsync, useStoredState } from '@/lib/hooks';
-import { usePreference } from '@/lib/preferences';
+import { getPreferences, usePreference } from '@/lib/preferences';
+import { classifyError, hostGate, sourceHealth } from '@/lib/sourceHealth';
 import { Cover } from '@/components/Cover';
 import { ErrorState, Spinner } from '@/components/ui';
 import {
@@ -28,6 +29,7 @@ import {
   M3IconButton,
   M3SearchBar,
   M3TopBar,
+  RetryPausedButton,
   SectionHeader,
   SourceGlyph,
 } from './ExtensionsView';
@@ -35,56 +37,88 @@ import {
 /* ═════════════════════ Multi-source search (also used by global search) ═════════════════════ */
 
 export interface SourceResult {
-  status: 'loading' | 'done' | 'error';
+  /** `paused`: in cooldown, so nothing was sent. */
+  status: 'loading' | 'done' | 'error' | 'paused';
   items: MediaItem[];
   error?: string;
 }
 
-const MAX_PARALLEL = 8;
 const SEARCH_TIMEOUT = 30_000;
 
-function withTimeout<T>(job: Promise<T>): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const timer = window.setTimeout(() => reject(new Error('La fuente tardó demasiado en responder.')), SEARCH_TIMEOUT);
-    job.then(resolve, reject).finally(() => window.clearTimeout(timer));
-  });
-}
-
-/** Searches `query` on all `sources` at once (8 in flight) and reports each one as it answers. */
-export function useMultiSearch(sources: ExtensionMeta[], query: string): { results: Record<string, SourceResult>; retry: (sourceId: string) => void } {
+/**
+ * Searches `query` on all `sources` and reports each one as it answers. As many hosts at once as
+ * Ajustes → Explorar says, one search at a time in each, and none in those that are in cooldown.
+ */
+export function useMultiSearch(
+  sources: ExtensionMeta[],
+  query: string,
+): {
+  results: Record<string, SourceResult>;
+  /** Asks one source again. After «Reintentar ahora» it goes through the pause. */
+  retry: (sourceId: string, throughPause?: boolean) => Promise<void>;
+} {
   const [results, setResults] = useState<Record<string, SourceResult>>({});
   const runId = useRef(0);
   const ids = sources.map((s) => s.id).join('\n');
 
-  const searchOne = async (id: string, run: number) => {
+  const searchOne = async (id: string, run: number, throughPause = false) => {
     let next: SourceResult;
     try {
-      next = { status: 'done', items: (await withTimeout(api().search(id, query, 1))).items };
+      const guard = () => {
+        if (run !== runId.current) throw new Error('La búsqueda cambió');
+        if (!throughPause) sourceHealth.assertNotPaused(id);
+      };
+      const { items } = await hostGate.run(sourceHealth.hostOfSource(id), () => api().search(id, query, 1), { timeoutMs: SEARCH_TIMEOUT, guard });
+      next = { status: 'done', items };
     } catch (err) {
-      next = { status: 'error', items: [], error: errorMessage(err) };
+      next = { status: classifyError(err).kind === 'cooldown' ? 'paused' : 'error', items: [], error: errorMessage(err) };
     }
     if (run === runId.current) setResults((r) => ({ ...r, [id]: next }));
   };
 
   useEffect(() => {
     const run = ++runId.current;
-    const queue = query && ids ? ids.split('\n') : [];
-    setResults(Object.fromEntries(queue.map((id) => [id, { status: 'loading', items: [] }])));
+    const all = query && ids ? ids.split('\n') : [];
+    setResults(Object.fromEntries(all.map((id) => [id, { status: 'loading', items: [] }])));
+    const byHost = new Map<string, string[]>();
+    for (const id of all) {
+      const host = sourceHealth.hostOfSource(id);
+      byHost.set(host, [...(byHost.get(host) ?? []), id]);
+    }
+    const queue = [...byHost.values()];
     const worker = async () => {
-      for (let id = queue.shift(); id !== undefined && run === runId.current; id = queue.shift()) await searchOne(id, run);
+      for (let group = queue.shift(); group && run === runId.current; group = queue.shift()) for (const id of group) await searchOne(id, run);
     };
-    for (let i = Math.min(MAX_PARALLEL, queue.length); i > 0; i--) void worker();
+    for (let i = Math.min(getPreferences().globalSearchConcurrent, queue.length); i > 0; i--) void worker();
     return () => {
       runId.current++;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ids, query]);
 
-  const retry = (id: string) => {
+  const retry = (id: string, throughPause = false) => {
     setResults((r) => ({ ...r, [id]: { status: 'loading', items: [] } }));
-    void searchOne(id, runId.current);
+    return searchOne(id, runId.current, throughPause);
   };
   return { results, retry };
+}
+
+/** Row of a source that was not searched because it is in cooldown. */
+export function PausedResult({ source, retry }: { source: ExtensionMeta; retry: ReturnType<typeof useMultiSearch>['retry'] }) {
+  const { extensionHealth } = useApp();
+  const paused = extensionHealth[source.id]?.status === 'cooldown';
+  return (
+    <div className="flex items-center gap-2 px-4 pb-2 text-[13px] text-(--md-on-surface-variant)">
+      <span className="min-w-0 flex-1">{paused ? 'En pausa: no se ha buscado aquí para proteger la fuente.' : 'La pausa ha terminado.'}</span>
+      {paused ? (
+        <RetryPausedButton source={source} variant="text" onRetry={() => retry(source.id, true)} />
+      ) : (
+        <M3Button icon={Search} label={`Buscar en ${source.name}`} onClick={() => void retry(source.id)}>
+          Buscar
+        </M3Button>
+      )}
+    </div>
+  );
 }
 
 /* ═════════════════════ Migration ═════════════════════ */
@@ -398,10 +432,12 @@ function TargetScreen({ entry, from, library, onBack }: { entry: LibraryEntry; f
               <div className="px-4 py-3">
                 <Spinner size={20} />
               </div>
+            ) : result.status === 'paused' ? (
+              <PausedResult source={source} retry={retry} />
             ) : result.status === 'error' ? (
               <div className="flex items-center gap-2 px-4 pb-2 text-[13px] text-(--md-on-surface-variant)">
                 <span className="line-clamp-2 min-w-0 flex-1 break-words">{result.error}</span>
-                <M3Button icon={RefreshCw} label={`Reintentar en ${source.name}`} onClick={() => retry(source.id)}>
+                <M3Button icon={RefreshCw} label={`Reintentar en ${source.name}`} onClick={() => void retry(source.id)}>
                   Reintentar
                 </M3Button>
               </div>

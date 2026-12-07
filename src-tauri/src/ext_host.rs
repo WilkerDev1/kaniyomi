@@ -6,19 +6,24 @@
 //! * Line-delimited JSON-RPC over stdin/stdout; requests are correlated by numeric id, so any
 //!   number of commands can be in flight concurrently from any thread.
 //! * Lazily (re)starts the process when it is missing or has died, with crash-loop protection.
+//! * Shares the cooldowns of `host_guard.rs`, because extensions make their own requests: a
+//!   `syncHostCooldowns` message goes first to every new process and again on each change. The host
+//!   answers with `hostCooldown` / `hostCleared` events for what it finds out itself.
 //! * Graceful shutdown on app exit: `shutdown` message → close stdin → wait → kill.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{oneshot, Mutex};
+
+use crate::host_guard::HostGuard;
 
 pub type EventSink = Arc<dyn Fn(&str, Value) + Send + Sync>;
 
@@ -62,6 +67,7 @@ pub struct ExtHost {
     restarts: StdMutex<Vec<Instant>>,
     shutting_down: AtomicBool,
     sink: Option<EventSink>,
+    guard: OnceLock<Arc<HostGuard>>,
 }
 
 impl ExtHost {
@@ -74,6 +80,32 @@ impl ExtHost {
             restarts: StdMutex::new(Vec::new()),
             shutting_down: AtomicBool::new(false),
             sink,
+            guard: OnceLock::new(),
+        }
+    }
+
+    /// Whose cooldowns the host has to respect. Only the first call counts.
+    pub fn set_guard(&self, guard: Arc<HostGuard>) {
+        let _ = self.guard.set(guard);
+    }
+
+    /// Tells a running host about the current cooldowns. One that starts later gets them anyway.
+    pub async fn sync_host_cooldowns(&self) {
+        let proc = self.proc.lock().await.clone();
+        if let Some(proc) = proc.filter(|proc| proc.alive.load(Ordering::SeqCst)) {
+            self.send_cooldowns(&proc).await;
+        }
+    }
+
+    async fn send_cooldowns(&self, proc: &Proc) {
+        let Some(guard) = self.guard.get() else { return };
+        let mut stdin = proc.stdin.lock().await;
+        let Some(stdin) = stdin.as_mut() else { return };
+        // Read with the pipe taken, so the last message written is also the newest.
+        let params = json!({ "cooldowns": guard.export(), "ownHosts": guard.own_hosts() });
+        let line = format!("{}\n", json!({ "method": "syncHostCooldowns", "params": params }));
+        if let Err(e) = async { stdin.write_all(line.as_bytes()).await?; stdin.flush().await }.await {
+            log::warn!("[ext-host] did not accept the host cooldowns: {e}");
         }
     }
 
@@ -187,6 +219,7 @@ impl ExtHost {
         }
         let spec = resolve_launch(&self.root)?;
         let proc = Arc::new(self.spawn(&spec)?);
+        self.send_cooldowns(&proc).await;
         *guard = Some(proc.clone());
         Ok(proc)
     }
@@ -568,6 +601,10 @@ mod tests {
             Some(Arc::new(move |name, _| ev.lock().unwrap().push(name.to_string()))),
         );
         let t = Duration::from_secs(60);
+        let guard = HostGuard::new(None);
+        let paused = "[cooldown host=paused.test until=99999999999999 reason=challenge] Pausa";
+        guard.import(crate::host_guard::Cooldown::parse(paused).unwrap());
+        host.set_guard(guard.clone());
 
         let ping = host.request("ping", json!({}), t).await.unwrap();
         assert_eq!(ping["ok"], true);
@@ -608,7 +645,7 @@ mod tests {
   async getPopular(page) { await new Promise(r => setTimeout(r, 50 * (5 - page))); return { items: [{ page, url: '/m/' + page }], hasNextPage: page < 5 }; }
   async getLatest() { return { items: [], hasNextPage: false }; }
   async search(q, page) { return { items: [{ q, page }], hasNextPage: false }; }
-  async getDetails(u) { return { url: u }; }
+  async getDetails(u) { await this.fetchText(u); return { url: u }; }
   async getChaptersOrEpisodes(u) { return [{ url: u + '/c1' }]; }
   async getPageList(u) { throw new Error('no pages for ' + u); }
 })();
@@ -629,6 +666,15 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err, "no pages for /x");
+
+        // The process knew the cooldowns from the start, and hears when one ends.
+        let details = || host.request("getDetails", json!({ "sourceId": "echo", "mediaUrl": "http://paused.test/" }), t);
+        let err = details().await.unwrap_err();
+        assert!(err.starts_with("[cooldown host=paused.test until="), "{err}");
+        guard.clear(None, crate::host_guard::ClearMode::Reset);
+        host.sync_host_cooldowns().await;
+        let err = details().await.unwrap_err();
+        assert!(!err.contains("[cooldown"), "{err}");
         let test = host
             .request("runExtensionTest", json!({ "sourceId": "echo", "step": "chapters" }), t)
             .await

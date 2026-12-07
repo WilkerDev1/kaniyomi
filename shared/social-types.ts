@@ -62,6 +62,7 @@ export interface ActivityEvent {
     | 'completed_item'
     | 'added_library'
     | 'recommended'
+    | 'created_group'
     | 'joined_group'
     | 'shared_extension'
     | 'shared_media';

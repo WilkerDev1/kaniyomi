@@ -316,7 +316,8 @@ export const fieldCls =
 
 /**
  * M3 dialog on top of the native `<dialog>`: focus trapping, Escape and stacking come from the
- * platform. Mount it to open it.
+ * platform. Mount it to open it. It is centred in what the keyboard leaves free; when it does not fit,
+ * the body scrolls and the actions remain visible.
  */
 export function Dialog({
   title,
@@ -356,7 +357,7 @@ export function Dialog({
       }}
       onKeyDown={(e) => e.stopPropagation()}
       className={cn(
-        'm-auto max-h-[min(86dvh,760px)] w-[calc(100vw-40px)] flex-col overflow-hidden rounded-[28px] bg-[var(--md-surface-container-high)] p-0 text-[var(--md-on-surface)] shadow-xl open:flex backdrop:bg-black/60',
+        'top-(--visible-top) bottom-(--visible-bottom) m-auto max-h-[min(86dvh,760px,100%-40px-var(--visible-top)-var(--visible-bottom))] w-[calc(100vw-40px)] flex-col overflow-hidden rounded-[28px] bg-[var(--md-surface-container-high)] p-0 text-[var(--md-on-surface)] shadow-xl open:flex backdrop:bg-black/60',
         wide ? 'max-w-[680px]' : 'max-w-[420px]',
       )}
     >

@@ -81,10 +81,20 @@ jobs:
       - run: npm run build:renderer
       - run: npx tsx tests/verify-contracts.mts --strict
       - run: npx tsx tests/sync.test.mts
+      - run: npx tsx tests/theme-contrast.test.mts
+      - run: npx tsx tests/proxy-fetch.test.mts
+      - run: npx tsx tests/source-settings.test.mts
+      - run: npx tsx tests/format.test.mts
+      - run: npx tsx tests/source-health.test.mts
+      - run: npx tsx tests/host-guard.test.mts
+      - run: npm run test:trackers
+        env:
+          OFFLINE: '1'
       - run: cargo test --manifest-path src-tauri/Cargo.toml
         env:
           KANIYOMI_OFFLINE: '1'
       - run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+      - run: cargo clippy --manifest-path src-tauri/android-plugin/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --manifest-path src-tauri/android-plugin/Cargo.toml
       - run: cargo clippy --manifest-path sync-server/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --manifest-path sync-server/Cargo.toml

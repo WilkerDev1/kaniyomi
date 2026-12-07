@@ -1,6 +1,8 @@
 package eu.kanade.tachiyomi.network
 
 import android.content.ContextWrapper
+import com.ishiroart.kaniyomi.installer.extensions.HostGuardNetworkInterceptor
+import com.ishiroart.kaniyomi.installer.extensions.HostGuardPrecheckInterceptor
 import eu.kanade.tachiyomi.network.interceptor.CloudflareChallengeException
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
@@ -39,6 +41,13 @@ class NetworkHelperTest {
         }
         assertFalse(client.networkInterceptors.any { it.javaClass.simpleName == "IgnoreGzipInterceptor" })
         assertFalse(client.networkInterceptors.any { it is BrotliInterceptor })
+    }
+
+    @Test
+    fun `sources that remove CloudflareInterceptor keep the host guard`() {
+        val own = client.newBuilder().apply { interceptors().removeAll { it.javaClass.simpleName == "CloudflareInterceptor" } }.build()
+        assertTrue(own.interceptors.any { it is HostGuardPrecheckInterceptor })
+        assertTrue(own.networkInterceptors.single() is HostGuardNetworkInterceptor)
     }
 
     @Test

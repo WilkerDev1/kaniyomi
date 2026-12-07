@@ -72,6 +72,13 @@ class ApkInstallerPlugin(private val activity: Activity) : Plugin(activity) {
     private var webView = WeakReference<WebView>(null)
     private val systemBars = SystemBars()
 
+    /**
+     * Android may replace the activity while the app runs (text size, color palette…), but
+     * the plugin is created once, with the first one: [activity] can be destroyed. Use this instead.
+     */
+    private val currentActivity: Activity get() = resumedActivity.get() ?: activity
+    private var resumedActivity = WeakReference<Activity>(null)
+
     private val backCallback = object : OnBackPressedCallback(true) {
         override fun handleOnBackPressed() {
             val view = webView.get()?.takeIf { it.isAttachedToWindow } ?: return
@@ -82,13 +89,32 @@ class ApkInstallerPlugin(private val activity: Activity) : Plugin(activity) {
 
     override fun load(webView: WebView) {
         super.load(webView)
-        this.webView = WeakReference(webView)
         interceptBack(activity)
-        activity.runOnUiThread { systemBars.attach(webView) }
+        activity.runOnUiThread { useWebView(webView) }
+    }
+
+    /**
+     * Tauri calls [load] for the first WebView only. A new activity brings another one, created after
+     * its `onResume`, and this is the first the plugin hears of it.
+     *
+     * The insets are sent every time because the first call comes before the page has an `<html>` to
+     * write them to. `backHandler.ts` adds a history entry once it runs, so there is always a later one.
+     */
+    override fun onWebViewHistoryChanged(webView: WebView) {
+        super.onWebViewHistoryChanged(webView)
+        useWebView(webView)
+        systemBars.sendCurrentInsets()
+    }
+
+    private fun useWebView(webView: WebView) {
+        if (this.webView.get() === webView) return
+        this.webView = WeakReference(webView)
+        systemBars.attach(webView)
     }
 
     override fun onResume(activity: AppCompatActivity) {
         super.onResume(activity)
+        resumedActivity = WeakReference(activity)
         interceptBack(activity)
         systemBars.restore(activity)
     }
@@ -119,7 +145,7 @@ class ApkInstallerPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun minimizeApp(invoke: Invoke) {
         activity.runOnUiThread {
-            activity.moveTaskToBack(true)
+            currentActivity.moveTaskToBack(true)
             invoke.resolve()
         }
     }
@@ -129,7 +155,7 @@ class ApkInstallerPlugin(private val activity: Activity) : Plugin(activity) {
     fun setSystemBars(invoke: Invoke) {
         val dark = invoke.getArgs().getBoolean("dark", true)
         activity.runOnUiThread {
-            systemBars.setDark(webView.get()?.context as? Activity ?: activity, dark)
+            systemBars.setDark(currentActivity, dark)
             invoke.resolve()
         }
     }
@@ -169,7 +195,7 @@ class ApkInstallerPlugin(private val activity: Activity) : Plugin(activity) {
 
     // Private Rust-to-Android command. No renderer permission or Rust IPC command exposes it.
     @Command
-    fun writeApkImage(invoke: Invoke) = withExtensions(invoke) { args ->
+    fun writeApkImage(invoke: Invoke) = withExtensions(invoke, timeoutMs = null) { args ->
         val fileName = args.getString("fileName")
         require(fileName.matches(Regex("apk-image-[A-Za-z0-9]+\\.part"))) { "Nombre de imagen temporal no válido" }
         writeImage(
@@ -180,24 +206,39 @@ class ApkInstallerPlugin(private val activity: Activity) : Plugin(activity) {
 
     @Command
     fun getApkSourcePreferences(invoke: Invoke) = withExtensions(invoke) { args ->
-        val preferences = sourcePreferences(activity, args.optString("sourceId"), args.optBoolean("refresh"))
+        val preferences = sourcePreferences(currentActivity, args.optString("sourceId"), args.optBoolean("refresh"))
         JSONObject().put("preferences", preferences)
     }
 
     @Command
     fun setApkSourcePreference(invoke: Invoke) = withExtensions(invoke) { args ->
         val value = args.opt("value").takeUnless { it == JSONObject.NULL }
-        setSourcePreference(activity, args.optString("sourceId"), args.optString("id"), value)
+        setSourcePreference(currentActivity, args.optString("sourceId"), args.optString("id"), value)
+    }
+
+    /** Sites that are being left alone, as a `HostCooldown[]`. See `HostGuard`. */
+    @Command
+    fun hostCooldowns(invoke: Invoke) = withExtensions(invoke) { JSONObject().put("cooldowns", hostCooldowns()) }
+
+    @Command
+    fun clearHostCooldown(invoke: Invoke) = withExtensions(invoke) { args ->
+        clearHostCooldown(args.optString("host").takeUnless { args.isNull("host") }, args.optString("mode"))
+        JSONObject()
     }
 
     /** Answers [invoke] with what [block] returns, or with a message for the user if it fails. */
-    private fun withExtensions(invoke: Invoke, block: suspend ApkExtensionHost.(JSONObject) -> JSONObject) {
+    private fun withExtensions(
+        invoke: Invoke,
+        timeoutMs: Long? = ApkExtensionHost.CALL_TIMEOUT_MS,
+        block: suspend ApkExtensionHost.(JSONObject) -> JSONObject,
+    ) {
         try {
             // Commands without arguments receive `null`.
             val args = JSONTokener(invoke.getRawArgs()).nextValue() as? JSONObject ?: JSONObject()
             ApkExtensionHost.get(activity.application).run<JSONObject>(
                 onSuccess = { invoke.resolveObject(it) },
                 onError = { invoke.reject(it) },
+                timeoutMs = timeoutMs,
             ) { block(args) }
         } catch (e: Throwable) {
             invoke.reject("No se pudo iniciar el motor de extensiones: ${e.message}")
@@ -267,7 +308,7 @@ class ApkInstallerPlugin(private val activity: Activity) : Plugin(activity) {
         }
 
         try {
-            activity.startActivity(intent)
+            currentActivity.startActivity(intent)
         } catch (e: ActivityNotFoundException) {
             invoke.reject("No hay un instalador de paquetes disponible: ${e.message}")
             return
@@ -319,7 +360,7 @@ class ApkInstallerPlugin(private val activity: Activity) : Plugin(activity) {
             previous.reject("El reproductor se cerró sin devolver un resultado")
         }
 
-        val intent = Intent(activity, KaniyomiPlayerActivity::class.java)
+        val intent = Intent(currentActivity, KaniyomiPlayerActivity::class.java)
             .putExtra(KaniyomiPlayerActivity.EXTRA_REQUEST, invoke.getRawArgs())
         pendingPlay = invoke
         pendingPlaySince = SystemClock.elapsedRealtime()
@@ -358,11 +399,11 @@ class ApkInstallerPlugin(private val activity: Activity) : Plugin(activity) {
             Uri.parse("package:${activity.packageName}")
         )
         try {
-            activity.startActivity(perApp)
+            currentActivity.startActivity(perApp)
         } catch (e: ActivityNotFoundException) {
             // Some OEM builds lack the per-app screen; fall back to the generic security page.
             try {
-                activity.startActivity(Intent(Settings.ACTION_SECURITY_SETTINGS))
+                currentActivity.startActivity(Intent(Settings.ACTION_SECURITY_SETTINGS))
             } catch (_: ActivityNotFoundException) {
                 // Nothing else to try; the JS side still receives needsPermission = true.
             }

@@ -1,6 +1,7 @@
 import * as cheerio from 'cheerio';
 import type {
   ChapterOrEpisode,
+  CooldownReason,
   ExtensionMeta,
   LangCode,
   MangaPageImage,
@@ -21,6 +22,64 @@ export interface HttpRequestOptions {
 
 export const DEFAULT_USER_AGENT =
   'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
+
+/** `Retry-After` (seconds or an HTTP date) in milliseconds. Here because the SDK is also used on its own. */
+function parseRetryAfter(value: string | null): number | undefined {
+  const text = value?.trim() ?? '';
+  if (/^\d+$/.test(text)) return Number(text) * 1000;
+  // `Date.parse` also accepts things like "-5", so ask for the weekday every HTTP date starts with.
+  if (!/^(?:mon|tue|wed|thu|fri|sat|sun)/i.test(text)) return undefined;
+  const at = Date.parse(/(?:GMT|UTC)$/i.test(text) ? text : `${text} GMT`);
+  return Number.isNaN(at) ? undefined : Math.max(at - Date.now(), 0);
+}
+
+/** An HTTP error answer, with what it says about when to come back. */
+export class KaniyomiHttpError extends Error {
+  readonly name = 'KaniyomiHttpError';
+  /** Pause asked for with `Retry-After`. */
+  readonly retryAfterMs?: number;
+  /** Cloudflare asked for a browser check, which extensions must not try to pass. */
+  readonly cfMitigated: boolean;
+  /** Set when Kaniyomi paused the site: requests to it fail until then. */
+  readonly cooldown?: { until: number; reason: CooldownReason };
+
+  constructor(message: string, readonly status: number, readonly url: string, headers: Headers) {
+    super(message);
+    this.retryAfterMs = parseRetryAfter(headers.get('retry-after'));
+    this.cfMitigated = /challenge/i.test(headers.get('cf-mitigated') ?? '');
+    const [until, reason] = headers.get('x-kaniyomi-cooldown')?.split(';') ?? [];
+    if (Number(until) && reason) this.cooldown = { until: Number(until), reason: reason as CooldownReason };
+  }
+
+  static async from(res: Response, url: string): Promise<KaniyomiHttpError> {
+    let message = `HTTP ${res.status} ${res.statusText} for ${url}`;
+    // The Android proxy explains a pause in the body, already in the form the interface reads.
+    if (res.headers.has('x-kaniyomi-cooldown')) {
+      const body = await res.text().catch(() => '');
+      if (body.startsWith('[cooldown ')) message = body;
+    } else {
+      void res.body?.cancel().catch(() => {});
+    }
+    return new KaniyomiHttpError(message, res.status, url, res.headers);
+  }
+}
+
+/** For the pauses between the requests of one operation. */
+export const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** `Promise.all(items.map(fn))` with at most `limit` running at once. Keeps the order. */
+export async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await fn(items[index], index);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results;
+}
 
 export abstract class KaniyomiBaseSource {
   abstract readonly id: string;
@@ -70,9 +129,7 @@ export abstract class KaniyomiBaseSource {
         signal: controller.signal,
         redirect: 'follow',
       });
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status} ${res.statusText} for ${url}`);
-      }
+      if (!res.ok) throw await KaniyomiHttpError.from(res, url);
       return res;
     } finally {
       clearTimeout(timeout);

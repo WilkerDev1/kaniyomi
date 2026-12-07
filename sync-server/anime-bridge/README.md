@@ -41,7 +41,20 @@ mensaje listo para mostrarlo. `{id}` es el `id` de la fuente, `aniyomi-bridge::<
 | 400, 404, 405, 413 | Petición incorrecta, o fuente o extensión no instalada |
 | 403, 409 | APK de un autor no permitido, o distinto del de la versión instalada |
 | 422 | El archivo no es una extensión de anime válida |
+| 429 | El sitio pidió parar, ver abajo. Con `Retry-After`, `retryAfterSec` y `X-Kaniyomi-Cooldown: <hasta, en ms>;<motivo>` |
 | 502, 504 | Falló la extensión o su sitio, o tardó más de 2 minutos |
+
+## Respeto a los sitios
+
+Todos los usuarios salen a internet con la dirección IP del servidor. Por eso `HostGuard` limita cada sitio a
+5 peticiones simultáneas y 4 por segundo (sin contar imágenes y videos), y las peticiones idénticas que
+coinciden se envían una sola vez.
+
+Si un sitio responde con un 429, una comprobación anti-bots o un bloqueo, se le deja en paz un tiempo: el que
+pida con `Retry-After`, o uno que crece si se repite. Mientras tanto sus peticiones fallan al momento con un 429.
+Las comprobaciones anti-bots solo se detectan: el puente nunca intenta superarlas.
+
+`HostGuard.kt` y `KeyedCalls.kt` son copias de los del plugin de Android. Cambia los dos a la vez.
 
 ## Límites
 

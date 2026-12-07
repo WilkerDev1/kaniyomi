@@ -276,6 +276,41 @@ pub struct ApkSourcePreferenceChange {
     pub preferences: serde_json::Value,
 }
 
+/// Active per-host cooldown tracked inside the Android OkHttp HostGuard.
+/// Mirrors `HostCooldown` in `shared/types.ts`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostCooldownInfo {
+    pub host: String,
+    pub until: i64,
+    pub reason: String,
+    pub strikes: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Wrapper returned by Kotlin `hostCooldowns`.
+#[cfg(target_os = "android")]
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HostCooldownList {
+    #[serde(default)]
+    pub cooldowns: Vec<HostCooldownInfo>,
+}
+
+/// Payload sent to Kotlin `clearHostCooldown`.
+#[cfg(target_os = "android")]
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ClearHostCooldownRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
+
 /// Payload sent to the Kotlin `uninstallApkExtension` command.
 #[cfg(target_os = "android")]
 #[derive(Debug, Serialize)]

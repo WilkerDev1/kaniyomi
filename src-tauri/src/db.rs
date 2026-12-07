@@ -21,6 +21,9 @@ use crate::models::{
 };
 
 /// Progress from the bridge can carry its original timestamp and an explicit reset.
+///
+/// Without either it is someone reading or watching: that never takes the finished mark away, however
+/// early they leave this time. A synced row (`updated_at`) already comes merged, so it is stored as is.
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveProgressInput {
@@ -494,7 +497,9 @@ impl Database {
         }
         validate_media_type(&entry.media_type)?;
         let finite = |v: f64| if v.is_finite() { v } else { 0.0 };
-        let updated_at = updated_at.filter(|&time| time > 0).unwrap_or_else(now_ms);
+        let updated_at = updated_at.filter(|&time| time > 0);
+        let keep_completed = updated_at.is_none() && !reset;
+        let updated_at = updated_at.unwrap_or_else(now_ms);
         let out = ProgressEntry {
             media_id: entry.media_id,
             source_id: entry.source_id,
@@ -523,7 +528,7 @@ impl Database {
                    media_url = excluded.media_url, thumbnail_url = excluded.thumbnail_url,
                    item_name = excluded.item_name, item_number = excluded.item_number,
                    position = excluded.position, total = excluded.total,
-                   completed = excluded.completed, updated_at = excluded.updated_at,
+                   completed = excluded.completed OR (?16 AND progress.completed), updated_at = excluded.updated_at,
                    headers = COALESCE(excluded.headers, progress.headers)
                  WHERE excluded.updated_at >= progress.updated_at OR ?15",
                 params![
@@ -542,6 +547,7 @@ impl Database {
                     out.updated_at,
                     headers_json,
                     reset,
+                    keep_completed,
                 ],
             )?;
             if changed > 0 {
@@ -1514,6 +1520,37 @@ mod tests {
         assert_eq!(db.get_progress_for_media("src::/m/1").unwrap(), vec![reset]);
 
         assert!(db.save_progress(input(0, 1.0, false)).unwrap().updated_at >= 200);
+    }
+
+    #[test]
+    fn opening_a_finished_item_again_keeps_it_finished() {
+        let db = db();
+        for media_type in ["manga", "anime"] {
+            let media_id = format!("src::/{media_type}/1");
+            let save = |extra: Value| {
+                let mut v = json!({ "mediaId": media_id, "itemUrl": "/c/1", "type": media_type, "total": 10 });
+                v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+                db.save_progress(serde_json::from_value::<SaveProgressInput>(v).unwrap()).unwrap()
+            };
+            assert!(!save(json!({ "position": 4, "completed": false })).completed);
+            assert!(save(json!({ "position": 9, "completed": true })).completed);
+
+            let again = save(json!({ "position": 0, "completed": false }));
+            assert_eq!((again.completed, again.position), (true, 0.0));
+            assert_eq!(db.get_progress_for_media(&media_id).unwrap(), vec![again.clone()]);
+
+            // Marked as unread on another device and started again there.
+            let synced = save(json!({ "position": 2, "completed": false, "updatedAt": again.updated_at + 1 }));
+            assert_eq!((synced.completed, synced.position), (false, 2.0));
+
+            save(json!({ "position": 9, "completed": true, "updatedAt": again.updated_at + 2 }));
+            assert!(!save(json!({ "position": 0, "completed": false, "reset": true })).completed);
+
+            // «Marcar como no leído» deletes the row.
+            save(json!({ "position": 9, "completed": true }));
+            db.delete_history_entry(&media_id, Some("/c/1")).unwrap();
+            assert!(!save(json!({ "position": 0, "completed": false })).completed);
+        }
     }
 
     #[test]

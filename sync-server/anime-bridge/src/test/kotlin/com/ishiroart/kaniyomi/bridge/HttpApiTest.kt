@@ -234,6 +234,7 @@ class HttpApiTest {
         assertError(422, "firma", install(TestApk.build(signer = null)))
         val tampered = TestApk.build().also { apk -> apk[200] = (apk[200] + 1).toByte() }
         assertEquals(422, install(tampered).first)
+        assertError(422, "no es un APK", install(TestApk.build(pkg = "../x")))
         assertError(422, "no es una extensión de anime", install(TestApk.build(feature = "tachiyomi.extension")))
         assertError(422, "no other.pkg", install(TestApk.build(), pkg = "other.pkg"))
         assertError(400, "paquete", install(TestApk.build(), pkg = "../x"))
@@ -257,6 +258,32 @@ class HttpApiTest {
         startBridge(signers = emptySet())
         assertError(403, "no tiene certificados", install(TestApk.build()))
         assertTrue(java.nio.file.Files.notExists(data.resolve("tmp")))
+    }
+
+    @Test
+    fun `a site in a cooldown is a 429 that says when to try again`() {
+        val host = "site.example:${site.address.port}"
+        System.setProperty("fixture.host", "site.example")
+        try {
+            assertEquals(200, install(TestApk.build()).first)
+            val until = System.currentTimeMillis() + 90_000
+            data.resolve("saved.json").toFile().apply {
+                writeText("""[{"host":"$host","since":${until - 600_000},"until":$until,"reason":"rate_limited","strikes":1,"httpStatus":429}]""")
+                HostGuard.shared.persistTo(this)
+            }
+            val uri = URI("http://${local.hostString}:${api.port}${sourcePath()}/popular")
+            val response = http.send(HttpRequest.newBuilder(uri).build(), HttpResponse.BodyHandlers.ofString())
+            assertEquals(429, response.statusCode(), response.body())
+            val wait = response.headers().firstValue("Retry-After").get()
+            assertTrue(wait.toInt() in 30..90, wait)
+            assertEquals("$until;rate_limited", response.headers().firstValue("X-Kaniyomi-Cooldown").get())
+            val body = Json.parseToJsonElement(response.body())
+            assertEquals(wait, body.text("retryAfterSec"))
+            assertError(429, "$host ha recibido demasiadas peticiones", 429 to body)
+        } finally {
+            System.clearProperty("fixture.host")
+            HostGuard.shared.reset(null)
+        }
     }
 
     @Test

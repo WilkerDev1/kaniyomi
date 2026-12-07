@@ -9,6 +9,7 @@ import { createRoot } from 'react-dom/client';
 import { api, errorMessage, hasDesktopBridge } from '@/lib/api';
 import { FREQUENCY_MS, getPreferences, mirrorBackendSettings, setPreferences, subscribePreferences, type Preferences } from '@/lib/preferences';
 import { startSystemBars } from '@/lib/systemBars';
+import { startVisibleArea } from '@/lib/visibleArea';
 import { applyM3Theme, getActiveM3Theme, subscribeM3Theme } from '@/theme/m3Themes';
 import { AppLock, isAppLockSuspended, lockApp } from './AppLock';
 import { createBackup } from './backups';
@@ -113,6 +114,7 @@ export function startSettingsRuntime(): void {
   startDiagnostics();
   startTheme();
   startSystemBars();
+  startVisibleArea();
   startSecurity();
   // The browser preview runs on demo data: there is nothing to back up or clean.
   if (!hasDesktopBridge()) return;

@@ -20,6 +20,7 @@ pub mod ext_host;
 #[cfg(all(test, not(target_os = "android")))]
 #[path = "ext_host_android.rs"]
 mod ext_host_android;
+pub mod host_guard;
 pub mod models;
 pub mod native_sources;
 pub mod player;
@@ -45,6 +46,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::db::{Database, SaveProgressInput};
 use crate::ext_host::{EventSink, ExtHost, DEFAULT_TIMEOUT};
+use crate::host_guard::{ClearMode, Cooldown, CooldownReason, HostGuard, TrafficClass};
 use crate::models::{
     AppSettings, BackupCreateResult, BackupRestoreSummary, CategoryEntry, CustomExtensionRecord, ExternalRepoConfig,
     ExternalRepoExtension, LibraryEntry, PingTarget, ProgressEntry, SuwayomiStatus,
@@ -63,6 +65,8 @@ pub struct AppState {
     pub ext_host: Arc<ExtHost>,
     pub suwayomi: SuwayomiClient,
     pub http: reqwest::Client,
+    pub guard: Arc<HostGuard>,
+    probes: Probes,
     pub proxy_base_url: String,
     pub default_user_dir: PathBuf,
     pub proxy: Mutex<Option<proxy::ProxyHandle>>,
@@ -158,6 +162,10 @@ async fn update_settings(state: tauri::State<'_, AppState>, patch: Value) -> Cmd
     let before = state.settings()?;
     let after = state.db.update_settings(&patch)?;
     suwayomi::set_bridge_auth(&after.suwayomi_url, &after.suwayomi_token);
+    if before.suwayomi_url != after.suwayomi_url {
+        state.guard.set_own_servers(own_servers(&after));
+        state.ext_host.sync_host_cooldowns().await;
+    }
     if before.user_extensions_dir != after.user_extensions_dir {
         let dir = state.user_dir(&after);
         if let Err(e) = state.ext_host.set_user_dir(dir).await {
@@ -1289,7 +1297,22 @@ async fn install_suwayomi_extension(state: tauri::State<'_, AppState>, pkg_name:
     }
 }
 
-#[derive(Clone, serde::Serialize)]
+// ============================================================================ Source health
+
+/// How long a health check speaks for its host.
+const PROBE_TTL: Duration = Duration::from_secs(5 * 60);
+/// No connection is more often our own network than the site.
+const UNREACHABLE_TTL: Duration = Duration::from_secs(30);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+const PROBES_AT_ONCE: usize = 3;
+const MANHWAWEB_API: &str = "https://api.manhwaweb.com/";
+
+/// Servers of the user that can be outside their LAN. The default one also hosts the sync service.
+fn own_servers(settings: &AppSettings) -> [&str; 2] {
+    [&settings.suwayomi_url, models::DEFAULT_SUWAYOMI_URL]
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ProbeOutcome {
     status: &'static str,
@@ -1298,112 +1321,238 @@ struct ProbeOutcome {
     http_status: Option<u16>,
     message: String,
     checked_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cooldown_until: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cooldown_reason: Option<CooldownReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host: Option<String>,
+    source: &'static str,
 }
 
-async fn probe_url(client: &reqwest::Client, url: &str) -> ProbeOutcome {
-    let checked_at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    let started = std::time::Instant::now();
-    let host = url::Url::parse(url)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_owned));
-    let probe_target = if matches!(host.as_deref(), Some("mangadex.org" | "www.mangadex.org")) {
-        "https://api.mangadex.org/ping".to_string()
-    } else if matches!(host.as_deref(), Some("manhwaweb.com" | "www.manhwaweb.com")) {
-        "https://api.manhwaweb.com/manhwa/library?buscar=&estado=&tipo=&erotico=&demografia=&order_item=alfabetico&order_dir=desc&page=0".to_string()
-    } else {
-        url.to_string()
-    };
-    let ua = if probe_target == "https://api.mangadex.org/ping" {
-        "Kaniyomi/0.3.0 (health check)"
-    } else {
-        proxy::DEFAULT_UA
-    };
-
-    let request = |method, timeout| {
-        client
-            .request(method, &probe_target)
-            .header(reqwest::header::USER_AGENT, ua)
-            .header(reqwest::header::ACCEPT, "text/html,application/json,*/*;q=0.8")
-            .timeout(timeout)
-    };
-    let mut res = request(reqwest::Method::HEAD, Duration::from_secs(3)).send().await;
-    if !res
-        .as_ref()
-        .is_ok_and(|response| response.status().is_success() || response.status().is_redirection())
-    {
-        if let Some(remaining) = Duration::from_secs(6).checked_sub(started.elapsed()) {
-            res = request(reqwest::Method::GET, remaining).send().await;
+impl ProbeOutcome {
+    fn new(status: &'static str, host: Option<String>, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            latency_ms: 0,
+            http_status: None,
+            message: message.into(),
+            checked_at: models::now_ms(),
+            cooldown_until: None,
+            cooldown_reason: None,
+            host,
+            source: "probe",
         }
     }
-    let latency_ms = started.elapsed().as_millis() as u64;
 
-    match res {
-        Ok(resp) => {
-            let code = resp.status().as_u16();
-            let cf_mitigated = resp
-                .headers()
-                .get("cf-mitigated")
-                .and_then(|v| v.to_str().ok())
-                .map(|v| v.to_ascii_lowercase().contains("challenge"))
-                .unwrap_or(false);
-            let is_cf_server = resp
-                .headers()
-                .get(reqwest::header::SERVER)
-                .and_then(|v| v.to_str().ok())
-                .map(|v| v.to_ascii_lowercase().contains("cloudflare"))
-                .unwrap_or(false);
+    fn paused(status: &'static str, cooldown: &Cooldown) -> Self {
+        Self {
+            http_status: cooldown.http_status,
+            cooldown_until: Some(cooldown.until),
+            cooldown_reason: Some(cooldown.reason),
+            ..Self::new(status, Some(cooldown.host.clone()), cooldown.message())
+        }
+    }
+}
 
-            if cf_mitigated || (is_cf_server && (code == 403 || code == 503)) {
-                ProbeOutcome {
-                    status: "degraded",
-                    latency_ms,
-                    http_status: Some(code),
-                    message: format!("Bloqueo Cloudflare (HTTP {code})"),
-                    checked_at,
-                }
-            } else if (200..400).contains(&code) {
-                ProbeOutcome {
-                    status: "online",
-                    latency_ms,
-                    http_status: Some(code),
-                    message: format!("Activa · {latency_ms} ms"),
-                    checked_at,
-                }
-            } else if code == 401 || code == 403 || code == 405 || code == 429 {
-                ProbeOutcome {
-                    status: "degraded",
-                    latency_ms,
-                    http_status: Some(code),
-                    message: format!("Restringida (HTTP {code})"),
-                    checked_at,
-                }
-            } else {
-                ProbeOutcome {
-                    status: "offline",
-                    latency_ms,
-                    http_status: Some(code),
-                    message: format!("Error HTTP {code}"),
-                    checked_at,
-                }
+/// What to ask to know whether a source works.
+#[derive(Clone, Debug)]
+struct ProbeTarget {
+    /// Address of the source, whose cooldown also counts.
+    site: url::Url,
+    url: url::Url,
+    /// An API without a page at its root answers 404 there.
+    allow_not_found: bool,
+}
+
+impl ProbeTarget {
+    fn new(base_url: &str) -> Option<Self> {
+        let site = url::Url::parse(base_url.trim()).ok().filter(|url| matches!(url.scheme(), "http" | "https"))?;
+        let light = match host_guard::normalize_host(&site)?.as_str() {
+            "mangadex.org" => Some("https://api.mangadex.org/ping"),
+            "manhwaweb.com" => Some(MANHWAWEB_API),
+            _ => None,
+        };
+        Some(Self {
+            url: light.map_or_else(|| site.clone(), |url| url.parse().expect("valid URL")),
+            allow_not_found: light == Some(MANHWAWEB_API),
+            site,
+        })
+    }
+
+    /// Suwayomi is the one that talks to the site, so only Suwayomi is asked.
+    fn suwayomi(server: &str) -> Option<Self> {
+        let server = format!("{}/", suwayomi::normalize_base_url(server));
+        Self::new(&server).map(|target| Self { allow_not_found: true, ..target })
+    }
+
+    fn host(&self) -> Option<String> {
+        host_guard::normalize_host(&self.url)
+    }
+}
+
+/// Recent health checks by host. Its lock is never held during a request.
+#[derive(Default)]
+struct Probes(Mutex<ProbeMemory>);
+
+#[derive(Default)]
+struct ProbeMemory {
+    recent: HashMap<String, (Instant, ProbeOutcome)>,
+    /// One check at a time per host, so two at once ask only once.
+    turns: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    /// Times [`Probes::forget`] was called. What was being checked then is not remembered.
+    forgotten: u64,
+}
+
+impl Probes {
+    /// `elsewhere`: cooldowns of the Android extension client.
+    async fn check(
+        &self,
+        client: &reqwest::Client,
+        guard: &Arc<HostGuard>,
+        targets: &[ProbeTarget],
+        elsewhere: &[Cooldown],
+    ) -> Vec<ProbeOutcome> {
+        use futures_util::StreamExt;
+
+        let paused = |target: &ProbeTarget| {
+            [&target.site, &target.url].into_iter().find_map(|url| {
+                let key = guard.key_of(url)?;
+                let other = elsewhere.iter().find(|cooldown| cooldown.host == key).cloned();
+                later(guard.active_host(&key), other).map(|cooldown| ProbeOutcome::paused("cooldown", &cooldown))
+            })
+        };
+        let paused: Vec<_> = targets.iter().map(paused).collect();
+
+        // Languages and sources of one site share its check.
+        let mut due = std::collections::BTreeMap::new();
+        for (target, paused) in targets.iter().zip(&paused) {
+            if let (None, Some(host)) = (paused, target.host()) {
+                due.entry(host).or_insert_with(|| target.clone());
             }
         }
-        Err(err) => {
-            let msg = if err.is_timeout() {
-                "Tiempo agotado (>6s)".to_string()
-            } else {
-                "Sin respuesta / caída".to_string()
-            };
-            ProbeOutcome {
-                status: "offline",
+        let checked: HashMap<_, _> = futures_util::stream::iter(due)
+            .map(|(host, target)| async move {
+                let outcome = self.check_host(client, guard, &host, &target).await;
+                (host, outcome)
+            })
+            .buffer_unordered(PROBES_AT_ONCE)
+            .collect()
+            .await;
+        targets
+            .iter()
+            .zip(paused)
+            .map(|(target, paused)| {
+                let host = target.host().unwrap_or_default();
+                paused
+                    .or_else(|| checked.get(&host).cloned())
+                    .unwrap_or_else(|| ProbeOutcome::new("unknown", Some(host), "Sin comprobar"))
+            })
+            .collect()
+    }
+
+    async fn check_host(
+        &self,
+        client: &reqwest::Client,
+        guard: &Arc<HostGuard>,
+        host: &str,
+        target: &ProbeTarget,
+    ) -> ProbeOutcome {
+        let turn = {
+            let mut memory = self.memory();
+            memory.turns.retain(|_, turn| Arc::strong_count(turn) > 1);
+            memory.turns.entry(host.to_owned()).or_default().clone()
+        };
+        let _turn = turn.lock().await;
+        let forgotten = {
+            let mut memory = self.memory();
+            memory.recent.retain(|_, (until, _)| *until > Instant::now());
+            if let Some((_, outcome)) = memory.recent.get(host) {
+                return outcome.clone();
+            }
+            memory.forgotten
+        };
+        let outcome = probe_url(client, guard, target).await;
+        if outcome.cooldown_until.is_none() {
+            let ttl = if outcome.http_status.is_some() { PROBE_TTL } else { UNREACHABLE_TTL };
+            let mut memory = self.memory();
+            if memory.forgotten == forgotten {
+                memory.recent.insert(host.to_owned(), (Instant::now() + ttl, outcome.clone()));
+            }
+        }
+        outcome
+    }
+
+    fn forget(&self, host: Option<&str>) {
+        let mut memory = self.memory();
+        memory.forgotten += 1;
+        memory.recent.retain(|key, _| host.is_some_and(|host| host != key));
+    }
+
+    fn memory(&self) -> std::sync::MutexGuard<'_, ProbeMemory> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+fn later(a: Option<Cooldown>, b: Option<Cooldown>) -> Option<Cooldown> {
+    [a, b].into_iter().flatten().max_by_key(|cooldown| cooldown.until)
+}
+
+async fn probe_url(client: &reqwest::Client, guard: &Arc<HostGuard>, target: &ProbeTarget) -> ProbeOutcome {
+    use reqwest::{header, Method, StatusCode};
+
+    let host = target.host();
+    let mut method = Method::HEAD;
+    loop {
+        let permit = match guard.acquire(&target.url, TrafficClass::Probe).await {
+            Ok(permit) => permit,
+            Err(cooldown) => return ProbeOutcome::paused("cooldown", &cooldown),
+        };
+        let mut request = client
+            .request(method.clone(), target.url.clone())
+            .header(header::USER_AGENT, proxy::default_user_agent(&target.url))
+            .header(header::ACCEPT, "text/html,application/json,*/*;q=0.8")
+            .timeout(PROBE_TIMEOUT);
+        if let Some(authorization) = suwayomi::bridge_authorization(target.url.as_str()) {
+            request = request.header(header::AUTHORIZATION, authorization);
+        }
+        let started = Instant::now();
+        let mut response = match request.send().await {
+            Ok(response) => response,
+            Err(error) => {
+                let message = if error.is_timeout() { "Tiempo agotado (>6s)" } else { "Sin respuesta / caída" };
+                let latency_ms = started.elapsed().as_millis() as u64;
+                return ProbeOutcome { latency_ms, ..ProbeOutcome::new("offline", host, message) };
+            }
+        };
+        let latency_ms = started.elapsed().as_millis() as u64;
+        let status = response.status();
+        let body = if status.is_success() { Vec::new() } else { host_guard::error_prefix(&mut response).await };
+        if let Some(cooldown) = permit.observe(response.url(), status.as_u16(), response.headers(), &body) {
+            return ProbeOutcome {
                 latency_ms,
-                http_status: None,
-                message: msg,
-                checked_at,
-            }
+                http_status: Some(status.as_u16()),
+                ..ProbeOutcome::paused("degraded", &cooldown)
+            };
         }
+        // Only when the server does not know HEAD. Any other answer is already the result.
+        if method == Method::HEAD && matches!(status, StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED) {
+            method = Method::GET;
+            continue;
+        }
+        let cloudflare = response
+            .headers()
+            .get(header::SERVER)
+            .is_some_and(|server| server.as_bytes().to_ascii_lowercase().starts_with(b"cloudflare"));
+        let code = status.as_u16();
+        let (state, message) = match code {
+            200..=399 => ("online", format!("Activa · {latency_ms} ms")),
+            404 if target.allow_not_found => ("online", format!("Activa · {latency_ms} ms")),
+            403 | 503 if cloudflare => ("degraded", format!("Bloqueo Cloudflare (HTTP {code})")),
+            401 | 403 | 405 | 429 => ("degraded", format!("Restringida (HTTP {code})")),
+            _ => ("offline", format!("Error HTTP {code}")),
+        };
+        return ProbeOutcome { latency_ms, http_status: Some(code), ..ProbeOutcome::new(state, host, message) };
     }
 }
 
@@ -1414,6 +1563,36 @@ struct ExtensionHealth {
     outcome: ProbeOutcome,
 }
 
+/// Where to check each source, by id.
+fn probe_targets(
+    extensions: &[Value],
+    extra: Vec<PingTarget>,
+    disabled: impl Fn(&str) -> bool,
+    suwayomi_url: &str,
+) -> std::collections::BTreeMap<String, Option<ProbeTarget>> {
+    let mut targets = std::collections::BTreeMap::new();
+    for ext in extensions.iter().filter(|meta| meta["enabled"].as_bool().unwrap_or(true)) {
+        let Some(id) = ext["id"].as_str() else { continue };
+        targets.entry(id.to_owned()).or_insert_with(|| {
+            if ext["sourceOrigin"] == "suwayomi" || is_suwayomi_source_id(id) {
+                ProbeTarget::suwayomi(suwayomi_url)
+            } else {
+                ProbeTarget::new(ext["baseUrl"].as_str().unwrap_or_default())
+            }
+        });
+    }
+    for PingTarget { id, base_url } in extra {
+        if id.is_empty() || disabled(&id) {
+            continue;
+        }
+        let target = if is_suwayomi_source_id(&id) { ProbeTarget::suwayomi(suwayomi_url) } else { ProbeTarget::new(&base_url) };
+        if let Some(target) = target {
+            targets.entry(id).or_default().get_or_insert(target);
+        }
+    }
+    targets
+}
+
 #[tauri::command]
 async fn ping_extensions(
     app: tauri::AppHandle,
@@ -1421,54 +1600,87 @@ async fn ping_extensions(
     extra_targets: Option<Vec<PingTarget>>,
 ) -> CmdResult<Vec<ExtensionHealth>> {
     let settings = state.settings()?;
-    let disabled = state.db.get_extension_states()?;
+    let states = state.db.get_extension_states()?;
     let all = collect_extensions(&app, &state, false).await.unwrap_or_default();
-    let mut targets = std::collections::BTreeMap::new();
-    let http_url = |url: &str| url::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"));
-    for ext in all.into_iter().filter(|meta| meta["enabled"].as_bool().unwrap_or(true)) {
-        let Some(id) = ext["id"].as_str() else { continue };
-        let base_url = ext["baseUrl"].as_str().unwrap_or_default();
-        let target = if http_url(base_url) {
-            base_url
-        } else if ext["sourceOrigin"].as_str() == Some("suwayomi") && http_url(&settings.suwayomi_url) {
-            &settings.suwayomi_url
-        } else {
-            ""
-        };
-        targets.entry(id.to_owned()).or_insert_with(|| target.to_owned());
-    }
-    for target in extra_targets.into_iter().flatten() {
-        if target.id.is_empty() || !http_url(&target.base_url) || disabled.get(&target.id) == Some(&false) {
-            continue;
-        }
-        let url = targets.entry(target.id).or_default();
-        if url.is_empty() {
-            *url = target.base_url;
-        }
-    }
-
-    // Several language variants can share one server. Probe each URL once.
-    let urls: std::collections::BTreeSet<_> = targets.values().filter(|url| !url.is_empty()).collect();
-    let probes = futures_util::future::join_all(urls.into_iter().map(|url| {
-        let client = &state.http;
-        async move { (url, probe_url(client, url).await) }
-    }))
-    .await;
-    let by_url: std::collections::HashMap<_, _> = probes.into_iter().collect();
-    let now = models::now_ms();
+    let targets = probe_targets(
+        &all,
+        extra_targets.unwrap_or_default(),
+        |id| states.get(id) == Some(&false),
+        &settings.suwayomi_url,
+    );
+    let known: Vec<_> = targets.values().flatten().cloned().collect();
+    let elsewhere = android_cooldowns(&app).await;
+    let mut outcomes = state.probes.check(&state.http, &state.guard, &known, &elsewhere).await.into_iter();
     Ok(targets
-        .iter()
-        .map(|(id, url)| ExtensionHealth {
-            id: id.clone(),
-            outcome: by_url.get(url).cloned().unwrap_or_else(|| ProbeOutcome {
-                status: "unknown",
-                latency_ms: 0,
-                http_status: None,
-                message: "Sin URL base".into(),
-                checked_at: now,
-            }),
+        .into_iter()
+        .map(|(id, target)| ExtensionHealth {
+            id,
+            outcome: target
+                .and_then(|_| outcomes.next())
+                .unwrap_or_else(|| ProbeOutcome::new("unknown", None, "Sin URL base")),
         })
         .collect())
+}
+
+/// Cooldowns of the HTTP client the APK extensions use.
+async fn android_cooldowns(app: &tauri::AppHandle) -> Vec<Cooldown> {
+    let list = app.android_installer().host_cooldowns().await.unwrap_or_else(|error| {
+        log::warn!("[host-guard] cannot read the Android cooldowns: {error}");
+        Vec::new()
+    });
+    list.into_iter()
+        .filter_map(|info| {
+            Some(Cooldown {
+                host: host_guard::parse_host(&info.host)?,
+                until: info.until,
+                reason: CooldownReason::parse(&info.reason)?,
+                strikes: info.strikes,
+                http_status: info.http_status,
+                message: info.message,
+            })
+        })
+        .filter(|cooldown| cooldown.until > models::now_ms())
+        .collect()
+}
+
+/// One cooldown per host: the one that ends later.
+fn merge_cooldowns(lists: [Vec<Cooldown>; 2]) -> Vec<Cooldown> {
+    let mut by_host = std::collections::BTreeMap::<String, Cooldown>::new();
+    for cooldown in lists.into_iter().flatten() {
+        let current = by_host.remove(&cooldown.host);
+        by_host.extend(later(current, Some(cooldown)).map(|cooldown| (cooldown.host.clone(), cooldown)));
+    }
+    by_host.into_values().collect()
+}
+
+#[tauri::command]
+async fn get_host_cooldowns(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> CmdResult<Vec<Cooldown>> {
+    Ok(merge_cooldowns([state.guard.cooldowns(), android_cooldowns(&app).await]))
+}
+
+/// Without a host, every cooldown ends.
+#[tauri::command]
+async fn clear_host_cooldown(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    host: Option<String>,
+    mode: Option<String>,
+) -> CmdResult<()> {
+    let (mode, name) = match mode.as_deref() {
+        None | Some("trial") => (ClearMode::Trial, "trial"),
+        Some("reset") => (ClearMode::Reset, "reset"),
+        Some(other) => return Err(format!("Unknown cooldown mode: {other}")),
+    };
+    let host = match host {
+        Some(host) => Some(host_guard::parse_host(&host).ok_or_else(|| format!("Invalid host: {host}"))?),
+        None => None,
+    };
+    state.guard.clear(host.as_deref(), mode);
+    state.probes.forget(host.as_deref());
+    app.android_installer()
+        .clear_host_cooldown(host, Some(name.into()))
+        .await
+        .map_err(|error| error.to_string())
 }
 
 // ============================================================================ Auto-updater
@@ -1572,16 +1784,19 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let settings = db.get_settings()?;
     suwayomi::set_bridge_auth(&settings.suwayomi_url, &settings.suwayomi_token);
+    let guard = HostGuard::new(Some(&data_dir));
+    guard.set_own_servers(own_servers(&settings));
+    native_sources::init(guard.clone());
 
     #[cfg(target_os = "android")]
     let proxy_task = {
         let images = proxy::ApkImages::new(app.handle().clone())?;
         let routes = images.routes();
         app.manage(images);
-        proxy::start_with_routes(settings.proxy_port, Some(data_dir.clone()), routes)
+        proxy::start_with_routes(settings.proxy_port, Some(data_dir.clone()), guard.clone(), routes)
     };
     #[cfg(not(target_os = "android"))]
-    let proxy_task = proxy::start_with_data_dir(settings.proxy_port, Some(data_dir.clone()));
+    let proxy_task = proxy::start_with_data_dir(settings.proxy_port, Some(data_dir.clone()), guard.clone());
     let proxy_handle = tauri::async_runtime::block_on(proxy_task)?;
     let proxy_base_url = proxy_handle.base_url.clone();
 
@@ -1597,8 +1812,17 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let handle = app.handle().clone();
-    let sink: EventSink = Arc::new(move |event, payload| {
+    let host_guard = guard.clone();
+    let sink: EventSink = Arc::new(move |event, mut payload| {
         let name = match event {
+            "hostCooldown" => {
+                match serde_json::from_value(payload["cooldown"].take()) {
+                    Ok(cooldown) => host_guard.import(cooldown),
+                    Err(error) => log::warn!("[ext-host] invalid cooldown: {error}"),
+                }
+                return;
+            }
+            "hostCleared" => return host_guard.import_cleared(payload["host"].as_str().unwrap_or_default()),
             "extensionsChanged" => "kaniyomi:extensions-changed",
             "ready" => "kaniyomi:ext-host-ready",
             _ => return,
@@ -1606,6 +1830,14 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         let _ = handle.emit(name, payload);
     });
     let ext_host = Arc::new(ExtHost::new(root, user_dir, Some(sink)));
+    ext_host.set_guard(guard.clone());
+    let (handle, host) = (app.handle().clone(), Arc::downgrade(&ext_host));
+    guard.set_sink(Arc::new(move |event| {
+        let _ = handle.emit("kaniyomi:host-health", event);
+        if let Some(host) = host.upgrade() {
+            tauri::async_runtime::spawn(async move { host.sync_host_cooldowns().await });
+        }
+    }));
 
     let handle = app.handle().clone();
     let downloads_dir = data_dir.join("downloads");
@@ -1615,10 +1847,11 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         }
         let _ = handle.emit(event, payload);
     });
-    let http = proxy::build_client();
+    let http = proxy::build_client(&guard);
     let downloads = Arc::new(downloads::DownloadManager::new(
         data_dir.clone(),
         http.clone(),
+        guard.clone(),
         Some(dl_sink),
     ));
     app.manage(AppState {
@@ -1628,6 +1861,8 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         ext_host: ext_host.clone(),
         suwayomi: SuwayomiClient::new(),
         http,
+        guard,
+        probes: Probes::default(),
         proxy_base_url,
         default_user_dir,
         proxy: Mutex::new(Some(proxy_handle)),
@@ -1739,6 +1974,8 @@ pub fn run() {
             test_suwayomi_connection,
             install_suwayomi_extension,
             ping_extensions,
+            get_host_cooldowns,
+            clear_host_cooldown,
             check_for_updates,
             download_and_install_update,
         ])
@@ -1819,6 +2056,199 @@ mod tests {
         }
     }
 
+    /// Serves `routes` as `site.test`; local addresses are never limited. `asked` logs `METHOD path`.
+    struct ProbeSite {
+        base: String,
+        client: reqwest::Client,
+        guard: Arc<HostGuard>,
+        probes: Probes,
+        asked: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ProbeSite {
+        async fn new(routes: axum::Router) -> Self {
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let log = asked.clone();
+            let routes = routes.layer(axum::middleware::from_fn(
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
+                    log.lock().unwrap().push(format!("{} {}", request.method(), request.uri().path()));
+                    next.run(request)
+                },
+            ));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+            let guard = HostGuard::new(None);
+            let client = reqwest::Client::builder()
+                .resolve("site.test", addr)
+                .resolve("www.site.test", addr)
+                .redirect(host_guard::redirect_policy(guard.clone()))
+                .build()
+                .unwrap();
+            let base = format!("http://site.test:{}", addr.port());
+            Self { base, client, guard, probes: Probes::default(), asked }
+        }
+
+        async fn check(&self, path: &str) -> ProbeOutcome {
+            let target = ProbeTarget::new(&format!("{}{path}", self.base)).unwrap();
+            self.probes.check(&self.client, &self.guard, &[target], &[]).await.remove(0)
+        }
+
+        fn asked(&self) -> Vec<String> {
+            std::mem::take(&mut self.asked.lock().unwrap())
+        }
+    }
+
+    #[tokio::test]
+    async fn probes_use_get_only_when_head_is_not_supported() {
+        use axum::{http::StatusCode, routing::any};
+        let site = ProbeSite::new(
+            axum::Router::new()
+                .route("/post-only", axum::routing::post(|| async { "ok" }).get(|| async { "ok" }).head(|| async { StatusCode::METHOD_NOT_ALLOWED }))
+                .route("/forbidden", any(|| async { StatusCode::FORBIDDEN }))
+                .route("/down", any(|| async { StatusCode::SERVICE_UNAVAILABLE }))
+                .route("/slow", any(|| async { std::future::pending::<()>().await })),
+        )
+        .await;
+        for (path, status, requests) in [
+            ("/post-only", "online", vec!["HEAD /post-only", "GET /post-only"]),
+            ("/forbidden", "degraded", vec!["HEAD /forbidden"]),
+            ("/down", "offline", vec!["HEAD /down"]),
+            ("/missing", "offline", vec!["HEAD /missing"]),
+            ("/slow", "offline", vec!["HEAD /slow"]),
+        ] {
+            site.probes.forget(None);
+            let outcome = site.check(path).await;
+            assert_eq!(outcome.status, status, "{path}: {outcome:?}");
+            assert_eq!(site.asked(), requests);
+        }
+        assert!(site.guard.cooldowns().is_empty());
+    }
+
+    #[tokio::test]
+    async fn probes_are_shared_by_host_and_remembered() {
+        let site = ProbeSite::new(axum::Router::new().route("/{lang}", axum::routing::any(|| async { "ok" }))).await;
+        let www = site.base.replace("site.test", "www.site.test");
+        let targets: Vec<_> = [format!("{}/es", site.base), format!("{}/en", site.base), format!("{www}/fr")]
+            .iter()
+            .map(|url| ProbeTarget::new(url).unwrap())
+            .collect();
+        let check = || site.probes.check(&site.client, &site.guard, &targets, &[]);
+        let (first, second) = tokio::join!(check(), check());
+        assert!(first.iter().chain(&second).all(|outcome| outcome.status == "online"));
+        assert_eq!(site.asked().len(), 1);
+
+        // A pause of the Android client counts too, and nothing is sent.
+        let paused = Cooldown {
+            host: targets[0].host().unwrap(),
+            until: models::now_ms() + 60_000,
+            reason: CooldownReason::Blocked,
+            strikes: 1,
+            http_status: None,
+            message: None,
+        };
+        site.probes.forget(None);
+        let outcomes = site.probes.check(&site.client, &site.guard, &targets, &[paused]).await;
+        assert!(outcomes.iter().all(|outcome| outcome.status == "cooldown"));
+        assert!(site.asked().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_slow_probe_does_not_hold_back_retry_now() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let opened = gate.clone();
+        let slow = move || async move { drop(opened.acquire().await) };
+        let site = ProbeSite::new(axum::Router::new().route("/", axum::routing::any(slow))).await;
+        let retry = async {
+            while site.asked.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // Not async: it returns while the probe still waits for its answer.
+            site.probes.forget(None);
+            gate.add_permits(1);
+        };
+        let (outcome, ()) = tokio::join!(site.check("/"), retry);
+        assert_eq!(outcome.status, "online");
+        // That answer was from before, so the next check asks again.
+        site.check("/").await;
+        site.check("/").await;
+        assert_eq!(site.asked(), ["HEAD /", "HEAD /"]);
+    }
+
+    #[tokio::test]
+    async fn an_anti_bot_redirect_is_not_online() {
+        use axum::http::{header, StatusCode};
+        let site = ProbeSite::new(
+            axum::Router::new()
+                .route("/", axum::routing::any(|| async { (StatusCode::FOUND, [(header::LOCATION, "/edge/challenge?x=1")]) }))
+                .route("/edge/challenge", axum::routing::any(|| async { "verify" })),
+        )
+        .await;
+        let first = site.check("/").await;
+        assert_eq!((first.status, first.http_status), ("degraded", Some(302)));
+        assert_eq!(first.cooldown_reason, Some(CooldownReason::Challenge));
+        let second = site.check("/").await;
+        assert_eq!((second.status, second.cooldown_until), ("cooldown", first.cooldown_until));
+        let value = serde_json::to_value(&second).unwrap();
+        assert_eq!((&value["cooldownReason"], &value["source"]), (&json!("challenge"), &json!("probe")));
+        assert_eq!(site.asked(), ["HEAD /"]);
+    }
+
+    #[test]
+    fn probe_targets_never_reach_the_sites_behind_suwayomi() {
+        let extensions = [
+            json!({ "id": "suwayomi:1", "sourceOrigin": "suwayomi", "baseUrl": "https://content.test" }),
+            json!({ "id": "md-es", "baseUrl": "https://mangadex.org" }),
+            json!({ "id": "mw", "baseUrl": "https://manhwaweb.com" }),
+            json!({ "id": "off", "baseUrl": "https://off.test", "enabled": false }),
+            json!({ "id": "empty", "baseUrl": "" }),
+        ];
+        let extra = |id: &str, url: &str| PingTarget { id: id.into(), base_url: url.into() };
+        let targets = probe_targets(
+            &extensions,
+            vec![
+                extra("suwayomi:2", "https://content.test"),
+                extra("empty", "https://late.test"),
+                extra("disabled", "https://disabled.test"),
+                extra("bad", "file:///etc/passwd"),
+            ],
+            |id| id == "disabled",
+            "https://mine.test/suwayomi",
+        );
+        let urls: Vec<_> = targets
+            .iter()
+            .map(|(id, target)| (id.as_str(), target.as_ref().map_or("", |target| target.url.as_str())))
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                ("empty", "https://late.test/"),
+                ("md-es", "https://api.mangadex.org/ping"),
+                ("mw", "https://api.manhwaweb.com/"),
+                ("suwayomi:1", "https://mine.test/suwayomi/"),
+                ("suwayomi:2", "https://mine.test/suwayomi/"),
+            ]
+        );
+    }
+
+    #[test]
+    fn cooldowns_of_both_clients_are_merged_by_host() {
+        let cooldown = |host: &str, until| Cooldown {
+            host: host.into(),
+            until,
+            reason: CooldownReason::RateLimited,
+            strikes: 1,
+            http_status: Some(429),
+            message: None,
+        };
+        let merged = merge_cooldowns([
+            vec![cooldown("a.test", 10), cooldown("b.test", 30)],
+            vec![cooldown("a.test", 20), cooldown("b.test", 5), cooldown("c.test", 1)],
+        ]);
+        let merged: Vec<_> = merged.iter().map(|cooldown| (cooldown.host.as_str(), cooldown.until)).collect();
+        assert_eq!(merged, [("a.test", 20), ("b.test", 30), ("c.test", 1)]);
+    }
+
     #[tokio::test]
     async fn extension_apk_client_refuses_cleartext() {
         // A server that would answer, so only the HTTPS rule can make the request fail.
@@ -1828,7 +2258,7 @@ mod tests {
             let router = axum::Router::new().route("/a.apk", axum::routing::get(|| async { "apk" }));
             axum::serve(listener, router).await.unwrap();
         });
-        assert!(proxy::build_client().get(&url).send().await.unwrap().status().is_success());
+        assert!(proxy::build_client(&HostGuard::new(None)).get(&url).send().await.unwrap().status().is_success());
         assert!(build_apk_client().unwrap().get(&url).send().await.is_err());
     }
 }

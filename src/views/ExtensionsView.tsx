@@ -2,7 +2,7 @@
  * Extensiones (Aniyomi «Anime Extensions» / «Manga Extensions»).
  *
  * This file is the leaf of the Browse family: `MigrateView` and `BrowseView` import the Material 3
- * pieces, the source glyph / ping badges and the stores from here (never the other way round).
+ * pieces, the source glyph / health badges and the stores from here (never the other way round).
  *
  * Exports other screens can use:
  *  - `ExtensionsView({ active })`            → standalone screen (`extensions` route).
@@ -25,6 +25,7 @@ import {
   ExternalLink,
   FileCode2,
   Filter,
+  Hourglass,
   Info,
   Link2,
   LoaderCircle,
@@ -52,6 +53,7 @@ import { useAsync, useDismiss } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
 import { formatCount, hashHue, hostOf } from '@/lib/format';
 import { usePreference, usePreferences } from '@/lib/preferences';
+import { cooldownExplanation, formatPause, healthLabel, stripCooldownPrefix } from '@/lib/sourceHealth';
 import { parseSourceId } from '@/lib/syncResolver';
 import { customSuwayomiToken } from '@/views/settings/sync';
 import { SourceSettingsScreen } from '@/views/SourceSettingsScreen';
@@ -503,7 +505,7 @@ export function M3Dialog({
   });
   if (!open) return null;
   return createPortal(
-    <div className="fixed inset-0 z-[70] flex items-center justify-center p-6">
+    <div className="fixed inset-0 z-[70] flex items-center justify-center px-6 pt-[calc(24px+var(--visible-top))] pb-[calc(24px+var(--visible-bottom))]">
       <div className="absolute inset-0 animate-fade-in bg-black/60" onClick={onClose} />
       <div
         ref={panelRef}
@@ -511,7 +513,7 @@ export function M3Dialog({
         role="dialog"
         aria-modal="true"
         aria-label={title}
-        className="relative flex max-h-[85vh] w-full max-w-[480px] animate-fade-up flex-col rounded-[28px] bg-(--md-surface-container) pt-6 text-(--md-on-surface) shadow-float focus:outline-none"
+        className="relative flex max-h-[min(85vh,100%)] w-full max-w-[480px] animate-fade-up flex-col rounded-[28px] bg-(--md-surface-container) pt-6 text-(--md-on-surface) shadow-float focus:outline-none"
       >
         {Icon && <Icon size={24} className="mx-auto mb-3 shrink-0 text-(--md-primary)" />}
         <h2 className={cn('shrink-0 px-6 text-[22px] leading-snug font-normal tracking-normal', Icon && 'text-center')}>{title}</h2>
@@ -565,31 +567,86 @@ export function ListNote({ children }: { children: ReactNode }) {
   return <p className="px-4 py-3 text-[13.5px] leading-relaxed text-(--md-on-surface-variant)">{children}</p>;
 }
 
-/* ═════════════════════ Source glyph & live ping ═════════════════════ */
+/* ═════════════════════ Source glyph & health ═════════════════════ */
 
-export function HealthDot({ health, className }: { health?: ExtensionHealth; className?: string }) {
-  const status = health?.status ?? 'unknown';
-  const color = status === 'online' ? 'bg-jade' : status === 'degraded' ? 'bg-amber' : status === 'offline' ? 'bg-danger' : 'bg-faint/60';
-  const label = health?.message ?? 'Comprobando estado…';
-  return <span title={label} aria-label={label} className={cn('inline-block size-2 rounded-full', color, className)} />;
+/** Re-renders while a pause counts down. The end itself arrives as a new `health`. */
+function usePauseClock(until: number | undefined): number {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (!until) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 10_000);
+    return () => window.clearInterval(timer);
+  }, [until]);
+  return now;
 }
 
-/** Live latency: green < 600 ms, amber from there on (or when the site restricts us), red offline. */
+export function HealthDot({ health, className }: { health?: ExtensionHealth; className?: string }) {
+  const now = usePauseClock(health?.cooldownUntil);
+  const status = health?.status ?? 'unknown';
+  const color = status === 'online' ? 'bg-jade' : status === 'degraded' || status === 'cooldown' ? 'bg-amber' : status === 'offline' ? 'bg-danger' : 'bg-faint/60';
+  const label = healthLabel(health, now);
+  return <span role="img" title={label} aria-label={label} className={cn('inline-block size-2 rounded-full', color, className)} />;
+}
+
+/** What is known of a source. Nothing for the ones that are not in use (no `health`). */
 export function HealthPill({ health }: { health?: ExtensionHealth }) {
-  if (!health || health.status === 'unknown') return null;
-  const tone = health.status === 'offline' ? 'danger' : health.status === 'degraded' || health.latencyMs >= 600 ? 'amber' : 'jade';
+  const now = usePauseClock(health?.status === 'cooldown' ? health.cooldownUntil : undefined);
+  if (!health) return null;
+  const label = healthLabel(health, now);
+  if (health.status === 'unknown') return <span className="shrink-0 text-[12px] text-(--md-on-surface-variant)/80">{label}</span>;
   return (
     <span
-      title={health.message}
+      title={health.message || label}
       className={cn(
-        'inline-flex h-[18px] shrink-0 items-center rounded-full px-1.5 text-[11px] font-medium tabular-nums',
-        tone === 'jade' && 'bg-jade/14 text-jade',
-        tone === 'amber' && 'bg-amber/14 text-amber',
-        tone === 'danger' && 'bg-danger/14 text-danger',
+        'inline-flex h-[18px] shrink-0 items-center rounded-full px-1.5 text-[11px] font-medium whitespace-nowrap tabular-nums',
+        health.status === 'online' && 'bg-jade/14 text-jade',
+        (health.status === 'degraded' || health.status === 'cooldown') && 'bg-amber/14 text-amber',
+        health.status === 'offline' && 'bg-danger/14 text-danger',
       )}
     >
-      {health.status === 'offline' ? 'offline' : `${Math.round(health.latencyMs)} ms`}
+      {label}
     </span>
+  );
+}
+
+/** «Reintentar ahora»: lets a single request through the pause. */
+export function RetryPausedButton({ source, onRetry, variant = 'tonal' }: { source: Pick<ExtensionMeta, 'id' | 'name'>; onRetry?: () => Promise<unknown>; variant?: 'text' | 'tonal' }) {
+  const { extensionHealth, trialHosts, retryPausedSource } = useApp();
+  const host = extensionHealth[source.id]?.host;
+  return (
+    <M3Button variant={variant} icon={RefreshCw} loading={Boolean(host && trialHosts.has(host))} label={`Reintentar ahora en ${source.name}`} onClick={() => void retryPausedSource(source.id, onRetry)}>
+      Reintentar ahora
+    </M3Button>
+  );
+}
+
+/**
+ * Why a source is paused and what to do meanwhile. Renders nothing when it is not.
+ * `onRetry` is the one request sent by «Reintentar ahora», normally what the screen was loading.
+ */
+export function CooldownCard({ source, onRetry, className }: { source: Pick<ExtensionMeta, 'id' | 'name' | 'baseUrl'>; onRetry?: () => Promise<unknown>; className?: string }) {
+  const { extensionHealth, toast } = useApp();
+  const health = extensionHealth[source.id];
+  const until = health?.status === 'cooldown' ? health.cooldownUntil : undefined;
+  const now = usePauseClock(until);
+  if (!until) return null;
+  return (
+    <section aria-label={`${source.name} en pausa`} className={cn('flex gap-4 rounded-2xl bg-(--md-surface-container-high) p-4 text-left', className)}>
+      <Hourglass size={24} aria-hidden className="mt-0.5 shrink-0 text-(--md-primary)" />
+      <div className="min-w-0 flex-1">
+        <p className="text-[16px] leading-6 font-medium text-(--md-on-surface) tabular-nums">En pausa · {formatPause(until, now)}</p>
+        <p className="mt-0.5 text-[14px] leading-5 break-words text-(--md-on-surface-variant)">{cooldownExplanation(source.name, health?.cooldownReason)}</p>
+        <div className="mt-3 flex flex-wrap items-center gap-x-1 gap-y-2">
+          <RetryPausedButton source={source} onRetry={onRetry} />
+          {/^https?:/i.test(source.baseUrl) && (
+            <M3Button icon={ExternalLink} onClick={() => void api().openExternalUrl(source.baseUrl).catch((e) => toast(errorMessage(e), 'error'))}>
+              Abrir en el navegador
+            </M3Button>
+          )}
+        </div>
+      </div>
+    </section>
   );
 }
 
@@ -867,7 +924,7 @@ type Notice =
  * context before reporting success, so «Instaladas» and «Fuentes» change in the same frame.
  */
 export function useExtensionInstaller() {
-  const { extensions, setExtensions, settings, pingAllExtensions, openSyncSettings, navigate, toast, isMobile, isDesktop, appInfo } = useApp();
+  const { extensions, setExtensions, settings, openSyncSettings, navigate, toast, isMobile, isDesktop, appInfo } = useApp();
   useSocial(); // `bridgeNeedsLogin` follows the session
   // `isDesktop` means «inside Tauri», phones included; the user agent answers before `appInfo` does.
   const isAndroid = appInfo?.platform.toLowerCase() === 'android' || (isDesktop && /android/i.test(navigator.userAgent));
@@ -929,7 +986,6 @@ export function useExtensionInstaller() {
     if (langs.length > 0 && !langs.some((l) => on.includes(l))) enabledLangsStore.set([...new Set([...on, ...langs])]);
     const filtered = hideNsfw && installed.length > 0 && installed.every((e) => e.nsfw);
     toast(filtered ? `${message}. No se ve en Fuentes mientras ocultes el contenido +18 (⋮ → Filtrar idiomas).` : message, 'success');
-    void pingAllExtensions();
   };
 
   const installNative = (ext: ExtensionMeta) =>
@@ -955,7 +1011,7 @@ export function useExtensionInstaller() {
       .installApkExtension({ apkUrl, pkg, name, type, lang, version, iconUrl })
       .catch((err): ApkExtensionInstallResult => ({ ok: false, installed: false, sources: [], error: errorMessage(err) }));
     if (!res.ok || res.sources.length === 0) {
-      setNotice({ kind: 'apk-failed', ext, reason: res.error || res.message || 'El APK no contiene ninguna fuente compatible.' });
+      setNotice({ kind: 'apk-failed', ext, reason: stripCooldownPrefix(res.error || res.message || 'El APK no contiene ninguna fuente compatible.') });
       return;
     }
     const ids = new Set(res.sources.map((e) => e.id));
@@ -973,7 +1029,7 @@ export function useExtensionInstaller() {
       .testSuwayomiConnection(settings.suwayomiUrl, suwayomiTokenOf(settings.suwayomiUrl))
       .catch((err) => ({ ok: false, error: errorMessage(err) }));
     if (!status.ok) {
-      const reason = status.error || 'sin respuesta del servidor';
+      const reason = stripCooldownPrefix(status.error || 'sin respuesta del servidor');
       if (isAndroid) throw new Error(`El puente Suwayomi no responde: ${reason}`);
       setNotice({ kind: 'apk', ext, reason });
       return;
@@ -1402,7 +1458,6 @@ export function ExtensionsPanel({
                 name={ext.name}
                 nsfw={ext.nsfw}
                 meta={`${ext.version} · ${langName(ext.lang)}`}
-                health={extensionHealth[ext.id]}
                 trailing={
                   <M3Button variant="tonal" label={`Instalar ${ext.name}`} loading={installer.busy.has(ext.id)} onClick={() => void installer.installNative(ext)}>
                     Instalar
@@ -1690,13 +1745,16 @@ function ExtensionInfoDialog({
   onToggle: (on: boolean) => void;
 }) {
   const { extensionHealth, inspectExtension, isMobile, toast } = useApp();
+  const health = ext && isEnabled(ext) ? extensionHealth[ext.id] : undefined;
+  const pausedUntil = health?.status === 'cooldown' ? health.cooldownUntil : undefined;
+  const now = usePauseClock(pausedUntil);
   if (!ext) return null;
   const on = isEnabled(ext);
   const rows: Array<[string, string]> = [
     ['Versión', ext.sourceOrigin === 'suwayomi' ? 'Gestionada por Suwayomi' : ext.version],
     ['Idioma', langName(ext.lang)],
     ['Sitio', hostOf(ext.baseUrl) || 'Sin URL'],
-    ['Estado', extensionHealth[ext.id]?.message ?? 'Sin comprobar'],
+    ['Estado', on ? healthLabel(health, now) : 'Desactivada'],
     ...(ext.apkPkg ? [['Paquete', ext.apkPkg] as [string, string]] : []),
     ['ID', ext.id],
   ];
@@ -1707,7 +1765,8 @@ function ExtensionInfoDialog({
       title={ext.name}
       actions={
         <>
-          {/^https?:/.test(ext.baseUrl) && (
+          {/* While paused, the card above already has «Abrir en el navegador». */}
+          {!pausedUntil && /^https?:/i.test(ext.baseUrl) && (
             <M3Button onClick={() => api().openExternalUrl(ext.baseUrl).catch((e) => toast(errorMessage(e), 'error'))}>Abrir sitio</M3Button>
           )}
           {ext.configurable && <M3Button onClick={onSettings}>Ajustes</M3Button>}
@@ -1727,6 +1786,7 @@ function ExtensionInfoDialog({
         </>
       }
     >
+      {on && <CooldownCard source={ext} className="mb-4 bg-(--md-on-surface)/6" />}
       {ext.description && <p className="mb-4">{ext.description}</p>}
       <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-5 gap-y-2 text-[13.5px]">
         {rows.map(([k, v]) => (
@@ -1910,7 +1970,7 @@ function SuwayomiDialogBody({ onClose }: { onClose: () => void }) {
         <p role="status" className="mt-4 flex items-start gap-2.5 rounded-xl bg-(--md-on-surface)/6 px-3.5 py-3 text-[13.5px] text-(--md-on-surface)">
           {result.ok ? <Wifi size={17} className="mt-0.5 shrink-0 text-jade" /> : <WifiOff size={17} className="mt-0.5 shrink-0 text-danger" />}
           <span className="min-w-0 break-words">
-            {result.ok ? `Conectado a ${result.version ?? 'Suwayomi'} · ${result.sourceCount ?? 0} fuentes` : `Sin conexión: ${result.error ?? 'el servidor no responde'}`}
+            {result.ok ? `Conectado a ${result.version ?? 'Suwayomi'} · ${result.sourceCount ?? 0} fuentes` : `Sin conexión: ${stripCooldownPrefix(result.error ?? 'el servidor no responde')}`}
           </span>
         </p>
       )}
@@ -1943,7 +2003,7 @@ export function ExtensionsView({ active, onBack }: { active: boolean; onBack?: (
               items={[
                 { label: 'Filtrar idiomas', onClick: () => setDialog('langs') },
                 { label: 'Repositorios de extensiones', onClick: () => setDialog('repos') },
-                { label: pingingHealth ? 'Probando conexión…' : 'Probar conexión (Ping)', onClick: () => void pingAllExtensions() },
+                { label: pingingHealth ? 'Probando conexión…' : 'Probar conexión', onClick: () => void pingAllExtensions() },
                 { label: 'Puente Suwayomi', onClick: () => setDialog('suwayomi') },
                 { label: 'Importar .ts/.js', onClick: installer.pickFile },
                 ...(isMobile ? [] : [{ label: 'Abrir carpeta de extensiones', onClick: () => void api().openExtensionsFolder().catch((e) => toast(errorMessage(e), 'error')) }]),

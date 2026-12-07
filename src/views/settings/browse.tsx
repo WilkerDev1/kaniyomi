@@ -62,7 +62,7 @@ export const browseScreen: ScreenDef = {
   parent: 'main',
   build: (ctx) => {
     const { settings, app, prefs, set } = ctx;
-    const lastPing = Math.max(0, ...Object.values(app.extensionHealth).map((h) => h.checkedAt));
+    const lastSeen = Math.max(0, ...Object.values(app.extensionHealth).map((h) => h.checkedAt));
     return [
       group('Fuentes', [
         { kind: 'custom', title: 'Idiomas preferidos', subtitle: 'Ordenan las fuentes de Explorar', keywords: LANGS.map((l) => l.label).join(' '), render: () => <LanguageChips ctx={ctx} /> },
@@ -87,15 +87,15 @@ export const browseScreen: ScreenDef = {
         },
         { kind: 'action', icon: Cloud, title: 'Puente Suwayomi', subtitle: `${settings?.suwayomiEnabled ? 'Activado' : 'Desactivado'} · En Ajustes → Sincronización`, keywords: 'apk servidor', onClick: () => ctx.open('sync') },
         toggle(ctx, 'checkExtensionUpdates', 'Buscar actualizaciones de las extensiones'),
-        numberChoice(ctx, 'pingInterval', 'Comprobar el estado de las fuentes', [30, 60, 180, 0], (n) => (n === 0 ? 'Solo manual' : n === 60 ? 'Cada minuto' : n < 60 ? `Cada ${n} s` : `Cada ${n / 60} min`), {
-          subtitle: 'Solo mientras la ventana está visible.',
-          keywords: 'ping salud',
+        numberChoice(ctx, 'healthProbeMinutes', 'Comprobar el estado de las fuentes', [0, 30, 60, 180], (n) => (n === 0 ? 'Solo manual (recomendado)' : n < 60 ? `Cada ${n} min` : n === 60 ? 'Cada hora' : `Cada ${n / 60} h`), {
+          subtitle: 'Kaniyomi ya conoce el estado de cada fuente por tu uso normal, sin enviarle nada extra. Las comprobaciones automáticas añaden peticiones y solo se hacen con la ventana visible.',
+          keywords: 'ping salud pausa',
         }),
         {
           kind: 'action',
           title: 'Comprobar ahora',
-          subtitle: lastPing ? `Última comprobación: ${formatRelative(lastPing)}` : 'Todavía no se han comprobado',
-          keywords: 'ping estado fuentes',
+          subtitle: `${lastSeen ? `Último dato: ${formatRelative(lastSeen)}` : 'Sin datos todavía'}. Omite las fuentes en pausa y las vistas hace menos de 5 min.`,
+          keywords: 'ping estado fuentes probar conexión',
           busy: app.pingingHealth,
           onClick: () => void app.pingAllExtensions(),
         },
@@ -113,7 +113,7 @@ export const browseScreen: ScreenDef = {
             },
       ]),
       group('Contenido para mayores de 18 años (NSFW)', [
-        toggle(ctx, 'showNsfw', 'Mostrar en la lista de fuentes y extensiones', undefined, { keywords: 'nsfw +18 adultos' }),
+        toggle(ctx, 'showNsfw', 'Mostrar contenido +18', 'En las fuentes y extensiones, y las obras de esas fuentes en Biblioteca y Novedades', { keywords: 'nsfw +18 adultos' }),
         { kind: 'info', text: 'Esto no evita que las extensiones extraoficiales o mal clasificadas muestren contenido para mayores de 18 años.' },
       ]),
     ];

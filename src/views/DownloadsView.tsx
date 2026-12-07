@@ -5,6 +5,7 @@ import { useApp } from '@/context/AppContext';
 import { api, errorMessage } from '@/lib/api';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { useAsync, useDismiss, type AsyncState } from '@/lib/hooks';
+import { stripCooldownPrefix } from '@/lib/sourceHealth';
 import { cn } from '@/lib/cn';
 import {
   M3Dialog,
@@ -45,8 +46,9 @@ export function useDownloads(enabled: boolean): AsyncState<DownloadTask[]> {
       }, 400);
     };
     const onProgress = (e: Event) => {
-      const patch = (e as CustomEvent<Partial<DownloadTask> | null>).detail;
-      if (!patch?.id || !latest.current?.some((t) => t.id === patch.id)) return refetchSoon();
+      const detail = (e as CustomEvent<Partial<DownloadTask> | null>).detail;
+      if (!detail?.id || !latest.current?.some((t) => t.id === detail.id)) return refetchSoon();
+      const patch = detail.error ? { ...detail, error: stripCooldownPrefix(detail.error) } : detail;
       setData((prev) => (prev ?? []).map((t) => (t.id === patch.id ? { ...t, ...patch } : t)));
       if (patch.status === 'completed' || patch.status === 'failed') refetchSoon();
     };
@@ -233,7 +235,7 @@ function TaskRow({ task, onCancel }: { task: VisibleTask; onCancel: () => void }
           />
         </div>
         {task.status === 'failed' && task.error && (
-          <span className="line-clamp-2 text-[12px] leading-4 break-words text-[var(--md-error,var(--color-danger))]">{task.error}</span>
+          <span className="line-clamp-2 text-[12px] leading-4 break-words text-[var(--md-error,var(--color-danger))]">{stripCooldownPrefix(task.error)}</span>
         )}
       </div>
       {isPendingDownload(task) ? <M3IconButton icon={X} label={`Cancelar «${task.itemName}»`} onClick={onCancel} /> : <span className="w-3 shrink-0" />}

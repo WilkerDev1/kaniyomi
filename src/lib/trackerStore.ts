@@ -32,6 +32,7 @@ import {
   type TrackerUser,
 } from '../../packages/trackers';
 import { getProxyBaseUrl, hasDesktopBridge } from './api';
+import { stripCooldownPrefix } from './sourceHealth';
 
 const STORE_KEY = 'kaniyomi:trackers.v1';
 
@@ -196,7 +197,7 @@ export function trackerClient(provider: TrackerProviderId): TrackerClient {
 
 /** Human-friendly error text, with the MAL/CORS hint when relevant. */
 export function trackerErrorMessage(err: unknown, provider?: TrackerProviderId): string {
-  const msg = err instanceof Error ? err.message : String(err);
+  const msg = stripCooldownPrefix(err);
   if (err instanceof TrackerError && err.isAuthError) {
     return `${PROVIDER_LABEL[err.provider]}: sesión caducada o token inválido. Vuelve a conectar la cuenta en Ajustes.`;
   }

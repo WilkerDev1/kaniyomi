@@ -27,6 +27,7 @@
  *  - La búsqueda `/buscar/<q>/` devuelve todo en una página.
  */
 import { KaniyomiAnimeSource, cleanText, normalizeStatus, type CheerioAPI } from '../../packages/extension-sdk';
+import { delay, mapLimit } from '../../packages/extension-sdk/base';
 import * as cheerio from 'cheerio';
 import type { ChapterOrEpisode, MediaItem, MediaPage, VideoSource } from '../../shared/types';
 import { extractAll, hlsSources, type EmbedRef } from '../extractors';
@@ -161,7 +162,11 @@ export class JkAnimeEsSource extends KaniyomiAnimeSource {
       });
     const first = await fetchPage(1);
     if (!first.total) return [];
-    const last = first.last_page > 1 ? await fetchPage(first.last_page) : first;
+    let last = first;
+    if (first.last_page > 1) {
+      await delay(250);
+      last = await fetchPage(first.last_page);
+    }
 
     const numbers = [...first.data, ...last.data].map((e) => e.number);
     const min = Math.min(...numbers);
@@ -197,7 +202,7 @@ export class JkAnimeEsSource extends KaniyomiAnimeSource {
     const players = [...html.matchAll(/video\[\d+\]\s*=\s*'<iframe[^>]+src="([^"]+)"/g)].map((m) =>
       this.resolveUrl(m[1]),
     );
-    const own = await Promise.all(players.map((p) => this.extractJkPlayer(p, url).catch(() => [])));
+    const own = await mapLimit(players, 2, (p) => this.extractJkPlayer(p, url).catch(() => []));
     videos.push(...own.flat());
 
     // B) Mirrors: var servers = [{"remote":"<base64>","server":"VOE","lang":1}, …]

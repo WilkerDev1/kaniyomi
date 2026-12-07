@@ -177,10 +177,10 @@ async function findApk(item: MissingExtensionIntervention, action: SyncIntervent
 async function install(item: MissingExtensionIntervention, action: SyncInterventionAction, props: SyncInterventionModalProps): Promise<string> {
   if (action.kind === 'install-apk') {
     const res = await api().installApkExtension(await findApk(item, action));
-    if (!res.ok || !res.sources.length) throw new Error(res.error || res.message || 'El APK no contiene ninguna fuente compatible.');
+    if (!res.ok || !res.sources.length) throw new Error(errorMessage(res.error || res.message || 'El APK no contiene ninguna fuente compatible.'));
   } else if (action.kind === 'install-suwayomi') {
     const res = await api().installSuwayomiExtension(action.pkg ?? '');
-    if (!res.ok) throw new Error(res.error || `Suwayomi no pudo instalar ${item.extensionName}.`);
+    if (!res.ok) throw new Error(errorMessage(res.error || `Suwayomi no pudo instalar ${item.extensionName}.`));
   } else {
     if (!props.onInstallAnimeBridge) throw new Error('El puente de Anime no está disponible en este dispositivo.');
     await props.onInstallAnimeBridge(await findApk(item, action));

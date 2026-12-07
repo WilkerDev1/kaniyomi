@@ -17,6 +17,8 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use crate::host_guard::HostGuard;
+
 pub type EventSink = Arc<dyn Fn(&str, Value) + Send + Sync>;
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -56,6 +58,11 @@ impl ExtHost {
         *self.user_dir.lock().unwrap_or_else(|p| p.into_inner()) = dir;
         Ok(())
     }
+
+    /// Nothing to share: the WebView runtime goes through `/fetch`, which the guard already regulates.
+    pub fn set_guard(&self, _guard: Arc<HostGuard>) {}
+
+    pub async fn sync_host_cooldowns(&self) {}
 
     /// There is never a child process on Android.
     pub async fn is_running(&self) -> bool {
@@ -100,6 +107,8 @@ mod tests {
             Some(Arc::new(move |name, _| ev.lock().unwrap().push(name.to_string()))),
         );
         assert_eq!(host.root(), Path::new("/r"));
+        host.set_guard(HostGuard::new(None));
+        host.sync_host_cooldowns().await;
         assert!(!host.is_running().await);
         let t = DEFAULT_TIMEOUT;
         assert_eq!(host.request("ping", json!({}), t).await.unwrap()["ok"], true);

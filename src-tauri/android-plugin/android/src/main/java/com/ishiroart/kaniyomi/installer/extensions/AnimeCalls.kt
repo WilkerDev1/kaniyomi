@@ -15,11 +15,13 @@ import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import eu.kanade.tachiyomi.animesource.online.ParsedAnimeHttpSource
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
 
-/** Hosters queried, and videos resolved, at once. */
+/** Requests for hosters and for their videos that a source gets at once. */
 private const val HOSTER_PARALLELISM = 6
 
 /** Seasons whose episodes are requested at once. */
@@ -32,6 +34,15 @@ internal class AnimeCalls(private val items: ItemStore) {
 
     /** Local servers of the sources that rewrite their streams, kept while the app runs. */
     private val servers = ConcurrentHashMap<String, HttpServer>()
+
+    /** By source, so that a slow one does not hold up the others. */
+    private val hosterPermits = ConcurrentHashMap<String, Semaphore>()
+
+    /**
+     * The detail screen asks for details and episodes at the same time, which extensions may not expect
+     * for the same title (see [MangaCalls]), and several screens may ask for the same thing.
+     */
+    private val calls = KeyedCalls()
 
     /** Stops the servers of the sources whose id starts with [prefix], which are about to be replaced. */
     fun closeServers(prefix: String) {
@@ -49,9 +60,22 @@ internal class AnimeCalls(private val items: ItemStore) {
             source,
             source.getSearchAnime(params.page(), params.optString("query").trim(), source.getFilterList()),
         )
-        "details" -> toItem(sourceId, source, details(sourceId, source, params.requireText("mediaUrl")))
-        "chapters" -> episodes(sourceId, source, params.requireText("mediaUrl"))
-        "videos" -> videos(sourceId, source, params.requireText("episodeUrl"))
+        "details" -> {
+            val url = params.requireText("mediaUrl")
+            calls.shared("details\n$sourceId\n$url") {
+                calls.oneAtATime("$sourceId\n$url") { toItem(sourceId, source, details(sourceId, source, url)) }
+            }
+        }
+        "chapters" -> {
+            val url = params.requireText("mediaUrl")
+            calls.shared("chapters\n$sourceId\n$url") {
+                calls.oneAtATime("$sourceId\n$url") { episodes(sourceId, source, url) }
+            }
+        }
+        "videos" -> {
+            val url = params.requireText("episodeUrl")
+            calls.shared("videos\n$sourceId\n$url") { videos(sourceId, source, url) }
+        }
         else -> unknownAction(action)
     }
 
@@ -126,9 +150,10 @@ internal class AnimeCalls(private val items: ItemStore) {
 
         // Lazy hosters are slow or rate limited: only worth it when there is nothing else.
         val (lazy, eager) = hosters.partition { it.lazy }
-        var results = eager.mapParallel(HOSTER_PARALLELISM) { attempt { videosOf(http, it) } }
+        val permits = hosterPermits.getOrPut(sourceId) { Semaphore(HOSTER_PARALLELISM) }
+        var results = eager.mapAsync { attempt { videosOf(http, it, permits) } }
         if (results.all { it.getOrNull().isNullOrEmpty() }) {
-            results = results + lazy.mapParallel(HOSTER_PARALLELISM) { attempt { videosOf(http, it) } }
+            results = results + lazy.mapAsync { attempt { videosOf(http, it, permits) } }
         }
         val found = results.flatMap { it.getOrNull().orEmpty() }
         val playable = found.filter { (_, video) -> video.videoUrl.startsWith("http", ignoreCase = true) }
@@ -152,14 +177,19 @@ internal class AnimeCalls(private val items: ItemStore) {
             listOf(Hoster(hosterName = Hoster.NO_HOSTER_LIST, videoList = source.getVideoList(episode), internalData = ""))
         }
 
-    /** Videos of [hoster] with their final url. Those that cannot be resolved are dropped. */
-    private suspend fun videosOf(source: AnimeHttpSource, hoster: Hoster): List<Pair<Hoster, Video>> {
-        val videos = hoster.videoList ?: source.getVideoList(hoster)
-        val resolved = source.run { videos.sortVideos() }.mapParallel(HOSTER_PARALLELISM) { video ->
+    /**
+     * Videos of [hoster] with their final url. Those that cannot be resolved are dropped. Each step takes
+     * one of the [permits] and none is kept between them, as the videos of every hoster share them.
+     */
+    private suspend fun videosOf(source: AnimeHttpSource, hoster: Hoster, permits: Semaphore): List<Pair<Hoster, Video>> {
+        val videos = hoster.videoList ?: permits.withPermit { source.getVideoList(hoster) }
+        val resolved = source.run { videos.sortVideos() }.mapAsync { video ->
             attempt {
-                // The old constructor stores a missing url as "null", see Video.
-                val withUrl = if (video.videoUrl == "null") video.also { it.videoUrl = source.getVideoUrl(it) } else video
-                if (withUrl.initialized) withUrl else source.resolveVideo(withUrl)
+                permits.withPermit {
+                    // The old constructor stores a missing url as "null", see Video.
+                    val withUrl = if (video.videoUrl == "null") video.also { it.videoUrl = source.getVideoUrl(it) } else video
+                    if (withUrl.initialized) withUrl else source.resolveVideo(withUrl)
+                }
             }
         }
         val usable = resolved.mapNotNull { it.getOrNull() }.filter { it.videoUrl.isNotBlank() && it.videoUrl != "null" }

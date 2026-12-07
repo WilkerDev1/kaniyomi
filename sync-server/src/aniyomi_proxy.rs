@@ -149,6 +149,13 @@ mod tests {
             )
             .route("/api/sources", get(|| async { Json(json!([{ "id": "aniyomi-bridge::7", "type": "anime" }])) }))
             .route("/api/broken", get(|| async { (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": "site down" }))) }))
+            .route(
+                "/api/limited",
+                get(|| async {
+                    let headers = [("Retry-After", "90"), ("X-Kaniyomi-Cooldown", "5;rate_limited")];
+                    (StatusCode::TOO_MANY_REQUESTS, headers, Json(json!({ "ok": false, "error": "espera", "retryAfterSec": 90 })))
+                }),
+            )
             .fallback(echo);
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
@@ -266,6 +273,10 @@ mod tests {
         // The bridge's own errors pass through; unknown paths and methods never reach it.
         let (status, body, _) = call_as(&app, "GET", "/aniyomi/api/broken", token, None).await;
         assert_eq!((status, body["error"].as_str()), (StatusCode::BAD_GATEWAY, Some("site down")));
+        let (status, body, headers) = call_as(&app, "GET", "/aniyomi/api/limited", token, None).await;
+        assert_eq!((status, body["retryAfterSec"].as_i64()), (StatusCode::TOO_MANY_REQUESTS, Some(90)));
+        assert_eq!(headers[header::RETRY_AFTER], "90");
+        assert_eq!(headers["x-kaniyomi-cooldown"], "5;rate_limited");
         let (status, _, _) = call_as(&app, "GET", "/aniyomi/other", token, None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         let (status, _, _) = call_as(&app, "PUT", "/aniyomi/api/sources", token, None).await;
