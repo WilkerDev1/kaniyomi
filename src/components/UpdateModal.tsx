@@ -1,37 +1,40 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import {
-  ArrowRight,
-  CalendarDays,
+  ArrowLeft,
   CircleCheck,
   Download,
   ExternalLink,
-  HardDrive,
+  Info,
+  LoaderCircle,
   ShieldAlert,
   ShieldCheck,
   TriangleAlert,
-  X,
 } from 'lucide-react';
 import type { UpdateInfo, UpdateInstallResult, UpdateProgressEvent } from '@shared/types';
 import { useApp } from '@/context/AppContext';
 import { api, errorMessage } from '@/lib/api';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { cn } from '@/lib/cn';
-import { Button, CrabMark, IconButton, Pill } from './ui';
+import { m3Ripple } from './m3';
+import { CrabMark } from './ui';
 
 type Phase = 'idle' | 'working' | 'done' | 'error';
 
 const STAGE_LABEL: Record<UpdateProgressEvent['stage'], string> = {
-  downloading: 'Descargando…',
-  verifying: 'Verificando firma / SHA-256…',
-  installing: 'Instalando…',
-  ready: 'Listo',
-  error: 'Error',
+  downloading: 'Descargando actualización…',
+  verifying: 'Verificando firma y SHA-256…',
+  installing: 'Preparando instalación…',
+  ready: 'Actualización lista',
+  error: 'Error al actualizar',
 };
+
+const sizeFmt = new Intl.NumberFormat('es', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
 
 export function formatBytes(bytes?: number): string {
   if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return '—';
   const mb = bytes / (1024 * 1024);
-  if (mb >= 1) return `${mb.toFixed(mb >= 100 ? 0 : 1)} MB`;
+  if (mb >= 100) return `${Math.round(mb)} MB`;
+  if (mb >= 1) return `${sizeFmt.format(mb)} MB`;
   return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
@@ -44,7 +47,79 @@ function formatPublished(iso?: string): string {
 
 const openUrl = (url: string) => api().openExternalUrl(url).catch(() => window.open(url, '_blank', 'noopener'));
 
-/** Mihon / Aniyomi-style «Nueva versión disponible» dialog (bottom sheet on mobile). */
+/**
+ * Material 3 Expressive 12-scallop "cookie" badge inspired by Google Pixel System Update
+ * and Mihon's `new_releases` emblem. Uses primary-container fill + on-primary-container glyph.
+ */
+function PixelUpdateEmblem({ working, done }: { working: boolean; done: boolean }) {
+  return (
+    <div className="relative flex size-16 shrink-0 items-center justify-center" aria-hidden="true">
+      <svg
+        viewBox="0 0 64 64"
+        className={cn('absolute inset-0 size-full text-md-primary-container', working && 'animate-[spin_18s_linear_infinite]')}
+      >
+        <path
+          fill="currentColor"
+          d="M32 2.5c2.7 0 4.6 2.9 7.1 3.6 2.6.7 5.8-.9 8.1.5 2.4 1.3 2.5 4.8 4.4 6.7 1.9 1.9 5.4 2 6.7 4.4 1.4 2.3-.2 5.5.5 8.1.7 2.5 3.6 4.4 3.6 7.1s-2.9 4.6-3.6 7.1c-.7 2.6.9 5.8-.5 8.1-1.3 2.4-4.8 2.5-6.7 4.4-1.9 1.9-2 5.4-4.4 6.7-2.3 1.4-5.5-.2-8.1.5-2.5.7-4.4 3.6-7.1 3.6s-4.6-2.9-7.1-3.6c-2.6-.7-5.8.9-8.1-.5-2.4-1.3-2.5-4.8-4.4-6.7-1.9-1.9-5.4-2-6.7-4.4-1.4-2.3.2-5.5-.5-8.1C5.4 36.6 2.5 34.7 2.5 32s2.9-4.6 3.6-7.1c.7-2.6-.9-5.8.5-8.1 1.3-2.4 4.8-2.5 6.7-4.4 1.9-1.9 2-5.4 4.4-6.7 2.3-1.4 5.5.2 8.1-.5C27.4 5.4 29.3 2.5 32 2.5Z"
+        />
+      </svg>
+      <span className="relative flex items-center justify-center text-md-on-primary-container">
+        {done ? (
+          <CircleCheck size={28} strokeWidth={2.1} />
+        ) : working ? (
+          <LoaderCircle size={28} strokeWidth={2.1} className="animate-spin" />
+        ) : (
+          <Download size={28} strokeWidth={2.1} />
+        )}
+      </span>
+    </div>
+  );
+}
+
+/**
+ * Strips GitHub-web-only boilerplate from release notes so the in-app updater shows
+ * real release highlights first instead of raw download tables or HTML `<details>`.
+ */
+export function cleanInAppReleaseNotes(raw: string): string {
+  const withoutDetails = raw.replace(/<details\b[^>]*>[\s\S]*?<\/details>/gi, '');
+  const lines = withoutDetails.replace(/\r/g, '').split('\n');
+  const out: string[] = [];
+  let skippingDownloadSection = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+
+    if (out.length === 0 && /^#{1,2}\s+Kaniyomi\s+v?\d+\.\d+/i.test(trimmed)) {
+      continue;
+    }
+
+    if (/^#{2,4}\s+.*(¿?cu[aá]l descargo|descarga directa|downloads?\b)/i.test(trimmed)) {
+      skippingDownloadSection = true;
+      continue;
+    }
+    if (skippingDownloadSection) {
+      if (/^(-{3,}|\*{3,})$/.test(trimmed)) {
+        skippingDownloadSection = false;
+        continue;
+      }
+      if (/^#{1,4}\s+/.test(trimmed)) {
+        skippingDownloadSection = false;
+      } else {
+        continue;
+      }
+    }
+
+    if (/^registro completo:\s*\[CHANGELOG\.md\]/i.test(trimmed)) {
+      continue;
+    }
+
+    out.push(lines[i]);
+  }
+
+  return out.join('\n').trim();
+}
+
+/** Google Pixel & Mihon-inspired Material Design 3 Expressive update screen. */
 export function UpdateModal() {
   const { updateInfo, updateModalOpen, dismissUpdateModal, skipUpdateVersion, isMobile } = useApp();
   if (!updateModalOpen || !updateInfo?.available) return null;
@@ -75,13 +150,12 @@ function UpdateDialog({
   const [result, setResult] = useState<UpdateInstallResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const busy = phase === 'working';
-  // Like Escape: a download in progress keeps the dialog, and the press goes no further.
+
   useBackHandler(true, BACK_PRIORITY.MODAL, () => {
     if (!busy) onClose();
     return true;
   });
 
-  // Live progress from the Rust core (re-dispatched by the bridge as a DOM event).
   useEffect(() => {
     const onProgress = (e: Event) => {
       const detail = (e as CustomEvent<UpdateProgressEvent>).detail;
@@ -131,187 +205,229 @@ function UpdateDialog({
   const published = formatPublished(info.publishedAt);
   const percent = Math.max(0, Math.min(100, Math.round(progress?.percent ?? 0)));
   const total = progress?.total || info.sizeBytes || 0;
+  const cleanedNotes = info.releaseNotes?.trim() ? cleanInAppReleaseNotes(info.releaseNotes) : '';
+  const notesToShow = cleanedNotes || info.releaseNotes?.trim() || '';
 
-  return (
-    <div className={cn('fixed inset-0 z-[80] flex justify-center', isMobile ? 'items-end' : 'items-center p-6')}>
-      <div className="absolute inset-0 animate-fade-in bg-black/75 backdrop-blur-sm" onClick={() => !busy && onClose()} />
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="k-update-title"
-        className={cn(
-          'relative flex w-full flex-col overflow-hidden border border-line bg-panel shadow-float',
-          isMobile
-            ? 'max-h-[92dvh] animate-sheet-up rounded-t-[28px] border-b-0 pb-(--safe-bottom)'
-            : 'max-h-[88vh] max-w-[540px] animate-fade-up rounded-2xl',
-        )}
-      >
-        {isMobile && <span className="mx-auto mt-2.5 h-1 w-9 shrink-0 rounded-full bg-white/15" aria-hidden />}
+  const content = (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="k-update-title"
+      className={cn(
+        'relative flex w-full flex-col overflow-hidden bg-md-surface text-md-on-surface',
+        isMobile
+          ? 'h-full pt-(--safe-top)'
+          : 'max-h-[86vh] max-w-[580px] rounded-[28px] border border-md-outline-variant/70 shadow-float',
+      )}
+    >
+      {/* Top App Bar (Google Pixel System Update pattern) */}
+      <div className={cn('flex h-14 shrink-0 items-center justify-between', isMobile ? 'px-2' : 'px-3 pt-2')}>
+        <button
+          type="button"
+          onPointerDown={m3Ripple}
+          disabled={busy}
+          onClick={onClose}
+          aria-label="Volver"
+          className="m3-state-layer inline-flex size-12 items-center justify-center rounded-full text-md-on-surface disabled:opacity-38"
+        >
+          <ArrowLeft size={22} />
+        </button>
+        <div className="mr-3 flex items-center gap-2 rounded-full bg-md-surface-container px-2.5 py-1">
+          <CrabMark className="size-4 shrink-0" />
+          <span className="text-label-small text-md-on-surface-variant">Kaniyomi</span>
+        </div>
+      </div>
 
-        {/* Header */}
-        <div className="relative shrink-0 overflow-hidden px-5 pt-5 pb-4 sm:px-6">
-          <div className="k-seigaiha pointer-events-none absolute inset-0 opacity-60 [mask-image:linear-gradient(to_bottom,black,transparent)]" />
-          <div className="pointer-events-none absolute -top-16 -right-10 size-48 rounded-full bg-crab/15 blur-3xl" />
-          {!busy && (
-            <IconButton icon={X} label="Cerrar" onClick={onClose} className="absolute top-3 right-3" />
-          )}
-          <div className="relative flex items-center gap-4">
-            <div className="relative flex size-14 shrink-0 items-center justify-center rounded-2xl border border-crab/25 bg-gradient-to-br from-[#2a1a10] to-[#160f0b] shadow-[0_10px_30px_-12px_rgb(255_106_26/0.6)]">
-              <div className="absolute inset-0 rounded-2xl bg-crab/10 blur-md" />
-              <CrabMark className="relative size-10" />
-            </div>
-            <div className="flex min-w-0 flex-col gap-0.5 pr-8">
-              <span className="font-mono text-[10.5px] font-semibold uppercase tracking-[0.16em] text-crab/80">Actualización · 更新</span>
-              <h2 id="k-update-title" className="font-display text-[20px] font-semibold leading-tight text-bone">
-                Nueva versión disponible
-              </h2>
-              {info.releaseName && <span className="truncate text-[12.5px] text-muted">{info.releaseName}</span>}
-            </div>
-          </div>
+      {/* Scrollable body: Pixel expressive hero + summary card + clean release notes */}
+      <div className={cn('k-scroll min-h-0 flex-1 overflow-y-auto', isMobile ? 'px-6 pt-2 pb-6' : 'px-7 pt-1 pb-6')}>
+        <PixelUpdateEmblem working={phase === 'working'} done={phase === 'done'} />
 
-          <div className="relative mt-4 flex flex-wrap items-center gap-2">
-            <span className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-crab/30 bg-crab/10 px-2.5 font-mono text-[12px] font-semibold">
-              <span className="text-muted">v{info.currentVersion}</span>
-              <ArrowRight size={12} className="text-crab" />
-              <span className="text-glow">v{info.latestVersion}</span>
+        <h2
+          id="k-update-title"
+          className="mt-5 text-[30px] font-normal leading-[1.15] tracking-[-0.02em] text-balance text-md-on-surface sm:text-[32px]"
+        >
+          {phase === 'done'
+            ? 'Actualización lista'
+            : phase === 'working'
+              ? 'Actualizando Kaniyomi'
+              : 'Actualización disponible'}
+        </h2>
+
+        <p className="mt-2 text-body-large text-md-on-surface-variant">
+          <span className="font-medium text-md-on-surface tabular-nums">v{info.latestVersion}</span>
+          {info.currentVersion ? <span className="tabular-nums"> · instalada v{info.currentVersion}</span> : null}
+          {published ? <span> · {published}</span> : null}
+        </p>
+
+        {/* Pixel-style quiet metadata strip (size + signature trust) */}
+        <div className="mt-5 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 rounded-2xl bg-md-surface-container-low px-4 py-3 text-body-small text-md-on-surface-variant">
+          <span className="tabular-nums">
+            Tamaño de la actualización:{' '}
+            <strong className="font-medium text-md-on-surface">{formatBytes(info.sizeBytes)}</strong>
+          </span>
+          {info.signed ? (
+            <span className="inline-flex items-center gap-1.5 font-medium text-md-primary">
+              <ShieldCheck size={15} className="shrink-0" /> Verificada con Ed25519
             </span>
-            {info.signed ? (
-              <Pill tone="jade" icon={ShieldCheck}>
-                Firmado
-              </Pill>
-            ) : null}
-            {info.sha256 ? (
-              <Pill tone={info.signed ? 'neutral' : 'jade'} mono icon={info.signed ? undefined : ShieldCheck}>
-                SHA-256
-              </Pill>
-            ) : null}
-            {!info.signed && !info.sha256 && (
-              <Pill tone="amber" icon={ShieldAlert}>
-                Sin verificación
-              </Pill>
-            )}
-          </div>
-
-          <div className="relative mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px] text-faint">
-            {published && (
-              <span className="flex items-center gap-1.5">
-                <CalendarDays size={13} /> {published}
-              </span>
-            )}
-            {info.sizeBytes ? (
-              <span className="flex items-center gap-1.5">
-                <HardDrive size={13} /> {formatBytes(info.sizeBytes)}
-              </span>
-            ) : null}
-            {info.assetName && <span className="min-w-0 max-w-full truncate font-mono text-[11px]">{info.assetName}</span>}
-          </div>
-        </div>
-
-        {/* Release notes */}
-        <div className="k-scroll min-h-0 flex-1 overflow-y-auto border-y border-line bg-canvas/50 px-5 py-4 sm:px-6">
-          <span className="mb-2 block text-[10.5px] font-semibold uppercase tracking-[0.16em] text-faint">Notas de la versión</span>
-          {info.releaseNotes?.trim() ? (
-            <ReleaseNotes text={info.releaseNotes} />
+          ) : info.sha256 ? (
+            <span className="inline-flex items-center gap-1.5 font-medium text-md-primary">
+              <ShieldCheck size={15} className="shrink-0" /> Verificada con SHA-256
+            </span>
           ) : (
-            <p className="text-[13px] italic text-faint">Esta versión no incluye notas.</p>
+            <span className="inline-flex items-center gap-1.5 font-medium text-md-error">
+              <ShieldAlert size={15} className="shrink-0" /> Sin firma digital
+            </span>
           )}
         </div>
 
-        {/* Progress / result */}
+        {/* Live progress / outcome inline (Google Pixel shows progress right under the hero) */}
         {phase !== 'idle' && (
-          <div className="shrink-0 px-5 pt-4 sm:px-6" aria-live="polite">
+          <div className="mt-5" aria-live="polite">
             {phase === 'working' && (
-              <div className="flex flex-col gap-2">
-                <div className="flex items-center justify-between text-[12.5px]">
-                  <span className="font-semibold text-bone">{STAGE_LABEL[progress?.stage ?? 'downloading']}</span>
-                  <span className="font-mono text-faint tabular-nums">{percent}%</span>
+              <div className="flex flex-col gap-2.5 rounded-2xl bg-md-surface-container px-4 py-4">
+                <div className="flex items-center justify-between text-body-medium">
+                  <span className="font-medium text-md-on-surface">{STAGE_LABEL[progress?.stage ?? 'downloading']}</span>
+                  <span className="font-mono text-label-medium text-md-primary tabular-nums">{percent}%</span>
                 </div>
-                <div className="h-2 overflow-hidden rounded-full bg-white/10">
+                <div className="h-2 overflow-hidden rounded-full bg-md-surface-container-highest">
                   <div
                     className={cn(
-                      'h-full rounded-full bg-gradient-to-r from-crab to-glow transition-[width] duration-300',
+                      'h-full rounded-full bg-md-primary transition-[width] duration-300',
                       progress?.stage !== 'downloading' && 'animate-pulse',
                     )}
                     style={{ width: `${progress?.stage === 'downloading' ? percent : 100}%` }}
                   />
                 </div>
-                <span className="font-mono text-[11.5px] text-faint tabular-nums">
-                  {formatBytes(progress?.downloaded)} / {formatBytes(total)}
-                  {progress?.message ? ` · ${progress.message}` : ''}
-                </span>
+                <div className="flex items-center justify-between gap-2 text-body-small text-md-on-surface-variant">
+                  <span className="font-mono tabular-nums">
+                    {formatBytes(progress?.downloaded)} / {formatBytes(total)}
+                  </span>
+                  {progress?.message ? <span className="truncate">{progress.message}</span> : <span>No cierres la app</span>}
+                </div>
               </div>
             )}
             {phase === 'done' && result && (
-              <div className="flex items-start gap-3 rounded-xl border border-jade/25 bg-jade/[0.06] px-3.5 py-3">
-                <CircleCheck size={18} className="mt-0.5 shrink-0 text-jade" />
+              <div className="flex items-start gap-3 rounded-2xl bg-md-secondary-container px-4 py-3.5 text-md-on-secondary-container">
+                <CircleCheck size={19} className="mt-0.5 shrink-0" />
                 <div className="flex min-w-0 flex-col gap-0.5">
-                  <span className="text-[13px] font-semibold text-bone">{resultTitle(result)}</span>
-                  <span className="text-[12.5px] leading-relaxed text-muted">{result.message}</span>
-                  {result.filePath && <span className="truncate font-mono text-[11px] text-faint">{result.filePath}</span>}
+                  <span className="text-label-large font-medium">{resultTitle(result)}</span>
+                  <span className="text-body-small opacity-90">{result.message}</span>
+                  {result.filePath && <span className="truncate font-mono text-[11px] opacity-75">{result.filePath}</span>}
                 </div>
               </div>
             )}
             {phase === 'error' && (
-              <div className="flex items-start gap-3 rounded-xl border border-danger/25 bg-danger/[0.06] px-3.5 py-3">
-                <TriangleAlert size={18} className="mt-0.5 shrink-0 text-danger" />
+              <div className="flex items-start gap-3 rounded-2xl bg-md-error-container px-4 py-3.5 text-md-on-error-container">
+                <TriangleAlert size={19} className="mt-0.5 shrink-0" />
                 <div className="flex min-w-0 flex-col gap-0.5">
-                  <span className="text-[13px] font-semibold text-bone">No se pudo actualizar</span>
-                  <span className="break-words font-mono text-[11.5px] leading-relaxed text-muted">{error}</span>
+                  <span className="text-label-large font-medium">No se pudo actualizar</span>
+                  <span className="break-words text-body-small opacity-90">{error}</span>
                 </div>
               </div>
             )}
           </div>
         )}
 
-        {/* Actions */}
-        <div
-          className={cn(
-            'flex shrink-0 gap-2 px-5 pt-4 pb-5 sm:px-6',
-            isMobile ? 'flex-col' : 'flex-wrap items-center',
+        {/* Release notes */}
+        <div className="mt-6">
+          {notesToShow ? (
+            <ReleaseNotes text={notesToShow} />
+          ) : (
+            <p className="text-body-medium leading-relaxed text-md-on-surface-variant">
+              Esta actualización mejora la estabilidad y añade nuevas funciones a Kaniyomi.
+            </p>
           )}
-        >
-          {isMobile ? (
-            <>
-              <PrimaryAction phase={phase} info={info} onInstall={install} onClose={onClose} full />
+        </div>
+      </div>
+
+      {/* Sticky M3 action bar — Mihon / Pixel full-width pills on mobile, clean bar on desktop */}
+      <div
+        className={cn(
+          'shrink-0 border-t border-md-outline-variant/60 bg-md-surface',
+          isMobile
+            ? 'flex flex-col gap-2.5 px-6 pt-4 pb-[calc(16px+var(--safe-bottom))]'
+            : 'flex flex-col gap-3 px-7 pt-4 pb-5',
+        )}
+      >
+        {isMobile ? (
+          <>
+            <PrimaryAction phase={phase} info={info} onInstall={install} onClose={onClose} full />
+            {phase !== 'working' && phase !== 'done' && (
+              <button
+                type="button"
+                onPointerDown={m3Ripple}
+                onClick={onClose}
+                className="m3-state-layer inline-flex h-12 w-full items-center justify-center rounded-full border border-md-outline text-label-large font-medium text-md-primary"
+              >
+                Ahora no
+              </button>
+            )}
+            <div className="mt-0.5 flex items-center justify-center gap-4">
               {phase !== 'working' && phase !== 'done' && (
-                <div className="grid grid-cols-2 gap-2">
-                  <Button variant="secondary" size="lg" onClick={onClose}>
-                    Más tarde
-                  </Button>
-                  <Button variant="ghost" size="lg" onClick={onSkip}>
-                    Omitir versión
-                  </Button>
-                </div>
+                <button
+                  type="button"
+                  onClick={onSkip}
+                  className="inline-flex h-10 items-center px-2 text-label-medium text-md-on-surface-variant hover:text-md-on-surface"
+                >
+                  Omitir versión
+                </button>
               )}
               <button
                 type="button"
                 onClick={() => openUrl(info.htmlUrl)}
-                className="mx-auto mt-1 flex h-9 items-center gap-1.5 text-[12.5px] text-faint hover:text-glow"
+                className="inline-flex h-10 items-center gap-1.5 px-2 text-label-medium text-md-on-surface-variant hover:text-md-primary"
               >
-                <ExternalLink size={13} /> Ver en GitHub
+                <ExternalLink size={14} /> Ver en GitHub
               </button>
-            </>
-          ) : (
-            <>
-              <Button variant="ghost" size="sm" icon={ExternalLink} onClick={() => openUrl(info.htmlUrl)}>
-                Ver en GitHub
-              </Button>
-              <div className="flex-1" />
+            </div>
+          </>
+        ) : (
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => openUrl(info.htmlUrl)}
+                className="m3-state-layer inline-flex h-10 items-center gap-1.5 rounded-full px-3 text-label-medium text-md-on-surface-variant hover:text-md-primary"
+              >
+                <ExternalLink size={14} /> GitHub
+              </button>
               {phase !== 'working' && phase !== 'done' && (
-                <>
-                  <Button variant="ghost" onClick={onSkip}>
-                    Omitir esta versión
-                  </Button>
-                  <Button variant="secondary" onClick={onClose}>
-                    Más tarde
-                  </Button>
-                </>
+                <button
+                  type="button"
+                  onClick={onSkip}
+                  className="m3-state-layer inline-flex h-10 items-center rounded-full px-3 text-label-medium text-md-on-surface-variant hover:text-md-on-surface"
+                >
+                  Omitir versión
+                </button>
+              )}
+            </div>
+            <div className="flex shrink-0 items-center gap-2.5">
+              {phase !== 'working' && phase !== 'done' && (
+                <button
+                  type="button"
+                  onPointerDown={m3Ripple}
+                  onClick={onClose}
+                  className="m3-state-layer inline-flex h-10 items-center justify-center rounded-full border border-md-outline px-5 text-label-large font-medium text-md-primary"
+                >
+                  Ahora no
+                </button>
               )}
               <PrimaryAction phase={phase} info={info} onInstall={install} onClose={onClose} />
-            </>
-          )}
-        </div>
+            </div>
+          </div>
+        )}
       </div>
+    </div>
+  );
+
+  if (isMobile) {
+    return <div className="fixed inset-0 z-[80] flex flex-col bg-md-surface">{content}</div>;
+  }
+
+  return (
+    <div className="fixed inset-0 z-[80] flex items-center justify-center p-6">
+      <div className="absolute inset-0 animate-fade-in bg-md-scrim/60" onClick={() => !busy && onClose()} />
+      {content}
     </div>
   );
 }
@@ -342,34 +458,48 @@ function PrimaryAction({
   onClose: () => void;
   full?: boolean;
 }) {
-  const size = full ? 'lg' : 'md';
-  const cls = full ? 'w-full' : undefined;
+  const base = cn(
+    'm3-state-layer inline-flex items-center justify-center gap-2 rounded-full bg-md-primary text-label-large font-medium text-md-on-primary disabled:opacity-50',
+    full ? 'h-12 w-full px-6' : 'h-10 px-6',
+  );
+
   if (phase === 'done') {
     return (
-      <Button variant="primary" size={size} className={cls} icon={CircleCheck} onClick={onClose}>
+      <button type="button" onPointerDown={m3Ripple} onClick={onClose} className={base}>
+        <CircleCheck size={18} className="shrink-0" />
         Listo
-      </Button>
+      </button>
     );
   }
   if (!info.assetUrl) {
     return (
-      <Button variant="primary" size={size} className={cls} icon={ExternalLink} onClick={() => openUrl(info.htmlUrl)}>
+      <button type="button" onPointerDown={m3Ripple} onClick={() => openUrl(info.htmlUrl)} className={base}>
+        <ExternalLink size={18} className="shrink-0" />
         Descargar desde GitHub
-      </Button>
+      </button>
     );
   }
   return (
-    <Button variant="primary" size={size} className={cls} icon={Download} loading={phase === 'working'} onClick={onInstall}>
+    <button type="button" onPointerDown={m3Ripple} disabled={phase === 'working'} onClick={onInstall} className={base}>
+      {phase === 'working' ? (
+        <LoaderCircle size={18} className="shrink-0 animate-spin" />
+      ) : (
+        <Download size={18} className="shrink-0" />
+      )}
       {phase === 'working' ? 'Actualizando…' : phase === 'error' ? 'Reintentar' : 'Descargar e instalar'}
-    </Button>
+    </button>
   );
 }
 
-/* ───────────── Lightweight Markdown (headings, lists, bold, code, links) ───────────── */
+/* ───────────── M3 Release Notes Markdown Renderer ───────────── */
+
+function stripLeadingEmoji(text: string): string {
+  return text.replace(/^[\p{Extended_Pictographic}\uFE0F\u200D]+\s*/gu, '').trim();
+}
 
 function inline(text: string): ReactNode[] {
   const out: ReactNode[] = [];
-  const re = /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)]+\))/g;
+  const re = /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)]+\)|\*[^*\s][^*]*\*)/g;
   let last = 0;
   let m: RegExpExecArray | null;
   let k = 0;
@@ -378,17 +508,20 @@ function inline(text: string): ReactNode[] {
     const tok = m[0];
     if (tok.startsWith('**')) {
       out.push(
-        <strong key={k++} className="font-semibold text-bone">
+        <strong key={k++} className="font-medium text-md-on-surface">
           {tok.slice(2, -2)}
         </strong>,
       );
     } else if (tok.startsWith('`')) {
       out.push(
-        <code key={k++} className="rounded bg-white/[0.06] px-1 font-mono text-[11.5px] text-glow">
+        <code
+          key={k++}
+          className="rounded-md bg-md-surface-container-high px-1.5 py-0.5 font-mono text-[12px] text-md-on-surface"
+        >
           {tok.slice(1, -1)}
         </code>,
       );
-    } else {
+    } else if (tok.startsWith('[')) {
       const lm = tok.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
       if (lm) {
         const href = lm[2];
@@ -397,12 +530,18 @@ function inline(text: string): ReactNode[] {
             key={k++}
             type="button"
             onClick={() => /^https?:\/\//i.test(href) && openUrl(href)}
-            className="font-medium text-glow underline decoration-crab/40 underline-offset-2 hover:text-crab"
+            className="font-medium text-md-primary underline decoration-md-primary/40 underline-offset-2 hover:decoration-md-primary"
           >
             {lm[1]}
           </button>,
         );
       }
+    } else if (tok.startsWith('*')) {
+      out.push(
+        <em key={k++} className="italic text-md-on-surface">
+          {tok.slice(1, -1)}
+        </em>,
+      );
     }
     last = m.index + tok.length;
   }
@@ -410,59 +549,166 @@ function inline(text: string): ReactNode[] {
   return out;
 }
 
+const CALLOUT_LABELS: Record<string, string> = {
+  NOTE: 'Nota',
+  IMPORTANT: 'Importante',
+  WARNING: 'Aviso',
+  CAUTION: 'Precaución',
+  TIP: 'Consejo',
+};
+
+function parseTableRow(line: string): string[] {
+  return line
+    .replace(/^\|/, '')
+    .replace(/\|$/, '')
+    .split('|')
+    .map((c) => c.trim());
+}
+
 function ReleaseNotes({ text }: { text: string }) {
   const blocks: ReactNode[] = [];
-  let list: string[] = [];
-  const flush = () => {
-    if (!list.length) return;
-    const items = list;
-    list = [];
-    blocks.push(
-      <ul key={`ul-${blocks.length}`} className="flex flex-col gap-1.5">
-        {items.map((li, i) => (
-          <li key={i} className="flex gap-2.5 text-[13px] leading-relaxed text-muted">
-            <span className="mt-[7px] size-1.5 shrink-0 rounded-full bg-crab/80" />
-            <span className="min-w-0">{inline(li)}</span>
-          </li>
-        ))}
-      </ul>,
-    );
-  };
-  for (const raw of text.replace(/\r/g, '').split('\n')) {
-    const line = raw.trim();
-    const bullet = line.match(/^[-*+]\s+(.*)$/) ?? line.match(/^\d+[.)]\s+(.*)$/);
-    if (bullet) {
-      list.push(bullet[1]);
+  const lines = text.replace(/\r/g, '').split('\n');
+  let i = 0;
+
+  while (i < lines.length) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) {
+      i++;
       continue;
     }
-    flush();
-    if (!line) continue;
-    const heading = line.match(/^(#{1,4})\s+(.*)$/);
+
+    if (/^(-{3,}|\*{3,})$/.test(trimmed)) {
+      blocks.push(<hr key={`hr-${blocks.length}`} className="my-2 border-md-outline-variant/60" />);
+      i++;
+      continue;
+    }
+
+    const heading = trimmed.match(/^(#{1,4})\s+(.*)$/);
     if (heading) {
       const level = heading[1].length;
+      const cleanTitle = stripLeadingEmoji(heading[2]) || heading[2];
       blocks.push(
-        <h4
+        <h3
           key={`h-${blocks.length}`}
           className={cn(
-            'font-display font-semibold text-bone',
-            level <= 2 ? 'mt-1 text-[14.5px]' : 'text-[13px] text-bone/90',
+            'font-medium text-md-on-surface',
+            blocks.length > 0 ? 'mt-5' : 'mt-0',
+            level <= 2 ? 'text-title-medium' : 'text-[15px]',
           )}
         >
-          {inline(heading[2])}
-        </h4>,
+          {inline(cleanTitle)}
+        </h3>,
+      );
+      i++;
+      continue;
+    }
+
+    if (trimmed.startsWith('>')) {
+      const quoteLines: string[] = [];
+      while (i < lines.length && lines[i].trim().startsWith('>')) {
+        quoteLines.push(lines[i].trim().replace(/^>\s?/, ''));
+        i++;
+      }
+      const first = quoteLines[0] ?? '';
+      const alertMatch = first.match(/^\[!(NOTE|IMPORTANT|WARNING|CAUTION|TIP)\]$/i);
+      const alertKey = alertMatch ? alertMatch[1].toUpperCase() : null;
+      const bodyLines = alertMatch ? quoteLines.slice(1) : quoteLines;
+      const isWarn = alertKey === 'WARNING' || alertKey === 'CAUTION';
+
+      blocks.push(
+        <aside
+          key={`q-${blocks.length}`}
+          className={cn(
+            'rounded-2xl border px-4 py-3.5',
+            isWarn
+              ? 'border-md-error/30 bg-md-error-container/50 text-md-on-error-container'
+              : 'border-md-outline-variant/70 bg-md-surface-container-low text-md-on-surface',
+          )}
+        >
+          {alertKey && (
+            <div className="mb-1.5 flex items-center gap-1.5 text-label-medium font-medium text-md-primary">
+              {isWarn ? <TriangleAlert size={14} className="text-md-error" /> : <Info size={14} />}
+              <span className={isWarn ? 'text-md-error' : undefined}>{CALLOUT_LABELS[alertKey] ?? alertKey}</span>
+            </div>
+          )}
+          <div className="flex flex-col gap-1.5 text-body-medium leading-relaxed text-md-on-surface-variant">
+            {bodyLines
+              .filter((l) => l.trim().length > 0)
+              .map((l, idx) => (
+                <p key={idx}>{inline(l)}</p>
+              ))}
+          </div>
+        </aside>,
       );
       continue;
     }
-    if (/^(-{3,}|\*{3,})$/.test(line)) {
-      blocks.push(<hr key={`hr-${blocks.length}`} className="border-line" />);
+
+    if (trimmed.startsWith('|') && i + 1 < lines.length && /^\|?\s*:?-{2,}/.test(lines[i + 1].trim())) {
+      const headers = parseTableRow(trimmed);
+      i += 2;
+      const rows: string[][] = [];
+      while (i < lines.length && lines[i].trim().startsWith('|')) {
+        rows.push(parseTableRow(lines[i].trim()));
+        i++;
+      }
+      blocks.push(
+        <div key={`tbl-${blocks.length}`} className="overflow-x-auto rounded-2xl border border-md-outline-variant/70">
+          <table className="w-full border-collapse text-left text-body-small">
+            <thead>
+              <tr className="border-b border-md-outline-variant/70 bg-md-surface-container-low text-md-on-surface">
+                {headers.map((h, ci) => (
+                  <th key={ci} className="px-3 py-2 font-medium">
+                    {inline(h)}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((r, ri) => (
+                <tr key={ri} className="border-b border-md-outline-variant/40 last:border-b-0 text-md-on-surface-variant">
+                  {r.map((cell, ci) => (
+                    <td key={ci} className="px-3 py-2 align-top">
+                      {inline(cell)}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>,
+      );
       continue;
     }
+
+    if (/^([-*+]|\d+[.)])\s+/.test(trimmed)) {
+      const items: string[] = [];
+      while (i < lines.length) {
+        const cur = lines[i].trim();
+        const bullet = cur.match(/^[-*+]\s+(.*)$/) ?? cur.match(/^\d+[.)]\s+(.*)$/);
+        if (!bullet) break;
+        items.push(bullet[1]);
+        i++;
+      }
+      blocks.push(
+        <ul key={`ul-${blocks.length}`} className="flex flex-col gap-2">
+          {items.map((li, idx) => (
+            <li key={idx} className="flex gap-2.5 text-body-medium leading-[1.55] text-md-on-surface-variant">
+              <span className="mt-[9px] size-1.5 shrink-0 rounded-full bg-md-primary" aria-hidden="true" />
+              <span className="min-w-0">{inline(li)}</span>
+            </li>
+          ))}
+        </ul>,
+      );
+      continue;
+    }
+
     blocks.push(
-      <p key={`p-${blocks.length}`} className="text-[13px] leading-relaxed text-muted">
-        {inline(line)}
+      <p key={`p-${blocks.length}`} className="text-body-medium leading-[1.55] text-md-on-surface-variant">
+        {inline(trimmed)}
       </p>,
     );
+    i++;
   }
-  flush();
+
   return <div className="flex flex-col gap-2.5">{blocks}</div>;
 }
