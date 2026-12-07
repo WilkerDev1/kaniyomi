@@ -26,6 +26,8 @@ export interface ExtensionMeta {
   sourceOrigin?: 'native' | 'suwayomi' | 'apk';
   /** Android package name when loaded from an Aniyomi/Mihon extension APK. */
   apkPkg?: string;
+  /** It has settings of its own: `getSourcePreferences` works. */
+  configurable?: boolean;
 }
 
 export interface MediaItem {
@@ -336,6 +338,64 @@ export interface ApkExtensionInstallResult {
   error?: string;
 }
 
+/**
+ * `kaniyomi:apk-install-progress` DOM event while `installApkExtension` runs. `received` and `total`
+ * (bytes) only come with `download`, and `total` only if the server sends it.
+ */
+export interface ApkInstallProgress {
+  pkg: string;
+  stage: 'download' | 'verify' | 'load';
+  received?: number;
+  total?: number | null;
+}
+
+interface SourcePreferenceBase {
+  /** For `setSourcePreference`. The extension's key, or `#…` when the preference has none. */
+  id: string;
+  key?: string;
+  title?: string;
+  summary?: string;
+  enabled: boolean;
+  visible: boolean;
+  /** Only in those that open a dialog: `text`, `list`, `multi` and `unsupported`. */
+  dialogTitle?: string;
+  dialogMessage?: string;
+}
+
+export interface SourcePreferenceOption {
+  value: string;
+  label: string;
+}
+
+/** How to type a `text` preference. */
+export type SourcePreferenceInput = 'text' | 'password' | 'url' | 'email' | 'number' | 'decimal' | 'multiline';
+
+/** One row of the settings that a Mihon/Aniyomi extension declares for a source. */
+export type SourcePreference = SourcePreferenceBase &
+  (
+    | { type: 'category' | 'info' }
+    /** A button: `setSourcePreference(sourceId, id, null)` presses it. */
+    | { type: 'action' }
+    /** A dialog of the extension's own, which cannot be shown. */
+    | { type: 'unsupported' }
+    | { type: 'text'; value: string; defaultValue?: string; input: SourcePreferenceInput; hint?: string }
+    | { type: 'list'; value?: string; defaultValue?: string; options: SourcePreferenceOption[] }
+    | { type: 'multi'; value: string[]; defaultValue?: string[]; options: SourcePreferenceOption[] }
+    | { type: 'switch' | 'checkbox'; value: boolean; defaultValue?: boolean }
+    | { type: 'slider'; value: number; defaultValue?: number; min: number; max: number; step: number }
+  );
+
+export type SourcePreferenceValue = string | string[] | boolean | number | null;
+
+export interface SourcePreferenceChange {
+  /** False when the extension refused the value, which is then not saved. */
+  accepted: boolean;
+  /** Why it was refused, if the extension says so. */
+  message?: string;
+  /** All of them: a change may enable, hide or rewrite others. */
+  preferences: SourcePreference[];
+}
+
 export interface KaniyomiApi {
   // App & environment
   getAppInfo(): Promise<{
@@ -343,6 +403,7 @@ export interface KaniyomiApi {
     version: string;
     platform: string;
     proxyBaseUrl: string;
+    apkImageToken?: string;
     userExtensionsDir: string;
   }>;
   getSettings(): Promise<AppSettings>;
@@ -429,9 +490,18 @@ export interface KaniyomiApi {
   installApkExtension(input: ApkExtensionInstallInput): Promise<ApkExtensionInstallResult>;
   uninstallApkExtension(pkg: string): Promise<void>;
   listApkExtensions(): Promise<ExtensionMeta[]>;
+  /**
+   * Settings of a `configurable` source, groups before their content. `refresh` reads again those on
+   * screen, which an extension may change on its own, e.g. once a login has finished.
+   */
+  getSourcePreferences(sourceId: string, refresh?: boolean): Promise<SourcePreference[]>;
+  /** The source uses the new value from its next request on. */
+  setSourcePreference(sourceId: string, id: string, value: SourcePreferenceValue): Promise<SourcePreferenceChange>;
 
   // Android Back Navigation helper (minimizes instead of killing app on double-back at root)
   minimizeAndroidApp(): Promise<void>;
+  /** Android: light icons in the status and navigation bars when the page behind them is `dark`. */
+  setSystemBars(dark: boolean): Promise<void>;
 
   // External Mihon (index.pb) & Aniyomi (index.min.json) Repositories
   listExternalRepos(): Promise<ExternalRepoConfig[]>;

@@ -890,7 +890,7 @@ export function Sheet({
         className={cn(
           'relative flex w-full flex-col bg-(--m-container-low) shadow-2xl outline-none [animation-fill-mode:backwards]!',
           wide ? 'max-w-[640px]' : 'max-w-[440px]',
-          isMobile ? 'max-h-[85%] max-w-none animate-sheet-up rounded-t-[28px] pb-[env(safe-area-inset-bottom)]' : 'max-h-[80%] animate-fade-up rounded-[28px]',
+          isMobile ? 'max-h-[85%] max-w-none animate-sheet-up rounded-t-[28px] pb-(--safe-bottom)' : 'max-h-[80%] animate-fade-up rounded-[28px]',
         )}
       >
         {isMobile && <span aria-hidden className="mx-auto mt-3 h-1 w-8 shrink-0 rounded-full bg-(--m-on-variant)/40" />}

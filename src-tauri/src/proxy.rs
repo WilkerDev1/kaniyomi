@@ -1,4 +1,4 @@
-//! Local media & HLS proxy (127.0.0.1 only) — 100% Rust (`axum` + `reqwest` + `tokio`).
+//! Local media & HLS proxy (127.0.0.1 only), built on `axum`, `reqwest`, and `tokio`.
 //!
 //! WebViews cannot attach arbitrary `Referer` / `Origin` / `User-Agent` headers to `<img>` and
 //! `<video>` requests, and many manga/anime CDNs require them. The frontend points media
@@ -7,6 +7,7 @@
 //! ```text
 //! GET /health                                 → { "ok": true }
 //! GET /image?url=<encoded>&headers=<b64>      → image bytes + Content-Type + CORS + Cache-Control
+//! GET /apk-image (Android)                    → authenticated image cache filled by the source client
 //! GET /stream?url=<encoded>&headers=<b64>     → media bytes with Range / 206 passthrough; HLS
 //!                                               playlists (.m3u8 or #EXTM3U bodies) are rewritten
 //!                                               so every segment / variant / URI="…" loops back
@@ -41,6 +42,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use url::Url;
+
+#[cfg(target_os = "android")]
+mod apk_images;
+#[cfg(target_os = "android")]
+pub(crate) use apk_images::ApkImages;
 
 pub use crate::models::DEFAULT_PROXY_PORT;
 
@@ -347,6 +353,14 @@ pub async fn start(preferred_port: u16) -> std::io::Result<ProxyHandle> {
 }
 
 pub async fn start_with_data_dir(preferred_port: u16, data_dir: Option<PathBuf>) -> std::io::Result<ProxyHandle> {
+    start_with_routes(preferred_port, data_dir, Router::new()).await
+}
+
+pub(crate) async fn start_with_routes(
+    preferred_port: u16,
+    data_dir: Option<PathBuf>,
+    extra_routes: Router,
+) -> std::io::Result<ProxyHandle> {
     let port = if preferred_port == 0 { DEFAULT_PROXY_PORT } else { preferred_port };
     let listener = match TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await {
         Ok(l) => l,
@@ -363,7 +377,7 @@ pub async fn start_with_data_dir(preferred_port: u16, data_dir: Option<PathBuf>)
         base_url: base_url.clone(),
         data_dir,
     });
-    let app = router(state);
+    let app = router(state).merge(extra_routes);
     let (tx, rx) = oneshot::channel::<()>();
     tokio::spawn(async move {
         let server = axum::serve(listener, app).with_graceful_shutdown(async {
@@ -525,6 +539,17 @@ fn status_error(upstream: &reqwest::Response) -> Response {
         }
     }
     res
+}
+
+/// APK images are reached by normal WebView image requests and by Rust's own preloader.
+#[cfg(any(test, target_os = "android"))]
+fn apk_image_access(headers: &HeaderMap, base: &str, token: &str, expected: &str) -> bool {
+    token == expected
+        && headers.get(header::HOST).and_then(|v| v.to_str().ok()) == base.strip_prefix("http://")
+        && headers.get(header::ORIGIN).map_or(true, |origin| {
+            origin == "https://tauri.localhost" || origin == "http://tauri.localhost"
+        })
+        && headers.get("sec-fetch-dest").map_or(true, |dest| dest == "image")
 }
 
 // ----------------------------------------------------------------------------- /image
@@ -1573,6 +1598,24 @@ mod tests {
         assert_eq!(bytes, [255, 0, 253, 2, 251]);
         xor_decode_bytes(&mut bytes, "ff01").unwrap();
         assert_eq!(bytes, [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn apk_image_access_requires_the_app_capability_and_an_image_request() {
+        let mut headers = HeaderMap::new();
+        let base = "http://127.0.0.1:1234";
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:1234"));
+        assert!(apk_image_access(&headers, base, "secret", "secret"));
+        assert!(!apk_image_access(&headers, base, "wrong", "secret"));
+        headers.insert(header::ORIGIN, HeaderValue::from_static("https://outside.example"));
+        assert!(!apk_image_access(&headers, base, "secret", "secret"));
+        headers.insert(header::ORIGIN, HeaderValue::from_static("https://tauri.localhost"));
+        headers.insert("sec-fetch-dest", HeaderValue::from_static("document"));
+        assert!(!apk_image_access(&headers, base, "secret", "secret"));
+        headers.insert("sec-fetch-dest", HeaderValue::from_static("image"));
+        assert!(apk_image_access(&headers, base, "secret", "secret"));
+        headers.insert(header::HOST, HeaderValue::from_static("rebinding.example"));
+        assert!(!apk_image_access(&headers, base, "secret", "secret"));
     }
 
     #[tokio::test]

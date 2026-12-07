@@ -1164,10 +1164,14 @@ fn prefetch_url(proxy_base_url: &str, image_url: &str, headers: &BTreeMap<String
     if !(image_url.starts_with("http://") || image_url.starts_with("https://")) {
         return None;
     }
+    let base = proxy_base_url.trim_end_matches('/');
+    #[cfg(target_os = "android")]
+    if image_url.strip_prefix(base).is_some_and(|path| path.starts_with("/apk-image?")) {
+        return Some(image_url.to_owned());
+    }
     let headers = serde_json::to_string(headers).ok()?;
     let headers = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(headers);
     let target: String = url::form_urlencoded::byte_serialize(image_url.as_bytes()).collect();
-    let base = proxy_base_url.trim_end_matches('/');
     Some(format!("{base}/image?url={}&headers={headers}&v=2", target.replace('+', "%20")))
 }
 

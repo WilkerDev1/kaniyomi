@@ -32,6 +32,7 @@ import {
   Power,
   RefreshCw,
   Search,
+  Settings,
   ShieldCheck,
   Smartphone,
   Trash2,
@@ -45,6 +46,7 @@ import type { ApkExtensionInstallResult, ExtensionHealth, ExtensionMeta, Externa
 import { useApp } from '@/context/AppContext';
 import { DEFAULT_SUWAYOMI_URL, isSuwayomiBridgeUrl, suwayomiTokenFor, useSocial } from '@/lib/socialClient';
 import { api, errorMessage, isMobileRuntimeActive } from '@/lib/api';
+import { useApkInstallStage } from '@/lib/apkInstall';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { useAsync, useDismiss } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
@@ -52,6 +54,7 @@ import { formatCount, hashHue, hostOf } from '@/lib/format';
 import { usePreference, usePreferences } from '@/lib/preferences';
 import { parseSourceId } from '@/lib/syncResolver';
 import { customSuwayomiToken } from '@/views/settings/sync';
+import { SourceSettingsScreen } from '@/views/SourceSettingsScreen';
 import { ErrorState, Switch } from '@/components/ui';
 import { M3BottomSheet } from '@/components/m3/M3BottomSheet';
 import { M3Divider, M3ListItem } from '@/components/m3/M3ListItem';
@@ -864,11 +867,14 @@ type Notice =
  * context before reporting success, so «Instaladas» and «Fuentes» change in the same frame.
  */
 export function useExtensionInstaller() {
-  const { extensions, setExtensions, settings, pingAllExtensions, openSyncSettings, toast, isMobile, isDesktop, appInfo } = useApp();
+  const { extensions, setExtensions, settings, pingAllExtensions, openSyncSettings, navigate, toast, isMobile, isDesktop, appInfo } = useApp();
+  useSocial(); // `bridgeNeedsLogin` follows the session
   // `isDesktop` means «inside Tauri», phones included; the user agent answers before `appInfo` does.
   const isAndroid = appInfo?.platform.toLowerCase() === 'android' || (isDesktop && /android/i.test(navigator.userAgent));
   const match = useMemo(() => nativeMatcher(extensions), [extensions]);
   const bridged = (ext: ExternalRepoExtension) => ext.type === 'manga' && Boolean(settings?.suwayomiEnabled);
+  /** The bridge of a Kaniyomi server rejects every call without a token; a plain Suwayomi does not need one. */
+  const bridgeNeedsLogin = Boolean(settings && isSuwayomiBridgeUrl(settings.suwayomiUrl) && !suwayomiTokenOf(settings.suwayomiUrl));
   const routeOf = (ext: ExternalRepoExtension): InstallRoute => (match(ext).length > 0 ? 'native' : isAndroid ? 'apk' : bridged(ext) ? 'suwayomi' : 'none');
   const hideNsfw = usePreference('hideNsfwSources');
   const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
@@ -1097,7 +1103,7 @@ export function useExtensionInstaller() {
           notice?.kind === 'apk-failed' && (
             <>
               <M3Button onClick={close}>Cerrar</M3Button>
-              {bridged(notice.ext) && (
+              {bridged(notice.ext) && !bridgeNeedsLogin && (
                 <M3Button
                   onClick={() => {
                     close();
@@ -1127,7 +1133,12 @@ export function useExtensionInstaller() {
       </M3Dialog>
       <WhereDialog
         ext={notice?.kind === 'where' ? notice.ext : null}
+        needsLogin={bridgeNeedsLogin}
         onClose={close}
+        onLogin={() => {
+          close();
+          navigate('social');
+        }}
         onPick={(ext, where) => {
           close();
           void run(ext.pkg, () => (where === 'phone' ? installApk(ext) : installOnSuwayomi(ext)));
@@ -1161,30 +1172,53 @@ function NoticeReason({ children }: { children: ReactNode }) {
 /** Android with the bridge on: a manga APK can run on the phone or on the server. */
 function WhereDialog({
   ext,
+  needsLogin,
   onClose,
+  onLogin,
   onPick,
 }: {
   ext: ExternalRepoExtension | null;
+  /** Suwayomi is configured but rejects us until the user logs in. */
+  needsLogin: boolean;
   onClose: () => void;
+  onLogin: () => void;
   onPick: (ext: ExternalRepoExtension, where: 'phone' | 'suwayomi') => void;
 }) {
   const options = [
-    { where: 'phone', icon: Smartphone, title: 'En este teléfono (APK local)', detail: 'Funciona offline y sin depender del servidor' },
-    { where: 'suwayomi', icon: Cloud, title: 'En Suwayomi (Móvil + PC)', detail: 'Disponible también en tu PC' },
+    { where: 'phone', icon: Smartphone, title: 'En este teléfono (APK local)', detail: 'Funciona offline y sin depender del servidor', disabled: false },
+    {
+      where: 'suwayomi',
+      icon: Cloud,
+      title: 'En Suwayomi (Móvil + PC)',
+      detail: needsLogin ? 'Inicia sesión en Comunidad para usarlo' : 'Disponible también en tu PC',
+      disabled: needsLogin,
+    },
   ] as const;
   return (
-    <M3Dialog open={ext !== null} onClose={onClose} title={ext ? `¿Dónde instalar ${repoDisplayName(ext.name)}?` : ''} actions={<M3Button onClick={onClose}>Cancelar</M3Button>}>
+    <M3Dialog
+      open={ext !== null}
+      onClose={onClose}
+      title={ext ? `¿Dónde instalar ${repoDisplayName(ext.name)}?` : ''}
+      actions={
+        <>
+          <M3Button onClick={onClose}>Cancelar</M3Button>
+          {needsLogin && <M3Button onClick={onLogin}>Iniciar sesión</M3Button>}
+        </>
+      }
+    >
       <ul className="flex flex-col gap-2">
-        {options.map(({ where, icon: Icon, title, detail }) => (
+        {options.map(({ where, icon: Icon, title, detail, disabled }) => (
           <li key={where}>
             <button
               type="button"
+              disabled={disabled}
               onClick={() => ext && onPick(ext, where)}
-              className="flex min-h-18 w-full items-center gap-4 rounded-2xl border border-(--md-outline-variant) px-4 py-3 text-left transition-colors hover:bg-(--md-on-surface)/8 active:bg-(--md-on-surface)/12"
+              className="group flex min-h-18 w-full items-center gap-4 rounded-2xl border border-(--md-outline-variant) px-4 py-3 text-left transition-colors enabled:hover:bg-(--md-on-surface)/8 enabled:active:bg-(--md-on-surface)/12"
             >
-              <Icon size={24} aria-hidden className="shrink-0 text-(--md-primary)" />
+              <Icon size={24} aria-hidden className="shrink-0 text-(--md-primary) group-disabled:text-(--md-on-surface) group-disabled:opacity-38" />
+              {/* The reason stays at full contrast: it is what explains the disabled option. */}
               <span className="flex min-w-0 flex-col gap-0.5">
-                <span className="text-[15.5px] text-(--md-on-surface)">{title}</span>
+                <span className="text-[15.5px] text-(--md-on-surface) group-disabled:opacity-38">{title}</span>
                 <span className="text-[13px] leading-[18px] text-(--md-on-surface-variant)">{detail}</span>
               </span>
             </button>
@@ -1258,6 +1292,7 @@ export function ExtensionsPanel({
   installer,
   onFilter,
   onOpenSource,
+  onSourceSettings,
 }: {
   mediaType: MediaType;
   installer: ExtensionInstaller;
@@ -1266,6 +1301,8 @@ export function ExtensionsPanel({
   /** Filter typed in the host screen's search bar. */
   query?: string;
   onOpenSource: (sourceId: string) => void;
+  /** Opens the settings of a `configurable` source. */
+  onSourceSettings: (sourceId: string) => void;
 }) {
   const { extensions, extensionsLoading, extensionsError, refreshExtensions, extensionHealth, settings, pingingHealth, pingAllExtensions } = useApp();
   const hideNsfw = usePreference('hideNsfwSources');
@@ -1345,6 +1382,7 @@ export function ExtensionsPanel({
               busy={installer.busy.has(ext.id)}
               onInfo={() => setInfoId(ext.id)}
               onOpen={() => onOpenSource(ext.id)}
+              onSettings={() => onSourceSettings(ext.id)}
               onTrust={() => void installer.installNative(ext)}
               onRemove={() => installer.remove(ext)}
             />
@@ -1423,6 +1461,10 @@ export function ExtensionsPanel({
           if (info) onOpenSource(info.id);
           setInfoId(null);
         }}
+        onSettings={() => {
+          if (info) onSourceSettings(info.id);
+          setInfoId(null);
+        }}
         onToggle={(on) => {
           if (info) void (on ? installer.installNative(info) : installer.disable(info));
         }}
@@ -1466,6 +1508,7 @@ function ExtensionRow({
   meta,
   flag,
   badge,
+  progress,
   health,
   trailing,
   onClick,
@@ -1477,6 +1520,8 @@ function ExtensionRow({
   flag?: string;
   /** What the entry needs to work, when it is not a native engine. */
   badge?: string;
+  /** Takes the place of `meta` and `badge` while something is under way. */
+  progress?: string | null;
   health?: ExtensionHealth;
   trailing: ReactNode;
   onClick?: () => void;
@@ -1490,8 +1535,14 @@ function ExtensionRow({
           {nsfw && <span className="shrink-0 text-[11px] font-medium text-(--md-error)">+18</span>}
         </span>
         <span className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-[12.5px] text-(--md-on-surface-variant)">
-          <span className="max-w-full truncate">{meta}</span>
-          {badge && (
+          {progress ? (
+            <span role="status" className="max-w-full truncate text-(--md-on-surface) tabular-nums">
+              {progress}
+            </span>
+          ) : (
+            <span className="max-w-full truncate">{meta}</span>
+          )}
+          {badge && !progress && (
             <span className="inline-flex h-[18px] shrink-0 items-center rounded-full border border-(--md-outline-variant) px-1.5 text-[11px] font-medium">{badge}</span>
           )}
           {flag && <span className="shrink-0 text-(--md-error)">{flag}</span>}
@@ -1526,6 +1577,7 @@ function InstalledRow({
   busy,
   onInfo,
   onOpen,
+  onSettings,
   onTrust,
   onRemove,
 }: {
@@ -1534,6 +1586,7 @@ function InstalledRow({
   busy: boolean;
   onInfo: () => void;
   onOpen: () => void;
+  onSettings: () => void;
   onTrust: () => void;
   onRemove: () => void;
 }) {
@@ -1565,6 +1618,7 @@ function InstalledRow({
               Confiar
             </M3Button>
           )}
+          {ext.configurable && <M3IconButton icon={Settings} size={19} label={`Ajustes de ${ext.name}`} onClick={onSettings} />}
           {(on || !suwayomi) && (
             <M3IconButton
               icon={suwayomi ? Power : Trash2}
@@ -1586,8 +1640,10 @@ const ROUTE_BADGE: Record<InstallRoute, string | undefined> = { native: undefine
 function RepoRow({ ext, busy, route, onInstall }: { ext: ExternalRepoExtension; busy: boolean; route: InstallRoute; onInstall: () => void }) {
   const { imageUrl, toast } = useApp();
   const name = repoDisplayName(ext.name);
+  const stage = useApkInstallStage(ext.pkg, busy);
   return (
     <ExtensionRow
+      progress={stage}
       glyph={<GlyphImage src={ext.iconUrl ? imageUrl(ext.iconUrl) : ''} name={name} className="size-10 rounded-lg text-[13px]" />}
       name={name}
       nsfw={ext.nsfw}
@@ -1623,12 +1679,14 @@ function ExtensionInfoDialog({
   busy,
   onClose,
   onOpen,
+  onSettings,
   onToggle,
 }: {
   ext?: ExtensionMeta;
   busy: boolean;
   onClose: () => void;
   onOpen: () => void;
+  onSettings: () => void;
   onToggle: (on: boolean) => void;
 }) {
   const { extensionHealth, inspectExtension, isMobile, toast } = useApp();
@@ -1652,6 +1710,7 @@ function ExtensionInfoDialog({
           {/^https?:/.test(ext.baseUrl) && (
             <M3Button onClick={() => api().openExternalUrl(ext.baseUrl).catch((e) => toast(errorMessage(e), 'error'))}>Abrir sitio</M3Button>
           )}
+          {ext.configurable && <M3Button onClick={onSettings}>Ajustes</M3Button>}
           {!isMobile && !isExternal(ext) && (
             <M3Button
               onClick={() => {
@@ -1862,54 +1921,60 @@ function SuwayomiDialogBody({ onClose }: { onClose: () => void }) {
 /* ═════════════════════ Standalone screen ═════════════════════ */
 
 export function ExtensionsView({ active, onBack }: { active: boolean; onBack?: () => void }) {
-  const { mode, navigate, isMobile, toast, pingingHealth, pingAllExtensions } = useApp();
+  const { mode, navigate, isMobile, toast, pingingHealth, pingAllExtensions, extensions } = useApp();
   const installer = useExtensionInstaller();
   const [tab, setTab] = useState<MediaType>(mode === 'manga' ? 'manga' : 'anime');
   const [query, setQuery] = useState<string | null>(null);
   const [dialog, setDialog] = useState<'langs' | 'repos' | 'suwayomi' | null>(null);
   const filterActive = useLangFilterActive();
+  const [settingsId, setSettingsId] = useState<string | null>(null);
+  const settingsSource = settingsId ? extensions.find((e) => e.id === settingsId) : undefined;
 
   return (
-    <div className="isolate flex h-full flex-col bg-(--md-surface) text-(--md-on-surface)" inert={!active}>
-      {query !== null ? (
-        <M3SearchBar value={query} onChange={setQuery} onBack={() => setQuery(null)} placeholder="Buscar extensiones…" />
-      ) : (
-        <M3TopBar title="Extensiones" onBack={onBack}>
-          <M3IconButton icon={Filter} label="Filtrar idiomas" active={filterActive} className={filterActive ? '[&_svg]:fill-current' : undefined} onClick={() => setDialog('langs')} />
-          <M3IconButton icon={Search} label="Buscar extensiones" onClick={() => setQuery('')} />
-          <M3Menu
-            items={[
-              { label: 'Filtrar idiomas', onClick: () => setDialog('langs') },
-              { label: 'Repositorios de extensiones', onClick: () => setDialog('repos') },
-              { label: pingingHealth ? 'Probando conexión…' : 'Probar conexión (Ping)', onClick: () => void pingAllExtensions() },
-              { label: 'Puente Suwayomi', onClick: () => setDialog('suwayomi') },
-              { label: 'Importar .ts/.js', onClick: installer.pickFile },
-              ...(isMobile ? [] : [{ label: 'Abrir carpeta de extensiones', onClick: () => void api().openExtensionsFolder().catch((e) => toast(errorMessage(e), 'error')) }]),
-            ]}
-          />
-        </M3TopBar>
-      )}
-      <M3Tabs<MediaType>
-        label="Tipo de extensión"
-        value={tab}
-        onChange={setTab}
-        tabs={[
-          { value: 'anime', label: 'Extensiones Anime' },
-          { value: 'manga', label: 'Extensiones Manga' },
-        ]}
-      />
-      <div key={tab} className="k-scroll min-h-0 flex-1 overflow-y-auto">
-        <ExtensionsPanel
-          mediaType={tab}
-          query={query ?? ''}
-          installer={installer}
-          onFilter={() => setDialog('langs')}
-          onOpenSource={(id) => {
-            openSourceInBrowse(id);
-            navigate('browse');
-          }}
+    <div className="relative isolate flex h-full flex-col bg-(--md-surface) text-(--md-on-surface)" inert={!active}>
+      <div className="flex min-h-0 flex-1 flex-col" inert={Boolean(settingsSource)}>
+        {query !== null ? (
+          <M3SearchBar value={query} onChange={setQuery} onBack={() => setQuery(null)} placeholder="Buscar extensiones…" />
+        ) : (
+          <M3TopBar title="Extensiones" onBack={onBack}>
+            <M3IconButton icon={Filter} label="Filtrar idiomas" active={filterActive} className={filterActive ? '[&_svg]:fill-current' : undefined} onClick={() => setDialog('langs')} />
+            <M3IconButton icon={Search} label="Buscar extensiones" onClick={() => setQuery('')} />
+            <M3Menu
+              items={[
+                { label: 'Filtrar idiomas', onClick: () => setDialog('langs') },
+                { label: 'Repositorios de extensiones', onClick: () => setDialog('repos') },
+                { label: pingingHealth ? 'Probando conexión…' : 'Probar conexión (Ping)', onClick: () => void pingAllExtensions() },
+                { label: 'Puente Suwayomi', onClick: () => setDialog('suwayomi') },
+                { label: 'Importar .ts/.js', onClick: installer.pickFile },
+                ...(isMobile ? [] : [{ label: 'Abrir carpeta de extensiones', onClick: () => void api().openExtensionsFolder().catch((e) => toast(errorMessage(e), 'error')) }]),
+              ]}
+            />
+          </M3TopBar>
+        )}
+        <M3Tabs<MediaType>
+          label="Tipo de extensión"
+          value={tab}
+          onChange={setTab}
+          tabs={[
+            { value: 'anime', label: 'Extensiones Anime' },
+            { value: 'manga', label: 'Extensiones Manga' },
+          ]}
         />
+        <div key={tab} className="k-scroll min-h-0 flex-1 overflow-y-auto">
+          <ExtensionsPanel
+            mediaType={tab}
+            query={query ?? ''}
+            installer={installer}
+            onFilter={() => setDialog('langs')}
+            onOpenSource={(id) => {
+              openSourceInBrowse(id);
+              navigate('browse');
+            }}
+            onSourceSettings={setSettingsId}
+          />
+        </div>
       </div>
+      {settingsSource && <SourceSettingsScreen key={settingsSource.id} source={settingsSource} onClose={() => setSettingsId(null)} />}
       {installer.ui}
       <LanguageFilterSheet open={dialog === 'langs'} onClose={() => setDialog(null)} />
       <RepoManagerDialog open={dialog === 'repos'} onClose={() => setDialog(null)} />

@@ -22,6 +22,7 @@ import { toggleChapterBookmark, useBookmarks } from '@/lib/bookmarks';
 import { isTypingTarget, useStoredState } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
 import { formatNumber } from '@/lib/format';
+import { useSystemBars } from '@/lib/systemBars';
 import {
   READER_BACKGROUNDS,
   resolveReaderBackground,
@@ -106,6 +107,8 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
   const [reloadKey, setReloadKey] = useState(0);
   const [page, setPage] = useState(0);
   const [hud, setHud] = useState(() => !prefs.readerHideHudOnOpen);
+  // The controls are dark over any page background.
+  useSystemBars(hud || !onLight);
   const [sheet, setSheet] = useState<'settings' | 'chapters' | null>(null);
   const bookmarks = useBookmarks()[media.id];
   const bookmarked = Boolean(chapter && bookmarks?.includes(chapter.url));
@@ -566,8 +569,15 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
         )}
       </div>
 
+      {/* Hidden controls leave the accessibility tree; a screen reader cannot tap the middle of the page. */}
+      {!hud && (
+        <button type="button" tabIndex={-1} onClick={() => setHud(true)} className="sr-only top-4 left-4">
+          Mostrar controles
+        </button>
+      )}
+
       {prefs.showPageNumber && !hud && total > 0 && (
-        <span className="pointer-events-none absolute inset-x-0 bottom-[calc(env(safe-area-inset-bottom)+6px)] text-center text-label-medium text-white tabular-nums [text-shadow:0_0_3px_#000,0_0_3px_#000,0_1px_2px_#000]">
+        <span className="pointer-events-none absolute inset-x-0 bottom-[calc(var(--safe-bottom)+6px)] text-center text-label-medium text-white tabular-nums [text-shadow:0_0_3px_#000,0_0_3px_#000,0_1px_2px_#000]">
           {lastVisible + 1} / {total}
         </span>
       )}
@@ -576,7 +586,7 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
       <header
         inert={!hud}
         className={cn(
-          'k-media-bar absolute inset-x-0 top-0 pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)] transition-[translate,opacity] duration-300 ease-m3-standard',
+          'k-media-bar absolute inset-x-0 top-0 pt-(--safe-top) pr-(--safe-right) pl-(--safe-left) transition-[translate,opacity] duration-300 ease-m3-standard',
           !hud && '-translate-y-full opacity-0',
         )}
       >
@@ -612,7 +622,7 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
       <div
         inert={!hud}
         className={cn(
-          'pointer-events-none absolute inset-x-0 bottom-0 flex justify-center px-3 pb-[calc(env(safe-area-inset-bottom)+16px)] transition-[translate,opacity] duration-300 ease-m3-standard',
+          'pointer-events-none absolute inset-x-0 bottom-0 flex justify-center px-3 pb-[calc(var(--safe-bottom)+16px)] transition-[translate,opacity] duration-300 ease-m3-standard',
           !hud && 'translate-y-full opacity-0',
         )}
       >

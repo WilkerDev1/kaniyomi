@@ -319,6 +319,18 @@
           "markdownDescription": "Denies the can_request_package_installs command without any pre-configured scope."
         },
         {
+          "description": "Enables the get_apk_source_preferences command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-apk-source-preferences",
+          "markdownDescription": "Enables the get_apk_source_preferences command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_apk_source_preferences command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-apk-source-preferences",
+          "markdownDescription": "Denies the get_apk_source_preferences command without any pre-configured scope."
+        },
+        {
           "description": "Enables the install_apk command without any pre-configured scope.",
           "type": "string",
           "const": "allow-install-apk",
@@ -391,6 +403,18 @@
           "markdownDescription": "Denies the player_capabilities command without any pre-configured scope."
         },
         {
+          "description": "Enables the set_apk_source_preference command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-set-apk-source-preference",
+          "markdownDescription": "Enables the set_apk_source_preference command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the set_apk_source_preference command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-set-apk-source-preference",
+          "markdownDescription": "Denies the set_apk_source_preference command without any pre-configured scope."
+        },
+        {
           "description": "Enables the uninstall_apk_extension command without any pre-configured scope.",
           "type": "string",
           "const": "allow-uninstall-apk-extension",
@@ -403,10 +427,10 @@
           "markdownDescription": "Denies the uninstall_apk_extension command without any pre-configured scope."
         },
         {
-          "description": "Allows checking the unknown-sources permission and launching the system APK installer for in-app updates, playing videos in the native player, minimizing the app, and installing and running Aniyomi / Mihon extensions.\n#### This default permission set includes:\n\n- `allow-install-apk`\n- `allow-can-request-package-installs`\n- `allow-play-video`\n- `allow-player-capabilities`\n- `allow-minimize-app`\n- `allow-install-apk-extension`\n- `allow-uninstall-apk-extension`\n- `allow-list-apk-extensions`\n- `allow-apk-source-call`",
+          "description": "Allows checking the unknown-sources permission and launching the system APK installer for in-app updates, playing videos in the native player, minimizing the app, and installing, configuring and running Aniyomi / Mihon extensions.\n#### This default permission set includes:\n\n- `allow-install-apk`\n- `allow-can-request-package-installs`\n- `allow-play-video`\n- `allow-player-capabilities`\n- `allow-minimize-app`\n- `allow-install-apk-extension`\n- `allow-uninstall-apk-extension`\n- `allow-list-apk-extensions`\n- `allow-apk-source-call`\n- `allow-get-apk-source-preferences`\n- `allow-set-apk-source-preference`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Allows checking the unknown-sources permission and launching the system APK installer for in-app updates, playing videos in the native player, minimizing the app, and installing and running Aniyomi / Mihon extensions.\n#### This default permission set includes:\n\n- `allow-install-apk`\n- `allow-can-request-package-installs`\n- `allow-play-video`\n- `allow-player-capabilities`\n- `allow-minimize-app`\n- `allow-install-apk-extension`\n- `allow-uninstall-apk-extension`\n- `allow-list-apk-extensions`\n- `allow-apk-source-call`"
+          "markdownDescription": "Allows checking the unknown-sources permission and launching the system APK installer for in-app updates, playing videos in the native player, minimizing the app, and installing, configuring and running Aniyomi / Mihon extensions.\n#### This default permission set includes:\n\n- `allow-install-apk`\n- `allow-can-request-package-installs`\n- `allow-play-video`\n- `allow-player-capabilities`\n- `allow-minimize-app`\n- `allow-install-apk-extension`\n- `allow-uninstall-apk-extension`\n- `allow-list-apk-extensions`\n- `allow-apk-source-call`\n- `allow-get-apk-source-preferences`\n- `allow-set-apk-source-preference`"
         }
       ]
     }

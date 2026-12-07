@@ -67,3 +67,20 @@ pub(crate) async fn apk_source_call<R: Runtime>(
 ) -> Result<serde_json::Value> {
     app.android_installer().apk_source_call(req).await
 }
+
+#[command]
+pub(crate) async fn get_apk_source_preferences<R: Runtime>(
+    app: AppHandle<R>,
+    source_id: String,
+    refresh: Option<bool>,
+) -> Result<serde_json::Value> {
+    app.android_installer().get_apk_source_preferences(source_id, refresh.unwrap_or(false)).await
+}
+
+#[command]
+pub(crate) async fn set_apk_source_preference<R: Runtime>(
+    app: AppHandle<R>,
+    req: SetApkSourcePreferenceRequest,
+) -> Result<ApkSourcePreferenceChange> {
+    app.android_installer().set_apk_source_preference(req).await
+}

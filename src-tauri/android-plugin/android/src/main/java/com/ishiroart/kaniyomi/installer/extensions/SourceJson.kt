@@ -34,6 +34,18 @@ internal fun Headers.toJson(): JSONObject {
     return json
 }
 
+/** Media3 takes one string per name. Preserve values from repeated end-to-end fields. */
+internal fun Headers.toVideoHeaderJson(): JSONObject {
+    val json = JSONObject()
+    for (name in names()) {
+        val normalized = name.lowercase()
+        if (normalized in TRANSPORT_HEADERS && normalized != "cache-control") continue
+        val separator = if (normalized == "cookie") "; " else ", "
+        json.put(name, values(name).joinToString(separator))
+    }
+    return json
+}
+
 internal fun List<JSONObject>.toJsonArray() = JSONArray().also { array -> forEach(array::put) }
 
 internal val AnimeSource.siteUrl: String get() = (this as? AnimeHttpSource)?.baseUrl.orEmpty()

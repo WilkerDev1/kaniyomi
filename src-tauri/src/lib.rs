@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 
 use kaniyomi_android_installer::{
     AndroidInstallerExt, ApkSourceCallParams, ApkSourceCallRequest, ApkSourceMeta, InstallApkExtensionRequest,
+    SetApkSourcePreferenceRequest,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -130,14 +131,21 @@ fn system_open_folder(dir: &Path) -> CmdResult<()> {
 #[tauri::command]
 async fn get_app_info(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> CmdResult<Value> {
     let settings = state.settings()?;
-    Ok(json!({
+    let info = json!({
         "name": app.package_info().name.clone(),
         "version": app.package_info().version.to_string(),
         "platform": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "proxyBaseUrl": state.proxy_base_url,
         "userExtensionsDir": state.user_dir(&settings).to_string_lossy(),
-    }))
+    });
+    #[cfg(target_os = "android")]
+    let info = {
+        let mut info = info;
+        info["apkImageToken"] = json!(app.state::<Arc<proxy::ApkImages>>().token());
+        info
+    };
+    Ok(info)
 }
 
 #[tauri::command]
@@ -503,10 +511,21 @@ fn build_apk_client() -> CmdResult<reqwest::Client> {
         .map_err(|e| e.to_string())
 }
 
-async fn download_extension_apk(app: &tauri::AppHandle, url: url::Url) -> CmdResult<tempfile::TempPath> {
+/// First stage of `ApkInstallProgress`; the Kotlin plugin reports the next ones. `total` is null when
+/// the server does not say how big the APK is.
+fn emit_apk_download(app: &tauri::AppHandle, pkg: &str, received: u64, total: Option<u64>) {
+    let _ = app.emit(
+        "kaniyomi:apk-install-progress",
+        json!({ "pkg": pkg, "stage": "download", "received": received, "total": total }),
+    );
+}
+
+async fn download_extension_apk(app: &tauri::AppHandle, pkg: &str, url: url::Url) -> CmdResult<tempfile::TempPath> {
     const MAX_APK_BYTES: u64 = 64 * 1024 * 1024;
     const TOO_LARGE: &str = "Extension APK exceeds 64 MiB";
+    const REPORT_EVERY: Duration = Duration::from_millis(150);
 
+    emit_apk_download(app, pkg, 0, None);
     let mut response = build_apk_client()?
         .get(url)
         .timeout(Duration::from_secs(180))
@@ -517,7 +536,8 @@ async fn download_extension_apk(app: &tauri::AppHandle, url: url::Url) -> CmdRes
     if response.url().scheme() != "https" {
         return Err(APK_HTTPS_ONLY.into());
     }
-    if response.content_length().is_some_and(|len| len > MAX_APK_BYTES) {
+    let total = response.content_length();
+    if total.is_some_and(|len| len > MAX_APK_BYTES) {
         return Err(TOO_LARGE.into());
     }
 
@@ -531,12 +551,17 @@ async fn download_extension_apk(app: &tauri::AppHandle, url: url::Url) -> CmdRes
     let (file, path) = temp.into_parts();
     let mut file = tokio::fs::File::from_std(file);
     let mut bytes_written = 0;
+    let mut reported = Instant::now();
     while let Some(chunk) = response.chunk().await.map_err(|e| e.without_url().to_string())? {
         bytes_written += chunk.len() as u64;
         if bytes_written > MAX_APK_BYTES {
             return Err(TOO_LARGE.into());
         }
         file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+        if reported.elapsed() >= REPORT_EVERY {
+            reported = Instant::now();
+            emit_apk_download(app, pkg, bytes_written, total);
+        }
     }
     file.flush().await.map_err(|e| e.to_string())?;
     Ok(path)
@@ -556,7 +581,7 @@ async fn install_apk_extension(
             return Err("Android only".into());
         }
 
-        let path = download_extension_apk(&app, url).await?;
+        let path = download_extension_apk(&app, &input.pkg, url).await?;
         let resp = app.android_installer()
             .install_apk_extension(InstallApkExtensionRequest {
                 apk_path: path.to_string_lossy().into_owned(),
@@ -598,9 +623,41 @@ async fn list_apk_extensions(app: tauri::AppHandle, state: tauri::State<'_, AppS
     apk_extension_metas(&app, &state, &state.db.get_extension_states()?).await
 }
 
+const NO_SOURCE_PREFERENCES: &str = "Solo las extensiones APK tienen ajustes propios";
+
+/// Also for disabled sources: their settings may be what they need to work.
+#[tauri::command]
+async fn get_source_preferences(app: tauri::AppHandle, source_id: String, refresh: Option<bool>) -> CmdResult<Value> {
+    if !is_apk_source_id(&source_id) {
+        return Err(NO_SOURCE_PREFERENCES.into());
+    }
+    app.android_installer()
+        .get_apk_source_preferences(source_id, refresh.unwrap_or(false))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_source_preference(app: tauri::AppHandle, source_id: String, id: String, value: Value) -> CmdResult<Value> {
+    if !is_apk_source_id(&source_id) {
+        return Err(NO_SOURCE_PREFERENCES.into());
+    }
+    let change = app.android_installer()
+        .set_apk_source_preference(SetApkSourcePreferenceRequest { source_id, id, value })
+        .await
+        .map_err(|e| e.to_string())?;
+    serde_json::to_value(change).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 async fn minimize_android_app(app: tauri::AppHandle) -> CmdResult<()> {
     app.android_installer().minimize_app().map_err(|e| e.to_string())
+}
+
+/// `dark`: the page paints a dark color behind the status and navigation bars.
+#[tauri::command]
+async fn set_system_bars(app: tauri::AppHandle, dark: bool) -> CmdResult<()> {
+    app.android_installer().set_system_bars(dark).map_err(|e| e.to_string())
 }
 
 // ============================================================================ Source operations
@@ -779,6 +836,31 @@ fn prefetch_manga_pages(state: &AppState, pages: &Value) {
     native_sources::spawn_prefetch_pages(state.http.clone(), state.proxy_base_url.clone(), prefetch, 3);
 }
 
+async fn apk_manga_pages(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    source_id: String,
+    chapter_url: String,
+) -> CmdResult<Value> {
+    let params = ApkSourceCallParams { chapter_url: Some(chapter_url), ..Default::default() };
+    let pages = apk_source_call(app, state, source_id.clone(), "pages", params).await?;
+    #[cfg(target_os = "android")]
+    let pages = {
+        let mut pages = pages;
+        let images = app.state::<Arc<proxy::ApkImages>>();
+        if let Some(rows) = pages.as_array_mut() {
+            for page in rows {
+                if let Some(key) = page.as_object_mut().and_then(|row| row.remove("apkImageKey")) {
+                    let key = key.as_str().ok_or("Invalid APK page key")?;
+                    page["imageUrl"] = json!(images.page_url(&state.proxy_base_url, &source_id, key));
+                }
+            }
+        }
+        pages
+    };
+    Ok(pages)
+}
+
 #[tauri::command]
 async fn get_manga_pages(app: tauri::AppHandle, state: tauri::State<'_, AppState>, source_id: String, chapter_url: String) -> CmdResult<Value> {
     for task in matching_downloads(&state, &source_id, &chapter_url) {
@@ -794,8 +876,7 @@ async fn get_manga_pages(app: tauri::AppHandle, state: tauri::State<'_, AppState
         }
     }
     if is_apk_source_id(&source_id) {
-        let params = ApkSourceCallParams { chapter_url: Some(chapter_url), ..Default::default() };
-        let pages = apk_source_call(&app, &state, source_id, "pages", params).await?;
+        let pages = apk_manga_pages(&app, &state, source_id, chapter_url).await?;
         prefetch_manga_pages(&state, &pages);
         return Ok(pages);
     }
@@ -1492,8 +1573,16 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let settings = db.get_settings()?;
     suwayomi::set_bridge_auth(&settings.suwayomi_url, &settings.suwayomi_token);
 
-    let proxy_handle =
-        tauri::async_runtime::block_on(proxy::start_with_data_dir(settings.proxy_port, Some(data_dir.clone())))?;
+    #[cfg(target_os = "android")]
+    let proxy_task = {
+        let images = proxy::ApkImages::new(app.handle().clone())?;
+        let routes = images.routes();
+        app.manage(images);
+        proxy::start_with_routes(settings.proxy_port, Some(data_dir.clone()), routes)
+    };
+    #[cfg(not(target_os = "android"))]
+    let proxy_task = proxy::start_with_data_dir(settings.proxy_port, Some(data_dir.clone()));
+    let proxy_handle = tauri::async_runtime::block_on(proxy_task)?;
     let proxy_base_url = proxy_handle.base_url.clone();
 
     let root = resolve_root(app);
@@ -1544,6 +1633,9 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         proxy: Mutex::new(Some(proxy_handle)),
         apk_source_errors: Mutex::new(HashMap::new()),
     });
+
+    #[cfg(target_os = "android")]
+    app.state::<AppState>().downloads.resume_android(app.handle().clone());
 
     // Warm up the extension host so the first listExtensions() is instant.
     tauri::async_runtime::spawn(async move {
@@ -1636,7 +1728,10 @@ pub fn run() {
             install_apk_extension,
             uninstall_apk_extension,
             list_apk_extensions,
+            get_source_preferences,
+            set_source_preference,
             minimize_android_app,
+            set_system_bars,
             list_external_repos,
             add_external_repo,
             remove_external_repo,

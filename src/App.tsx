@@ -167,9 +167,11 @@ function Shell() {
     <div className={cn('flex h-full overflow-hidden bg-canvas text-bone', isMobile && 'flex-col')}>
       {!isMobile && <NavRail />}
       <div
+        // Covered by the reader or the player: out of reach for screen readers too.
+        inert={Boolean(reader || player)}
         className={cn(
           'relative flex min-w-0 flex-1 flex-col',
-          isMobile && 'min-h-0 pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)]',
+          isMobile && 'min-h-0 pt-(--safe-top) pr-(--safe-right) pl-(--safe-left)',
         )}
       >
         {!isDesktop && <PreviewBanner />}

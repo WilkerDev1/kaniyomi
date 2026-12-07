@@ -63,13 +63,18 @@
   --md-surface-container-high: #413531;
   --md-surface-container-highest: #4c403d;
 
-  /* System bar insets. Read these, never env() directly, so a parent that already
-     padded for an inset can zero it for its children (see "inset consumption" below).
-     --native-inset-* lets the Android host inject values on WebViews without env() support. */
-  --m3-safe-top: max(env(safe-area-inset-top, 0px), var(--native-inset-top, 0px));
-  --m3-safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--native-inset-bottom, 0px));
-  --m3-safe-left: env(safe-area-inset-left, 0px);
-  --m3-safe-right: env(safe-area-inset-right, 0px);
+  /* System bar insets. Never read env() directly: many Android WebViews report 0 for the
+     navigation bar there, so SystemBars.kt writes the real sizes to --native-inset-*.
+     Read --m3-safe-* in components: a parent that already padded for an inset zeroes it for its
+     children (see "inset consumption" below). --safe-* is for that parent and for fixed layers. */
+  --safe-top: max(env(safe-area-inset-top, 0px), var(--native-inset-top, 0px));
+  --safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--native-inset-bottom, 0px));
+  --safe-left: max(env(safe-area-inset-left, 0px), var(--native-inset-left, 0px));
+  --safe-right: max(env(safe-area-inset-right, 0px), var(--native-inset-right, 0px));
+  --m3-safe-top: var(--safe-top);
+  --m3-safe-bottom: var(--safe-bottom);
+  --m3-safe-left: var(--safe-left);
+  --m3-safe-right: var(--safe-right);
 
   /* Height of the bottom navigation bar while one is mounted (excluding the inset). */
   --m3-nav-height: 0px;
@@ -423,10 +428,10 @@ body {
 }
 
 /* Inset consumption: a shell that already padded for a system bar zeroes it for its children. */
-.pt-\[env\(safe-area-inset-top\)\] { --m3-safe-top: 0px; }
-.pb-\[env\(safe-area-inset-bottom\)\] { --m3-safe-bottom: 0px; }
-.pl-\[env\(safe-area-inset-left\)\] { --m3-safe-left: 0px; }
-.pr-\[env\(safe-area-inset-right\)\] { --m3-safe-right: 0px; }
+.pt-\(--safe-top\) { --m3-safe-top: 0px; }
+.pb-\(--safe-bottom\) { --m3-safe-bottom: 0px; }
+.pl-\(--safe-left\) { --m3-safe-left: 0px; }
+.pr-\(--safe-right\) { --m3-safe-right: 0px; }
 
 /* Text and thumbs drawn on the accent */
 .text-\[\#1a0d05\] { color: var(--md-on-primary); }

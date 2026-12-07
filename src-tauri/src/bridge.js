@@ -131,7 +131,10 @@
     installApkExtension: function (input) { return invoke('install_apk_extension', { input: input }); },
     uninstallApkExtension: function (pkg) { return invoke('uninstall_apk_extension', { pkg: pkg }); },
     listApkExtensions: function () { return invoke('list_apk_extensions'); },
+    getSourcePreferences: function (sourceId, refresh) { return invoke('get_source_preferences', { sourceId: sourceId, refresh: refresh }); },
+    setSourcePreference: function (sourceId, id, value) { return invoke('set_source_preference', { sourceId: sourceId, id: id, value: value }); },
     minimizeAndroidApp: function () { return invoke('minimize_android_app'); },
+    setSystemBars: function (dark) { return invoke('set_system_bars', { dark: !!dark }); },
 
     // External Mihon (index.pb) & Aniyomi (index.min.json) Repositories
     listExternalRepos: function () { return invoke('list_external_repos'); },
@@ -157,7 +160,7 @@
   });
 
   // Backend events → DOM events (best effort; requires the core event plugin, enabled by default).
-  var EVENTS = ['kaniyomi:extensions-changed', 'kaniyomi:ext-host-ready', 'kaniyomi:update-progress', 'kaniyomi:download-progress'];
+  var EVENTS = ['kaniyomi:extensions-changed', 'kaniyomi:ext-host-ready', 'kaniyomi:update-progress', 'kaniyomi:download-progress', 'kaniyomi:apk-install-progress'];
   function subscribe() {
     var i = internals();
     if (!i || typeof i.transformCallback !== 'function') return false;

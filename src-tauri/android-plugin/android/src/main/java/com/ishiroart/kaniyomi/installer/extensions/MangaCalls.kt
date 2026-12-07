@@ -2,18 +2,26 @@ package com.ishiroart.kaniyomi.installer.extensions
 
 import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.source.online.HttpSource
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** Requests at once for sources that need one per page to find its image. */
-private const val PAGE_PARALLELISM = 5
-
 /** Maps Kaniyomi's source actions to a Mihon [Source]. */
-internal class MangaCalls(private val items: ItemStore) {
+internal class MangaCalls(private val items: ItemStore, private val images: ApkImages = ApkImages(items)) {
+
+    /**
+     * One lock per title. The detail screen asks for details and chapters at the same time, and
+     * extensions refuse overlapping `getMangaUpdate` calls for the same manga.
+     */
+    private val updateLocks = ConcurrentHashMap<String, Mutex>()
+
+    private suspend fun <T> oneUpdateAtATime(sourceId: String, url: String, block: suspend () -> T): T =
+        updateLocks.getOrPut("$sourceId\n$url") { Mutex() }.withLock { block() }
 
     suspend fun call(sourceId: String, source: Source, action: String, params: JSONObject): Any = when (action) {
         "popular" -> list(sourceId, source, source.getPopularManga(params.page()))
@@ -42,7 +50,9 @@ internal class MangaCalls(private val items: ItemStore) {
 
     private suspend fun details(sourceId: String, source: Source, url: String): JSONObject {
         val known = restoreManga(sourceId, url)
-        val fresh = source.getMangaUpdate(known, emptyList(), fetchDetails = true, fetchChapters = false).manga
+        val fresh = oneUpdateAtATime(sourceId, url) {
+            source.getMangaUpdate(known, emptyList(), fetchDetails = true, fetchChapters = false).manga
+        }
         val manga = merge(known, fresh)
         items.save(sourceId, ItemStore.Kind.MEDIA, mapOf(url to manga.toState()))
         return toItem(sourceId, source, manga)
@@ -51,8 +61,9 @@ internal class MangaCalls(private val items: ItemStore) {
     @Suppress("DEPRECATION")
     private suspend fun chapters(sourceId: String, source: Source, url: String): JSONArray {
         val manga = restoreManga(sourceId, url)
-        val chapters = source.getMangaUpdate(manga, emptyList(), fetchDetails = false, fetchChapters = true).chapters
-            .distinctBy { it.url }
+        val chapters = oneUpdateAtATime(sourceId, url) {
+            source.getMangaUpdate(manga, emptyList(), fetchDetails = false, fetchChapters = true).chapters
+        }.distinctBy { it.url }
         if (source is HttpSource) chapters.forEach { source.prepareNewChapter(it, manga) }
         items.save(sourceId, ItemStore.Kind.ITEM, chapters.associate { it.url to it.toState() })
         return chapters.map {
@@ -72,26 +83,16 @@ internal class MangaCalls(private val items: ItemStore) {
     private suspend fun pages(sourceId: String, source: Source, url: String): JSONArray {
         val pages = source.getPageList(restoreChapter(sourceId, url))
         if (pages.isEmpty()) throw ApkExtensionException("El capítulo no tiene páginas")
-        return pages.withIndex().toList()
-            .mapParallel(PAGE_PARALLELISM) { (index, page) -> toImage(index, page, source) }
-            .toJsonArray()
-    }
-
-    private suspend fun toImage(index: Int, page: Page, source: Source): JSONObject {
-        val http = source as? HttpSource
-        if (page.imageUrl.isNullOrBlank()) page.imageUrl = http?.getImageUrl(page)
-        // The request is the source's last word on the url and headers (often a Referer).
-        val request = try {
-            http?.hostImageRequest(page)
-        } catch (_: Exception) {
-            null // Not an http url, such as data:
-        }
-        val imageUrl = request?.url?.toString() ?: absoluteUrl(page.imageUrl, source.siteUrl)
-            ?: throw ApkExtensionException("La página ${index + 1} no tiene imagen")
-        return JSONObject()
-            .put("index", index)
-            .put("imageUrl", imageUrl)
-            .putOpt("headers", (request?.headers ?: http?.headers)?.toJson()?.takeIf { it.length() > 0 })
+        return pages.mapIndexed { index, page ->
+            val imageUrl = absoluteUrl(page.imageUrl, source.siteUrl)
+            JSONObject().put("index", index).apply {
+                if (source is HttpSource && imageUrl?.startsWith("data:") != true) {
+                    put("apkImageKey", images.rememberPage(sourceId, url, index, page))
+                } else {
+                    put("imageUrl", imageUrl ?: throw ApkExtensionException("La página ${index + 1} no tiene imagen"))
+                }
+            }
+        }.toJsonArray()
     }
 
     private fun toItem(sourceId: String, source: Source, manga: SManga) = mediaItem(

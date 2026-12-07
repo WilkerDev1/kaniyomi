@@ -1,7 +1,7 @@
 "$schema" = "schemas/schema.json"
 
 [default]
-description = "Allows checking the unknown-sources permission and launching the system APK installer for in-app updates, playing videos in the native player, minimizing the app, and installing and running Aniyomi / Mihon extensions."
+description = "Allows checking the unknown-sources permission and launching the system APK installer for in-app updates, playing videos in the native player, minimizing the app, and installing, configuring and running Aniyomi / Mihon extensions."
 permissions = [
     "allow-install-apk",
     "allow-can-request-package-installs",
@@ -12,4 +12,6 @@ permissions = [
     "allow-uninstall-apk-extension",
     "allow-list-apk-extensions",
     "allow-apk-source-call",
+    "allow-get-apk-source-preferences",
+    "allow-set-apk-source-preference",
 ]

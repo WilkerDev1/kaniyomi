@@ -3,6 +3,7 @@
  * (plain-browser preview through Vite). Everything is in-memory and synthetic.
  */
 import type {
+  ApkInstallProgress,
   AppSettings,
   BackupCreateResult,
   CategoryEntry,
@@ -21,6 +22,7 @@ import type {
   UpdateInfo,
   UpdateProgressEvent,
 } from '@shared/types';
+import { assertMockConfigured, getMockPreferences, mockConfigurableSource, setMockPreference } from './mockSourcePreferences';
 import { DEFAULT_SUWAYOMI_URL } from './socialClient';
 
 const wait = (ms = 280 + Math.random() * 320) => new Promise((r) => setTimeout(r, ms));
@@ -75,6 +77,7 @@ const extensions: ExtensionMeta[] = [
   { id: 'demo.manga.multiscan', name: 'MultiScan', type: 'manga', lang: 'all', version: '2.0.1', baseUrl: 'https://multiscan.example', supportsLatest: false, isBuiltIn: false, enabled: true, sourceOrigin: 'native' },
   { id: 'demo.anime.cinekani', name: 'Cine Kani', type: 'anime', lang: 'es', version: '1.0.4', baseUrl: 'https://cinekani.example', supportsLatest: true, isBuiltIn: true, enabled: true, sourceOrigin: 'native', description: 'Fuente demo de anime en español.' },
   { id: 'demo.anime.nightreel', name: 'Night Reel', type: 'anime', lang: 'en', version: '0.4.0', baseUrl: 'https://nightreel.example', supportsLatest: false, isBuiltIn: false, enabled: true, sourceOrigin: 'native' },
+  { ...mockConfigurableSource },
 ];
 
 const extById = (id: string) => extensions.find((e) => e.id === id) ?? extensions[0];
@@ -392,9 +395,9 @@ export function createMockApi(): KaniyomiApi {
       custom.delete(id);
     },
 
-    async getPopular(sourceId, page = 1) { await wait(); return pageOf(sourceId, page); },
-    async getLatest(sourceId, page = 1) { await wait(); return pageOf(sourceId, page, 9); },
-    async search(sourceId, query, page = 1) { await wait(); return pageOf(sourceId, page, 0, query); },
+    async getPopular(sourceId, page = 1) { await wait(); assertMockConfigured(sourceId); return pageOf(sourceId, page); },
+    async getLatest(sourceId, page = 1) { await wait(); assertMockConfigured(sourceId); return pageOf(sourceId, page, 9); },
+    async search(sourceId, query, page = 1) { await wait(); assertMockConfigured(sourceId); return pageOf(sourceId, page, 0, query); },
     async getDetails(sourceId, mediaUrl) {
       await wait(250);
       const it = makeItem(sourceId, idxFromUrl(mediaUrl));
@@ -592,7 +595,18 @@ export function createMockApi(): KaniyomiApi {
 
     // APK extensions: only a phone can load them. The preview acts as one so the flow can be seen.
     async installApkExtension(input) {
-      await wait(900);
+      const report = (detail: Omit<ApkInstallProgress, 'pkg'>) =>
+        window.dispatchEvent(new CustomEvent<ApkInstallProgress>('kaniyomi:apk-install-progress', { detail: { pkg: input.pkg, ...detail } }));
+      const total = 1_480_000;
+      await wait(20); // the real events also arrive after the call returns
+      for (const received of [0, 420_000, 1_050_000]) {
+        report({ stage: 'download', received, total: received ? total : null });
+        await wait(350);
+      }
+      report({ stage: 'verify' });
+      await wait(350);
+      report({ stage: 'load' });
+      await wait(500);
       if (!input.apkUrl || !input.pkg) return { ok: false, installed: false, sources: [], error: 'Falta la dirección o el paquete del APK.' };
       const source: ExtensionMeta = {
         id: `apk-${input.type}::${input.pkg}::${numericIdOf(input.pkg)}`,
@@ -621,7 +635,16 @@ export function createMockApi(): KaniyomiApi {
       await wait(90);
       return extensions.filter((e) => e.sourceOrigin === 'apk').map((e) => ({ ...e }));
     },
+    async getSourcePreferences(sourceId) {
+      await wait(120);
+      return getMockPreferences(sourceId);
+    },
+    async setSourcePreference(sourceId, id, value) {
+      await wait(200);
+      return setMockPreference(sourceId, id, value);
+    },
     async minimizeAndroidApp() { /* a browser tab cannot minimize itself */ },
+    async setSystemBars() { /* a browser tab has no system bars */ },
 
     async testSuwayomiConnection() {
       await wait(600);

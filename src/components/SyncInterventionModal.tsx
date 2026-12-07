@@ -9,6 +9,7 @@ import { useEffect, useId, useState, useSyncExternalStore, type ReactNode } from
 import { CircleAlert, CircleCheck, Copy, FolderSync, History, LoaderCircle, Puzzle } from 'lucide-react';
 import type { ApkExtensionInstallInput, ExtensionMeta } from '@shared/types';
 import { api, errorMessage, rawApi } from '@/lib/api';
+import { useApkInstallStage } from '@/lib/apkInstall';
 import { cn } from '@/lib/cn';
 import { formatCount, formatRelative, formatTime } from '@/lib/format';
 import {
@@ -397,6 +398,8 @@ function Comparison({ label, choices, value, disabled, onChange }: { label: stri
 
 function InterventionRow({ item, job, ...props }: { item: SyncInterventionItem; job: Job | undefined } & SyncInterventionModalProps) {
   const working = job?.status === 'working';
+  const apk = item.actions.find((a) => a.kind === 'install-apk');
+  const stage = useApkInstallStage(apk?.apk?.pkg ?? apk?.pkg, working && job.action === 'install-apk');
   const [picked, setPicked] = useState(() => (job?.status === 'error' ? job.action : suggested(item)));
   if (job?.status === 'done') {
     return (
@@ -430,7 +433,7 @@ function InterventionRow({ item, job, ...props }: { item: SyncInterventionItem; 
         {working ? (
           <p role="status" className="flex min-h-10 items-center gap-3 text-body-medium text-md-on-surface">
             <LoaderCircle size={20} className="shrink-0 animate-spin text-md-primary" />
-            {WORKING[job.action] ?? 'Guardando…'}
+            {stage ?? WORKING[job.action] ?? 'Guardando…'}
           </p>
         ) : choices ? (
           <div className="flex flex-wrap justify-end gap-2">

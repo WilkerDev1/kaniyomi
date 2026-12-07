@@ -9,16 +9,17 @@
  * From outside, `openSourceInBrowse(id, tab)` + `navigate('browse')` opens a catalogue too.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowRight, CircleHelp, Filter, Pin, RefreshCw, Search } from 'lucide-react';
+import { ArrowRight, CircleHelp, Filter, Pin, RefreshCw, Search, Settings } from 'lucide-react';
 import type { ExtensionMeta, MediaItem, MediaType } from '@shared/types';
 import { useApp } from '@/context/AppContext';
 import { api, errorMessage } from '@/lib/api';
 import { isTypingTarget, useAsync, useStoredState } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
 import { usePreferences } from '@/lib/preferences';
+import { needsSettings } from '@/lib/sourceSettings';
 import { Cover } from '@/components/Cover';
 import { PosterCard, PosterGrid, PosterSkeleton } from '@/components/PosterCard';
-import { ErrorState, Spinner } from '@/components/ui';
+import { Button, ErrorState, Spinner } from '@/components/ui';
 import {
   baseLang,
   enabledLangsStore,
@@ -50,6 +51,7 @@ import {
   type CatalogTab,
 } from './ExtensionsView';
 import { MigrateView, useMultiSearch } from './MigrateView';
+import { SourceSettingsScreen } from './SourceSettingsScreen';
 
 export { HealthDot, HealthPill, SourceGlyph };
 
@@ -80,6 +82,11 @@ interface OpenCatalog {
   nonce: number;
 }
 
+interface Reconfigured {
+  sourceId: string;
+  count: number;
+}
+
 export function BrowseView({ active, initialTab }: { active: boolean; initialTab?: BrowseTab }) {
   const { mode, browseIntent, pingAllExtensions, pingingHealth, extensions, dataVersion, detail } = useApp();
   const [storedTab, setTab] = useStoredState<BrowseTab>('browse.tab', initialTab ?? (mode === 'manga' ? 'manga-sources' : 'anime-sources'));
@@ -101,6 +108,18 @@ export function BrowseView({ active, initialTab }: { active: boolean; initialTab
     setCatalog({ sourceId, tab: catalogTab, query, nonce: ++nonce.current });
   }, []);
   const source = catalog ? extensions.find((e) => e.id === catalog.sourceId && isEnabled(e)) : undefined;
+
+  const [settingsId, setSettingsId] = useState<string | null>(null);
+  const settingsSource = settingsId ? extensions.find((e) => e.id === settingsId) : undefined;
+  /** The last source whose settings changed: what it showed before is out of date. */
+  const [reconfigured, setReconfigured] = useState<Reconfigured>({ sourceId: '', count: 0 });
+  const closeSettings = useCallback(
+    (changed: boolean) => {
+      if (changed && settingsId) setReconfigured((r) => ({ sourceId: settingsId, count: r.count + 1 }));
+      setSettingsId(null);
+    },
+    [settingsId],
+  );
 
   // An uninstalled source closes its catalogue for good instead of popping up again on reinstall.
   useEffect(() => {
@@ -139,7 +158,7 @@ export function BrowseView({ active, initialTab }: { active: boolean; initialTab
     return () => window.removeEventListener('keydown', onKey);
   }, [active, detail, source, globalQuery, searchingExtensions]);
 
-  const covered = Boolean(source || globalQuery);
+  const covered = Boolean(source || globalQuery || settingsSource);
 
   return (
     <div className="relative isolate h-full bg-(--md-surface) text-(--md-on-surface)">
@@ -167,7 +186,7 @@ export function BrowseView({ active, initialTab }: { active: boolean; initialTab
         {/* Not `relative`: MigrateView's full-screen steps are positioned against the view root. */}
         <div key={tab} role="tabpanel" aria-label={TABS.find((t) => t.value === tab)?.label} className="k-scroll min-h-0 flex-1 overflow-y-auto">
           {section === 'sources' && <SourcesPanel mediaType={mediaType} onOpen={openCatalog} onExtensions={() => setTab(`${mediaType}-extensions`)} onFilter={() => setDialog('filter')} />}
-          {section === 'extensions' && <ExtensionsPanel mediaType={mediaType} query={extQuery ?? ''} installer={installer} onFilter={() => setDialog('filter')} onOpenSource={openCatalog} />}
+          {section === 'extensions' && <ExtensionsPanel mediaType={mediaType} query={extQuery ?? ''} installer={installer} onFilter={() => setDialog('filter')} onOpenSource={openCatalog} onSourceSettings={setSettingsId} />}
           {section === 'migrate' && <MigrateView mediaType={mediaType} active={active} />}
         </div>
       </div>
@@ -176,15 +195,29 @@ export function BrowseView({ active, initialTab }: { active: boolean; initialTab
         <GlobalSearchScreen
           key={`g${globalQuery.nonce}`}
           initialQuery={globalQuery.query}
-          inert={Boolean(source)}
+          inert={Boolean(source || settingsSource)}
           libraryIds={libraryIds}
+          reconfigured={reconfigured}
+          onSettings={setSettingsId}
           onBack={() => setGlobalQuery(null)}
           onOpenSource={(id, q) => openCatalog(id, 'search', q)}
         />
       )}
       {catalog && source && (
-        <CatalogScreen key={`c${catalog.nonce}`} source={source} initialTab={catalog.tab} initialQuery={catalog.query} active={active} libraryIds={libraryIds} onBack={() => setCatalog(null)} />
+        <CatalogScreen
+          key={`c${catalog.nonce}`}
+          source={source}
+          initialTab={catalog.tab}
+          initialQuery={catalog.query}
+          active={active}
+          inert={Boolean(settingsSource)}
+          libraryIds={libraryIds}
+          reconfigured={reconfigured.sourceId === source.id ? reconfigured.count : 0}
+          onSettings={() => setSettingsId(source.id)}
+          onBack={() => setCatalog(null)}
+        />
       )}
+      {settingsSource && <SourceSettingsScreen key={settingsSource.id} source={settingsSource} onClose={closeSettings} />}
 
       <RepoManagerDialog open={dialog === 'repos'} onClose={() => setDialog(null)} />
       <SuwayomiDialog open={dialog === 'suwayomi'} onClose={() => setDialog(null)} />
@@ -323,19 +356,36 @@ interface ListState {
 }
 const EMPTY: ListState = { items: [], page: 0, hasNextPage: false, loading: false, error: null };
 
+/** For an `ErrorState` that the source's settings can solve. */
+const settingsWayOut = (onSettings: () => void) => ({
+  title: 'Revisa los ajustes de esta fuente',
+  action: (
+    <Button size="sm" variant="primary" icon={Settings} onClick={onSettings}>
+      Abrir ajustes
+    </Button>
+  ),
+});
+
 function CatalogScreen({
   source,
   initialTab,
   initialQuery,
   active,
+  inert,
   libraryIds,
+  reconfigured,
+  onSettings,
   onBack,
 }: {
   source: ExtensionMeta;
   initialTab: CatalogTab;
   initialQuery: string;
   active: boolean;
+  inert: boolean;
   libraryIds: Set<string>;
+  /** Changes when the list must be asked for again, as the source has new settings. */
+  reconfigured: number;
+  onSettings: () => void;
   onBack: () => void;
 }) {
   const { extensionHealth, openDetail, toast } = useApp();
@@ -376,7 +426,7 @@ function CatalogScreen({
     return () => {
       reqId.current++;
     };
-  }, [fetchPage, idle]);
+  }, [fetchPage, idle, reconfigured]);
 
   useEffect(() => {
     const el = sentinelRef.current;
@@ -386,8 +436,14 @@ function CatalogScreen({
     return () => io.disconnect();
   }, [active, list, fetchPage]);
 
+  const menu = [
+    ...(source.configurable ? [{ label: 'Ajustes de la fuente', onClick: onSettings }] : []),
+    ...(/^https?:/.test(source.baseUrl) ? [{ label: 'Abrir sitio web', onClick: () => void api().openExternalUrl(source.baseUrl).catch((e) => toast(errorMessage(e), 'error')) }] : []),
+  ];
+  const wayOut = source.configurable && needsSettings(list.error) ? settingsWayOut(onSettings) : undefined;
+
   return (
-    <div className="absolute inset-0 z-[7] flex flex-col bg-(--md-surface)">
+    <div className="absolute inset-0 z-[7] flex flex-col bg-(--md-surface)" inert={inert}>
       {tab === 'search' ? (
         <M3SearchBar value={query} onChange={setQuery} onSubmit={setSubmitted} onBack={onBack} autoFocus={!initialQuery} placeholder={`Buscar en ${source.name}…`} />
       ) : (
@@ -401,9 +457,7 @@ function CatalogScreen({
           onBack={onBack}
         >
           <M3IconButton icon={RefreshCw} size={20} label="Recargar" spinning={list.loading} disabled={list.loading} onClick={() => void fetchPage(1)} />
-          {/^https?:/.test(source.baseUrl) && (
-            <M3Menu items={[{ label: 'Abrir sitio web', onClick: () => void api().openExternalUrl(source.baseUrl).catch((e) => toast(errorMessage(e), 'error')) }]} />
-          )}
+          {menu.length > 0 && <M3Menu items={menu} />}
         </M3TopBar>
       )}
       <M3Tabs<CatalogTab>
@@ -420,7 +474,7 @@ function CatalogScreen({
         {idle ? (
           <p className="py-16 text-center text-[14.5px] text-(--md-on-surface-variant)">Escribe un título para buscarlo en {source.name}.</p>
         ) : list.error && list.items.length === 0 ? (
-          <ErrorState message={list.error} onRetry={() => void fetchPage(1)} />
+          <ErrorState {...wayOut} message={list.error} onRetry={() => void fetchPage(1)} />
         ) : list.items.length === 0 && (list.loading || list.page === 0) ? (
           <PosterGrid>
             {Array.from({ length: 18 }).map((_, i) => (
@@ -449,7 +503,7 @@ function CatalogScreen({
             <div ref={sentinelRef} className="h-px" />
             <div className="mt-6 flex justify-center">
               {list.error ? (
-                <ErrorState compact message={list.error} onRetry={() => void fetchPage(list.page + 1)} />
+                <ErrorState {...wayOut} compact message={list.error} onRetry={() => void fetchPage(list.page + 1)} />
               ) : (
                 list.hasNextPage && (
                   <M3Button variant="tonal" loading={list.loading} onClick={() => void fetchPage(list.page + 1)}>
@@ -471,12 +525,16 @@ function GlobalSearchScreen({
   initialQuery,
   inert,
   libraryIds,
+  reconfigured,
+  onSettings,
   onBack,
   onOpenSource,
 }: {
   initialQuery: string;
   inert: boolean;
   libraryIds: Set<string>;
+  reconfigured: Reconfigured;
+  onSettings: (sourceId: string) => void;
   onBack: () => void;
   onOpenSource: (id: string, query: string) => void;
 }) {
@@ -498,6 +556,12 @@ function GlobalSearchScreen({
     [extensions, hideNsfwSources, pinned, enabledLangs],
   );
   const { results, retry } = useMultiSearch(sources, submitted);
+  const seen = useRef(reconfigured.count);
+  useEffect(() => {
+    if (seen.current === reconfigured.count) return;
+    seen.current = reconfigured.count;
+    if (results[reconfigured.sourceId]) retry(reconfigured.sourceId);
+  }, [reconfigured, results, retry]);
 
   const rows = useMemo(() => {
     const rank = (e: ExtensionMeta) => {
@@ -560,9 +624,15 @@ function GlobalSearchScreen({
                 ) : result.status === 'error' ? (
                   <div className="flex items-center gap-2 px-4 pb-2 text-[13px] text-(--md-on-surface-variant)">
                     <span className="line-clamp-2 min-w-0 flex-1 break-words">{result.error}</span>
-                    <M3Button icon={RefreshCw} label={`Reintentar en ${source.name}`} onClick={() => retry(source.id)}>
-                      Reintentar
-                    </M3Button>
+                    {source.configurable && needsSettings(result.error) ? (
+                      <M3Button icon={Settings} label={`Abrir los ajustes de ${source.name}`} onClick={() => onSettings(source.id)}>
+                        Ajustes
+                      </M3Button>
+                    ) : (
+                      <M3Button icon={RefreshCw} label={`Reintentar en ${source.name}`} onClick={() => retry(source.id)}>
+                        Reintentar
+                      </M3Button>
+                    )}
                   </div>
                 ) : result.items.length === 0 ? (
                   <p className="px-4 pb-3 text-[13px] text-(--md-on-surface-variant)">Sin resultados</p>

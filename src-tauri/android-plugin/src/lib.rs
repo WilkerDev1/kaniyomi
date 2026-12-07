@@ -55,7 +55,9 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             commands::install_apk_extension,
             commands::uninstall_apk_extension,
             commands::list_apk_extensions,
-            commands::apk_source_call
+            commands::apk_source_call,
+            commands::get_apk_source_preferences,
+            commands::set_apk_source_preference
         ])
         .setup(|app, api| {
             #[cfg(target_os = "android")]
@@ -215,6 +217,22 @@ mod tests {
         assert!(matches!(call("", "popular"), Err(Error::EmptySourceCall)));
         assert!(matches!(call("apk-anime::a.b::1", ""), Err(Error::EmptySourceCall)));
         assert!(matches!(call("apk-anime::a.b::1", "popular"), Err(Error::UnsupportedPlatform)));
+
+        let get = |source_id: &str| block_on(installer.get_apk_source_preferences(source_id.into(), false));
+        assert!(matches!(get(" "), Err(Error::EmptySourceCall)));
+        assert!(matches!(get("apk-anime::a.b::1"), Err(Error::UnsupportedPlatform)));
+
+        let set = |source_id: &str, id: &str| {
+            let req = SetApkSourcePreferenceRequest {
+                source_id: source_id.into(),
+                id: id.into(),
+                value: json!(true),
+            };
+            block_on(installer.set_apk_source_preference(req))
+        };
+        assert!(matches!(set("", "key"), Err(Error::EmptySourceCall)));
+        assert!(matches!(set("apk-anime::a.b::1", ""), Err(Error::EmptySourceCall)));
+        assert!(matches!(set("apk-anime::a.b::1", "key"), Err(Error::UnsupportedPlatform)));
     }
 
     #[test]
@@ -282,5 +300,40 @@ mod tests {
         let call: ApkSourceCallResponse =
             serde_json::from_value(json!({ "result": [{ "url": "/1" }] })).unwrap();
         assert_eq!(call.result, json!([{ "url": "/1" }]));
+    }
+
+    #[test]
+    fn source_preferences_cross_the_bridge_unchanged() {
+        for value in [json!("https://x"), json!(["a", "b"]), json!(false), json!(30), json!(null)] {
+            let req = SetApkSourcePreferenceRequest {
+                source_id: "apk-manga::a.b::1".into(),
+                id: "address".into(),
+                value: value.clone(),
+            };
+            assert_eq!(
+                serde_json::to_value(&req).unwrap(),
+                json!({ "sourceId": "apk-manga::a.b::1", "id": "address", "value": value })
+            );
+        }
+
+        let refused = json!({
+            "accepted": false, "message": "Invalid URL",
+            "preferences": [{ "id": "address", "type": "text", "value": "" }]
+        });
+        let change: ApkSourcePreferenceChange = serde_json::from_value(refused.clone()).unwrap();
+        assert!(!change.accepted && change.message.as_deref() == Some("Invalid URL"));
+        assert_eq!(serde_json::to_value(&change).unwrap(), refused);
+
+        let open: ApkSourcePreferences = serde_json::from_value(json!({ "preferences": [] })).unwrap();
+        assert_eq!(open.preferences, json!([]));
+
+        let configurable: ApkSourceMeta = serde_json::from_value(json!({
+            "id": "apk-manga::a.b::1", "name": "Uno", "type": "manga", "lang": "all", "version": "1.6.3",
+            "baseUrl": "", "supportsLatest": true, "nsfw": false, "sourceOrigin": "apk", "apkPkg": "a.b",
+            "configurable": true
+        }))
+        .unwrap();
+        assert!(configurable.configurable);
+        assert_eq!(serde_json::to_value(&configurable).unwrap()["configurable"], json!(true));
     }
 }

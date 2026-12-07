@@ -101,6 +101,13 @@ dispatches `kaniyomi:android-back` on `window` when that function is missing or 
 the page calls `minimize_app`, which sends the app to the background. Outside Android
 `minimize_app` does nothing.
 
+## System bars
+
+The page is drawn behind the status and navigation bars. `AndroidInstaller::set_system_bars(dark)`
+gives them light icons over a dark page and dark icons over a light one. The plugin also writes their
+sizes to `--native-inset-top`, `-right`, `-bottom` and `-left` on `<html>`, because `env(safe-area-inset-*)`
+does not include the navigation bar in many WebViews. Outside Android it does nothing.
+
 ## Aniyomi / Mihon extensions
 
 Runs the APKs of Aniyomi (anime) and Mihon (manga) repositories inside Kaniyomi.
@@ -143,9 +150,29 @@ app.android_installer().uninstall_apk_extension(pkg).await?;
 A site that answers with a Cloudflare challenge fails with an error that says so: Kaniyomi does not
 solve them, see `CloudflareInterceptor`.
 
-Not supported: solving Cloudflare challenges, changing an extension's preferences (defaults are
-used), torrents, separate audio tracks, images that the extension descrambles while downloading, and
-sites without HTTPS.
+### Settings of a source
+
+A source with `configurable` has settings of its own, such as the address of a server:
+
+```rust
+let rows = app.android_installer().get_apk_source_preferences(source_id.clone(), false).await?; // SourcePreference[]
+let change = app.android_installer().set_apk_source_preference(SetApkSourcePreferenceRequest {
+    source_id, id: "address".into(), value: json!("https://example.com"),
+}).await?; // accepted, message, preferences
+```
+
+- The extension builds its screen with the real `androidx.preference`, which is never shown:
+  `SourcePreferenceScreen` describes it as JSON and applies the changes, calling the extension's
+  listeners. Values go to the `source_<id>` file, with upstream's keys and types.
+- Any change may alter other rows, so every answer brings them all. An extension may also change them
+  later, e.g. when a login ends: read them again with `refresh` set to `true`.
+- After a change the sources are created again before their next call, as if the app had restarted.
+- Opening the screen saves nothing, while upstream saves every default.
+- Supported: text, list, multiple choice, switch, checkbox, slider, category, and rows that only inform
+  or react to a tap. A `DialogPreference` of the extension's own is listed as `unsupported`.
+
+Not supported: solving Cloudflare challenges, torrents, separate audio tracks, images that the extension
+descrambles while downloading, and sites without HTTPS.
 
 The code extensions call is adapted from Aniyomi and Mihon, see [NOTICE](NOTICE). The library versions
 in `android/build.gradle.kts` are the minimum that current extensions need.

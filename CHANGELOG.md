@@ -11,6 +11,8 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y e
 ### Añadido
 
 - **Android: extensiones APK de Aniyomi y Mihon sin servidor.** Se instalan con un toque y sus fuentes funcionan dentro de Kaniyomi.
+- **Android: ajustes de cada extensión.** Dirección del servidor, usuario, calidad, idiomas y lo demás que ofrezca la extensión, desde Extensiones o desde el catálogo de la fuente. Si una fuente falla porque le falta configuración, el error lleva directamente a sus ajustes.
+- **Android: las páginas y portadas de extensiones APK se cargan con el cliente de la propia fuente**, que aplica sus cabeceras, cookies y transformaciones de imagen (por ejemplo, MANGA Plus).
 - **Android: elige dónde instalar cada extensión de manga** si usas Suwayomi: en el teléfono (funciona sin el servidor) o en Suwayomi (disponible también en el PC).
 - **Sincronización que no pierde nada**: gana el avance más reciente, lo terminado sigue terminado y las obras eliminadas no reaparecen. Solo pregunta cuando ninguna regla puede decidir.
 - **Obras de otro dispositivo**: si su fuente no está instalada, Kaniyomi usa la equivalente. Si no hay ninguna, la ficha avisa y ofrece cómo resolverlo.
@@ -21,6 +23,7 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y e
 ### Cambiado
 
 - **Android: el botón Atrás cierra una sola cosa cada vez** (diálogo, reproductor, ficha, pantalla y pestaña). En la pantalla inicial pide una segunda pulsación para salir.
+- **Android: la instalación de una extensión dice qué está haciendo**: descargar (con el tamaño, si el servidor lo indica), verificar la firma y cargar las fuentes.
 - **Comunidad rediseñada** con tres pestañas: Inicio, Amigos y Clubes.
 - La sincronización automática también trae los cambios de tus otros dispositivos.
 - Seguimiento se centra en AniList y MyAnimeList, y Explorar en fuentes y repositorios: la configuración del servidor y de Suwayomi está ahora en Sincronización.
@@ -33,6 +36,15 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y e
 - Un dispositivo con la biblioteca recién perdida recupera sus obras de la nube aunque solo tuviera una.
 - **Android: JKAnime, AnimeAV1 y WEBTOON vuelven a funcionar** (fallaban con sitios que envían varias cookies).
 - Los sitios protegidos por una comprobación de Cloudflare lo indican con un mensaje claro en lugar de un error genérico; siguen sin poder abrirse.
+- **Android: abrir una obra de una extensión de manga ya no falla** con un error al pedir a la vez sus datos y sus capítulos.
+- Android: el reproductor conserva las cookies y los valores de cabeceras repetidas de las extensiones de anime.
+- Android: las extensiones de manga que requieren Protobuf, como MANGA Plus, cargan sus catálogos.
+- **Android: Kaniyomi tiene su propio icono** en el lanzador, también con los iconos temáticos de Android 13 o posterior.
+- **Android: la hora, la batería y los botones del sistema se ven en todos los temas**, y la barra de navegación ya no queda debajo de la del sistema.
+- Sin sesión iniciada, instalar en Suwayomi aparece desactivado, con el motivo y un acceso para entrar.
+- Las vistas previas de los temas cambian al momento cuando el sistema pasa de claro a oscuro.
+- Textos con más contraste en los temas Midnight Dusk, Lavender, Nord, Teal y Monocromo.
+- Los lectores de pantalla pueden recuperar los controles ocultos del lector y del reproductor, y usar la barra de tiempo del vídeo.
 
 ### Seguridad
 

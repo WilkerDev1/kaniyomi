@@ -63,23 +63,27 @@ const AMOLED_OVERRIDE: Partial<M3ColorScheme> = {
 
 /**
  * Where Kaniyomi departs from the upstream palettes, which stay a 1:1 port. Most of these are label
- * colors below 4.5:1 (WCAG AA) on their own container.
+ * colors below 4.5:1 (WCAG AA) on their own container; `tests/theme-contrast.test.mts` checks them.
  */
 const DARK_OVERRIDE: Partial<Record<M3ThemeId, Partial<M3ColorScheme>>> = {
   // Upstream repeats `primaryContainer` here, which leaves tonal buttons without a tier of their own.
   kaniyomi: { secondaryContainer: '#5D4037', onSecondaryContainer: '#FFDBCF' },
-  midnight: { onSecondaryContainer: '#FFD9E1' },
-  lavender: { onPrimaryContainer: '#1F0057', onSecondaryContainer: '#E9DDFF' },
-  nord: { onSecondaryContainer: '#ECEFF4' },
+  // White on this pink is 4.0:1, and a darker pink would be lost on the background.
+  midnight: { onPrimary: '#14141B', onSecondary: '#14141B', onSecondaryContainer: '#FFD9E1', inversePrimary: '#F56BA2' },
+  lavender: { onPrimary: '#35007D', onSecondary: '#35007D', onPrimaryContainer: '#1F0057', onSecondaryContainer: '#E9DDFF' },
+  nord: { onSecondaryContainer: '#ECEFF4', inversePrimary: '#2F6978' },
+  teal: { onTertiaryContainer: '#E03E4E', inversePrimary: '#006D6D' },
+  monochrome: { tertiary: '#757575' },
 };
 const LIGHT_OVERRIDE: Partial<Record<M3ThemeId, Partial<M3ColorScheme>>> = {
   // Secondary text a little darker than upstream, so it stays readable on tinted cards.
   kaniyomi: { onSurfaceVariant: '#4A3B36' },
   strawberry: { onSecondaryContainer: '#FFFFFF' },
-  midnight: { onSecondaryContainer: '#3E001D' },
-  lavender: { onPrimaryContainer: '#FFFFFF', onSecondaryContainer: '#23005C' },
+  midnight: { onSecondaryContainer: '#3E001D', onTertiaryContainer: '#080400' },
+  lavender: { onPrimaryContainer: '#FFFFFF', onSecondaryContainer: '#23005C', inversePrimary: '#A882FF' },
+  nord: { inversePrimary: '#97B1D2' },
   teal: { onSecondaryContainer: '#00403F' },
-  monochrome: { onSecondaryContainer: '#000000' },
+  monochrome: { onSecondaryContainer: '#000000', tertiary: '#757575' },
 };
 
 /** Resolves the concrete scheme. `amoledBlack` only affects dark. */

@@ -152,6 +152,9 @@ pub struct ApkSourceMeta {
     /// Always `apk`.
     pub source_origin: String,
     pub apk_pkg: String,
+    /// Has settings of its own, see [`SetApkSourcePreferenceRequest`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub configurable: bool,
     /// Set when the extension is installed but cannot run. It is then its only entry, and its `id`
     /// cannot be used in [`ApkSourceCallRequest`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -220,6 +223,57 @@ pub(crate) struct ApkSourceList {
 #[derive(Debug, Deserialize)]
 pub(crate) struct ApkSourceCallResponse {
     pub result: serde_json::Value,
+}
+
+/// See [`ApkSourceList`].
+#[cfg(any(target_os = "android", test))]
+#[derive(Debug, Deserialize)]
+pub(crate) struct ApkSourcePreferences {
+    pub preferences: serde_json::Value,
+}
+
+/// Payload sent to the Kotlin `getApkSourcePreferences` command.
+#[cfg(target_os = "android")]
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GetApkSourcePreferencesRequest {
+    pub source_id: String,
+    pub refresh: bool,
+}
+
+/// Payload sent to the Kotlin `setApkSourcePreference` command.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetApkSourcePreferenceRequest {
+    /// An [`ApkSourceMeta::id`].
+    pub source_id: String,
+    /// `id` of one `SourcePreference`.
+    pub id: String,
+    /// A string, boolean, number or array of strings, like the preference's own `value`. Null runs one
+    /// of type `action`.
+    #[serde(default)]
+    pub value: serde_json::Value,
+}
+
+impl SetApkSourcePreferenceRequest {
+    pub(crate) fn validate(&self) -> crate::Result<()> {
+        if self.source_id.trim().is_empty() || self.id.is_empty() {
+            return Err(crate::Error::EmptySourceCall);
+        }
+        Ok(())
+    }
+}
+
+/// Answer of the extension. Mirrors `SourcePreferenceChange` in `shared/types.ts`.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApkSourcePreferenceChange {
+    pub accepted: bool,
+    /// Why the extension refused the value, when it says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Every setting as it is now: changing one may change others.
+    pub preferences: serde_json::Value,
 }
 
 /// Payload sent to the Kotlin `uninstallApkExtension` command.

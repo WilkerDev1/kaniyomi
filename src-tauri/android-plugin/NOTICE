@@ -1,8 +1,9 @@
 kaniyomi-android-installer
 
 The Kotlin code under android/src/main/java/eu, /mihon and /tachiyomi, and the extension loader,
-class loader and chapter number recognition under
-android/src/main/java/com/ishiroart/kaniyomi/installer/extensions, are adapted from:
+class loader, chapter number recognition and settings screen under
+android/src/main/java/com/ishiroart/kaniyomi/installer/extensions, and the helper under
+android/src/main/java/androidx/preference, are adapted from:
 
   Aniyomi  https://github.com/aniyomiorg/aniyomi
   Mihon    https://github.com/mihonapp/mihon

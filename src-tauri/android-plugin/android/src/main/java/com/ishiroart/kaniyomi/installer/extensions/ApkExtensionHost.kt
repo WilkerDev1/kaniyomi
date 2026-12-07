@@ -1,12 +1,17 @@
 package com.ishiroart.kaniyomi.installer.extensions
 
 import android.app.Application
+import android.content.Context
 import android.os.Looper
 import android.util.Log
 import eu.kanade.tachiyomi.animesource.AnimeSource
+import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
+import eu.kanade.tachiyomi.animesource.sourcePreferences
 import eu.kanade.tachiyomi.network.JavaScriptEngine
 import eu.kanade.tachiyomi.network.NetworkHelper
+import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.Source
+import eu.kanade.tachiyomi.source.sourcePreferences
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -15,13 +20,17 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.protobuf.ProtoBuf
 import org.json.JSONArray
 import org.json.JSONObject
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.addSingleton
 import java.io.File
+import java.lang.ref.WeakReference
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 
@@ -34,7 +43,14 @@ private const val ANIME_PREFIX = "apk-anime::"
 private const val MANGA_PREFIX = "apk-manga::"
 
 /** An extension whose code is running in the app. */
-private class LoadedExtension(val candidate: ApkCandidate, val sources: Map<Long, Any>)
+private class LoadedExtension(val candidate: ApkCandidate, val sources: Map<Long, Any>) {
+    /** Its settings changed. Sources may have read them when created, so they are created again. */
+    @Volatile
+    var outdated = false
+}
+
+/** The settings of the source [id] while they are on screen. */
+private class OpenPreferences(val id: String, val screen: SourcePreferenceScreen)
 
 /**
  * Runs Aniyomi (anime) and Mihon (manga) extension APKs inside the app.
@@ -48,12 +64,16 @@ internal class ApkExtensionHost private constructor(app: Application) {
     private val loader = ApkExtensionLoader(app)
     private val items = ItemStore(app)
     private val anime = AnimeCalls(items)
-    private val manga = MangaCalls(items)
+    private val images = ApkImages(items)
+    private val manga = MangaCalls(items, images)
 
     /** Guards changes to [loaded] and to the files of [loader]. */
     private val mutex = Mutex()
     private val loaded = ConcurrentHashMap<String, LoadedExtension>()
-    private val classLoaders = CopyOnWriteArrayList<ExtensionClassLoader>()
+    private val classLoaders = CopyOnWriteArrayList<WeakReference<ExtensionClassLoader>>()
+
+    @Volatile
+    private var openPreferences: OpenPreferences? = null
 
     private val scope = CoroutineScope(
         SupervisorJob() + Dispatchers.IO +
@@ -72,7 +92,13 @@ internal class ApkExtensionHost private constructor(app: Application) {
                 explicitNulls = false
             },
         )
+        registerProtoBuf()
         surviveExtensionThreads()
+    }
+
+    @OptIn(ExperimentalSerializationApi::class)
+    private fun registerProtoBuf() {
+        Injekt.addSingleton<ProtoBuf>(ProtoBuf.Default)
     }
 
     /**
@@ -103,9 +129,10 @@ internal class ApkExtensionHost private constructor(app: Application) {
     /**
      * Adds the APK at `apkPath` to Kaniyomi. Without `apkPath` it adopts the extension `pkg` that is
      * already installed as an Android app. Fails, keeping any previous version, if it cannot run or
-     * is not signed by a trusted repository.
+     * is not signed by a trusted repository. [onStage] receives `verify` and then `load`.
      */
-    suspend fun install(args: JSONObject): JSONObject = mutex.withLock {
+    suspend fun install(args: JSONObject, onStage: (String) -> Unit = {}): JSONObject = mutex.withLock {
+        onStage("verify")
         loader.recover()
         val path = args.text("apkPath")
         val wantedPkg = args.text("pkg")
@@ -142,8 +169,10 @@ internal class ApkExtensionHost private constructor(app: Application) {
             .put("lang", args.text("lang") ?: "")
             .put("version", source.info.versionName ?: args.text("version") ?: "")
             .putOpt("iconUrl", args.text("iconUrl"))
+        onStage("load")
         val extension = loader.store(source, meta) { load(it) }
         loaded[source.pkg] = extension
+        closePreferences()
         JSONObject().put("installed", true).put("sources", describe(extension))
     }
 
@@ -157,6 +186,7 @@ internal class ApkExtensionHost private constructor(app: Application) {
         if (apk.exists() && !apk.delete()) throw ApkExtensionException("No se pudo borrar la extensión $pkg")
         loader.metaFile(pkg).delete()
         loaded.remove(pkg)
+        closePreferences()
         items.forget("$ANIME_PREFIX$pkg::")
         items.forget("$MANGA_PREFIX$pkg::")
     }
@@ -173,7 +203,7 @@ internal class ApkExtensionHost private constructor(app: Application) {
         for (candidate in candidates.sortedBy { it.pkg }) {
             val entries = try {
                 val current = loaded[candidate.pkg]?.takeIf { it.candidate.fingerprint == candidate.fingerprint }
-                describe(current ?: load(candidate).also { loaded[candidate.pkg] = it })
+                describe(current?.let(::upToDate) ?: load(candidate).also { loaded[candidate.pkg] = it })
             } catch (e: Throwable) {
                 Log.e(TAG, "Cannot load ${candidate.pkg}", e)
                 val entry = describe(candidate, id = 0, name = loader.readMeta(candidate.pkg).text("name") ?: candidate.label)
@@ -190,7 +220,71 @@ internal class ApkExtensionHost private constructor(app: Application) {
             is AnimeSource -> anime.call(sourceId, source, action, params)
             is Source -> manga.call(sourceId, source, action, params)
             else -> throw ApkExtensionException("Fuente no válida: $sourceId")
+        }.also { result ->
+            if (result is JSONObject) {
+                val rows = result.optJSONArray("items")
+                images.rememberCovers(sourceId, if (rows == null) listOf(result) else List(rows.length(), rows::getJSONObject))
+            }
         }
+
+    suspend fun writeImage(sourceId: String, kind: String, key: String, file: File): JSONObject =
+        JSONObject().put("found", images.write(sourceId, findSource(sourceId), kind, key, file))
+
+    /**
+     * Settings of a source, as a `SourcePreference[]`. With [refresh], those of the screen that is
+     * already open: extensions may change them on their own, e.g. once a login has finished.
+     */
+    suspend fun sourcePreferences(context: Context, sourceId: String, refresh: Boolean): JSONArray {
+        val open = openPreferences(context, sourceId, reuse = refresh)
+        return withContext(Dispatchers.Main) {
+            if (open.screen.savedChanges()) markOutdated(sourceId)
+            open.screen.describe()
+        }
+    }
+
+    /** Changes one setting, unless the extension refuses. Returns a `SourcePreferenceChange`. */
+    suspend fun setSourcePreference(context: Context, sourceId: String, id: String, value: Any?): JSONObject {
+        val open = openPreferences(context, sourceId, reuse = true)
+        return withContext(Dispatchers.Main) {
+            val change = open.screen.change(id, value)
+            // An extension may also save a value by itself and refuse it.
+            if (open.screen.savedChanges() || change.accepted) markOutdated(sourceId)
+            JSONObject()
+                .put("accepted", change.accepted)
+                .putOpt("message", change.message)
+                .put("preferences", open.screen.describe())
+        }
+    }
+
+    /** Forgets the open settings, and with them the activity they were created with. */
+    fun closePreferences() {
+        openPreferences = null
+    }
+
+    private suspend fun openPreferences(context: Context, sourceId: String, reuse: Boolean): OpenPreferences {
+        openPreferences?.takeIf { reuse && it.id == sourceId }?.let { return it }
+        val source = findSource(sourceId)
+        val prefs = when (source) {
+            is ConfigurableSource -> source.sourcePreferences()
+            is ConfigurableAnimeSource -> source.sourcePreferences()
+            else -> throw ApkExtensionException("La fuente no tiene ajustes")
+        }
+        prefs.all // Reads the file, which the main thread should not wait for.
+        // On the main thread as upstream: extensions show toasts and create views.
+        return withContext(Dispatchers.Main) {
+            val screen = SourcePreferenceScreen(context, prefs) {
+                when (source) {
+                    is ConfigurableSource -> source.setupPreferenceScreen(it)
+                    is ConfigurableAnimeSource -> source.setupPreferenceScreen(it)
+                }
+            }
+            OpenPreferences(sourceId, screen).also { openPreferences = it }
+        }
+    }
+
+    private fun markOutdated(sourceId: String) {
+        loaded[sourceId.split("::")[1]]?.outdated = true
+    }
 
     private suspend fun findSource(sourceId: String): Any {
         val parts = sourceId.split("::")
@@ -199,8 +293,8 @@ internal class ApkExtensionHost private constructor(app: Application) {
             throw ApkExtensionException("Fuente no válida: $sourceId")
         }
         val pkg = parts[1]
-        val extension = loaded[pkg] ?: mutex.withLock {
-            loaded[pkg] ?: run {
+        val extension = loaded[pkg]?.takeUnless { it.outdated } ?: mutex.withLock {
+            loaded[pkg]?.let(::upToDate) ?: run {
                 loader.recover()
                 val candidate = loader.candidate(pkg)
                     ?: throw ApkExtensionException("La extensión $pkg no está instalada")
@@ -211,8 +305,27 @@ internal class ApkExtensionHost private constructor(app: Application) {
             ?: throw ApkExtensionException("La extensión $pkg ya no incluye esta fuente")
     }
 
+    /**
+     * Creates the sources of [extension] again if its settings changed. Upstream asks the user to
+     * restart the app for the settings that a source only reads once. Call it with [mutex] locked.
+     */
+    private fun upToDate(extension: LoadedExtension): LoadedExtension {
+        if (!extension.outdated) return extension
+        return try {
+            load(extension.candidate).also {
+                loaded[extension.candidate.pkg] = it
+                anime.closeServers("$ANIME_PREFIX${extension.candidate.pkg}::")
+            }
+        } catch (e: Throwable) {
+            // A setting may break it. The old sources are the only way back to its settings screen.
+            Log.e(TAG, "Cannot load ${extension.candidate.pkg} with its new settings", e)
+            extension.outdated = false
+            extension
+        }
+    }
+
     private fun load(candidate: ApkCandidate): LoadedExtension {
-        val sources = loader.instantiate(candidate, classLoaders::add).associateBy {
+        val sources = loader.instantiate(candidate, ::track).associateBy {
             when (it) {
                 is AnimeSource -> it.id
                 else -> (it as Source).id
@@ -222,22 +335,37 @@ internal class ApkExtensionHost private constructor(app: Application) {
         return LoadedExtension(candidate, sources)
     }
 
+    /** Weakly, as every change of settings leaves one behind. */
+    private fun track(classLoader: ExtensionClassLoader) {
+        classLoaders.removeAll { it.get() == null }
+        classLoaders.add(WeakReference(classLoader))
+    }
+
     private fun describe(extension: LoadedExtension): JSONArray {
         val result = JSONArray()
         for ((id, source) in extension.sources) {
             val entry = when (source) {
                 is AnimeSource -> describe(extension.candidate, id, source.name)
                     .put("lang", source.lang)
-                    .put("baseUrl", source.siteUrl)
+                    .put("baseUrl", orUnset { source.siteUrl })
                     .put("supportsLatest", source.supportsLatest)
                 else -> describe(extension.candidate, id, (source as Source).name)
                     .put("lang", source.lang)
-                    .put("baseUrl", source.siteUrl)
+                    .put("baseUrl", orUnset { source.siteUrl })
                     .put("supportsLatest", source.supportsLatest)
             }
+            if (source is ConfigurableSource || source is ConfigurableAnimeSource) entry.put("configurable", true)
             result.put(entry)
         }
         return result
+    }
+
+    /** A source may refuse to give its url until its settings have one, and is still listed. */
+    private inline fun orUnset(url: () -> String): String = try {
+        url()
+    } catch (e: Exception) {
+        Log.w(TAG, "Source without a url", e)
+        ""
     }
 
     /** `ExtensionMeta` of `shared/types.ts`. */
@@ -291,7 +419,7 @@ internal class ApkExtensionHost private constructor(app: Application) {
     private fun isFromExtension(error: Throwable): Boolean = try {
         generateSequence(error) { it.cause }.take(8)
             .flatMap { it.stackTrace.asSequence() }
-            .any { frame -> classLoaders.any { it.owns(frame.className) } }
+            .any { frame -> classLoaders.any { it.get()?.owns(frame.className) == true } }
     } catch (_: Throwable) {
         false
     }
@@ -299,6 +427,11 @@ internal class ApkExtensionHost private constructor(app: Application) {
     companion object {
         @Volatile
         private var instance: ApkExtensionHost? = null
+
+        /** See the member function. Does not start the host. */
+        fun closePreferences() {
+            instance?.closePreferences()
+        }
 
         fun get(app: Application): ApkExtensionHost =
             instance ?: synchronized(this) { instance ?: ApkExtensionHost(app).also { instance = it } }

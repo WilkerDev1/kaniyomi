@@ -222,6 +222,8 @@ jobs:
           if [[ ! -f src-tauri/gen/android/gradlew ]]; then
             npx tauri android init --ci --skip-targets-install
           fi
+          # `init` always writes the Tauri launcher icon.
+          cp -R src-tauri/icons/android/. src-tauri/gen/android/app/src/main/res/
       - run: npx tauri android build --apk --target aarch64 --ci
       - name: Collect unsigned ARM64 APK
         shell: bash
@@ -233,6 +235,12 @@ jobs:
           fi
           entries=$(unzip -Z1 "${apks[0]}")
           grep -Eq '^lib/arm64-v8a/[^/]+\.so$' <<< "$entries"
+          # Only the adaptive icon is an XML; the Tauri template has PNGs alone.
+          badging=$("$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "${apks[0]}")
+          if ! grep -Eq "^application-icon-[0-9]+:'[^']+\.xml'" <<< "$badging"; then
+            echo "::error::The APK does not carry the Kaniyomi launcher icon."
+            exit 1
+          fi
           if "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "${apks[0]}"; then
             echo "::error::Expected an unsigned release APK."
             exit 1

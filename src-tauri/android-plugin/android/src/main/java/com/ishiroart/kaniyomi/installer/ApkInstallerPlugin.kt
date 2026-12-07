@@ -63,12 +63,14 @@ private const val HANDLE_BACK_JS = """
  * Back button and gesture: always handed to the page, which may call `minimizeApp`. The plugin
  * never closes the activity.
  *
- * Extensions: `*ApkExtension*` and `apkSourceCall` run Aniyomi / Mihon APKs, see [ApkExtensionHost].
+ * Extensions: `*ApkExtension*`, `apkSourceCall` and `*ApkSourcePreference*` run Aniyomi / Mihon APKs,
+ * see [ApkExtensionHost].
  */
 @TauriPlugin
 class ApkInstallerPlugin(private val activity: Activity) : Plugin(activity) {
 
     private var webView = WeakReference<WebView>(null)
+    private val systemBars = SystemBars()
 
     private val backCallback = object : OnBackPressedCallback(true) {
         override fun handleOnBackPressed() {
@@ -82,11 +84,13 @@ class ApkInstallerPlugin(private val activity: Activity) : Plugin(activity) {
         super.load(webView)
         this.webView = WeakReference(webView)
         interceptBack(activity)
+        activity.runOnUiThread { systemBars.attach(webView) }
     }
 
     override fun onResume(activity: AppCompatActivity) {
         super.onResume(activity)
         interceptBack(activity)
+        systemBars.restore(activity)
     }
 
     /** The back callback needs nothing here: it is removed with the lifecycle it was added to. */
@@ -94,6 +98,7 @@ class ApkInstallerPlugin(private val activity: Activity) : Plugin(activity) {
         super.onDestroy(activity)
         // With several activities, the WebView may belong to one that is still open.
         if (webView.get()?.context === activity) webView.clear()
+        ApkExtensionHost.closePreferences()
     }
 
     /**
@@ -119,8 +124,33 @@ class ApkInstallerPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
+    /** Colors the icons of the status and navigation bars for a `dark` or light page. */
     @Command
-    fun installApkExtension(invoke: Invoke) = withExtensions(invoke) { args -> install(args) }
+    fun setSystemBars(invoke: Invoke) {
+        val dark = invoke.getArgs().getBoolean("dark", true)
+        activity.runOnUiThread {
+            systemBars.setDark(webView.get()?.context as? Activity ?: activity, dark)
+            invoke.resolve()
+        }
+    }
+
+    @Command
+    fun installApkExtension(invoke: Invoke) = withExtensions(invoke) { args ->
+        install(args) { stage -> reportInstallStage(args.optString("pkg"), stage) }
+    }
+
+    /** Same DOM event as the download progress sent by the Rust core (`ApkInstallProgress`). */
+    private fun reportInstallStage(pkg: String, stage: String) {
+        val detail = JSONObject().put("pkg", pkg).put("stage", stage)
+        val view = webView.get() ?: return
+        view.post {
+            if (!view.isAttachedToWindow) return@post
+            view.evaluateJavascript(
+                "window.dispatchEvent(new CustomEvent('kaniyomi:apk-install-progress',{detail:$detail}))",
+                null,
+            )
+        }
+    }
 
     @Command
     fun uninstallApkExtension(invoke: Invoke) = withExtensions(invoke) { args ->
@@ -135,6 +165,29 @@ class ApkInstallerPlugin(private val activity: Activity) : Plugin(activity) {
     fun apkSourceCall(invoke: Invoke) = withExtensions(invoke) { args ->
         val params = args.optJSONObject("params") ?: JSONObject()
         JSONObject().put("result", callSource(args.optString("sourceId"), args.optString("action"), params))
+    }
+
+    // Private Rust-to-Android command. No renderer permission or Rust IPC command exposes it.
+    @Command
+    fun writeApkImage(invoke: Invoke) = withExtensions(invoke) { args ->
+        val fileName = args.getString("fileName")
+        require(fileName.matches(Regex("apk-image-[A-Za-z0-9]+\\.part"))) { "Nombre de imagen temporal no válido" }
+        writeImage(
+            args.getString("sourceId"), args.getString("kind"), args.getString("key"),
+            File(activity.cacheDir, fileName),
+        )
+    }
+
+    @Command
+    fun getApkSourcePreferences(invoke: Invoke) = withExtensions(invoke) { args ->
+        val preferences = sourcePreferences(activity, args.optString("sourceId"), args.optBoolean("refresh"))
+        JSONObject().put("preferences", preferences)
+    }
+
+    @Command
+    fun setApkSourcePreference(invoke: Invoke) = withExtensions(invoke) { args ->
+        val value = args.opt("value").takeUnless { it == JSONObject.NULL }
+        setSourcePreference(activity, args.optString("sourceId"), args.optString("id"), value)
     }
 
     /** Answers [invoke] with what [block] returns, or with a message for the user if it fails. */

@@ -6,7 +6,7 @@ export function Toasts() {
   const { toasts, dismissToast } = useApp();
   return (
     // Top center: the bottom edge belongs to the FABs, the snackbars and the navigation bar.
-    <div className="pointer-events-none fixed top-[calc(env(safe-area-inset-top,0px)+12px)] left-1/2 z-[90] flex w-[min(400px,calc(100vw-24px))] -translate-x-1/2 flex-col gap-2">
+    <div className="pointer-events-none fixed top-[calc(var(--safe-top)+12px)] left-1/2 z-[90] flex w-[min(400px,calc(100vw-24px))] -translate-x-1/2 flex-col gap-2">
       {toasts.map((t) => {
         const Icon = t.tone === 'success' ? CircleCheck : t.tone === 'error' ? CircleAlert : Info;
         return (

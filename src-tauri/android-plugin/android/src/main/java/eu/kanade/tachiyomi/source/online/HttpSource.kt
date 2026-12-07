@@ -406,9 +406,6 @@ abstract class HttpSource : CatalogueSource {
 
     open suspend fun getImage(page: Page): Response = client.newCall(imageRequest(page)).awaitSuccess()
 
-    /** Kaniyomi: lets the host read the final image url and headers without downloading it. */
-    internal fun hostImageRequest(page: Page): Request = imageRequest(page)
-
     /**
      * Returns the request for getting the source image. Override only if it's needed to override
      * the url, send different headers or request method like POST.

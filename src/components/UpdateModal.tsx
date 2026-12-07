@@ -142,7 +142,7 @@ function UpdateDialog({
         className={cn(
           'relative flex w-full flex-col overflow-hidden border border-line bg-panel shadow-float',
           isMobile
-            ? 'max-h-[92dvh] animate-sheet-up rounded-t-[28px] border-b-0 pb-[env(safe-area-inset-bottom)]'
+            ? 'max-h-[92dvh] animate-sheet-up rounded-t-[28px] border-b-0 pb-(--safe-bottom)'
             : 'max-h-[88vh] max-w-[540px] animate-fade-up rounded-2xl',
         )}
       >

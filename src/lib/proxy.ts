@@ -84,7 +84,25 @@ export function buildProxyImageUrl(
 ): string {
   if (!url) return '';
   if (!proxyBaseUrl || isLocalOnly(url)) return url;
-  return `${trimBase(proxyBaseUrl)}/image?url=${encodeURIComponent(url)}&headers=${encodeProxyHeaders(headers)}&v=${imageCacheTag()}`;
+  const base = trimBase(proxyBaseUrl);
+  if (url.startsWith(`${base}/apk-image?`)) return `${url}&v=${imageCacheTag()}`;
+  return `${base}/image?url=${encodeURIComponent(url)}&headers=${encodeProxyHeaders(headers)}&v=${imageCacheTag()}`;
+}
+
+/** Android covers retain their original URLs in the library and in backups. */
+export function buildApkCoverUrl(
+  proxyBaseUrl: string,
+  token: string,
+  sourceId: string,
+  url: string,
+  headers?: Record<string, string>,
+): string {
+  const base = trimBase(proxyBaseUrl);
+  if (!/^https?:\/\//i.test(url) || url.startsWith(`${base}/apk-image?`) || isLocalOnly(url)) {
+    return buildProxyImageUrl(base, url, headers);
+  }
+  const query = new URLSearchParams({ token, source: sourceId, kind: 'cover', key: url, v: imageCacheTag() });
+  return `${base}/apk-image?${query}&headers=${encodeProxyHeaders(headers)}`;
 }
 
 export function buildProxyStreamUrl(

@@ -8,6 +8,8 @@ const COMMANDS: &[&str] = &[
     "uninstall_apk_extension",
     "list_apk_extensions",
     "apk_source_call",
+    "get_apk_source_preferences",
+    "set_apk_source_preference",
 ];
 
 fn main() {

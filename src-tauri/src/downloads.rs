@@ -122,6 +122,8 @@ struct Manager {
     state: Mutex<QueueState>,
     slots: Semaphore,
     events: Option<mpsc::UnboundedSender<DownloadTask>>,
+    #[cfg(target_os = "android")]
+    app: std::sync::OnceLock<tauri::AppHandle>,
 }
 
 pub struct DownloadManager(Arc<Manager>);
@@ -154,9 +156,19 @@ impl DownloadManager {
             state: Mutex::new(state),
             slots: Semaphore::new(2),
             events,
+            #[cfg(target_os = "android")]
+            app: std::sync::OnceLock::new(),
         });
+        #[cfg(not(target_os = "android"))]
         manager.resume();
         Self(manager)
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn resume_android(&self, app: tauri::AppHandle) {
+        if self.0.app.set(app).is_ok() {
+            self.0.resume();
+        }
     }
 
     pub fn list(&self) -> Vec<DownloadTask> {
@@ -216,6 +228,16 @@ impl DownloadManager {
         if let Some(index) = previous {
             entries.remove(index);
         }
+        #[cfg(target_os = "android")]
+        let input = {
+            let mut input = input;
+            if input.media_type == "manga" && crate::is_apk_source_id(&input.source_id) {
+                // The chapter identifies the job. The per-process page URLs stay out of queue.json.
+                input.pages = None;
+                input.headers = None;
+            }
+            input
+        };
         entries.push(QueueEntry {
             task: task.clone(),
             input: Some(input),
@@ -471,6 +493,23 @@ impl Manager {
         }
     }
 
+    #[cfg(target_os = "android")]
+    async fn refresh_apk_pages(&self, mut input: EnqueueDownloadInput) -> Result<EnqueueDownloadInput, String> {
+        use tauri::Manager as _;
+
+        if input.media_type == "manga" && crate::is_apk_source_id(&input.source_id) {
+            // Page references and their loopback credentials belong to the current process.
+            // Resolve at the point of use so queued APK chapters can resume after app restart.
+            let app = self.app.get().ok_or("Android download host is not ready")?;
+            let state = app.state::<crate::AppState>();
+            let pages = crate::apk_manga_pages(app, &state, input.source_id.clone(), input.item_url.clone()).await?;
+            input.pages = Some(serde_json::from_value(pages).map_err(|err| err.to_string())?);
+            input.headers = None;
+            validate_input(&input)?;
+        }
+        Ok(input)
+    }
+
     async fn run(&self, id: String, cancel: watch::Receiver<bool>) {
         let permit = wait_or_cancel(&cancel, async {
             self.slots
@@ -511,6 +550,17 @@ impl Manager {
             staging: &staging,
             last_event: Mutex::new(Instant::now()),
         };
+        #[cfg(target_os = "android")]
+        let result = match wait_or_cancel(&job.cancel, self.refresh_apk_pages(input)).await {
+            Ok(input) => {
+                if input.media_type == "manga" && crate::is_apk_source_id(&input.source_id) {
+                    job.progress(true, |task| task.total = input.pages.as_ref().map_or(0, |pages| pages.len() as u64));
+                }
+                job.download(input).await
+            }
+            Err(error) => Err(error),
+        };
+        #[cfg(not(target_os = "android"))]
         let result = job.download(input).await;
         let mut state = self.state.lock().unwrap();
         if let Some(entry) = state

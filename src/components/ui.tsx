@@ -372,7 +372,20 @@ export function EmptyState({
   );
 }
 
-export function ErrorState({ message, onRetry, compact }: { message: string; onRetry?: () => void; compact?: boolean }) {
+export function ErrorState({
+  title = 'Algo salió mal',
+  message,
+  onRetry,
+  action,
+  compact,
+}: {
+  title?: string;
+  message: string;
+  onRetry?: () => void;
+  /** A better way out than retrying. Goes first. */
+  action?: ReactNode;
+  compact?: boolean;
+}) {
   return (
     <div
       className={cn(
@@ -384,13 +397,18 @@ export function ErrorState({ message, onRetry, compact }: { message: string; onR
         <TriangleAlert size={20} />
       </div>
       <div className="flex max-w-lg flex-col gap-1">
-        <p className="font-display font-semibold text-bone">Algo salió mal</p>
+        <p className="font-display font-semibold text-bone">{title}</p>
         <p className="break-words font-mono text-xs leading-relaxed text-muted">{message}</p>
       </div>
-      {onRetry && (
-        <Button size="sm" variant="secondary" icon={RotateCcw} onClick={onRetry}>
-          Reintentar
-        </Button>
+      {(action || onRetry) && (
+        <div className="flex flex-wrap items-center justify-center gap-2">
+          {action}
+          {onRetry && (
+            <Button size="sm" variant="secondary" icon={RotateCcw} onClick={onRetry}>
+              Reintentar
+            </Button>
+          )}
+        </div>
       )}
     </div>
   );

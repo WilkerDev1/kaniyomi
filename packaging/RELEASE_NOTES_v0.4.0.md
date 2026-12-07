@@ -24,6 +24,8 @@ Elige el archivo de tu dispositivo (los archivos `.sig`, `.asc`, `SHA256SUMS.txt
 ### ✨ Novedades
 
 - **Extensiones APK en Android, sin servidor**: instala con un toque las extensiones de anime y manga de tus repositorios de Aniyomi y Mihon.
+- **Ajustes de cada extensión en Android**: dirección del servidor, usuario, calidad, idiomas… desde Extensiones o desde el catálogo de la fuente. Las extensiones que los necesitan, como Jellyfin, ya se pueden configurar.
+- **Las imágenes de las extensiones se cargan como lo haría la propia extensión**, para que más sitios muestren sus páginas y portadas (por ejemplo, MANGA Plus).
 - **Tú eliges dónde va cada extensión de manga**: si usas Suwayomi en Android, puedes instalarla en el teléfono o en el servidor para tenerla también en el PC.
 - **Sincronización más fiable**: gana el avance más reciente, lo terminado sigue terminado y las obras que eliminas no reaparecen. Si hace falta tu decisión, Kaniyomi te lo pregunta.
 - **Sigue en el PC lo que empezaste en el móvil**: si una obra usa una fuente que no tienes, se abre con la equivalente. Si no la hay, la ficha te dice cómo resolverlo.
@@ -42,6 +44,9 @@ Elige el archivo de tu dispositivo (los archivos `.sig`, `.asc`, `SHA256SUMS.txt
 - «Marcar como no leído» ya no se deshace al sincronizar.
 - Las extensiones instaladas en Suwayomi ya no se repiten en Disponibles.
 - En Android vuelven a funcionar JKAnime, AnimeAV1 y WEBTOON.
+- Android: Kaniyomi tiene su propio icono, y la hora y la batería se ven en todos los temas.
+- Android: al instalar una extensión se indica qué está haciendo (descargar, verificar la firma, cargar las fuentes).
+- Textos con más contraste en varios temas.
 - Los sitios protegidos por una comprobación de Cloudflare lo dicen con claridad (siguen sin poder abrirse).
 
 ### 🔒 Seguridad

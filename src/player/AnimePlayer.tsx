@@ -30,6 +30,7 @@ import { isTypingTarget, useStoredState } from '@/lib/hooks';
 import { looksLikeHls } from '@/lib/proxy';
 import { cn } from '@/lib/cn';
 import { formatNumber, formatTime } from '@/lib/format';
+import { useSystemBars } from '@/lib/systemBars';
 import { getPreferences, nativePlayerOptions, pickSubtitleTrack, PLAYER_SPEEDS, usePreferences, type Preferences } from '@/lib/preferences';
 import { Spinner } from '@/components/ui';
 import { IconArrowBack, IconCheck, IconClose, M3BottomSheet, M3Button, M3IconButton, M3ListItem, M3SectionHeader, M3Tabs } from '@/components/m3';
@@ -80,6 +81,7 @@ function pickPreferredSource(list: VideoSource[], prefs: Pick<Preferences, 'play
 export default function AnimePlayer({ session }: { session: PlaybackSession }) {
   const { closePlayback, streamUrl, toast, isMobile, appInfo, bumpData } = useApp();
   const { media, items } = session;
+  useSystemBars(true);
   const servedBy = session.servedBy ?? media.sourceId;
   const [prefs] = usePreferences();
   const skipSecs = prefs.playerSkipIntroSec;
@@ -810,6 +812,13 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
           ) : null}
         </div>
 
+        {/* Hidden controls leave the accessibility tree; a screen reader cannot tap the picture. */}
+        {!showControls && (
+          <button type="button" tabIndex={-1} onClick={poke} className="sr-only top-4 left-4">
+            Mostrar controles
+          </button>
+        )}
+
         {gesture && <GesturePill gesture={gesture} />}
 
         {seekFlash && (
@@ -883,8 +892,8 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
             onClick={skipIntro}
             title="Saltar intro (S)"
             className={cn(
-              'm3-press m3-pop absolute right-[max(16px,env(safe-area-inset-right))] flex h-14 items-center gap-2 rounded-2xl bg-md-primary px-5 text-label-large text-md-on-primary shadow-float',
-              showControls ? 'bottom-[calc(env(safe-area-inset-bottom)+128px)]' : 'bottom-[calc(env(safe-area-inset-bottom)+32px)]',
+              'm3-press m3-pop absolute right-[max(16px,var(--safe-right))] flex h-14 items-center gap-2 rounded-2xl bg-md-primary px-5 text-label-large text-md-on-primary shadow-float',
+              showControls ? 'bottom-[calc(var(--safe-bottom)+128px)]' : 'bottom-[calc(var(--safe-bottom)+32px)]',
             )}
           >
             <FastForward size={20} fill="currentColor" />+{skipSecs}s Saltar intro
@@ -894,7 +903,7 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
         {autoNextIn !== null && hasNext && (
           <div
             className={cn(
-              'absolute bottom-[calc(env(safe-area-inset-bottom)+128px)] flex animate-slide-in-right flex-col gap-3 rounded-[28px] bg-md-surface-container p-5 shadow-float',
+              'absolute bottom-[calc(var(--safe-bottom)+128px)] flex animate-slide-in-right flex-col gap-3 rounded-[28px] bg-md-surface-container p-5 shadow-float',
               isMobile ? 'inset-x-4' : 'right-6 w-[340px]',
             )}
           >
@@ -915,7 +924,7 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
         <header
           inert={!showControls}
           className={cn(
-            'absolute inset-x-0 top-0 flex items-center bg-gradient-to-b from-black/85 via-black/50 to-transparent pt-[calc(env(safe-area-inset-top)+4px)] pr-[max(4px,env(safe-area-inset-right))] pb-10 pl-[max(4px,env(safe-area-inset-left))] transition-[translate,opacity] duration-300 ease-m3-standard',
+            'absolute inset-x-0 top-0 flex items-center bg-gradient-to-b from-black/85 via-black/50 to-transparent pt-[calc(var(--safe-top)+4px)] pr-[max(4px,var(--safe-right))] pb-10 pl-[max(4px,var(--safe-left))] transition-[translate,opacity] duration-300 ease-m3-standard',
             !showControls && '-translate-y-4 opacity-0',
           )}
         >
@@ -937,7 +946,7 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
         <div
           inert={!showControls || wantsNative}
           className={cn(
-            'absolute inset-x-0 bottom-0 flex flex-col bg-gradient-to-t from-black/90 via-black/60 to-transparent pt-12 pr-[max(12px,env(safe-area-inset-right))] pb-[calc(env(safe-area-inset-bottom)+8px)] pl-[max(12px,env(safe-area-inset-left))] transition-[translate,opacity] duration-300 ease-m3-standard',
+            'absolute inset-x-0 bottom-0 flex flex-col bg-gradient-to-t from-black/90 via-black/60 to-transparent pt-12 pr-[max(12px,var(--safe-right))] pb-[calc(var(--safe-bottom)+8px)] pl-[max(12px,var(--safe-left))] transition-[translate,opacity] duration-300 ease-m3-standard',
             (!showControls || wantsNative) && 'translate-y-4 opacity-0',
             wantsNative && 'invisible',
           )}
@@ -1033,7 +1042,7 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
         <aside
           aria-label="Episodios"
           className={cn(
-            'flex animate-slide-in-right flex-col bg-md-surface-container pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)]',
+            'flex animate-slide-in-right flex-col bg-md-surface-container pt-(--safe-top) pr-(--safe-right) pb-(--safe-bottom)',
             isMobile ? 'absolute inset-y-0 right-0 z-10 w-[86%] max-w-[380px] rounded-l-[28px] shadow-float' : 'w-[360px] shrink-0',
           )}
         >
@@ -1198,6 +1207,15 @@ function SeekBar({
   return (
     <div
       ref={ref}
+      // The arrow keys already seek from anywhere in the player.
+      role="slider"
+      tabIndex={0}
+      aria-label="Posición"
+      aria-valuemin={0}
+      aria-valuemax={valid ? Math.round(duration) : 0}
+      aria-valuenow={valid ? Math.round(shown * duration) : 0}
+      aria-valuetext={valid ? `${formatTime(shown * duration)} de ${formatTime(duration)}` : 'Sin cargar'}
+      aria-disabled={!valid}
       className="relative flex h-10 cursor-pointer touch-none items-center"
       onPointerDown={(e) => {
         if (!valid) return;

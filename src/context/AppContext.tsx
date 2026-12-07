@@ -21,7 +21,7 @@ import type {
 } from '@shared/types';
 import { api, errorMessage, hasDesktopBridge, onProgressSaved } from '@/lib/api';
 import { handleProgressSaved, PROVIDER_LABEL, trackerErrorMessage } from '@/lib/trackerStore';
-import { buildProxyImageUrl, buildProxyStreamUrl } from '@/lib/proxy';
+import { buildApkCoverUrl, buildProxyImageUrl, buildProxyStreamUrl } from '@/lib/proxy';
 import { sortItemsAsc } from '@/lib/format';
 import { getPreferences, usePreference } from '@/lib/preferences';
 import { suwayomiTokenFor, useSocial } from '@/lib/socialClient';
@@ -347,19 +347,22 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const extensionById = useCallback((id: string) => extMap.get(id), [extMap]);
 
   const proxyBaseUrl = appInfo?.proxyBaseUrl ?? '';
+  const apkImageToken = appInfo?.apkImageToken;
   const imageUrl = useCallback(
     (url: string | undefined, headers?: Record<string, string>, sourceId?: string) => {
       if (!url) return '';
       // Saved entries that reach us without headers (sync server, shares, old rows) may carry
       // `undefined` or an empty object: both fall back to a Referer derived from the source.
-      let h = headers && Object.keys(headers).length > 0 ? headers : undefined;
-      if (!h && sourceId) {
-        const ext = extMap.get(sourceId);
-        if (ext?.baseUrl) h = { Referer: `${ext.baseUrl.replace(/\/+$/, '')}/` };
+      const ext = sourceId ? extMap.get(sourceId) : undefined;
+      const h = headers && Object.keys(headers).length > 0
+        ? headers
+        : ext?.baseUrl ? { Referer: `${ext.baseUrl.replace(/\/+$/, '')}/` } : undefined;
+      if (proxyBaseUrl && apkImageToken && sourceId && ext?.sourceOrigin === 'apk' && ext.enabled !== false) {
+        return buildApkCoverUrl(proxyBaseUrl, apkImageToken, sourceId, url, h);
       }
       return buildProxyImageUrl(proxyBaseUrl, url, h);
     },
-    [proxyBaseUrl, extMap],
+    [proxyBaseUrl, extMap, apkImageToken],
   );
   const streamUrl = useCallback(
     (url: string, headers?: Record<string, string>) => buildProxyStreamUrl(proxyBaseUrl, url, headers),

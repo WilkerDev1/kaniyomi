@@ -53,6 +53,11 @@ impl<R: Runtime> AndroidInstaller<R> {
         Ok(())
     }
 
+    /// Does nothing: only Android draws the page behind the system bars.
+    pub fn set_system_bars(&self, _dark: bool) -> crate::Result<()> {
+        Ok(())
+    }
+
     /// Always fails with [`crate::Error::UnsupportedPlatform`] ("Android only").
     pub async fn install_apk_extension(
         &self,
@@ -80,6 +85,27 @@ impl<R: Runtime> AndroidInstaller<R> {
         &self,
         req: ApkSourceCallRequest,
     ) -> crate::Result<serde_json::Value> {
+        req.validate()?;
+        Err(crate::Error::UnsupportedPlatform)
+    }
+
+    /// Always fails with [`crate::Error::UnsupportedPlatform`] ("Android only").
+    pub async fn get_apk_source_preferences(
+        &self,
+        source_id: String,
+        _refresh: bool,
+    ) -> crate::Result<serde_json::Value> {
+        if source_id.trim().is_empty() {
+            return Err(crate::Error::EmptySourceCall);
+        }
+        Err(crate::Error::UnsupportedPlatform)
+    }
+
+    /// Always fails with [`crate::Error::UnsupportedPlatform`] ("Android only").
+    pub async fn set_apk_source_preference(
+        &self,
+        req: SetApkSourcePreferenceRequest,
+    ) -> crate::Result<ApkSourcePreferenceChange> {
         req.validate()?;
         Err(crate::Error::UnsupportedPlatform)
     }

@@ -25,6 +25,8 @@ export interface M3ListItemProps {
   divider?: boolean;
   /** Lines the text up with rows that do have an icon. */
   inset?: boolean;
+  /** Shows texts written by others in full, with their line breaks, instead of cutting them. */
+  wrap?: boolean;
   className?: string;
 }
 
@@ -43,6 +45,7 @@ export function M3ListItem({
   selected,
   divider,
   inset,
+  wrap,
   className,
 }: M3ListItemProps) {
   const isSwitch = checked !== undefined;
@@ -53,8 +56,10 @@ export function M3ListItem({
     <>
       {leading ?? (Icon && <Icon size={24} className="shrink-0 text-md-primary" />)}
       <span className={cn('flex min-w-0 flex-1 flex-col', inset && !leading && !Icon && 'pl-10')}>
-        <span className="line-clamp-2 text-body-large break-words text-md-on-surface">{title}</span>
-        {subtitle && <span className="line-clamp-3 text-[13px] leading-[18px] break-words text-md-on-surface-variant">{subtitle}</span>}
+        <span className={cn('text-body-large break-words text-md-on-surface', !wrap && 'line-clamp-2')}>{title}</span>
+        {subtitle && (
+          <span className={cn('text-[13px] leading-[18px] break-words text-md-on-surface-variant', wrap ? 'whitespace-pre-line' : 'line-clamp-3')}>{subtitle}</span>
+        )}
       </span>
       {trailing && !trailingOutside && <span className="flex shrink-0 items-center text-body-medium text-md-on-surface-variant">{trailing}</span>}
       {isSwitch && <M3SwitchVisual checked={checked} />}

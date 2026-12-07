@@ -32,7 +32,14 @@ private fun describeKnown(e: Throwable): String? = when (e) {
         else -> "El sitio respondió con un error HTTP ${e.code}"
     }
     is UnknownHostException -> "No se pudo encontrar el sitio. Revisa tu conexión (${e.message})"
-    is UnknownServiceException -> "Android bloqueó la conexión con el sitio: ${e.message}"
+    is UnknownServiceException ->
+        if (e.message.orEmpty().startsWith("CLEARTEXT")) {
+            // Typically a server at home, whose address the user types in the settings of the source.
+            "Kaniyomi no se conecta a direcciones http://, que viajan sin cifrar. " +
+                "Si es tu propio servidor, pon su dirección https:// en los ajustes de la fuente"
+        } else {
+            "Android bloqueó la conexión con el sitio: ${e.message}"
+        }
     is ConnectException -> "No se pudo conectar con el sitio: ${e.message}"
     is SSLException -> "Falló la conexión segura con el sitio: ${e.message}"
     is InterruptedIOException -> "El sitio tardó demasiado en responder"

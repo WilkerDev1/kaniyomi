@@ -16,7 +16,7 @@ import org.json.JSONObject
  */
 internal class ItemStore(context: Context) : SQLiteOpenHelper(context, "apk_extensions.db", null, 1) {
 
-    enum class Kind { MEDIA, ITEM }
+    enum class Kind { MEDIA, ITEM, COVER }
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(

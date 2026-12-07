@@ -490,7 +490,7 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
           )}
 
           {/* pb-28 + safe area: the last row scrolls clear of the FAB. */}
-          <div className="relative mx-auto max-w-[1100px] pb-[calc(env(safe-area-inset-bottom,0px)+7rem)]">
+          <div className="relative mx-auto max-w-[1100px] pb-[calc(var(--safe-bottom)+7rem)]">
             {/* Hero */}
             <div className="flex gap-4 px-4 pt-20 md:gap-6 md:px-6">
               <Cover
@@ -657,14 +657,14 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
           icon={Play}
           label={started ? 'Continuar' : 'Empezar'}
           onClick={() => launch(next)}
-          className="bottom-[calc(env(safe-area-inset-bottom,0px)+16px)] right-[max(116px,calc(50%-68px))]"
+          className="bottom-[calc(var(--safe-bottom)+16px)] right-[max(116px,calc(50%-68px))]"
         />
       )}
       {missing && missingNotice > 0 && (
         <Snackbar
           message={lookup.data?.status === 'deferred' ? 'Suwayomi no responde' : 'Fuente no encontrada'}
           action={lookup.data?.status === 'deferred' ? { label: 'Reintentar', onClick: retrySource } : { label: 'Resolver', onClick: solveMissing }}
-          className={showFab ? 'bottom-[calc(env(safe-area-inset-bottom)+84px)]' : 'bottom-[calc(env(safe-area-inset-bottom)+12px)]'}
+          className={showFab ? 'bottom-[calc(var(--safe-bottom)+84px)]' : 'bottom-[calc(var(--safe-bottom)+12px)]'}
         />
       )}
 

@@ -13,6 +13,7 @@ import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { useAsync } from '@/lib/hooks';
 import { mirrorBackendSettings, usePreferences, type Preferences } from '@/lib/preferences';
 import { useSocial } from '@/lib/socialClient';
+import { useM3Theme } from '@/theme/m3Themes';
 import { ProfileStudio } from '@/components/social/ProfileStudio';
 import { CategoriesView } from './CategoriesView';
 import { DownloadsView } from './DownloadsView';
@@ -55,6 +56,8 @@ function useSettingsCtx(open: (s: SettingsSection) => void): SettingsCtx {
   const app = useApp();
   const { settings, updateSettings, toast, dataVersion } = app;
   const [prefs, setPrefs] = usePreferences();
+  // Apariencia paints its previews light or dark: with «Sistema», that changes without any preference changing.
+  useM3Theme();
   // Read by Sincronización while it builds its list.
   useSocial();
   useSyncState();

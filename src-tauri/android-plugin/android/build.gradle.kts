@@ -24,6 +24,8 @@ android {
     testOptions {
         // The unit tests run on the JVM, where OkHttp only calls android.util.Log.
         unitTests.isReturnDefaultValues = true
+        // Robolectric: androidx.preference reads the resources it ships.
+        unitTests.isIncludeAndroidResources = true
     }
 
     compileOptions {
@@ -89,4 +91,6 @@ dependencies {
     implementation("org.nanohttpd:nanohttpd:2.3.1")
 
     testImplementation("junit:junit:4.13.2")
+    // Only for the tests that need real Android classes (@RunWith(RobolectricTestRunner::class)).
+    testImplementation("org.robolectric:robolectric:4.14.1")
 }

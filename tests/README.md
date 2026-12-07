@@ -34,6 +34,23 @@ It runs `packages/mobile-runtime/proxyFetch.ts` against a fake `POST /fetch`, wi
 drops `Set-Cookie` as browsers do. Responses with several cookies must not fail, and extensions must be
 able to read each cookie.
 
+## Source settings (offline, ~1 s)
+
+```sh
+npx tsx tests/source-settings.test.mts
+```
+
+Which errors of a source lead to its settings screen, and which rows that screen draws.
+
+## Theme contrast (offline, ~1 s)
+
+```sh
+npx tsx tests/theme-contrast.test.mts
+```
+
+Every text / background role pair of every theme must reach 4.5:1 (WCAG AA) in dark, pure black and
+light. It also checks that the first-paint colors in `src/index.css` match the default theme.
+
 ## 3. Production smoke test (live, read-only, ~1 s)
 
 ```sh

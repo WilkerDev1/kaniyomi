@@ -1,6 +1,6 @@
 ## Default Permission
 
-Allows checking the unknown-sources permission and launching the system APK installer for in-app updates, playing videos in the native player, minimizing the app, and installing and running Aniyomi / Mihon extensions.
+Allows checking the unknown-sources permission and launching the system APK installer for in-app updates, playing videos in the native player, minimizing the app, and installing, configuring and running Aniyomi / Mihon extensions.
 
 #### This default permission set includes the following:
 
@@ -13,6 +13,8 @@ Allows checking the unknown-sources permission and launching the system APK inst
 - `allow-uninstall-apk-extension`
 - `allow-list-apk-extensions`
 - `allow-apk-source-call`
+- `allow-get-apk-source-preferences`
+- `allow-set-apk-source-preference`
 
 ## Permission Table
 
@@ -71,6 +73,32 @@ Enables the can_request_package_installs command without any pre-configured scop
 <td>
 
 Denies the can_request_package_installs command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`kaniyomi-android-installer:allow-get-apk-source-preferences`
+
+</td>
+<td>
+
+Enables the get_apk_source_preferences command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`kaniyomi-android-installer:deny-get-apk-source-preferences`
+
+</td>
+<td>
+
+Denies the get_apk_source_preferences command without any pre-configured scope.
 
 </td>
 </tr>
@@ -227,6 +255,32 @@ Enables the player_capabilities command without any pre-configured scope.
 <td>
 
 Denies the player_capabilities command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`kaniyomi-android-installer:allow-set-apk-source-preference`
+
+</td>
+<td>
+
+Enables the set_apk_source_preference command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`kaniyomi-android-installer:deny-set-apk-source-preference`
+
+</td>
+<td>
+
+Denies the set_apk_source_preference command without any pre-configured scope.
 
 </td>
 </tr>

@@ -67,6 +67,13 @@ impl<R: Runtime> AndroidInstaller<R> {
             .map_err(Into::into)
     }
 
+    /// Light icons in the status and navigation bars when the page behind them is `dark`.
+    pub fn set_system_bars(&self, dark: bool) -> crate::Result<()> {
+        self.0
+            .run_mobile_plugin("setSystemBars", serde_json::json!({ "dark": dark }))
+            .map_err(Into::into)
+    }
+
     /// Adds an Aniyomi or Mihon extension APK to Kaniyomi and returns its sources. If the APK cannot
     /// run it fails with a message for the user, and a version installed before is kept.
     ///
@@ -119,5 +126,57 @@ impl<R: Runtime> AndroidInstaller<R> {
             .run_mobile_plugin_async("apkSourceCall", req)
             .await?;
         Ok(res.result)
+    }
+
+    /// Writes the source image into a temporary file owned by the Rust proxy.
+    pub async fn write_apk_image(
+        &self,
+        source_id: &str,
+        kind: &str,
+        key: &str,
+        file_name: &str,
+    ) -> crate::Result<bool> {
+        #[derive(serde::Deserialize)]
+        struct ImageResult {
+            found: bool,
+        }
+        let result: ImageResult = self.0.run_mobile_plugin_async(
+            "writeApkImage",
+            serde_json::json!({ "sourceId": source_id, "kind": kind, "key": key, "fileName": file_name }),
+        ).await?;
+        Ok(result.found)
+    }
+
+    /// Settings of a source whose [`ApkSourceMeta::configurable`] is set, as a `SourcePreference[]` of
+    /// `shared/types.ts`. `refresh` reads again the ones opened last, which the extension may have
+    /// changed by itself.
+    pub async fn get_apk_source_preferences(
+        &self,
+        source_id: String,
+        refresh: bool,
+    ) -> crate::Result<serde_json::Value> {
+        if source_id.trim().is_empty() {
+            return Err(crate::Error::EmptySourceCall);
+        }
+        let res: ApkSourcePreferences = self
+            .0
+            .run_mobile_plugin_async(
+                "getApkSourcePreferences",
+                GetApkSourcePreferencesRequest { source_id, refresh },
+            )
+            .await?;
+        Ok(res.preferences)
+    }
+
+    /// Changes one setting of a source. The next call to the source uses it.
+    pub async fn set_apk_source_preference(
+        &self,
+        req: SetApkSourcePreferenceRequest,
+    ) -> crate::Result<ApkSourcePreferenceChange> {
+        req.validate()?;
+        self.0
+            .run_mobile_plugin_async("setApkSourcePreference", req)
+            .await
+            .map_err(Into::into)
     }
 }

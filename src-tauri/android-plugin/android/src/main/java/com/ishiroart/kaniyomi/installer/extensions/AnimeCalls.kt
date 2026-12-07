@@ -33,6 +33,11 @@ internal class AnimeCalls(private val items: ItemStore) {
     /** Local servers of the sources that rewrite their streams, kept while the app runs. */
     private val servers = ConcurrentHashMap<String, HttpServer>()
 
+    /** Stops the servers of the sources whose id starts with [prefix], which are about to be replaced. */
+    fun closeServers(prefix: String) {
+        for (id in servers.keys.filter { it.startsWith(prefix) }) servers.remove(id)?.stop()
+    }
+
     suspend fun call(sourceId: String, source: AnimeSource, action: String, params: JSONObject): Any = when (action) {
         "popular" -> list(sourceId, source, source.getPopularAnime(params.page()))
         "latest" -> {
@@ -182,7 +187,7 @@ internal class AnimeCalls(private val items: ItemStore) {
             .put("quality", video.videoTitle.ifBlank { video.resolution?.let { "${it}p" } ?: "Video" })
             .putOpt("server", hoster.hosterName.takeIf { it.isNotBlank() && it != Hoster.NO_HOSTER_LIST })
             .put("isHls", video.videoUrl.contains("m3u8", ignoreCase = true))
-            .putOpt("headers", (video.headers ?: source.headers).toJson().takeIf { it.length() > 0 })
+            .putOpt("headers", (video.headers ?: source.headers).toVideoHeaderJson().takeIf { it.length() > 0 })
             .putOpt("subtitles", subtitles.takeIf { it.isNotEmpty() }?.toJsonArray())
     }
 
