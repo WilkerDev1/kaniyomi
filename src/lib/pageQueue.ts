@@ -1,7 +1,7 @@
 /**
- * Fills the page cache while the user reads: first the pages about to be shown, then the rest of the
- * chapter one at a time. Every page goes through the local proxy, which stores it on disk and applies
- * the limits of each host.
+ * Fills the page cache while the user reads: first the pages about to be shown, then some more, one at
+ * a time. How many more depends on the reading (`ReadingPace`), not on a timer. Every page goes through
+ * the local proxy, which stores it on disk and applies the limits of each host.
  */
 
 export interface PagePlan {
@@ -28,6 +28,8 @@ export class PageQueue<T> {
   private readonly stored = new Set<string>();
   private readonly attempts = new Map<string, number>();
   private failuresInARow = 0;
+  /** A page of `later` failed: the others wait until the user moves to another page. */
+  private laterPaused = false;
   private timer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(
@@ -36,6 +38,7 @@ export class PageQueue<T> {
   ) {}
 
   update({ near, later, behind = [] }: PagePlan): void {
+    if (near[0] !== this.plan.near[0]) this.laterPaused = false;
     this.plan = { near, later, behind };
     const inMemory = new Set([...near, ...behind]);
     for (const src of this.kept.keys()) if (!inMemory.has(src)) this.kept.delete(src);
@@ -69,7 +72,7 @@ export class PageQueue<T> {
       if (next === undefined) break;
       this.start(next);
     }
-    if (this.loading.size > 0) return;
+    if (this.loading.size > 0 || this.laterPaused) return;
     const next = later.find((src) => !this.stored.has(src) && this.canTry(src));
     if (next !== undefined) this.start(next);
   }
@@ -92,6 +95,11 @@ export class PageQueue<T> {
       () => {
         if (!finish()) return;
         this.attempts.set(src, (this.attempts.get(src) ?? 0) + 1);
+        if (!this.plan.near.includes(src)) {
+          this.laterPaused = true;
+          this.pump();
+          return;
+        }
         clearTimeout(this.timer);
         this.timer = setTimeout(
           () => {
@@ -108,10 +116,48 @@ export class PageQueue<T> {
 /** «Guardar mientras lees»: the whole chapter, half of it, or only the preloaded pages. */
 export type ReaderBuffer = 'chapter' | 'half' | 'near';
 
-/** How many pages after the one on screen are worth having, at least `near`. */
+/** The most pages to have after the one on screen, at least `near`. */
 export function pagesAhead(buffer: ReaderBuffer, total: number, near: number): number {
   if (buffer === 'near') return near;
   return Math.max(near, buffer === 'half' ? Math.ceil(total / 2) : total);
+}
+
+/** Pages won with each page read, besides the one that replaces it. */
+const EXTRA_PAGES = 2;
+/** Pages that pass faster than this are being skimmed. */
+const READING_MS = 1_000;
+/** Longer moves are jumps, not reading. */
+const MAX_STEP = 4;
+
+/**
+ * How far ahead it is worth loading a chapter. The margin grows with each page read, so the requests follow
+ * the reader: stopping, skimming or jumping wins nothing beyond the nearest pages.
+ */
+export class ReadingPace {
+  private chapter = -1;
+  private page = 0;
+  /** The last page that counted as read, and when. */
+  private mark = { page: 0, at: 0 };
+  private limit = 0;
+
+  /** Returns the last page worth having. `end` is the last of the nearest ones, which never have to be won. */
+  moveTo(chapter: number, page: number, end: number, now: number): number {
+    const step = page - this.page;
+    if (chapter !== this.chapter || Math.abs(step) > MAX_STEP || page < this.mark.page - MAX_STEP) {
+      this.mark = { page, at: now };
+      this.limit = end;
+    } else if (step > 0 && page > this.mark.page) {
+      const read = page - this.mark.page;
+      if (now - this.mark.at >= read * READING_MS) {
+        this.mark = { page, at: now };
+        this.limit += Math.min(read, MAX_STEP) + EXTRA_PAGES;
+      }
+    }
+    this.chapter = chapter;
+    this.page = page;
+    this.limit = Math.max(this.limit, end);
+    return this.limit;
+  }
 }
 
 /** Loads with an `<img>`, like the reader: the proxy only gives some images to image requests. */

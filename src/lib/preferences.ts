@@ -113,7 +113,7 @@ export interface Preferences {
   tapZones: TapZones;
   volumeKeysNav: boolean;
   readerPreload: 2 | 4 | 6 | 8;
-  /** What is stored beyond `readerPreload`, little by little. */
+  /** The most that is stored beyond `readerPreload`, as the user reads. */
   readerBuffer: ReaderBuffer;
   /** In a long strip, the next chapter follows without stopping. */
   readerContinuous: boolean;
