@@ -28,6 +28,7 @@ import { api, errorMessage } from '@/lib/api';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { useAsync } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
+import { useSwipeTabs } from '@/lib/swipeTabs';
 import { formatCount } from '@/lib/format';
 import { usePreference, usePreferences, type LibraryDisplayMode, type LibrarySort } from '@/lib/preferences';
 import { Cover } from '@/components/Cover';
@@ -202,6 +203,8 @@ export function LibraryView({ active, mediaType, downloadedOnly, onManageCategor
     // Braces matter: newer Chromium returns a Promise from scrollTo, which React would take as a cleanup.
     scroller.current?.scrollTo({ top: 0 });
   }, [tab, type]);
+  const selectTab = (v: string) => categoryStore.set({ ...categoryStore.get(), [type]: v });
+  const swipe = useSwipeTabs({ ref: scroller, values: showTabs ? tabs.map((t) => t.value) : [], value: tab, onChange: selectTab });
 
   /* ───── actions ───── */
   const open = useStable((e: LibraryEntry) => openDetail({ sourceId: e.sourceId, url: e.url, seed: seedOf(e) }));
@@ -240,7 +243,7 @@ export function LibraryView({ active, mediaType, downloadedOnly, onManageCategor
   const gridStyle = columns > 0 ? { gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))` } : undefined;
 
   return (
-    <div style={M3_VARS} className="relative flex h-full flex-col bg-(--m-surface) font-sans text-(--m-on-surface)">
+    <div style={M3_VARS} className="relative flex h-full flex-col overflow-x-clip bg-(--m-surface) font-sans text-(--m-on-surface)">
       {onlyDownloaded && (
         <p className="shrink-0 bg-(--m-tertiary) px-4 py-1 text-center text-[12px] leading-4 font-medium text-(--m-on-tertiary)">Solo descargados</p>
       )}
@@ -292,7 +295,7 @@ export function LibraryView({ active, mediaType, downloadedOnly, onManageCategor
           label="Categorías"
           value={tab}
           options={tabs}
-          onChange={(v) => categoryStore.set({ ...categoryStore.get(), [type]: v })}
+          onChange={selectTab}
         />
       )}
 
@@ -306,7 +309,7 @@ export function LibraryView({ active, mediaType, downloadedOnly, onManageCategor
         </div>
       )}
 
-      <div ref={scroller} className="k-scroll min-h-0 flex-1 overflow-y-auto">
+      <div ref={scroller} {...swipe} className="k-scroll min-h-0 flex-1 overflow-x-hidden overflow-y-auto">
         {library.error ? (
           <KaomojiEmpty face="(>_<)" title={`No se pudo leer la biblioteca: ${library.error}`}>
             <M3Button icon={RotateCw} onClick={library.reload}>

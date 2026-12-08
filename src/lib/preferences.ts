@@ -13,6 +13,7 @@
 import { useCallback, useSyncExternalStore } from 'react';
 import type { AppSettings, NativePlayRequest } from '@shared/types';
 import { normalizeTs } from './format';
+import type { ReaderBuffer } from './pageQueue';
 
 /* ───────────────────────── types ───────────────────────── */
 
@@ -112,6 +113,10 @@ export interface Preferences {
   tapZones: TapZones;
   volumeKeysNav: boolean;
   readerPreload: 2 | 4 | 6 | 8;
+  /** What is stored beyond `readerPreload`, little by little. */
+  readerBuffer: ReaderBuffer;
+  /** In a long strip, the next chapter follows without stopping. */
+  readerContinuous: boolean;
   readerHideHudOnOpen: boolean;
 
   /* Reproductor · interno */
@@ -237,6 +242,8 @@ export const DEFAULT_PREFERENCES: Preferences = {
   tapZones: 'default',
   volumeKeysNav: false,
   readerPreload: 4,
+  readerBuffer: 'chapter',
+  readerContinuous: true,
   readerHideHudOnOpen: false,
 
   playerBackend: 'auto',
@@ -312,6 +319,12 @@ export const READER_BACKGROUNDS: Array<{ value: ReaderBackground; label: string;
   { value: 'auto', label: 'Automático', color: 'linear-gradient(135deg, #202125 50%, #ffffff 50%)' },
 ];
 
+export const READER_BUFFERS: Array<{ value: ReaderBuffer; label: string }> = [
+  { value: 'chapter', label: 'Capítulo completo' },
+  { value: 'half', label: 'Medio capítulo' },
+  { value: 'near', label: 'Solo las precargadas' },
+];
+
 export const PLAYER_SPEEDS = [0.75, 1, 1.25, 1.5, 1.75, 2] as const;
 
 /** Minimum poster width (px) per density → used by `PosterGrid`. */
@@ -345,6 +358,7 @@ const ENUMS: { [K in keyof Preferences]?: ReadonlyArray<Preferences[K]> } = {
   readerScale: ['fit-width', 'fit-height', 'original', 'smart'],
   tapZones: ['default', 'l-shaped', 'kindle', 'edge', 'disabled'],
   readerPreload: [2, 4, 6, 8],
+  readerBuffer: ['chapter', 'half', 'near'],
   playerBackend: ['auto', 'native', 'webview'],
   playerOrientation: ['landscape', 'sensor', 'portrait'],
   playerQuality: ['auto', '1080p', '720p', '480p'],

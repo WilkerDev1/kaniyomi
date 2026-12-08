@@ -330,7 +330,7 @@ export function MigrateView({ mediaType, active = true }: { mediaType: MediaType
 function TitlesScreen({ group, onBack, onPick }: { group: SourceGroup; onBack: () => void; onPick: (e: LibraryEntry) => void }) {
   const entries = useMemo(() => [...group.entries].sort((a, b) => a.title.localeCompare(b.title, 'es')), [group.entries]);
   return (
-    <div className="absolute inset-0 z-[5] flex flex-col bg-(--md-surface)">
+    <div data-no-tab-swipe className="absolute inset-0 z-[5] flex flex-col bg-(--md-surface)">
       <M3TopBar title={group.name} subtitle="Elige el título que quieres migrar" onBack={onBack} />
       <div className="k-scroll min-h-0 flex-1 overflow-y-auto">
         <ul className="mx-auto w-full max-w-[920px] pb-10">
@@ -409,7 +409,7 @@ function TargetScreen({ entry, from, library, onBack }: { entry: LibraryEntry; f
   const noun = entry.type === 'anime' ? 'episodios' : 'capítulos';
 
   return (
-    <div className="absolute inset-0 z-[5] flex flex-col bg-(--md-surface)">
+    <div data-no-tab-swipe className="absolute inset-0 z-[5] flex flex-col bg-(--md-surface)">
       <M3SearchBar value={query} onChange={setQuery} onSubmit={(q) => q && setSubmitted(q)} onBack={onBack} autoFocus={false} placeholder="Buscar en las fuentes instaladas…" />
       <div className="k-scroll min-h-0 flex-1 overflow-y-auto border-t border-(--md-outline-variant) pb-10">
         <div className="flex items-center gap-4 px-4 py-4">

@@ -66,6 +66,14 @@ npx tsx tests/host-guard.test.mts
 
 Verifies per-host concurrency, rate limits, `Retry-After` (seconds & HTTP-date), `X-RateLimit-Retry-After`, Cloudflare/challenge detection, and loopback/LAN exemptions.
 
+## Reader page cache, tab swipes & skip intro (offline, ~1 s)
+
+```sh
+npx tsx tests/reader-player.test.mts
+```
+
+Order, parallel loads, retries and cancellations of the page queue, when a finger movement changes tab, and when the player offers to skip the intro.
+
 ## Theme contrast (offline, ~1 s)
 
 ```sh

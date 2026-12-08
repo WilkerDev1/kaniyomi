@@ -52,6 +52,7 @@ import { useApkInstallStage } from '@/lib/apkInstall';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { useAsync, useDismiss } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
+import { useSwipeTabs } from '@/lib/swipeTabs';
 import { formatCount, hashHue, hostOf } from '@/lib/format';
 import { usePreference, usePreferences } from '@/lib/preferences';
 import { cooldownExplanation, formatPause, healthLabel, stripCooldownPrefix } from '@/lib/sourceHealth';
@@ -2248,10 +2249,14 @@ function SuwayomiDialogBody({ onClose }: { onClose: () => void }) {
 
 /* ═════════════════════ Standalone screen ═════════════════════ */
 
+const EXTENSION_TABS: readonly MediaType[] = ['anime', 'manga'];
+
 export function ExtensionsView({ active, onBack }: { active: boolean; onBack?: () => void }) {
   const { mode, navigate, isMobile, toast, pingingHealth, pingAllExtensions, extensions } = useApp();
   const installer = useExtensionInstaller();
   const [tab, setTab] = useState<MediaType>(mode === 'manga' ? 'manga' : 'anime');
+  const panelRef = useRef<HTMLDivElement>(null);
+  const swipe = useSwipeTabs({ ref: panelRef, values: EXTENSION_TABS, value: tab, onChange: setTab });
   const [query, setQuery] = useState<string | null>(null);
   const [dialog, setDialog] = useState<'langs' | 'repos' | 'suwayomi' | null>(null);
   const filterActive = useLangFilterActive();
@@ -2259,7 +2264,7 @@ export function ExtensionsView({ active, onBack }: { active: boolean; onBack?: (
   const settingsSource = settingsId ? extensions.find((e) => e.id === settingsId) : undefined;
 
   return (
-    <div className="relative isolate flex h-full flex-col bg-(--md-surface) text-(--md-on-surface)" inert={!active}>
+    <div className="relative isolate flex h-full flex-col overflow-x-clip bg-(--md-surface) text-(--md-on-surface)" inert={!active}>
       <div className="flex min-h-0 flex-1 flex-col" inert={Boolean(settingsSource)}>
         {query !== null ? (
           <M3SearchBar value={query} onChange={setQuery} onBack={() => setQuery(null)} placeholder="Buscar extensiones…" />
@@ -2288,7 +2293,7 @@ export function ExtensionsView({ active, onBack }: { active: boolean; onBack?: (
             { value: 'manga', label: 'Extensiones Manga' },
           ]}
         />
-        <div key={tab} className="k-scroll min-h-0 flex-1 overflow-y-auto">
+        <div key={tab} ref={panelRef} {...swipe} className="k-scroll min-h-0 flex-1 overflow-y-auto">
           <ExtensionsPanel
             mediaType={tab}
             query={query ?? ''}

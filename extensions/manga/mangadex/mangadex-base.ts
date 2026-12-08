@@ -122,7 +122,7 @@ export abstract class MangaDexBaseSource extends KaniyomiMangaSource {
   /** Honest API-client UA — see the note at the top of the file. */
   override get defaultHeaders(): Record<string, string> {
     return {
-      'User-Agent': 'Kaniyomi/0.4.1 (desktop manga reader; MangaDex API v5 client)',
+      'User-Agent': 'Kaniyomi/0.4.2 (desktop manga reader; MangaDex API v5 client)',
       Referer: `${this.baseUrl}/`,
       Accept: 'application/json',
     };
@@ -131,7 +131,7 @@ export abstract class MangaDexBaseSource extends KaniyomiMangaSource {
   /** Headers required for MangaDex covers & MD@Home pages (honest UA avoids browser verification). */
   protected get imageHeaders(): Record<string, string> {
     return {
-      'User-Agent': 'Kaniyomi/0.4.1 (desktop manga reader; MangaDex API v5 client)',
+      'User-Agent': 'Kaniyomi/0.4.2 (desktop manga reader; MangaDex API v5 client)',
       Referer: `${this.baseUrl}/`,
     };
   }

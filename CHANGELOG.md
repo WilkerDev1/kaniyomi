@@ -6,6 +6,25 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y e
 
 ## [Sin publicar]
 
+## [0.4.2] - 2026-12-08
+
+### Añadido
+
+- **Capítulos continuos en el lector.** En modo vertical, el siguiente capítulo aparece al seguir bajando, sin la pantalla de «Fin del capítulo». Viene activado y se cambia en los ajustes del propio lector o en Ajustes → Lector.
+- **El lector guarda el capítulo mientras lees.** Carga primero las páginas más cercanas y después, de una en una, el resto del capítulo. Elige entre el capítulo entero, la mitad o solo las páginas cercanas.
+- **Desliza el dedo para cambiar de categoría** en la Biblioteca, Explorar, el catálogo de cada fuente y Extensiones.
+
+### Cambiado
+
+- El siguiente capítulo se prepara antes de terminar el actual, también al leer página a página.
+- Una página que falla se vuelve a pedir sola, hasta tres intentos y con esperas cada vez más largas.
+
+### Corregido
+
+- **«Saltar intro» ya no se queda en pantalla todo el episodio.** Solo aparece al principio, se oculta con los controles y desaparece al usarlo. También en el reproductor de Android.
+- **Linux: la pantalla ya no parpadea en negro al saltar por la línea de tiempo** en el reproductor integrado. Mantener pulsada una flecha agrupa los saltos en lugar de pedir decenas por segundo.
+- Las páginas que ya están cargadas se muestran al instante, sin el indicador de carga ni el fundido.
+
 ## [0.4.1] - 2026-12-07
 
 ### Añadido
@@ -163,7 +182,8 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y e
 - SQLite integrado y TLS con rustls: no hacen falta libsqlite3 ni OpenSSL del sistema.
 - Guía de desarrollo de extensiones y auditoría de Aniyomi con la hoja de ruta hacia Rust.
 
-[Sin publicar]: https://github.com/WilkerDev1/kaniyomi/compare/v0.4.1...HEAD
+[Sin publicar]: https://github.com/WilkerDev1/kaniyomi/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/WilkerDev1/kaniyomi/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/WilkerDev1/kaniyomi/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/WilkerDev1/kaniyomi/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/WilkerDev1/kaniyomi/compare/v0.2.0...v0.3.0

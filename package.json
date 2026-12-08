@@ -1,6 +1,6 @@
 {
   "name": "kaniyomi",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "Kaniyomi — Desktop Manga Reader & Anime Player (Rust + Tauri v2, Linux & Windows) with Mihon/Aniyomi-compatible extension architecture",
   "author": "WilkerDev1",
   "license": "Apache-2.0",

@@ -1,4 +1,4 @@
-import { READER_BACKGROUNDS } from '@/lib/preferences';
+import { READER_BACKGROUNDS, READER_BUFFERS } from '@/lib/preferences';
 import { choice, group, numberChoice, toggle, type ScreenDef } from './model';
 
 const READER_PREFIXES = ['kaniyomi:reader.mode.', 'kaniyomi:reader.dir.'];
@@ -50,7 +50,9 @@ export const readerScreen: ScreenDef = {
       toggle(ctx, 'readerHideHudOnOpen', 'Ocultar los controles al abrir', 'Toca el centro o pulsa H para mostrarlos.'),
     ]),
     group('Lectura', [
-      numberChoice(ctx, 'readerPreload', 'Páginas precargadas', [2, 4, 6, 8], (n) => `${n} páginas`, { subtitle: 'Más páginas, lectura más fluida y más consumo de red.' }),
+      toggle(ctx, 'readerContinuous', 'Capítulos continuos', 'En tira larga, el siguiente capítulo aparece al terminar el actual, sin parar.'),
+      numberChoice(ctx, 'readerPreload', 'Páginas precargadas', [2, 4, 6, 8], (n) => `${n} páginas`, { subtitle: 'Las que están listas al instante al pasar de página.' }),
+      choice(ctx, 'readerBuffer', 'Guardar mientras lees', READER_BUFFERS, { keywords: 'caché cache cola red datos' }),
     ]),
     group('Navegación', [
       choice(ctx, 'tapZones', 'Zonas de toque', [

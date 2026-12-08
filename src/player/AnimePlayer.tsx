@@ -36,10 +36,11 @@ import { Spinner } from '@/components/ui';
 import { IconArrowBack, IconCheck, IconClose, M3BottomSheet, M3Button, M3IconButton, M3ListItem, M3SectionHeader, M3Tabs } from '@/components/m3';
 import { M3Chip } from '@/views/ExtensionsView';
 import { withAppLockSuspended } from '@/views/settings/AppLock';
+import { offersSkipIntro, useSeek } from './seeking';
 
 type SheetTab = 'server' | 'subs' | 'speed';
-/** With the controls hidden, «Saltar intro» is still offered during the first minutes of an episode. */
-const INTRO_WINDOW_SECS = 240;
+/** With the controls hidden, «Saltar intro» goes away after this long. */
+const INTRO_PEEK_MS = 8_000;
 /** A horizontal drag across the whole screen moves this many seconds. */
 const SWIPE_SEEK_SECS = 90;
 const DRAG_THRESHOLD = 12;
@@ -129,6 +130,10 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
   const mounted = useRef(true);
 
   const videoRef = useRef<HTMLVideoElement>(null);
+  const frameRef = useRef<HTMLCanvasElement>(null);
+  const seeker = useSeek(videoRef, frameRef);
+  /** Where «Saltar intro» was used in this episode. */
+  const [skippedAt, setSkippedAt] = useState<number | null>(null);
   const trackRefs = useRef<Array<HTMLTrackElement | null>>([]);
   const pendingSeek = useRef<number>(session.startPosition ?? 0);
   const epRef = useRef(episode);
@@ -175,8 +180,9 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
     const d = v.duration;
     if (!Number.isFinite(d) || d <= 0) return;
     lastSave.current = Date.now();
-    void saveProgress(ep, v.currentTime, d, completedRef.current || isWatched(v.currentTime, d, getPreferences().playerMarkWatchedPercent));
-  }, [saveProgress]);
+    const at = seeker.position();
+    void saveProgress(ep, at, d, completedRef.current || isWatched(at, d, getPreferences().playerMarkWatchedPercent));
+  }, [saveProgress, seeker]);
 
   /* ───── Fetch video servers for the current episode ───── */
   useEffect(() => {
@@ -190,6 +196,7 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
     setSources([]);
     setSubUrls([]);
     setAutoNextIn(null);
+    setSkippedAt(null);
     setTime(0);
     setDuration(0);
     setBufferedEnd(0);
@@ -231,6 +238,7 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
           hls.startLoad();
         } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRetries < 2) {
           mediaRetries++;
+          seeker.hold();
           hls.recoverMediaError();
         } else {
           setPlayError(`HLS: ${data.details}${data.response?.code ? ` (HTTP ${data.response.code})` : ''}`);
@@ -246,11 +254,12 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
     video.play().catch(() => undefined);
 
     return () => {
+      seeker.reset();
       if (hls) hls.destroy();
       video.removeAttribute('src');
       video.load();
     };
-  }, [source, streamUrl, attachKey, wantsNative]);
+  }, [source, streamUrl, attachKey, wantsNative, seeker]);
 
   /* ───── Subtitles → blob URLs (avoids cross-origin <track> issues) ───── */
   useEffect(() => {
@@ -415,20 +424,24 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
     else v.pause();
   }, []);
 
+  const seekTo = useCallback(
+    (t: number) => {
+      seeker.seek(t);
+      setTime(t);
+    },
+    [seeker],
+  );
+
   const seekBy = useCallback((delta: number) => {
     const v = videoRef.current;
     if (!v || !Number.isFinite(v.duration)) return;
-    v.currentTime = Math.max(0, Math.min(v.duration - 0.5, v.currentTime + delta));
-  }, []);
+    seekTo(Math.max(0, Math.min(v.duration - 0.5, seeker.position() + delta)));
+  }, [seekTo, seeker]);
 
-  const skipIntro = useCallback(() => seekBy(skipSecs), [seekBy, skipSecs]);
-
-  const seekTo = useCallback((t: number) => {
-    const v = videoRef.current;
-    if (!v) return;
-    v.currentTime = t;
-    setTime(t);
-  }, []);
+  const skipIntro = useCallback(() => {
+    setSkippedAt(seeker.position());
+    seekBy(skipSecs);
+  }, [seekBy, skipSecs, seeker]);
 
   const close = useCallback(() => {
     saveNow();
@@ -447,12 +460,12 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
 
   const switchSource = useCallback(
     (i: number) => {
-      const v = videoRef.current;
-      if (v && Number.isFinite(v.currentTime) && v.currentTime > 1) pendingSeek.current = v.currentTime;
+      const at = seeker.position();
+      if (at > 1) pendingSeek.current = at;
       setSrcIdx(i);
       setSheet(null);
     },
-    [],
+    [seeker],
   );
 
   /* ───── Controls auto-hide ───── */
@@ -662,7 +675,7 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
   const onTimeUpdate = () => {
     const v = videoRef.current;
     if (!v) return;
-    setTime(v.currentTime);
+    setTime(seeker.position());
     const d = v.duration;
     if (!Number.isFinite(d) || d <= 0) return;
     if (!completedRef.current && isWatched(v.currentTime, d, watchedPercent)) {
@@ -715,8 +728,15 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
   const VolumeIcon = muted || volume === 0 ? VolumeX : volume < 0.5 ? Volume1 : Volume2;
 
   const ready = Boolean(source) && !playError && !listError && autoNextIn === null;
-  const canSkipIntro = ready && !wantsNative && duration > skipSecs * 2 && time < duration - skipSecs;
-  const inIntro = time > 3 && time < INTRO_WINDOW_SECS;
+  const canSkipIntro = ready && !wantsNative && offersSkipIntro(time, duration, skipSecs, skippedAt);
+  const [introPeek, setIntroPeek] = useState(false);
+  const inIntro = canSkipIntro && time > 3;
+  useEffect(() => {
+    setIntroPeek(inIntro);
+    if (!inIntro) return;
+    const t = window.setTimeout(() => setIntroPeek(false), INTRO_PEEK_MS);
+    return () => window.clearTimeout(t);
+  }, [inIntro, epIdx]);
   const overlayButton = 'k-media-bar m3-press rounded-full text-md-on-surface! before:inset-0! after:inset-0!';
 
   return (
@@ -727,7 +747,7 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
         if (a instanceof HTMLButtonElement) a.blur();
       }}
       className={cn(
-        'k-media fixed inset-0 z-50 flex animate-fade-in overflow-hidden bg-black select-none',
+        'k-media k-over-video fixed inset-0 z-50 flex animate-fade-in overflow-hidden bg-black select-none',
         `k-subs-${prefs.playerSubtitleSize}`,
         prefs.subtitleBold && 'k-subs-bold',
       )}
@@ -750,7 +770,11 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
             saveNow();
           }}
           onWaiting={() => setBuffering(true)}
-          onPlaying={() => setBuffering(false)}
+          onPlaying={() => {
+            setBuffering(false);
+            seeker.settled();
+          }}
+          onSeeked={seeker.settled}
           onCanPlay={() => setBuffering(false)}
           onLoadedMetadata={onLoadedMetadata}
           onDurationChange={() => setDuration(videoRef.current?.duration ?? 0)}
@@ -779,6 +803,8 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
             />
           ))}
         </video>
+        {/* The last frame, while WebKitGTK has none to show. */}
+        <canvas ref={frameRef} aria-hidden className="pointer-events-none absolute inset-0 h-full w-full bg-black object-contain" style={{ visibility: 'hidden' }} />
 
         {/* A webview cannot change the backlight: dimming is a veil over the picture, never fully black. */}
         {brightness < 1 && <div className="pointer-events-none absolute inset-0 bg-black" style={{ opacity: (1 - brightness) * 0.85 }} />}
@@ -886,7 +912,7 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
           </div>
         )}
 
-        {canSkipIntro && (showControls || inIntro) && !gesture && (
+        {canSkipIntro && (showControls || introPeek) && !gesture && (
           <button
             type="button"
             onClick={skipIntro}
