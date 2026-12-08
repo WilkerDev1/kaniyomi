@@ -5,7 +5,7 @@
  */
 import assert from 'node:assert/strict';
 import { mock } from 'node:test';
-import { pagesAhead, PageQueue } from '../src/lib/pageQueue.ts';
+import { pagesAhead, PageQueue, ReadingPace } from '../src/lib/pageQueue.ts';
 import { swipeAxis, swipeStep } from '../src/lib/swipeTabs.ts';
 import { offersSkipIntro } from '../src/player/seeking.ts';
 
@@ -89,6 +89,44 @@ function fakeNetwork() {
   }
   assert.deepEqual(net.active(), ['good']);
   assert.deepEqual(net.asked, ['bad', 'bad', 'bad', 'good']);
+}
+
+// A background page that fails is not retried on a timer: it waits until the user turns the page.
+{
+  const net = fakeNetwork();
+  const later = ['bad', 'good'];
+  net.queue.update({ near: ['p0'], later });
+  await net.answer('p0');
+  await net.answer('bad', 'fail');
+  mock.timers.tick(60_000);
+  net.queue.update({ near: ['p0'], later });
+  assert.deepEqual(net.active(), []);
+  net.queue.update({ near: ['p1'], later });
+  await net.answer('p1');
+  assert.deepEqual(net.active(), ['bad']);
+}
+
+// Reading wins pages. Waiting, skimming, going back and jumping do not.
+{
+  const pace = new ReadingPace();
+  const at = (page: number, now: number, chapter = 0) => pace.moveTo(chapter, page, page + 4, now);
+  assert.equal(at(0, 0), 4);
+  assert.equal(at(1, 5_000), 7);
+  assert.equal(at(1, 60_000), 7, 'waiting');
+  assert.equal(at(2, 61_000), 10);
+  for (const page of [3, 4, 5, 6]) assert.equal(at(page, 61_000 + page * 50), 10, 'skimming');
+  assert.equal(at(7, 61_400), 11, 'skimming past the margin');
+  assert.equal(at(6, 70_000), 11, 'going back');
+  assert.equal(at(50, 90_000), 54, 'jumping ahead');
+  assert.equal(at(3, 95_000), 7, 'jumping back');
+  assert.equal(at(0, 99_000, 1), 4, 'another chapter');
+}
+{
+  // Page by page back to the start of a margin won long ago.
+  const pace = new ReadingPace();
+  let limit = 0;
+  for (let page = 20; page >= 15; page--) limit = pace.moveTo(0, page, page + 4, (20 - page) * 5_000);
+  assert.equal(limit, 19);
 }
 
 assert.equal(pagesAhead('near', 100, 4), 4);

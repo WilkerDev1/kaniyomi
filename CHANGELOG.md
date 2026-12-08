@@ -11,13 +11,13 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y e
 ### Añadido
 
 - **Capítulos continuos en el lector.** En modo vertical, el siguiente capítulo aparece al seguir bajando, sin la pantalla de «Fin del capítulo». Viene activado y se cambia en los ajustes del propio lector o en Ajustes → Lector.
-- **El lector guarda el capítulo mientras lees.** Carga primero las páginas más cercanas y después, de una en una, el resto del capítulo. Elige entre el capítulo entero, la mitad o solo las páginas cercanas.
+- **El lector guarda el capítulo mientras lees.** Carga las páginas más cercanas y adelanta unas pocas más con cada página que lees. Si te paras, deja de pedir páginas al sitio. Elige hasta dónde llega: el capítulo entero, la mitad o solo las páginas cercanas.
 - **Desliza el dedo para cambiar de categoría** en la Biblioteca, Explorar, el catálogo de cada fuente y Extensiones.
 
 ### Cambiado
 
 - El siguiente capítulo se prepara antes de terminar el actual, también al leer página a página.
-- Una página que falla se vuelve a pedir sola, hasta tres intentos y con esperas cada vez más largas.
+- Una página cercana que falla se vuelve a pedir sola, hasta tres intentos y con esperas cada vez más largas.
 
 ### Corregido
 

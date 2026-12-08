@@ -152,6 +152,8 @@ Valores del núcleo Rust, por host:
 
 Además, el proxy `/image` evita trabajo repetido: dos peticiones simultáneas de la misma imagen se resuelven con una sola descarga, y un `404` o `410` se recuerda 60 s (`MISSING_IMAGE_TTL`).
 
+**El lector pide páginas al ritmo de la lectura**, no con un temporizador ([pageQueue.ts](../src/lib/pageQueue.ts)). Carga las páginas cercanas, hasta 3 a la vez, y con cada página leída repone una y adelanta 2 más, de una en una. Pararse, hojear deprisa o saltar con la barra no adelanta nada más allá de las cercanas. Si falla una página adelantada, la cola espera a que el usuario cambie de página. Una pausa fija entre páginas se descartó: baja la velocidad, pero sigue descargando un capítulo que quizá nadie lea.
+
 ### 4.2 Qué provoca una pausa
 
 | Señal | Motivo | Duración |

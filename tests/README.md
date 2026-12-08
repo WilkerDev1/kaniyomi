@@ -72,7 +72,7 @@ Verifies per-host concurrency, rate limits, `Retry-After` (seconds & HTTP-date),
 npx tsx tests/reader-player.test.mts
 ```
 
-Order, parallel loads, retries and cancellations of the page queue, when a finger movement changes tab, and when the player offers to skip the intro.
+Order, parallel loads, retries and cancellations of the page queue, how far ahead it loads as the user reads, when a finger movement changes tab, and when the player offers to skip the intro.
 
 ## Theme contrast (offline, ~1 s)
 
