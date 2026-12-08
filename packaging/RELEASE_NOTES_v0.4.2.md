@@ -24,14 +24,14 @@ Elige el archivo de tu dispositivo (los archivos `.sig`, `.asc`, `SHA256SUMS.txt
 ### ✨ Novedades
 
 - **Capítulos continuos**: en modo vertical sigues bajando y empieza el siguiente capítulo. Si prefieres parar al final de cada uno, desactívalo en los ajustes del lector.
-- **El capítulo se guarda mientras lees**: las páginas cercanas primero y el resto después, a su ritmo. Puedes elegir el capítulo entero, la mitad o solo las páginas cercanas.
+- **El capítulo se guarda mientras lees**: las páginas cercanas primero y unas pocas más con cada página que lees. Si te paras, deja de pedir. Puedes elegir hasta dónde llega: el capítulo entero, la mitad o solo las páginas cercanas. Para leer sin conexión, usa Descargar.
 - **Desliza el dedo para cambiar de categoría** en la Biblioteca, Explorar, el catálogo de cada fuente y Extensiones.
 
 ### 🐛 Correcciones
 
 - **«Saltar intro» ya no se queda en pantalla**: solo aparece al principio del episodio y desaparece al usarlo, también en Android.
 - **Linux: sin parpadeos en negro al saltar por la línea de tiempo** en el reproductor integrado.
-- Las páginas que ya están cargadas aparecen al instante y las que fallan se reintentan solas.
+- Las páginas que ya están cargadas aparecen al instante y las cercanas que fallan se reintentan solas.
 
 <details>
 <summary>🔐 Verificación criptográfica (avanzado)</summary>

@@ -52,7 +52,7 @@ export const readerScreen: ScreenDef = {
     group('Lectura', [
       toggle(ctx, 'readerContinuous', 'Capítulos continuos', 'En tira larga, el siguiente capítulo aparece al terminar el actual, sin parar.'),
       numberChoice(ctx, 'readerPreload', 'Páginas precargadas', [2, 4, 6, 8], (n) => `${n} páginas`, { subtitle: 'Las que están listas al instante al pasar de página.' }),
-      choice(ctx, 'readerBuffer', 'Guardar mientras lees', READER_BUFFERS, { keywords: 'caché cache cola red datos' }),
+      choice(ctx, 'readerBuffer', 'Guardar mientras lees', READER_BUFFERS, { subtitle: 'Hasta dónde se adelanta la carga a medida que pasas páginas.', keywords: 'caché cache cola red datos' }),
     ]),
     group('Navegación', [
       choice(ctx, 'tapZones', 'Zonas de toque', [

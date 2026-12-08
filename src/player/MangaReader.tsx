@@ -20,7 +20,7 @@ import { api, errorMessage } from '@/lib/api';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { toggleChapterBookmark, useBookmarks } from '@/lib/bookmarks';
 import { isTypingTarget, useStoredState } from '@/lib/hooks';
-import { loadPageImage, pagesAhead, PageQueue } from '@/lib/pageQueue';
+import { loadPageImage, pagesAhead, PageQueue, ReadingPace } from '@/lib/pageQueue';
 import { cn } from '@/lib/cn';
 import { formatNumber } from '@/lib/format';
 import { useSystemBars } from '@/lib/systemBars';
@@ -297,7 +297,7 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
     [chapterIdx, persist],
   );
 
-  /* ───── Page cache: the next pages at once, the rest of the chapter little by little ───── */
+  /* ───── Page cache: the next pages at once, the rest of the chapter as it is read ───── */
   const preloadCount = prefs.readerPreload;
   /** Pages showing an error, and how many times the queue has got each one after that. */
   const failing = useRef(new Set<string>());
@@ -309,6 +309,7 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
         if (failing.current.delete(src)) setRecoveries((prev) => ({ ...prev, [src]: (prev[src] ?? 0) + 1 }));
       }),
   );
+  const [pace] = useState(() => new ReadingPace());
   const pageLoaded = (src: string, size: PageSize) => {
     sizes.current.set(src, size);
     failing.current.delete(src);
@@ -320,8 +321,10 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
     const near = [...rest, ...following].slice(0, visible + preloadCount);
     const onDisk = pages.length > 0 && isOfflineFileUrl(pages[0].imageUrl);
     const ahead = onDisk ? 0 : pagesAhead(savesData() ? 'near' : prefs.readerBuffer, pages.length, preloadCount);
-    queue.update({ near, later: rest.slice(near.length, visible + ahead), behind: pages.slice(Math.max(0, page - 2), page).map(srcOf) });
-  }, [queue, segments, pages, chapterIdx, page, lastVisible, srcOf, preloadCount, prefs.readerBuffer]);
+    const limit = pages.length > 0 ? pace.moveTo(chapterIdx, page, lastVisible + preloadCount, performance.now()) : 0;
+    const later = rest.slice(near.length, Math.max(0, Math.min(visible + ahead, limit - page + 1)));
+    queue.update({ near, later, behind: pages.slice(Math.max(0, page - 2), page).map(srcOf) });
+  }, [queue, pace, segments, pages, chapterIdx, page, lastVisible, srcOf, preloadCount, prefs.readerBuffer]);
   useEffect(() => () => queue.stop(), [queue]);
 
   /* ───── Vertical scroll sync ───── */
