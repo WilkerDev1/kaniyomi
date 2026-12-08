@@ -581,6 +581,8 @@ button.m3-state-layer.rounded-lg:active:not(:disabled) {
 @media (hover: hover) {
   /* Blur only where it is cheap: phones repaint the whole page under the bar on every scroll. */
   .k-media-bar { background: rgb(22 20 24 / 0.72); backdrop-filter: blur(16px); }
+  /* Never over a video: WebKitGTK flashes black when it blurs what the GPU decodes, e.g. under the time bubble. */
+  .k-over-video .k-media-bar { background: rgb(22 20 24 / 0.82); backdrop-filter: none; }
 }
 
 /* Expressive slider: thick track, thin handle, gap between both */

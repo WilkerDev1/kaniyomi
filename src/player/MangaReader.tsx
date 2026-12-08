@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type ReactNode, type TouchEvent as ReactTouchEvent } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type ReactNode, type TouchEvent as ReactTouchEvent } from 'react';
 import {
   Bookmark,
   BookmarkCheck,
@@ -20,11 +20,13 @@ import { api, errorMessage } from '@/lib/api';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { toggleChapterBookmark, useBookmarks } from '@/lib/bookmarks';
 import { isTypingTarget, useStoredState } from '@/lib/hooks';
+import { loadPageImage, pagesAhead, PageQueue } from '@/lib/pageQueue';
 import { cn } from '@/lib/cn';
 import { formatNumber } from '@/lib/format';
 import { useSystemBars } from '@/lib/systemBars';
 import {
   READER_BACKGROUNDS,
+  READER_BUFFERS,
   resolveReaderBackground,
   usePreferences,
   type Preferences,
@@ -45,11 +47,33 @@ interface Snapshot {
   completed: boolean;
 }
 
+/** A loaded chapter. Several in a row make up a continuous strip. */
+interface Segment {
+  chapterIdx: number;
+  pages: MangaPageImage[];
+  loadedAt: number;
+}
+
+interface PageSize {
+  width: number;
+  height: number;
+}
+
+const NO_PAGES: MangaPageImage[] = [];
+/** The next chapter is asked for when this many pages, or fewer, are left. */
+const NEXT_CHAPTER_PAGES = 5;
+/** Some sources sign their image links for a quarter of an hour. */
+const PAGES_TTL_MS = 10 * 60_000;
+
 const ZOOM_MIN = 60;
 const ZOOM_MAX = 150;
 /** Height / width from which a page is a strip: fitting it whole would make it unreadable. */
 const STRIP_RATIO = 2.4;
 const SWIPE_DISTANCE = 56;
+
+const isStrip = (size: PageSize | undefined) => Boolean(size && size.height > size.width * STRIP_RATIO);
+/** Data saver of the system or browser. */
+const savesData = () => Boolean((navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData);
 
 /** Inline style for a page image according to «Método de ampliación». */
 function fitStyle(scale: ReaderScale, zoom: number, mode: ReaderModePref, strip: boolean, spreadCount = 1): CSSProperties {
@@ -99,12 +123,17 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
   const background = resolveReaderBackground(prefs.readerBackground);
   const onLight = isLightColor(background);
 
+  /** The chapter on screen. On a continuous strip it changes while scrolling. */
   const [chapterIdx, setChapterIdx] = useState(session.index);
   const chapter = items[chapterIdx];
-  const [pages, setPages] = useState<MangaPageImage[]>([]);
+  /** What was asked for explicitly: a new object loads it and discards the rest. */
+  const [opened, setOpened] = useState({ chapterIdx: session.index, start: session.startPosition ?? 0 });
+  const [segments, setSegments] = useState<Segment[]>([]);
+  const pages = segments.find((s) => s.chapterIdx === chapterIdx)?.pages ?? NO_PAGES;
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [reloadKey, setReloadKey] = useState(0);
+  /** Why the chapter after the last one loaded could not be added. */
+  const [nextError, setNextError] = useState<string | null>(null);
   const [page, setPage] = useState(0);
   const [hud, setHud] = useState(() => !prefs.readerHideHudOnOpen);
   // The controls are dark over any page background.
@@ -124,11 +153,14 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
   const [zoom, setZoomState] = useStoredState<number>('reader.zoom', 100);
   const setZoom = (z: number) => setZoomState(Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, Math.round(z / 5) * 5)));
 
+  /** Long strip where each chapter follows the previous one. */
+  const continuous = mode === 'vertical' && prefs.readerContinuous;
+
   const stageRef = useRef<HTMLDivElement>(null);
-  const pageRefs = useRef<Array<HTMLDivElement | null>>([]);
-  const startRef = useRef<number>(session.startPosition ?? 0);
+  const pageRefs = useRef(new Map<string, HTMLDivElement>());
   const pendingScroll = useRef<number | null>(null);
-  const preloaded = useRef<Set<string>>(new Set());
+  /** Of every page seen, so that the strip keeps its height when images are unloaded and loaded again. */
+  const sizes = useRef(new Map<string, PageSize>());
   const snapRef = useRef<Snapshot | null>(null);
 
   const srcOf = useCallback((p: MangaPageImage) => imageUrl(p.imageUrl, p.headers, servedBy), [imageUrl, servedBy]);
@@ -137,22 +169,43 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
     if (chapter && !toggleChapterBookmark(media.id, chapter.url)) toast('No se pudo guardar el marcador', 'error');
   };
 
-  /* ───── Load pages for current chapter (`api()` answers with the downloaded copy when there is one) ───── */
+  /* ───── Load chapters (`api()` answers with the downloaded copy when there is one) ───── */
+  const requests = useRef(new Map<number, { at: number; pages: Promise<MangaPageImage[]> }>());
+  const fetchPages = useCallback(
+    (idx: number) => {
+      const known = requests.current.get(idx);
+      if (known && Date.now() - known.at < PAGES_TTL_MS) return known.pages;
+      const request = {
+        at: Date.now(),
+        pages: api()
+          .getMangaPages(servedBy, items[idx].url)
+          .then((list) => [...list].sort((a, b) => a.index - b.index)),
+      };
+      requests.current.set(idx, request);
+      request.pages.catch(() => requests.current.get(idx) === request && requests.current.delete(idx));
+      return request.pages;
+    },
+    [items, servedBy],
+  );
+
+  const open = useCallback((idx: number, start: number) => {
+    setChapterIdx(idx);
+    setSegments([]);
+    setLoading(true);
+    setOpened({ chapterIdx: idx, start });
+  }, []);
+
   useEffect(() => {
-    if (!chapter) return;
+    if (!items[opened.chapterIdx]) return;
     let alive = true;
     setLoading(true);
     setError(null);
-    setPages([]);
-    pageRefs.current = [];
-    api()
-      .getMangaPages(servedBy, chapter.url)
+    setNextError(null);
+    fetchPages(opened.chapterIdx)
       .then((list) => {
         if (!alive) return;
-        const sorted = [...list].sort((a, b) => a.index - b.index);
-        setPages(sorted);
-        const start = sorted.length ? Math.max(0, Math.min(startRef.current, sorted.length - 1)) : 0;
-        startRef.current = 0;
+        const start = Math.max(0, Math.min(opened.start, list.length - 1));
+        setSegments([{ chapterIdx: opened.chapterIdx, pages: list, loadedAt: Date.now() }]);
         setPage(start);
         pendingScroll.current = start;
       })
@@ -161,7 +214,7 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
     return () => {
       alive = false;
     };
-  }, [chapter, servedBy, reloadKey]);
+  }, [opened, items, fetchPages]);
 
   /* ───── Double-page spreads (cover alone, then pairs) ───── */
   const spreads = useMemo(() => {
@@ -174,6 +227,31 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
   const spreadIdx = Math.max(0, spreads.findIndex((s) => s.includes(page)));
   /** Last page on screen: the second one of a spread counts as read. */
   const lastVisible = mode === 'double' ? (spreads[spreadIdx]?.at(-1) ?? page) : page;
+
+  /* ───── Next chapter, ready before this one ends ───── */
+  const lastLoaded = segments.at(-1)?.chapterIdx ?? -1;
+  const wantsNext =
+    pages.length > 0 &&
+    chapterIdx === lastLoaded &&
+    lastLoaded + 1 < items.length &&
+    nextError === null &&
+    (continuous || mode !== 'vertical') &&
+    lastVisible >= pages.length - 1 - NEXT_CHAPTER_PAGES;
+  useEffect(() => {
+    if (!wantsNext) return;
+    const idx = lastLoaded + 1;
+    let alive = true;
+    fetchPages(idx)
+      .then((list) => {
+        if (!alive) return;
+        if (!list.length) throw new Error('Este capítulo no tiene páginas.');
+        setSegments((prev) => (prev.at(-1)?.chapterIdx === idx - 1 ? [...prev, { chapterIdx: idx, pages: list, loadedAt: Date.now() }] : prev));
+      })
+      .catch((err) => alive && setNextError(errorMessage(err)));
+    return () => {
+      alive = false;
+    };
+  }, [wantsNext, lastLoaded, fetchPages]);
 
   /* ───── Progress persistence (debounced + flush on chapter change / close) ───── */
   const persist = useCallback(
@@ -219,61 +297,91 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
     [chapterIdx, persist],
   );
 
-  /* ───── Preload upcoming pages (count from Ajustes → Lector) ───── */
+  /* ───── Page cache: the next pages at once, the rest of the chapter little by little ───── */
   const preloadCount = prefs.readerPreload;
+  /** Pages showing an error, and how many times the queue has got each one after that. */
+  const failing = useRef(new Set<string>());
+  const [recoveries, setRecoveries] = useState<Record<string, number>>({});
+  const [queue] = useState(
+    () =>
+      new PageQueue<HTMLImageElement>(loadPageImage, (src, img) => {
+        sizes.current.set(src, { width: img.naturalWidth, height: img.naturalHeight });
+        if (failing.current.delete(src)) setRecoveries((prev) => ({ ...prev, [src]: (prev[src] ?? 0) + 1 }));
+      }),
+  );
+  const pageLoaded = (src: string, size: PageSize) => {
+    sizes.current.set(src, size);
+    failing.current.delete(src);
+  };
   useEffect(() => {
-    if (!pages.length) return;
-    for (let i = page + 1; i <= Math.min(pages.length - 1, page + preloadCount); i++) {
-      const src = srcOf(pages[i]);
-      if (!preloaded.current.has(src)) {
-        preloaded.current.add(src);
-        const img = new Image();
-        img.decoding = 'async';
-        img.src = src;
-      }
-    }
-  }, [page, pages, srcOf, preloadCount]);
+    const rest = pages.slice(page).map(srcOf);
+    const following = segments.filter((s) => s.chapterIdx > chapterIdx).flatMap((s) => s.pages.slice(0, preloadCount).map(srcOf));
+    const visible = lastVisible - page + 1;
+    const near = [...rest, ...following].slice(0, visible + preloadCount);
+    const onDisk = pages.length > 0 && isOfflineFileUrl(pages[0].imageUrl);
+    const ahead = onDisk ? 0 : pagesAhead(savesData() ? 'near' : prefs.readerBuffer, pages.length, preloadCount);
+    queue.update({ near, later: rest.slice(near.length, visible + ahead), behind: pages.slice(Math.max(0, page - 2), page).map(srcOf) });
+  }, [queue, segments, pages, chapterIdx, page, lastVisible, srcOf, preloadCount, prefs.readerBuffer]);
+  useEffect(() => () => queue.stop(), [queue]);
 
   /* ───── Vertical scroll sync ───── */
-  const scrollToPage = useCallback((i: number, smooth = true) => {
-    const el = pageRefs.current[i];
+  const scrollToPage = useCallback((idx: number, i: number, smooth = true) => {
+    const el = pageRefs.current.get(`${idx}:${i}`);
     const stage = stageRef.current;
     if (el && stage) stage.scrollTo({ top: el.offsetTop - 8, behavior: smooth ? 'smooth' : 'auto' });
   }, []);
 
   useEffect(() => {
-    if (mode !== 'vertical' || pendingScroll.current === null || !pages.length) return;
+    if (pendingScroll.current === null || !pages.length) return;
     const target = pendingScroll.current;
     pendingScroll.current = null;
-    requestAnimationFrame(() => scrollToPage(target, false));
-  }, [mode, pages, scrollToPage]);
+    if (mode === 'vertical') requestAnimationFrame(() => scrollToPage(chapterIdx, target, false));
+  }, [mode, pages, chapterIdx, scrollToPage]);
 
-  // switching into vertical mode keeps your place
+  // Another layout of the strip keeps your place.
   useEffect(() => {
-    if (mode === 'vertical' && pages.length) requestAnimationFrame(() => scrollToPage(page, false));
-    else stageRef.current?.scrollTo({ top: 0, left: 0 });
+    if (mode === 'vertical' && pages.length) requestAnimationFrame(() => scrollToPage(chapterIdx, page, false));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode]);
+  }, [mode, continuous]);
+
+  // A page that was already loaded would otherwise start where the previous one was left.
+  useEffect(() => {
+    if (mode !== 'vertical') stageRef.current?.scrollTo({ top: 0, left: 0 });
+  }, [mode, chapterIdx, page]);
 
   const rafRef = useRef(0);
+  useEffect(() => () => cancelAnimationFrame(rafRef.current), []);
+  const shown = continuous ? segments : segments.filter((s) => s.chapterIdx === chapterIdx);
+
   const onStageScroll = () => {
     if (mode !== 'vertical') return;
     cancelAnimationFrame(rafRef.current);
     rafRef.current = requestAnimationFrame(() => {
       const stage = stageRef.current;
-      if (!stage || !pages.length) return;
+      const last = shown.at(-1);
+      if (!stage || !last?.pages.length) return;
+      let at = { idx: shown[0].chapterIdx, page: 0 };
       if (stage.scrollTop + stage.clientHeight >= stage.scrollHeight - 6) {
-        setPage(pages.length - 1);
-        return;
+        at = { idx: last.chapterIdx, page: last.pages.length - 1 };
+      } else {
+        const probe = stage.scrollTop + stage.clientHeight * 0.35;
+        search: for (const s of shown) {
+          for (let i = 0; i < s.pages.length; i++) {
+            const el = pageRefs.current.get(`${s.chapterIdx}:${i}`);
+            if (el && el.offsetTop > probe) break search;
+            if (el) at = { idx: s.chapterIdx, page: i };
+          }
+        }
       }
-      const probe = stage.scrollTop + stage.clientHeight * 0.35;
-      let current = 0;
-      for (let i = 0; i < pageRefs.current.length; i++) {
-        const el = pageRefs.current[i];
-        if (el && el.offsetTop <= probe) current = i;
-        else if (el) break;
+      if (at.idx > chapterIdx) {
+        // A fast scroll can skip the last page, but whatever was left behind has been read.
+        for (const s of shown) {
+          if (s.chapterIdx >= chapterIdx && s.chapterIdx < at.idx) persist({ page: s.pages.length - 1, total: s.pages.length, chapterIdx: s.chapterIdx, completed: true });
+        }
+        snapRef.current = null;
       }
-      setPage(current);
+      setChapterIdx(at.idx);
+      setPage(at.page);
     });
   };
 
@@ -289,10 +397,17 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
         persist(snapRef.current);
         snapRef.current = null;
       }
-      startRef.current = atEnd ? Number.MAX_SAFE_INTEGER : 0;
-      setChapterIdx(next);
+      const ready = segments.find((s) => s.chapterIdx === next);
+      if (ready?.pages.length && (continuous || Date.now() - ready.loadedAt < PAGES_TTL_MS)) {
+        const start = atEnd ? ready.pages.length - 1 : 0;
+        pendingScroll.current = start;
+        setChapterIdx(next);
+        setPage(start);
+      } else {
+        open(next, atEnd ? Number.MAX_SAFE_INTEGER : 0);
+      }
     },
-    [chapterIdx, items.length, persist, toast],
+    [chapterIdx, items.length, segments, continuous, open, persist, toast],
   );
 
   const goTo = useCallback(
@@ -300,9 +415,9 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
       if (!pages.length) return;
       const clamped = Math.max(0, Math.min(pages.length - 1, i));
       setPage(clamped);
-      if (mode === 'vertical') scrollToPage(clamped);
+      if (mode === 'vertical') scrollToPage(chapterIdx, clamped);
     },
-    [pages.length, mode, scrollToPage],
+    [pages.length, mode, chapterIdx, scrollToPage],
   );
 
   const next = useCallback(() => {
@@ -477,6 +592,9 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
   const fill = total > 1 ? (lastVisible / (total - 1)) * 100 : 100;
   const hasPrevChapter = chapterIdx > 0;
   const hasNextChapter = chapterIdx < items.length - 1;
+  /** Last chapter of what can be scrolled now. */
+  const stripEnd = shown.at(-1)?.chapterIdx ?? chapterIdx;
+  const hasNextAfterStrip = stripEnd < items.length - 1;
   const offline = pages.length > 0 && isOfflineFileUrl(pages[0].imageUrl);
   const chapterLabel = !chapter ? '' : chapter.number >= 0 ? `Cap. ${formatNumber(chapter.number)}` : chapter.name;
 
@@ -519,7 +637,7 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
           <div className={cn('m-auto flex max-w-md flex-col items-center gap-4 px-6 py-32 text-center', onLight && 'text-[#1d1b20]')}>
             <p className="text-title-large">No se pudieron cargar las páginas</p>
             <p className="text-body-medium break-words opacity-80">{error}</p>
-            <M3Button icon={RotateCcw} onClick={() => setReloadKey((k) => k + 1)}>
+            <M3Button icon={RotateCcw} onClick={() => open(opened.chapterIdx, opened.start)}>
               Reintentar
             </M3Button>
           </div>
@@ -530,41 +648,86 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
             className="relative mx-auto flex w-full flex-col items-center"
             style={{ maxWidth: scale === 'fit-width' || scale === 'smart' ? `${(zoom / 100) * 820}px` : undefined }}
           >
-            {pages.map((p, i) => (
-              <div
-                key={`${p.index}-${i}`}
-                ref={(el) => {
-                  pageRefs.current[i] = el;
-                }}
-                className={cn('w-full', scale === 'original' && 'flex justify-center')}
-              >
-                <PageImage
-                  src={srcOf(p)}
-                  index={i}
-                  eager={i < 3 || Math.abs(i - page) <= preloadCount}
-                  className="mx-auto block"
-                  styleFor={(strip) => fitStyle(scale, zoom, 'vertical', strip)}
-                />
-              </div>
+            {shown.map((s) => (
+              <Fragment key={s.chapterIdx}>
+                {s.chapterIdx !== shown[0].chapterIdx && <ChapterBreak from={items[s.chapterIdx - 1].name} to={items[s.chapterIdx].name} onLight={onLight} />}
+                {s.pages.map((p, i) => {
+                  const src = srcOf(p);
+                  const key = `${s.chapterIdx}:${i}`;
+                  const size = sizes.current.get(src);
+                  // Pages between this one and the one on screen, through the end of a chapter if need be.
+                  const distance =
+                    s.chapterIdx === chapterIdx ? Math.abs(i - page) : s.chapterIdx > chapterIdx ? pages.length - page + i : page + s.pages.length - i;
+                  return (
+                    <div
+                      key={key}
+                      ref={(el) => {
+                        if (el) pageRefs.current.set(key, el);
+                        return () => void pageRefs.current.delete(key);
+                      }}
+                      className={cn('w-full', scale === 'original' && 'flex justify-center')}
+                    >
+                      {Math.abs(s.chapterIdx - chapterIdx) > 1 ? (
+                        // Chapters far from this one only keep their place: their images would fill the memory.
+                        <div style={pageStyle(fitStyle(scale, zoom, 'vertical', isStrip(size)), size) ?? { height: '60vh' }} />
+                      ) : (
+                        <PageImage
+                          src={src}
+                          index={i}
+                          size={size}
+                          onSize={(loaded) => pageLoaded(src, loaded)}
+                          onError={() => failing.current.add(src)}
+                          recoveries={recoveries[src] ?? 0}
+                          eager={distance <= preloadCount}
+                          className="mx-auto block"
+                          styleFor={(strip) => fitStyle(scale, zoom, 'vertical', strip)}
+                        />
+                      )}
+                    </div>
+                  );
+                })}
+              </Fragment>
             ))}
-            <ChapterEnd
-              label={hasNextChapter ? `Siguiente: ${items[chapterIdx + 1].name}` : 'No hay más capítulos'}
-              chapterName={chapter?.name ?? ''}
-              onNext={hasNextChapter ? () => goChapter(1) : undefined}
-            />
+            {continuous && lastLoaded + 1 < items.length && !nextError ? (
+              <div className={cn('flex min-h-[50vh] flex-col items-center justify-center gap-4 py-16 text-body-medium', onLight && 'text-[#49454f]')}>
+                <Spinner size={28} />
+                Cargando {items[lastLoaded + 1].name}…
+              </div>
+            ) : (
+              <ChapterEnd
+                label={
+                  !hasNextAfterStrip
+                    ? 'No hay más capítulos'
+                    : continuous && nextError
+                      ? `No se pudo cargar ${items[stripEnd + 1].name}: ${nextError}`
+                      : `Siguiente: ${items[stripEnd + 1].name}`
+                }
+                chapterName={items[stripEnd]?.name ?? ''}
+                failed={continuous && nextError !== null}
+                onNext={!hasNextAfterStrip ? undefined : continuous && nextError ? () => setNextError(null) : () => goChapter(1)}
+              />
+            )}
           </div>
         ) : (
           <div className={cn('m-auto flex items-center justify-center', rtl && 'flex-row-reverse')}>
-            {(mode === 'single' ? [page] : (spreads[spreadIdx] ?? [])).map((i, _, shown) => (
-              <PageImage
-                key={i}
-                src={srcOf(pages[i])}
-                index={i}
-                eager
-                className="object-contain"
-                styleFor={(strip) => fitStyle(scale, zoom, mode, strip, shown.length)}
-              />
-            ))}
+            {(mode === 'single' ? [page] : (spreads[spreadIdx] ?? [])).map((i, _, spread) => {
+              const src = srcOf(pages[i]);
+              return (
+                <PageImage
+                  key={`${chapterIdx}:${i}`}
+                  src={src}
+                  index={i}
+                  size={sizes.current.get(src)}
+                  onSize={(loaded) => pageLoaded(src, loaded)}
+                  onError={() => failing.current.add(src)}
+                  recoveries={recoveries[src] ?? 0}
+                  eager
+                  whole
+                  className="object-contain"
+                  styleFor={(strip) => fitStyle(scale, zoom, mode, strip, spread.length)}
+                />
+              );
+            })}
           </div>
         )}
       </div>
@@ -757,6 +920,16 @@ function ReaderSettings({
       {mode !== 'vertical' && <ChipRow title="Sentido de lectura" options={DIR_OPTIONS} value={dir} onPick={setDir} />}
 
       <M3SectionHeader>General</M3SectionHeader>
+      {mode === 'vertical' && (
+        <div className="px-2">
+          <M3ListItem
+            title="Capítulos continuos"
+            subtitle="Al terminar un capítulo sigue el siguiente, sin parar"
+            checked={prefs.readerContinuous}
+            onCheckedChange={(readerContinuous) => setPrefs({ readerContinuous })}
+          />
+        </div>
+      )}
       <ChipRow title="Ampliación" options={SCALE_OPTIONS} value={prefs.readerScale} onPick={(readerScale) => setPrefs({ readerScale })} />
       <div className="flex items-center px-6 pt-2">
         <span className="flex-1 text-body-large">Zoom</span>
@@ -768,6 +941,7 @@ function ReaderSettings({
       </div>
       <ChipRow title="Color de fondo" options={READER_BACKGROUNDS} value={prefs.readerBackground} onPick={(readerBackground) => setPrefs({ readerBackground })} />
       <ChipRow title="Zonas de toque" options={TAP_OPTIONS} value={prefs.tapZones} onPick={(tapZones) => setPrefs({ tapZones })} />
+      <ChipRow title="Guardar mientras lees" options={READER_BUFFERS} value={prefs.readerBuffer} onPick={(readerBuffer) => setPrefs({ readerBuffer })} />
       <div className="px-2 pt-3">
         <M3ListItem title="Mostrar el número de página" checked={prefs.showPageNumber} onCheckedChange={(showPageNumber) => setPrefs({ showPageNumber })} />
         <M3ListItem title="Pasar página con las teclas de volumen" checked={prefs.volumeKeysNav} onCheckedChange={(volumeKeysNav) => setPrefs({ volumeKeysNav })} />
@@ -783,32 +957,55 @@ function ReaderSettings({
   );
 }
 
+/** `style` with the place an image of this size takes before it loads. */
+function pageStyle(style: CSSProperties, size: PageSize | undefined): CSSProperties | undefined {
+  if (!size) return undefined;
+  return { ...style, width: style.width === 'auto' && style.height === 'auto' ? size.width : style.width, aspectRatio: `${size.width} / ${size.height}` };
+}
+
 function PageImage({
   src,
   index,
+  size,
+  onSize,
+  onError,
+  recoveries,
   eager,
+  whole,
   className,
   styleFor,
 }: {
   src: string;
   index: number;
+  /** Known when the image was loaded before: it is at hand, and needs no spinner. */
+  size?: PageSize;
+  onSize: (size: PageSize) => void;
+  onError: () => void;
+  /** Grows when a page that failed here has been loaded elsewhere: shows it without asking. */
+  recoveries: number;
   eager?: boolean;
+  /** Replaces the previous page at once, without a blank moment while it is decoded. */
+  whole?: boolean;
   className?: string;
   /** Receives whether the loaded image is a long strip. */
   styleFor: (strip: boolean) => CSSProperties;
 }) {
-  const [strip, setStrip] = useState(false);
-  const style = styleFor(strip);
+  const [attempt, setAttempt] = useState(0);
+  const [state, setState] = useState<'loading' | 'ok' | 'error'>(size ? 'ok' : 'loading');
+  const [loadedSize, setLoadedSize] = useState(size);
+  const known = loadedSize ?? size;
+  const style = styleFor(isStrip(known));
   const loaded = (img: HTMLImageElement) => {
-    setStrip(img.naturalHeight > img.naturalWidth * STRIP_RATIO);
+    const natural = { width: img.naturalWidth, height: img.naturalHeight };
+    onSize(natural);
+    setLoadedSize(natural);
     setState('ok');
   };
-  const [attempt, setAttempt] = useState(0);
-  const [state, setState] = useState<'loading' | 'ok' | 'error'>('loading');
   const url = attempt && /^https?:/.test(src) ? `${src}${src.includes('?') ? '&' : '?'}retry=${attempt}` : src;
-  const [prevUrl, setPrevUrl] = useState(url);
-  if (url !== prevUrl) {
-    setPrevUrl(url);
+  const load = `${url}#${recoveries}`;
+  const [prevLoad, setPrevLoad] = useState(load);
+  if (load !== prevLoad) {
+    setPrevLoad(load);
     setState('loading');
   }
 
@@ -840,29 +1037,44 @@ function PageImage({
         src={url}
         alt={`Página ${index + 1}`}
         loading={eager ? 'eager' : 'lazy'}
-        decoding="async"
+        decoding={whole ? 'sync' : 'async'}
+        width={known?.width}
+        height={known?.height}
         draggable={false}
         ref={(el) => {
           if (el?.complete && el.naturalWidth > 0 && state === 'loading') loaded(el);
         }}
         onLoad={(e) => loaded(e.currentTarget)}
-        onError={() => setState('error')}
-        className={cn(className, state === 'loading' && 'min-h-[60vh] opacity-0', 'transition-opacity duration-300')}
-        style={style}
+        onError={() => {
+          onError();
+          setState('error');
+        }}
+        className={cn(className, state === 'loading' && 'opacity-0', state === 'loading' && !known && 'min-h-[60vh]', 'transition-opacity duration-300')}
+        style={pageStyle(style, known) ?? style}
       />
     </div>
   );
 }
 
-function ChapterEnd({ chapterName, label, onNext }: { chapterName: string; label: string; onNext?: () => void }) {
+/** Between two chapters of a continuous strip. */
+function ChapterBreak({ from, to, onLight }: { from: string; to: string; onLight: boolean }) {
+  return (
+    <div className={cn('flex w-full flex-col items-center gap-1 px-6 py-10 text-center', onLight && 'text-[#1d1b20]')}>
+      <span className="text-body-small opacity-70">Fin de {from}</span>
+      <span className="text-title-medium">{to}</span>
+    </div>
+  );
+}
+
+function ChapterEnd({ chapterName, label, failed, onNext }: { chapterName: string; label: string; failed?: boolean; onNext?: () => void }) {
   return (
     <div className="mx-4 mt-16 mb-32 flex max-w-md flex-col items-center gap-4 rounded-[28px] bg-md-surface-container px-8 py-8 text-center">
       <CrabMark className="size-14" />
       <p className="text-title-medium">Fin de {chapterName}</p>
-      <p className="text-body-medium text-md-on-surface-variant">{label}</p>
+      <p className="text-body-medium break-words text-md-on-surface-variant">{label}</p>
       {onNext && (
-        <M3Button icon={ChevronRight} onClick={onNext}>
-          Siguiente capítulo
+        <M3Button icon={failed ? RotateCcw : ChevronRight} onClick={onNext}>
+          {failed ? 'Reintentar' : 'Siguiente capítulo'}
         </M3Button>
       )}
     </div>

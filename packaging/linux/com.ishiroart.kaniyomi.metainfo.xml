@@ -81,6 +81,18 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.4.2" date="2026-12-08" type="stable">
+      <url type="details">https://github.com/WilkerDev1/kaniyomi/releases/tag/v0.4.2</url>
+      <description>
+        <ul>
+          <li>Continuous chapters: in vertical mode the next chapter follows without stopping</li>
+          <li>The reader caches the rest of the chapter while you read</li>
+          <li>Swipe sideways to change category in the library, Browse and Extensions</li>
+          <li>The skip intro button no longer stays on screen for the whole episode</li>
+          <li>Fixed black flashes when seeking in the built-in video player</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.4.1" date="2026-12-07" type="stable">
       <url type="details">https://github.com/WilkerDev1/kaniyomi/releases/tag/v0.4.1</url>
       <description>

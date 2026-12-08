@@ -78,6 +78,11 @@ class KaniyomiPlayerActivity : ComponentActivity() {
         private const val COMPLETION_THRESHOLD = 0.85
         private const val SEEK_MS = 10_000L
         private const val SKIP_INTRO_MS = 85_000L
+
+        // When skipping the intro is offered: same numbers as `offersSkipIntro` in `src/player/seeking.ts`.
+        private const val INTRO_WINDOW_MS = 300_000L
+        private const val INTRO_WINDOW_RATIO = 0.3
+        private const val INTRO_CHECK_MS = 500L
         private const val CONTROLS_TIMEOUT_MS = 3_500
         private const val HTTP_TIMEOUT_MS = 20_000
         private val SPEEDS = floatArrayOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 1.75f, 2f)
@@ -120,6 +125,10 @@ class KaniyomiPlayerActivity : ComponentActivity() {
 
     private var drag = Drag.NONE
     private var dragStart = 0f
+
+    /** Where the intro was skipped, or -1. Offered again only before that point. */
+    private var introSkippedAt = -1L
+    private val introCheck = Runnable { updateSkipIntro() }
 
     private val hideIndicator = Runnable { indicator.visibility = View.GONE }
     private val hideUnlock = Runnable { unlockButton.visibility = View.GONE }
@@ -258,6 +267,7 @@ class KaniyomiPlayerActivity : ComponentActivity() {
         player = exo
         playerView.player = exo
         load(exo)
+        updateSkipIntro()
     }
 
     private fun load(exo: ExoPlayer) {
@@ -296,6 +306,7 @@ class KaniyomiPlayerActivity : ComponentActivity() {
         playWhenReady = p.playWhenReady
         playerView.player = null
         player = null
+        updateSkipIntro()
         p.removeListener(playerListener)
         p.release()
     }
@@ -387,9 +398,8 @@ class KaniyomiPlayerActivity : ComponentActivity() {
             setShowSubtitleButton(true)
             controllerShowTimeoutMs = CONTROLS_TIMEOUT_MS
             setControllerVisibilityListener(PlayerView.ControllerVisibilityListener { visibility ->
-                val shown = if (locked) View.GONE else visibility
-                topBar.visibility = shown
-                skipIntroButton.visibility = shown
+                topBar.visibility = if (locked) View.GONE else visibility
+                updateSkipIntro()
             })
         }
         root.addView(playerView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
@@ -413,8 +423,9 @@ class KaniyomiPlayerActivity : ComponentActivity() {
         }
         root.addView(topBar, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP))
 
-        skipIntroButton = textButton("+85 s  Saltar intro", "Saltar 85 segundos") { seekBy(SKIP_INTRO_MS) }
+        skipIntroButton = textButton("+85 s  Saltar intro", "Saltar 85 segundos") { skipIntro() }
         skipIntroButton.background = pill()
+        skipIntroButton.visibility = View.GONE
         root.addView(
             skipIntroButton,
             FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.END)
@@ -544,7 +555,7 @@ class KaniyomiPlayerActivity : ComponentActivity() {
             playerView.hideController()
             playerView.useController = false
             topBar.visibility = View.GONE
-            skipIntroButton.visibility = View.GONE
+            updateSkipIntro()
             showUnlockButton()
         } else {
             unlockButton.removeCallbacks(hideUnlock)
@@ -558,6 +569,29 @@ class KaniyomiPlayerActivity : ComponentActivity() {
         unlockButton.visibility = View.VISIBLE
         unlockButton.removeCallbacks(hideUnlock)
         unlockButton.postDelayed(hideUnlock, 2_500)
+    }
+
+    private fun skipIntro() {
+        introSkippedAt = player?.currentPosition ?: return
+        seekBy(SKIP_INTRO_MS)
+        updateSkipIntro()
+    }
+
+    /** Shown with the controls while an intro is likely. Checks again by itself until they are hidden. */
+    private fun updateSkipIntro() {
+        skipIntroButton.removeCallbacks(introCheck)
+        val p = player
+        val controls = p != null && !locked && topBar.visibility == View.VISIBLE
+        skipIntroButton.visibility = if (controls && offersSkipIntro(p)) View.VISIBLE else View.GONE
+        if (controls) skipIntroButton.postDelayed(introCheck, INTRO_CHECK_MS)
+    }
+
+    private fun offersSkipIntro(p: Player): Boolean {
+        val duration = p.duration
+        if (duration == C.TIME_UNSET || duration <= SKIP_INTRO_MS * 2) return false
+        val position = p.currentPosition
+        if (position >= minOf(INTRO_WINDOW_MS, (duration * INTRO_WINDOW_RATIO).toLong())) return false
+        return introSkippedAt < 0 || position < introSkippedAt - 2_000
     }
 
     private fun seekBy(deltaMs: Long) {

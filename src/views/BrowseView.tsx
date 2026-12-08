@@ -15,6 +15,7 @@ import { useApp } from '@/context/AppContext';
 import { api, errorMessage } from '@/lib/api';
 import { isTypingTarget, useAsync, useStoredState } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
+import { useSwipeTabs } from '@/lib/swipeTabs';
 import { usePreferences } from '@/lib/preferences';
 import { needsSettings } from '@/lib/sourceSettings';
 import { Cover } from '@/components/Cover';
@@ -78,6 +79,8 @@ function GlobalSearchIcon({ size = 24, className }: { size?: number; className?:
   );
 }
 
+const TAB_VALUES = TABS.map((t) => t.value);
+
 interface OpenCatalog {
   sourceId: string;
   tab: CatalogTab;
@@ -95,6 +98,9 @@ export function BrowseView({ active, initialTab }: { active: boolean; initialTab
   const [storedTab, setTab] = useStoredState<BrowseTab>('browse.tab', initialTab ?? (mode === 'manga' ? 'manga-sources' : 'anime-sources'));
   const tab = TABS.some((t) => t.value === storedTab) ? storedTab : 'anime-sources';
   const [mediaType, section] = tab.split('-') as [MediaType, 'sources' | 'extensions' | 'migrate'];
+
+  const panelRef = useRef<HTMLDivElement>(null);
+  const swipe = useSwipeTabs({ ref: panelRef, values: TAB_VALUES, value: tab, onChange: setTab });
 
   const [catalog, setCatalog] = useState<OpenCatalog | null>(null);
   const [globalQuery, setGlobalQuery] = useState<{ query: string; nonce: number } | null>(null);
@@ -164,7 +170,7 @@ export function BrowseView({ active, initialTab }: { active: boolean; initialTab
   const covered = Boolean(source || globalQuery || settingsSource);
 
   return (
-    <div className="relative isolate h-full bg-(--md-surface) text-(--md-on-surface)">
+    <div className="relative isolate h-full overflow-x-clip bg-(--md-surface) text-(--md-on-surface)">
       <div className="flex h-full flex-col" inert={covered}>
         {section === 'extensions' && extQuery !== null ? (
           <M3SearchBar value={extQuery} onChange={setExtQuery} onBack={() => setExtQuery(null)} placeholder="Buscar extensiones…" />
@@ -187,7 +193,7 @@ export function BrowseView({ active, initialTab }: { active: boolean; initialTab
         )}
         <M3Tabs<BrowseTab> label="Secciones de Explorar" tabs={TABS} value={tab} onChange={setTab} />
         {/* Not `relative`: MigrateView's full-screen steps are positioned against the view root. */}
-        <div key={tab} role="tabpanel" aria-label={TABS.find((t) => t.value === tab)?.label} className="k-scroll min-h-0 flex-1 overflow-y-auto">
+        <div key={tab} ref={panelRef} {...swipe} role="tabpanel" aria-label={TABS.find((t) => t.value === tab)?.label} className="k-scroll min-h-0 flex-1 overflow-y-auto">
           {section === 'sources' && <SourcesPanel mediaType={mediaType} onOpen={openCatalog} onExtensions={() => setTab(`${mediaType}-extensions`)} onFilter={() => setDialog('filter')} />}
           {section === 'extensions' && <ExtensionsPanel mediaType={mediaType} query={extQuery ?? ''} installer={installer} onFilter={() => setDialog('filter')} onOpenSource={openCatalog} onSourceSettings={setSettingsId} />}
           {section === 'migrate' && <MigrateView mediaType={mediaType} active={active} />}
@@ -401,6 +407,12 @@ function CatalogScreen({
   const scrollRef = useRef<HTMLDivElement>(null);
   const sentinelRef = useRef<HTMLDivElement>(null);
   const idle = tab === 'search' && !submitted;
+  const tabs: Array<{ value: CatalogTab; label: string }> = [
+    { value: 'popular', label: 'Populares' },
+    ...(source.supportsLatest ? [{ value: 'latest' as const, label: 'Últimos' }] : []),
+    { value: 'search', label: 'Buscar' },
+  ];
+  const swipe = useSwipeTabs({ ref: scrollRef, values: tabs.map((t) => t.value), value: tab, onChange: setTab });
 
   const fetchPage = useCallback(
     async (page: number) => {
@@ -449,7 +461,7 @@ function CatalogScreen({
   const wayOut = source.configurable && needsSettings(list.error) ? settingsWayOut(onSettings) : undefined;
 
   return (
-    <div className="absolute inset-0 z-[7] flex flex-col bg-(--md-surface)" inert={inert}>
+    <div className="absolute inset-0 z-[7] flex flex-col overflow-x-clip bg-(--md-surface)" inert={inert}>
       {tab === 'search' ? (
         <M3SearchBar value={query} onChange={setQuery} onSubmit={setSubmitted} onBack={onBack} autoFocus={!initialQuery} placeholder={`Buscar en ${source.name}…`} />
       ) : (
@@ -470,13 +482,9 @@ function CatalogScreen({
         label={`Catálogo de ${spokenName(source)}`}
         value={tab}
         onChange={setTab}
-        tabs={[
-          { value: 'popular', label: 'Populares' },
-          ...(source.supportsLatest ? [{ value: 'latest' as const, label: 'Últimos' }] : []),
-          { value: 'search', label: 'Buscar' },
-        ]}
+        tabs={tabs}
       />
-      <div ref={scrollRef} className="k-scroll min-h-0 flex-1 overflow-y-auto p-4 pb-10">
+      <div ref={scrollRef} {...swipe} className="k-scroll min-h-0 flex-1 overflow-y-auto p-4 pb-10">
         {/* Retrying asks for exactly what is missing: the pause lets a single request through. */}
         <CooldownCard source={source} onRetry={idle ? undefined : () => fetchPage(nextPage)} className="mx-auto mb-4 max-w-[640px]" />
         {idle ? (
