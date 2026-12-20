@@ -47,7 +47,7 @@ import { RecommendModal } from '@/components/social/RecommendModal';
 import { CooldownCard, HealthPill, M3Button as BrowseButton, M3Dialog, knownSourceName, loadRepoEntries } from './ExtensionsView';
 import { MigrateDialog } from './migration/MigrateDialog';
 import { useSourceLabel } from './migration/common';
-import { SAME_TITLE, loadBackupSourceNames, subjectFromEntry, titleSimilarity } from '@/lib/migration';
+import { findDuplicates, loadBackupSourceNames, subjectFromEntry } from '@/lib/migration';
 import { sourceContextFor } from './settings/sync';
 import {
   BarButton,
@@ -434,25 +434,29 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
     else void addToLibrary(categoryName(getPreferences().defaultCategory));
   };
 
-  /** The same work already saved from another source (Mihon's duplicate check): offer to migrate it here. */
-  const [duplicate, setDuplicate] = useState<{ entry: LibraryEntry; migrating: boolean } | null>(null);
+  /**
+   * The same work already saved from other sources (Mihon's duplicate check), best match first:
+   * offer to migrate one of them here. `chosen` is the one «Migrar aquí» takes.
+   */
+  const [duplicate, setDuplicate] = useState<{ entries: LibraryEntry[]; chosen: string; migrating: boolean } | null>(null);
   const sourceLabel = useSourceLabel();
-  const findDuplicate = async (): Promise<LibraryEntry | null> => {
-    if (!ext || !media.title) return null;
+  const findDuplicateEntries = async (): Promise<LibraryEntry[]> => {
+    if (!ext || !media.title) return [];
     const saved = await api()
       .getLibrary()
       .catch(() => []);
-    return saved.find((e) => e.type === type && e.mediaId !== mediaId && titleSimilarity(e.title, media.title) >= SAME_TITLE) ?? null;
+    return findDuplicates(saved, media.title, type, mediaId).map((d) => d.entry);
   };
 
   const toggleLibrary = () => {
     if (entry) void run(() => api().removeFromLibrary(mediaId), `«${media.title}» quitado de la biblioteca`);
     else
-      void findDuplicate().then((found) => {
-        if (found) setDuplicate({ entry: found, migrating: false });
+      void findDuplicateEntries().then((found) => {
+        if (found.length) setDuplicate({ entries: found, chosen: found[0].mediaId, migrating: false });
         else addWithCategory();
       });
   };
+  const duplicateChosen = duplicate ? (duplicate.entries.find((e) => e.mediaId === duplicate.chosen) ?? duplicate.entries[0]) : null;
 
   const webUrl = useMemo(() => {
     try {
@@ -825,23 +829,72 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
             </>
           }
         >
-          <p>
-            «{duplicate.entry.title}» ya está guardado desde {sourceLabel(duplicate.entry.sourceId).name}. Puedes migrarlo a {ext.name} con su progreso, marcadores, categoría y trackers, o
-            tener los dos.
-          </p>
+          {duplicate.entries.length === 1 ? (
+            <p>
+              «{duplicate.entries[0].title}» ya está guardado desde {sourceLabel(duplicate.entries[0].sourceId).name}. Puedes migrarlo a {ext.name} con su progreso, marcadores,
+              categoría y trackers, o tener los dos.
+            </p>
+          ) : (
+            <>
+              <p>
+                Está guardado desde {joinNames(duplicate.entries.map((e) => sourceLabel(e.sourceId).name))}. Elige cuál migrar a {ext.name} con su progreso, marcadores, categoría y
+                trackers.
+              </p>
+              <div role="radiogroup" aria-label="Copia que migrar" className="-mx-2 mt-3 flex flex-col">
+                {duplicate.entries.map((e) => (
+                  <DuplicateChoice
+                    key={e.mediaId}
+                    entry={e}
+                    sourceName={sourceLabel(e.sourceId).name}
+                    checked={e.mediaId === duplicateChosen?.mediaId}
+                    onPick={() => setDuplicate({ ...duplicate, chosen: e.mediaId })}
+                  />
+                ))}
+              </div>
+            </>
+          )}
         </M3Dialog>
       )}
-      {duplicate?.migrating && ext && (
+      {duplicate?.migrating && duplicateChosen && ext && (
         <MigrateDialog
-          subject={subjectFromEntry(duplicate.entry)}
+          subject={subjectFromEntry(duplicateChosen)}
           item={media}
           source={ext}
+          knownChapters={chapters.data}
           showPreview={false}
           onClose={() => setDuplicate(null)}
           onDone={() => setDuplicate(null)}
         />
       )}
     </div>
+  );
+}
+
+/** «A», «A y B», «A, B y C» (each name once). */
+function joinNames(names: string[]): string {
+  const list = [...new Set(names)];
+  return list.length <= 1 ? (list[0] ?? '') : `${list.slice(0, -1).join(', ')} y ${list[list.length - 1]}`;
+}
+
+/** One saved copy in «Ya está en tu biblioteca», as an M3 radio row. */
+function DuplicateChoice({ entry, sourceName, checked, onPick }: { entry: LibraryEntry; sourceName: string; checked: boolean; onPick: () => void }) {
+  return (
+    <label className="m3-state-layer flex min-h-14 cursor-pointer items-center gap-4 rounded-xl px-2 py-1.5 text-(--md-on-surface)">
+      <input type="radio" name="duplicate-copy" className="peer sr-only" checked={checked} onChange={onPick} />
+      <span
+        aria-hidden
+        className={cn(
+          'flex size-5 shrink-0 items-center justify-center rounded-full border-2 transition-colors duration-150 peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-(--md-primary)',
+          checked ? 'border-(--md-primary)' : 'border-(--md-on-surface-variant)',
+        )}
+      >
+        <span className={cn('m3-spring size-2.5 rounded-full bg-(--md-primary) transition-[scale]', checked ? 'scale-100' : 'scale-0')} />
+      </span>
+      <span className="flex min-w-0 flex-col">
+        <span className="line-clamp-2 text-[15px] leading-snug text-(--md-on-surface)">{entry.title}</span>
+        <span className="truncate text-[12.5px] text-(--md-on-surface-variant)">{sourceName}</span>
+      </span>
+    </label>
   );
 }
 

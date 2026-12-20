@@ -129,9 +129,9 @@ export const migrationScreen: ScreenDef = {
     ]),
     group('Migración masiva', [
       pref('deep', 'Búsqueda avanzada', 'Prueba variantes del título. Más lenta.', 'profunda variantes'),
-      pref('preferMoreChapters', 'Elegir la fuente con más capítulos', 'Busca en todas, no solo hasta la primera. Más lenta.', 'episodios'),
+      pref('preferMoreChapters', 'Preferir la fuente más completa', 'La de más capítulos o episodios. Busca en todas: más lenta.', 'capítulos episodios'),
       pref('hideUnmatched', 'Ocultar sin coincidencia', 'Quita de la lista los títulos que no se encuentren'),
-      pref('onlyWithNewChapters', 'Solo con capítulos nuevos', 'Quita los que no tengan nada sin leer o ver', 'episodios'),
+      pref('onlyWithNewChapters', 'Solo con novedades', 'Quita los que no tengan capítulos o episodios sin leer o ver', 'capítulos episodios nuevos'),
       { kind: 'custom', title: 'Prioridad de fuentes', keywords: 'orden excluidas restablecer', render: () => <PriorityReset ctx={ctx} title="Prioridad de fuentes" /> },
       {
         kind: 'info',

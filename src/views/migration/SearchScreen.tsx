@@ -53,15 +53,44 @@ interface Scored {
   score: number;
 }
 
+interface Best {
+  source: ExtensionMeta;
+  item: MediaItem;
+  score: number;
+}
+
+/** 3 «Mismo título», 2 confident, 1 a candidate: the card only moves to a strictly higher one. */
+const tierOf = (score: number) => (score >= SAME_TITLE ? 3 : score >= CONFIDENT_MATCH ? 2 : score >= MIN_MATCH ? 1 : 0);
+
+/**
+ * Keeps «Mejor coincidencia» where it is once shown: results arriving later replace it only with a
+ * strictly better tier, never with a tie, so a quick tap never lands on a source it just switched to.
+ * It starts over with a new search.
+ */
+function useStableBest(candidate: Best | null, present: (b: Best) => boolean, searchKey: string): Best | null {
+  const [state, setState] = useState<{ key: string; best: Best | null }>({ key: searchKey, best: null });
+  let shown = state.key === searchKey ? state.best : null;
+  if (shown && !present(shown)) shown = null;
+  if (candidate && (!shown || tierOf(candidate.score) > tierOf(shown.score))) shown = candidate;
+  if (state.key !== searchKey || state.best !== shown) setState({ key: searchKey, best: shown });
+  return shown;
+}
+
 export function MigrationSearchScreen({
   subject,
   initialQuery,
   onClose,
   onPick,
   onMigrated,
+  sourcesOverride,
 }: {
   subject: MigrationSubject;
   initialQuery?: string;
+  /**
+   * Search exactly these, in this priority order (the sources chosen for mass migration), instead of
+   * every source of the languages in use. The «Fijadas / Todas» chips go away.
+   */
+  sourcesOverride?: readonly ExtensionMeta[];
   onClose: () => void;
   /** Pick mode (manual override from mass migration): tapping a result calls this instead of opening the migrate dialog. */
   onPick?: (item: MediaItem, source: ExtensionMeta) => void;
@@ -110,13 +139,23 @@ export function MigrationSearchScreen({
       ),
     [extensions, subject.type, subject.sourceId, hideNsfw, pinned, enabledLangs],
   );
-  const pinnedHere = eligible.some((e) => pinned.includes(e.id));
+  const pinnedHere = !sourcesOverride && eligible.some((e) => pinned.includes(e.id));
   const scope = prefs.scope === 'pinned' && pinnedHere ? 'pinned' : 'all';
   const sources = useMemo(
-    () => (scope === 'pinned' ? eligible.filter((e) => pinned.includes(e.id) || e.id === subject.sourceId) : eligible),
-    [eligible, scope, pinned, subject.sourceId],
+    () => (sourcesOverride ? [...sourcesOverride] : scope === 'pinned' ? eligible.filter((e) => pinned.includes(e.id) || e.id === subject.sourceId) : eligible),
+    [sourcesOverride, eligible, scope, pinned, subject.sourceId],
   );
+  /** Priority of each source when the list was given in order. */
+  const priority = useMemo(() => (sourcesOverride ? new Map(sourcesOverride.map((s, i) => [s.id, i])) : null), [sourcesOverride]);
   const { results, retry } = useMultiSearch(sources, submitted);
+
+  /** The subject's own language, else the first one in use: ties go to it. */
+  const ownLang = useMemo(() => {
+    const own = extensions.find((e) => e.id === subject.sourceId)?.lang;
+    return own ? langKey(own) : enabledLangs[0];
+  }, [extensions, subject.sourceId, enabledLangs]);
+  const rankOf = (source: ExtensionMeta) =>
+    priority ? (priority.get(source.id) ?? Infinity) : Number(!pinned.includes(source.id)) * 10 + defaultSourceTier(source);
 
   const rows = useMemo(() => {
     const scored = sources.map((source) => {
@@ -129,27 +168,34 @@ export function MigrationSearchScreen({
       const status = items.length ? 0 : !result || result.status === 'loading' ? 1 : result.status === 'done' ? 3 : 2;
       return { source, result, items, best: items[0]?.score ?? -1, status };
     });
+    const sameLang = (s: ExtensionMeta) => Number(langKey(s.lang) === ownLang);
     return scored.sort(
       (a, b) =>
         a.status - b.status ||
+        tierOf(b.best) - tierOf(a.best) ||
+        sameLang(b.source) - sameLang(a.source) ||
         b.best - a.best ||
-        Number(pinned.includes(b.source.id)) - Number(pinned.includes(a.source.id)) ||
-        defaultSourceTier(a.source) - defaultSourceTier(b.source) ||
+        rankOf(a.source) - rankOf(b.source) ||
         a.source.name.localeCompare(b.source.name, 'es'),
     );
-  }, [sources, results, subject.mediaId, subject.title, pinned]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sources, results, subject.mediaId, subject.title, pinned, ownLang, priority]);
 
-  const best = useMemo(() => {
-    let top: { source: ExtensionMeta; item: MediaItem; score: number } | null = null;
-    for (const r of rows) {
-      const first = r.items[0];
-      if (first && first.score >= MIN_MATCH && (!top || first.score > top.score)) top = { source: r.source, ...first };
-    }
-    return top;
+  /** Best first result of any source: tier, then the subject's language, then score, then priority. */
+  const candidate = useMemo<Best | null>(() => {
+    const first = rows.find((r) => r.items[0] && r.items[0].score >= MIN_MATCH);
+    return first ? { source: first.source, ...first.items[0] } : null;
   }, [rows]);
+  const best = useStableBest(
+    candidate,
+    (b) => rows.some((r) => r.source.id === b.source.id && r.items.some((x) => x.item.id === b.item.id)),
+    `${submitted}\n${sources.map((x) => x.id).join(',')}`,
+  );
 
   const answered = sources.filter((s) => results[s.id] && results[s.id].status !== 'loading').length;
-  const searching = Boolean(submitted) && answered < sources.length;
+  /** Nothing to search yet (a title of only spaces, or the field cleared): no source is asked. */
+  const empty = !submitted;
+  const searching = !empty && answered < sources.length;
   const hits = rows.filter((r) => r.items.length > 0);
   const loadingRows = rows.filter((r) => r.status === 1);
   const emptyRows = rows.filter((r) => r.status === 3);
@@ -187,7 +233,7 @@ export function MigrationSearchScreen({
     <div ref={rootRef} data-no-tab-swipe className="absolute inset-0 z-[7] flex flex-col bg-(--md-surface)">
       <div className="flex shrink-0 items-center pr-1.5">
         <div className="min-w-0 flex-1">
-          <M3SearchBar value={query} onChange={setQuery} onSubmit={(q) => q && setSubmitted(q)} onBack={onClose} autoFocus={false} placeholder="Buscar en tus fuentes…" />
+          <M3SearchBar value={query} onChange={setQuery} onSubmit={setSubmitted} onBack={onClose} autoFocus={empty} placeholder="Buscar en tus fuentes…" />
         </div>
         <M3IconButton icon={Settings2} label="Ajustes de migración" onClick={() => setSettingsOpen(true)} />
       </div>
@@ -198,7 +244,7 @@ export function MigrationSearchScreen({
         flat
         className={cn('shrink-0 transition-opacity duration-300', !searching && 'opacity-0')}
       />
-      {sources.length > 0 && (
+      {sources.length > 0 && !empty && (
         <div className="mx-auto flex w-full max-w-[920px] shrink-0 items-center gap-2 px-4 py-3">
           {pinnedHere && (
             <M3Chip selected={scope === 'pinned'} onClick={() => setPrefs({ scope: 'pinned' })}>
@@ -217,11 +263,11 @@ export function MigrationSearchScreen({
       )}
       {/* Said once when it starts and once when it ends, not on every source. */}
       <p role="status" aria-live="polite" className="sr-only">
-        {sources.length === 0
+        {sources.length === 0 || empty
           ? ''
           : searching
             ? `Buscando «${submitted}» en ${sources.length} fuentes`
-            : `Búsqueda terminada: ${withHits} de ${sources.length} fuentes con resultados.${best && !onPick ? ` Mejor coincidencia: ${best.item.title}, en ${best.source.name}.` : ''}`}
+            : `Búsqueda terminada: ${withHits} de ${sources.length} fuentes con resultados.${best ? ` Mejor coincidencia: ${best.item.title}, en ${best.source.name}.` : ''}`}
       </p>
 
       <div className="k-scroll m3-safe-bottom min-h-0 flex-1 overflow-y-auto">
@@ -232,20 +278,24 @@ export function MigrationSearchScreen({
 
           {sources.length === 0 ? (
             <M3KaomojiEmpty message={`No tienes fuentes de ${noun} en tus idiomas.`} action={{ label: 'Elegir idiomas', icon: Languages, onClick: () => setLangsOpen(true) }} />
+          ) : empty ? (
+            <p className="flex items-center gap-2 px-4 pt-2 text-[14px] text-(--md-on-surface-variant)">
+              <Search size={18} aria-hidden className="shrink-0" />
+              Escribe el nombre para buscar
+            </p>
           ) : !searching && withHits === 0 ? (
             <M3KaomojiEmpty message={`Ninguna fuente tiene «${submitted}».`} action={{ label: 'Probar otro nombre', icon: Search, onClick: editQuery }} />
           ) : (
             <>
-              {!onPick &&
-                (best ? (
-                  <BestMatch key={`${best.source.id}:${best.item.id}`} best={best} onChoose={() => choose(best.item, best.source)} onShow={() => show(best.item)} />
-                ) : searching ? (
-                  <BestMatchSkeleton />
-                ) : (
-                  <Notice tone="info" icon={Search} className="mx-4 mb-2">
-                    Ninguno se parece lo bastante. Revisa los resultados o prueba otro nombre.
-                  </Notice>
-                ))}
+              {best ? (
+                <BestMatch key={`${best.source.id}:${best.item.id}`} best={best} pick={Boolean(onPick)} onChoose={() => choose(best.item, best.source)} onShow={() => show(best.item)} />
+              ) : searching ? (
+                <BestMatchSkeleton />
+              ) : (
+                <Notice tone="info" icon={Search} className="mx-4 mb-2">
+                  Ninguno se parece lo bastante. Revisa los resultados o prueba otro nombre.
+                </Notice>
+              )}
 
               <div ref={listRef}>
                 {[...hits, ...(prefs.onlyHits ? [] : loadingRows)].map(({ source, result, items }) => (
@@ -329,7 +379,7 @@ export function MigrationSearchScreen({
 
 /* ═════════════════════ Pieces ═════════════════════ */
 
-function BestMatch({ best, onChoose, onShow }: { best: { source: ExtensionMeta; item: MediaItem; score: number }; onChoose: () => void; onShow: () => void }) {
+function BestMatch({ best, pick, onChoose, onShow }: { best: Best; pick: boolean; onChoose: () => void; onShow: () => void }) {
   const appear = useAppear();
   const same = best.score >= SAME_TITLE;
   const doubtful = best.score < CONFIDENT_MATCH;
@@ -356,7 +406,9 @@ function BestMatch({ best, onChoose, onShow }: { best: { source: ExtensionMeta; 
         </button>
         <div className="flex min-w-0 flex-1 flex-col gap-1">
           <span className="line-clamp-2 text-[16px] leading-snug font-medium text-(--md-on-surface)">{best.item.title}</span>
-          <span className="truncate text-[13px] text-(--md-on-surface-variant)">{best.source.name}</span>
+          <span className="truncate text-[13px] text-(--md-on-surface-variant)">
+            {best.source.name} · {langName(best.source.lang)}
+          </span>
           <span className="flex items-center gap-1 text-[12.5px] text-(--md-on-surface-variant)">
             <Hint size={14} aria-hidden className="shrink-0" />
             {same ? 'Mismo título' : doubtful ? 'Comprueba que sea la misma obra' : 'Título muy parecido'}
@@ -367,8 +419,8 @@ function BestMatch({ best, onChoose, onShow }: { best: { source: ExtensionMeta; 
         <M3Button icon={Eye} onClick={onShow} label={`Ver ${best.item.title}`}>
           Ver
         </M3Button>
-        <M3Button variant="filled" label={`Migrar a ${best.item.title} en ${best.source.name}`} onClick={onChoose}>
-          Migrar aquí
+        <M3Button variant="filled" label={`${pick ? 'Elegir' : 'Migrar a'} ${best.item.title} en ${best.source.name}`} onClick={onChoose}>
+          {pick ? 'Elegir' : 'Migrar aquí'}
         </M3Button>
       </div>
     </section>

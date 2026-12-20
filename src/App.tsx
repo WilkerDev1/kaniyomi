@@ -13,7 +13,7 @@ import { Spinner } from '@/components/ui';
 import { rawApi, syncAccount } from '@/lib/api';
 import { BACK_EXIT_PROMPT_EVENT, BACK_EXIT_WINDOW_MS, BACK_PRIORITY, installGlobalBackListener, useBackHandler } from '@/lib/backHandler';
 import { cn } from '@/lib/cn';
-import { migrationRequestStore, startMigration, subjectFromEntry, subjectFromMedia, useMigrationStore } from '@/lib/migration';
+import { migrationPreviewStore, migrationRequestStore, startMigration, subjectFromEntry, subjectFromMedia, useMigrationStore } from '@/lib/migration';
 import { MigrationHost } from '@/views/migration/MigrationHost';
 import { animeBridgeAccess, useSocial } from '@/lib/socialClient';
 import { LibraryView } from '@/views/LibraryView';
@@ -91,6 +91,9 @@ function Shell() {
   const { downloadedOnly } = useMoreFlags();
   const { exitPrompt, hideExitPrompt } = useShellBack();
   const migrating = useMigrationStore(migrationRequestStore) !== null;
+  /** The migration screens cover everything under them (unless a title is previewed over them). */
+  const previewing = useMigrationStore(migrationPreviewStore) !== null;
+  const migrationCovers = migrating && !previewing;
   const { session } = useSocial(); // `syncAccount()` follows the session too
   const canUseAnimeBridge = Boolean(settings?.animeBridgeEnabled) && animeBridgeAccess(settings?.animeBridgeUrl, session) === 'ok';
   useScheduledLibraryRefresh();
@@ -199,14 +202,16 @@ function Shell() {
               <section
                 key={key}
                 className={cn('absolute inset-0 bg-canvas', key === view ? 'block' : 'hidden')}
-                aria-hidden={!active}
+                // `inert`, not `aria-hidden`: a covered screen must also let go of focus (the
+                // browser refuses to hide a focused element and warns).
+                inert={!active || migrationCovers}
               >
                 {renderView(key, active)}
               </section>
             );
           })}
           {detail && (
-            <section className="absolute inset-0 z-10 bg-canvas">
+            <section className="absolute inset-0 z-10 bg-canvas" inert={migrationCovers}>
               <DetailView
                 key={`${detail.sourceId}::${detail.url}`}
                 target={detail}

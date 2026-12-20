@@ -185,6 +185,7 @@ export function M3IconButton({
   spinning,
   size = 22,
   className,
+  menu,
 }: {
   icon: LucideIcon | ((p: { size?: number; className?: string }) => ReactNode);
   label: string;
@@ -194,6 +195,8 @@ export function M3IconButton({
   spinning?: boolean;
   size?: number;
   className?: string;
+  /** It opens a menu: whether it is open and its id (`aria-haspopup` / `aria-expanded` / `aria-controls`). */
+  menu?: { open: boolean; id: string };
 }) {
   return (
     <button
@@ -201,6 +204,9 @@ export function M3IconButton({
       aria-label={label}
       title={label}
       aria-pressed={active}
+      aria-haspopup={menu ? 'menu' : undefined}
+      aria-expanded={menu ? menu.open : undefined}
+      aria-controls={menu?.open ? menu.id : undefined}
       disabled={disabled}
       onClick={onClick}
       className={cn(
@@ -256,11 +262,24 @@ export function M3Button({
   );
 }
 
-export function M3Chip({ selected, onClick, children }: { selected: boolean; onClick: () => void; children: ReactNode }) {
+export function M3Chip({
+  selected,
+  onClick,
+  children,
+  checkbox,
+}: {
+  selected: boolean;
+  onClick: () => void;
+  children: ReactNode;
+  /** A filter chip that turns something on or off: a checkbox to assistive tech, not a toggle button. */
+  checkbox?: boolean;
+}) {
   return (
     <button
       type="button"
-      aria-pressed={selected}
+      role={checkbox ? 'checkbox' : undefined}
+      aria-checked={checkbox ? selected : undefined}
+      aria-pressed={checkbox ? undefined : selected}
       onClick={onClick}
       className={cn(
         'inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-3 text-[13px] font-medium whitespace-nowrap transition-colors',

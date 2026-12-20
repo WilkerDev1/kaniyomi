@@ -4,14 +4,16 @@
  */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type AnimationEvent, type CSSProperties, type ReactNode, type RefObject } from 'react';
 import { CircleAlert, Info, TriangleAlert, type LucideIcon } from 'lucide-react';
-import type { ExtensionMeta, MediaType } from '@shared/types';
+import type { ChapterOrEpisode, ExtensionMeta, MediaType } from '@shared/types';
 import { useApp } from '@/context/AppContext';
+import { api } from '@/lib/api';
 import { cn } from '@/lib/cn';
 import { usePreference } from '@/lib/preferences';
-import { useBackupSourceNames, type MigrationSubject } from '@/lib/migration';
+import { useBackupSourceNames, type MigrationOutcome, type MigrationSubject } from '@/lib/migration';
 import { Cover } from '@/components/Cover';
 import { Skeleton } from '@/components/ui';
 import { knownSourceName, langName, loadRepoEntries } from '../ExtensionsView';
+import { recordItems } from '../UpdatesView';
 
 export interface SourceLabel {
   name: string;
@@ -82,6 +84,31 @@ export function SubjectHeader({ subject, sourceName, children }: { subject: Migr
 
 /** «capítulos» / «episodios». */
 export const itemsNoun = (type: MediaType, n = 2) => (type === 'anime' ? (n === 1 ? 'episodio' : 'episodios') : n === 1 ? 'capítulo' : 'capítulos');
+
+/** Nouns for a list that may mix manga and anime: «capítulos o episodios» when it does. */
+export const itemsNounOf = (types: readonly MediaType[], n = 2) =>
+  types.length > 0 && types.every((t) => t === 'anime') ? itemsNoun('anime', n) : types.some((t) => t === 'anime') ? (n === 1 ? 'capítulo o episodio' : 'capítulos o episodios') : itemsNoun('manga', n);
+
+/** «leído» / «visto», agreeing with `n` («leídos»). */
+export const doneWord = (type: MediaType, n = 1) => (type === 'anime' ? (n === 1 ? 'visto' : 'vistos') : n === 1 ? 'leído' : 'leídos');
+
+/**
+ * Feeds the unread badges of the library with the chapters of titles just migrated. Opening a
+ * title does it (its detail screen records the list it reads); a migration that never opens it —
+ * mass migration — must do it here, or the badge stays empty until the next library update.
+ */
+export async function recordMigrated(done: ReadonlyArray<{ outcome: MigrationOutcome; chapters: readonly ChapterOrEpisode[] }>): Promise<void> {
+  const useful = done.filter((d) => d.chapters.length > 0);
+  if (!useful.length) return;
+  const library = await api()
+    .getLibrary()
+    .catch(() => []);
+  const byId = new Map(library.map((e) => [e.mediaId, e]));
+  for (const { outcome, chapters } of useful) {
+    const entry = byId.get(outcome.target.id);
+    if (entry) recordItems(entry, [...chapters]);
+  }
+}
 
 /** Percent of title similarity, for badges. */
 export const percent = (score: number) => `${Math.round(score * 100)} %`;
