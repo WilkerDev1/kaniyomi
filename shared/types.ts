@@ -130,6 +130,11 @@ export interface CarryProgressGuard {
   notAfter: number;
   /** `updatedAt` of the progress carried; absent for a chapter inferred as read. */
   sourceUpdatedAt?: number;
+  /**
+   * Date given to the row written: when the old title was really read, so History keeps it. Absent,
+   * zero or in the future: now. It plays no part in deciding whether to write.
+   */
+  at?: number;
 }
 
 export interface CarriedProgress {

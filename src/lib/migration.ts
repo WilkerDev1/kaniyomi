@@ -20,7 +20,7 @@ import { queuePendingOp } from '@/lib/syncResolver';
 import { bindingsFor, copyTrackerBindings, removeTrackerBindings } from '@/lib/trackerStore';
 import { CONFIDENT_MATCH, MIN_MATCH, latestNumber, mapChapterUrls, mapChapters, smartQueries, titleSimilarity, type ChapterMapping } from '@/lib/migrationMatch';
 
-export { CONFIDENT_MATCH, MIN_MATCH, SAME_TITLE, titleSimilarity, latestNumber } from '@/lib/migrationMatch';
+export { CONFIDENT_MATCH, MIN_MATCH, SAME_TITLE, findDuplicates, hasNewChapters, titleSimilarity, latestNumber } from '@/lib/migrationMatch';
 
 /* ═════════════════════ Small persisted stores ═════════════════════ */
 
@@ -295,22 +295,55 @@ export interface MigrationPlan {
   downloadIds: string[];
 }
 
-/** Reads everything a migration needs. Nothing is written. */
-export async function planMigration(subject: MigrationSubject, result: MediaItem, signal?: AbortSignal): Promise<MigrationPlan> {
+/**
+ * Longest one read of the plan may take, waiting for its host included: `gated` only times the
+ * request itself, and a host busy with other screens could keep the dialog reading forever.
+ */
+export const PLAN_READ_TIMEOUT = 45_000;
+
+/** `promise`, or an error after `ms` or as soon as `signal` aborts. */
+export function withDeadline<T>(promise: Promise<T>, ms: number, signal?: AbortSignal, message = 'La fuente tardó demasiado en responder'): Promise<T> {
+  if (signal?.aborted) return Promise.reject(new Error('Cancelado'));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => finish(() => reject(new Error('Cancelado')));
+    const timer = setTimeout(() => finish(() => reject(new Error(message))), ms);
+    const finish = (settle: () => void) => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      settle();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (v) => finish(() => resolve(v)),
+      (err: unknown) => finish(() => reject(err)),
+    );
+  });
+}
+
+export interface PlanOptions {
+  /** The new title's chapters, when a screen already has them (its detail screen, the smart search): not read again. */
+  chapters?: readonly ChapterOrEpisode[];
+  /** Per-read limit; `PLAN_READ_TIMEOUT` by default. */
+  timeoutMs?: number;
+}
+
+/** Reads everything a migration needs. Nothing is written. Every read gives up after `PLAN_READ_TIMEOUT`. */
+export async function planMigration(subject: MigrationSubject, result: MediaItem, signal?: AbortSignal, opts: PlanOptions = {}): Promise<MigrationPlan> {
   const plannedAt = Date.now();
   const bookmarked = getBookmarks()[subject.mediaId] ?? [];
+  const limit = <T,>(p: Promise<T>) => withDeadline(p, opts.timeoutMs ?? PLAN_READ_TIMEOUT, signal);
+  const known = opts.chapters?.length ? [...opts.chapters] : null;
   const [details, chapters, progress, downloadIds, oldChapters] = await Promise.all([
-    gated(result.sourceId, () => api().getDetails(result.sourceId, result.url), signal).catch(() => null),
-    gated(result.sourceId, () => api().getChaptersOrEpisodes(result.sourceId, result.url), signal),
-    api().getProgressForMedia(subject.mediaId),
+    limit(gated(result.sourceId, () => api().getDetails(result.sourceId, result.url), signal)).catch(() => null),
+    known ? Promise.resolve(known) : limit(gated(result.sourceId, () => api().getChaptersOrEpisodes(result.sourceId, result.url), signal)),
+    limit(api().getProgressForMedia(subject.mediaId)),
     // Every download of the title, queued or finished: the ones «Borrar descargas» would delete.
-    api()
-      .listDownloads()
+    limit(api().listDownloads())
       .then((all) => all.filter((t) => t.mediaId === subject.mediaId).map((t) => t.id))
       .catch(() => [] as string[]),
     // Bookmarks are bare URLs: the old source's list says which chapter each one is, if it still answers.
     bookmarked.length
-      ? gated(subject.sourceId, () => api().getChaptersOrEpisodes(subject.sourceId, subject.url), signal).catch(() => [] as ChapterOrEpisode[])
+      ? limit(gated(subject.sourceId, () => api().getChaptersOrEpisodes(subject.sourceId, subject.url), signal)).catch(() => [] as ChapterOrEpisode[])
       : Promise.resolve([] as ChapterOrEpisode[]),
   ]);
   if (signal?.aborted) throw new Error('Cancelado');
@@ -454,6 +487,10 @@ async function writeMigration(plan: MigrationPlan, flags: MigrationFlags, mode: 
   /** Old progress rows now represented in the new title. */
   const carried = new Set<string>();
   const writtenTo = new Set<string>();
+  // Carried rows keep the date they were read, so History does not show them as read today. Inferred
+  // ones go just before the oldest real row: never the latest of the title.
+  const dates = plan.progress.map((p) => p.updatedAt).filter((t) => Number.isFinite(t) && t > 0);
+  const inferredAt = dates.length ? Math.min(...dates) - 1 : undefined;
   for (const move of moves) {
     // rawApi: moving old progress is not new activity, so it must not be pushed to AniList / MAL.
     const result = await rawApi().carryProgress(
@@ -472,7 +509,7 @@ async function writeMigration(plan: MigrationPlan, flags: MigrationFlags, mode: 
         completed: move.completed,
         headers: target.headers,
       },
-      { notAfter: plan.plannedAt, sourceUpdatedAt: move.from?.updatedAt },
+      { notAfter: plan.plannedAt, sourceUpdatedAt: move.from?.updatedAt, at: move.from ? move.from.updatedAt : inferredAt },
     );
     if (result.written) writtenTo.add(move.to.url);
     if (move.from && carriesProgress(move.from, result.entry)) carried.add(move.from.itemUrl);
@@ -559,10 +596,20 @@ async function clearCarriedHistory(mediaId: string, planned: readonly ProgressEn
   return failure;
 }
 
+/** «1 capítulo», «3 episodios». */
+export function countItems(type: MediaType, n: number): string {
+  return `${n} ${type === 'anime' ? (n === 1 ? 'episodio' : 'episodios') : n === 1 ? 'capítulo' : 'capítulos'}`;
+}
+
+/** Whether the outcome needs a second look: a warning, or a migration that left the old title in place. */
+export function hasWarnings(o: Pick<MigrationOutcome, 'mode' | 'oldRemoved' | 'warnings'>): boolean {
+  return o.warnings.length > 0 || (o.mode === 'migrate' && !o.oldRemoved);
+}
+
 /** One line for a toast. */
 export function describeOutcome(o: MigrationOutcome, sourceName: string): string {
   const parts: string[] = [];
-  if (o.written) parts.push(`${o.written} ${o.target.type === 'anime' ? (o.written === 1 ? 'episodio' : 'episodios') : o.written === 1 ? 'capítulo' : 'capítulos'} con progreso`);
+  if (o.written) parts.push(`${countItems(o.target.type, o.written)} con progreso`);
   if (o.trackers) parts.push(o.trackers === 1 ? '1 tracker' : `${o.trackers} trackers`);
   if (o.bookmarks) parts.push(o.bookmarks === 1 ? '1 marcador' : `${o.bookmarks} marcadores`);
   const carriedWith = parts.length ? ` con ${parts.join(', ')}` : '';

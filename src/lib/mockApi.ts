@@ -500,7 +500,9 @@ export function createMockApi(): KaniyomiApi {
         !here ||
         (!here.completed && here.updatedAt <= guard.notAfter && guard.sourceUpdatedAt !== undefined && (entry.completed || here.updatedAt < guard.sourceUpdatedAt));
       if (written) {
-        progress.set(key, { ...entry, updatedAt: Date.now() });
+        const now = Date.now();
+        const at = guard.at !== undefined && Number.isFinite(guard.at) && guard.at > 0 ? Math.min(guard.at, now) : now;
+        progress.set(key, { ...entry, updatedAt: at });
         const lib = library.get(entry.mediaId);
         if (lib) lib.lastUpdatedAt = Date.now();
       }

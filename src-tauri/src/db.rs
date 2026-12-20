@@ -563,7 +563,7 @@ impl Database {
     /// transaction (see [`may_carry`]), so a reader saving meanwhile is never overwritten.
     /// Returns the row as it now stands and whether this call wrote it.
     pub fn carry_progress(&self, entry: ProgressInput, guard: CarryGuard) -> DbResult<CarriedProgress> {
-        let out = progress_row(entry, now_ms())?;
+        let out = progress_row(entry, carried_at(&guard, now_ms()))?;
         self.with(|c| {
             let tx = c.unchecked_transaction()?;
             let here = read_progress(&tx, &out.media_id, &out.item_url)?;
@@ -1030,6 +1030,16 @@ pub struct CarryGuard {
     /// When the carried progress was saved in the old title; absent for a chapter inferred as read.
     #[serde(default)]
     pub source_updated_at: Option<i64>,
+    /// Date of the row written: when the old title was read, so History keeps it. Absent, not
+    /// positive or in the future: now. It plays no part in [`may_carry`]: a row dated before the
+    /// plan is only ever this migration's own, never a reader's, so the guard stays sound.
+    #[serde(default)]
+    pub at: Option<i64>,
+}
+
+/// The `updated_at` a carried row is written with (see [`CarryGuard::at`]).
+pub fn carried_at(guard: &CarryGuard, now: i64) -> i64 {
+    guard.at.filter(|&at| at > 0).map_or(now, |at| at.min(now))
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -1895,8 +1905,8 @@ mod tests {
     fn carried_progress_never_overwrites_what_the_new_title_has() {
         let db = db();
         let plan = now_ms() - 10_000;
-        let real = |from: i64| CarryGuard { not_after: plan, source_updated_at: Some(from) };
-        let inferred = CarryGuard { not_after: plan, source_updated_at: None };
+        let real = |from: i64| CarryGuard { not_after: plan, source_updated_at: Some(from), at: None };
+        let inferred = CarryGuard { not_after: plan, source_updated_at: None, at: None };
 
         // Nothing there: written.
         let fresh = carry(&db, "/c/1", 3.0, false, real(plan - 50));
@@ -1928,13 +1938,46 @@ mod tests {
         let plan = now_ms() - 10_000;
         // The reader saved page 50 after the plan was made.
         seed(&db, "/c/1", 50.0, false, plan + 1);
-        let r = carry(&db, "/c/1", 5.0, false, CarryGuard { not_after: plan, source_updated_at: Some(plan - 1) });
+        let r = carry(&db, "/c/1", 5.0, false, CarryGuard { not_after: plan, source_updated_at: Some(plan - 1), at: None });
         assert!(!r.written);
         assert_eq!(r.entry.position, 50.0);
         // Nor does a finished old chapter, or an inferred one, take it over.
-        assert!(!carry(&db, "/c/1", 0.0, true, CarryGuard { not_after: plan, source_updated_at: Some(plan - 1) }).written);
-        assert!(!carry(&db, "/c/1", 0.0, true, CarryGuard { not_after: plan, source_updated_at: None }).written);
+        assert!(!carry(&db, "/c/1", 0.0, true, CarryGuard { not_after: plan, source_updated_at: Some(plan - 1), at: None }).written);
+        assert!(!carry(&db, "/c/1", 0.0, true, CarryGuard { not_after: plan, source_updated_at: None, at: None }).written);
         assert!(!db.get_progress_for_media("new::/m").unwrap()[0].completed);
+    }
+
+    #[test]
+    fn carried_progress_keeps_the_date_it_was_read() {
+        let db = db();
+        let plan = now_ms() - 10_000;
+        let read_at = 1_700_000_000_000;
+        let guard = |from: Option<i64>, at: Option<i64>| CarryGuard { not_after: plan, source_updated_at: from, at };
+
+        // History shows when it was really read, not the day of the migration.
+        let r = carry(&db, "/c/1", 4.0, false, guard(Some(read_at), Some(read_at)));
+        assert!(r.written);
+        assert_eq!(r.entry.updated_at, read_at);
+        assert_eq!(db.get_history(None).unwrap()[0].updated_at, read_at);
+
+        // Carried again (a retry): its old date is not «changed after the plan», and it stays as is.
+        let again = carry(&db, "/c/1", 4.0, false, guard(Some(read_at), Some(read_at)));
+        assert!(!again.written);
+        assert_eq!(again.entry, r.entry);
+        // A later read of the old title still replaces it, with its own date.
+        let later = carry(&db, "/c/1", 6.0, false, guard(Some(read_at + 5), Some(read_at + 5)));
+        assert!(later.written && later.entry.updated_at == read_at + 5 && later.entry.position == 6.0);
+
+        // A reader saving after the plan is still never overwritten, whatever date is carried.
+        seed(&db, "/c/2", 9.0, false, plan + 1);
+        assert!(!carry(&db, "/c/2", 0.0, true, guard(Some(read_at), Some(read_at))).written);
+
+        // No date, a bad one or one in the future: now.
+        let before = now_ms();
+        assert!(carry(&db, "/c/3", 1.0, false, guard(Some(read_at), None)).entry.updated_at >= before);
+        assert!(carry(&db, "/c/4", 1.0, false, guard(Some(read_at), Some(0))).entry.updated_at >= before);
+        let future = carry(&db, "/c/5", 1.0, false, guard(Some(read_at), Some(now_ms() + 86_400_000))).entry.updated_at;
+        assert!(future >= before && future <= now_ms());
     }
 
     #[test]

@@ -309,3 +309,71 @@ test('mock addToLibrary: no future date, details kept (mirrors Rust)', async () 
   assert.equal(again.thumbnailUrl, 'https://img/z');
   assert.equal(again.addedAt, future.addedAt);
 });
+
+/* ───────────── R1: history dates, known chapters, deadlines, wording ───────────── */
+
+test('apply: carried rows keep when they were read (History)', async () => {
+  const target: MediaItem = { id: 'new::/h', sourceId: 'new', type: 'manga', url: '/h', title: 'Título' };
+  const { api, plan: base } = await setup([row({ itemUrl: '/c/3', itemNumber: 3, itemName: 'Capítulo 3', completed: true, position: 0 })], target);
+  // The mock dates every save «now»: give the old row the date it was really read.
+  const progress = base.progress.map((p) => ({ ...p, updatedAt: 5_000 }));
+  const plan = { ...base, progress, mapping: mapChapters(progress, base.chapters) };
+  const outcome = await M.applyMigration(plan, M.DEFAULT_FLAGS, 'copy');
+  assert.equal(outcome.written, 3);
+  const mine = new Map((await api.getProgressForMedia(target.id)).map((p) => [p.itemUrl, p.updatedAt]));
+  assert.equal(mine.get('/new/c/3'), 5_000);
+  // Inferred chapters go just before it, so the one read stays the latest of the title.
+  assert.equal(mine.get('/new/c/1'), 4_999);
+  assert.equal(mine.get('/new/c/2'), 4_999);
+});
+
+test('plan: chapters a screen already has are not read again', async () => {
+  const api = rawApi();
+  const read = api.getChaptersOrEpisodes;
+  let asked = 0;
+  api.getChaptersOrEpisodes = async (...args) => {
+    asked++;
+    return read.apply(api, args);
+  };
+  try {
+    const subject = M.subjectFromMedia({ id: 'old::/k', sourceId: 'old', type: 'manga', url: '/k', title: 'Título' });
+    const result: MediaItem = { id: 'new::/k', sourceId: 'new', type: 'manga', url: '/k', title: 'Título' };
+    const known = [1, 2].map(chapter);
+    const plan = await M.planMigration(subject, result, undefined, { chapters: known });
+    assert.equal(asked, 0);
+    assert.deepEqual(plan.chapters, known);
+  } finally {
+    api.getChaptersOrEpisodes = read;
+  }
+});
+
+test('plan: a read that never answers ends in an error, and Cancelar ends it at once (B2)', async () => {
+  const api = rawApi();
+  const progress = api.getProgressForMedia;
+  api.getProgressForMedia = () => new Promise<ProgressEntry[]>(() => undefined);
+  try {
+    const subject = M.subjectFromMedia({ id: 'old::/t', sourceId: 'old', type: 'manga', url: '/t', title: 'Título' });
+    const result: MediaItem = { id: 'new::/t', sourceId: 'new', type: 'manga', url: '/t', title: 'Título' };
+    const started = Date.now();
+    await assert.rejects(M.planMigration(subject, result, undefined, { chapters: [chapter(1)], timeoutMs: 60 }), /tardó demasiado/);
+    assert.ok(Date.now() - started < 2_000);
+    const ctrl = new AbortController();
+    const pending = M.planMigration(subject, result, ctrl.signal, { chapters: [chapter(1)] });
+    ctrl.abort();
+    await assert.rejects(pending, /Cancelado/);
+  } finally {
+    api.getProgressForMedia = progress;
+  }
+});
+
+test('describeOutcome: one episode is «1 episodio»; warnings are flagged (B5)', () => {
+  const target: MediaItem = { id: 'new::/a', sourceId: 'new', type: 'anime', url: '/a', title: 'Frieren' };
+  const outcome = { target, mode: 'migrate' as const, written: 1, carried: 1, matched: 1, inferred: 0, unmatched: 0, bookmarks: 0, trackers: 0, oldRemoved: true, warnings: [] };
+  assert.match(M.describeOutcome(outcome, 'Nueva'), /con 1 episodio con progreso$/);
+  assert.match(M.describeOutcome({ ...outcome, written: 2 }, 'Nueva'), /con 2 episodios con progreso$/);
+  assert.match(M.describeOutcome({ ...outcome, target: { ...target, type: 'manga' } }, 'Nueva'), /con 1 capítulo con progreso$/);
+  assert.equal(M.hasWarnings(outcome), false);
+  assert.equal(M.hasWarnings({ ...outcome, oldRemoved: false }), true);
+  assert.equal(M.hasWarnings({ ...outcome, mode: 'copy', oldRemoved: false }), false);
+  assert.equal(M.hasWarnings({ ...outcome, warnings: ['Los trackers no se copiaron: x'] }), true);
+});
