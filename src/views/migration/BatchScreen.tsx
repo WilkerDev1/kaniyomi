@@ -532,7 +532,9 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
         if (subject) await searchOne(subject);
       }
     };
-    for (let i = 0; i < Math.min(CONCURRENT_TITLES, queue.length); i++) void worker();
+    // Counted before starting: each worker takes a title from the queue as soon as it starts.
+    const workers = Math.min(CONCURRENT_TITLES, queue.length);
+    for (let i = 0; i < workers; i++) void worker();
 
     return () => {
       live = false;
@@ -595,17 +597,23 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
     if (!match) return;
     const id = row.subject.mediaId;
     patch(id, { busy: true, error: undefined });
+    const controller = new AbortController();
+    controllers.current.set(`apply:${id}`, controller);
     try {
-      const plan = await planMigration(row.subject, match.item);
+      const plan = await planMigration(row.subject, match.item, controller.signal);
+      // «Detener» or leaving the screen while it was reading: nothing has been written, so stop here.
+      if (controller.signal.aborted || !mounted.current) return;
       const outcome = await applyMigration(plan, migrationFlagsStore.get(), mode);
       reported.current = true;
       toast(describeOutcome(outcome, match.source.name), 'success');
       drop(id);
     } catch (err) {
+      if (controller.signal.aborted) return;
       const message = errorMessage(err);
       toast(`«${row.subject.title}» no se ${mode === 'migrate' ? 'migró' : 'copió'}: ${message}`, 'error');
       if (mounted.current) patch(id, { busy: false, error: message });
     } finally {
+      if (controllers.current.get(`apply:${id}`) === controller) controllers.current.delete(`apply:${id}`);
       bumpData();
     }
   };
@@ -624,6 +632,8 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
       setRun((r) => ({ mode, index: i, total: todo.length, title: row.subject.title, stopping: r?.stopping ?? false }));
       try {
         const plan = await planMigration(row.subject, row.match!.item);
+        // «Detener» while it was reading: nothing of this title has been written yet.
+        if (stopRun.current || !mounted.current) break;
         await applyMigration(plan, flags, mode);
         ok++;
         drop(id);

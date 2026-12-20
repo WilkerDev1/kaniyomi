@@ -7,10 +7,12 @@ import {
   SAME_TITLE,
   itemNumber,
   latestNumber,
+  mapChapterUrls,
   mapChapters,
   normalizeTitle,
   smartQueries,
   stripBrackets,
+  titleMarkers,
   titleSimilarity,
 } from '../src/lib/migrationMatch.ts';
 
@@ -135,6 +137,46 @@ test('rows with no counterpart are reported, not lost', () => {
     m.unmatched.map((p) => p.itemNumber),
     [99],
   );
+});
+
+test('seasons, parts and movies are never «the same title»', () => {
+  assert.ok(titleSimilarity('Naruto (Season 1)', 'Naruto (Season 2)') < CONFIDENT_MATCH);
+  assert.ok(titleSimilarity('Kaguya-sama wa Kokurasetai', 'Kaguya-sama wa Kokurasetai III') < CONFIDENT_MATCH);
+  assert.ok(titleSimilarity('Shingeki no Kyojin', 'Shingeki no Kyojin: The Final Season') < CONFIDENT_MATCH);
+  assert.ok(titleSimilarity('Kimetsu no Yaiba', 'Kimetsu no Yaiba Movie') < CONFIDENT_MATCH);
+  // A first season is the same as no season.
+  assert.equal(titleSimilarity('Frieren (Season 1)', 'Frieren'), 1);
+  assert.equal(titleSimilarity('Mob Psycho 100 II', 'Mob Psycho 100 2nd Season'), 1);
+  assert.deepEqual(titleMarkers('JoJo Part 5 [OVA]'), ['ova', 'part 5']);
+});
+
+test('resolutions, years and seasons are not episode numbers', () => {
+  assert.equal(itemNumber({ number: -1, name: 'S02E03 (1080p)' }), 3);
+  assert.equal(itemNumber({ number: -1, name: 'Episodio 7 [720p] 2023' }), 7);
+  // A completed row whose number is only a guess never marks earlier episodes as seen.
+  const m = mapChapters([read(-1, true, 0, 'Especial 1080p')], [ch(1), ch(2), ch(3)]);
+  assert.equal(m.inferred, 0);
+});
+
+test('bookmarks map by chapter, with or without progress', () => {
+  const map = mapChapterUrls(
+    [
+      { url: '/old/10', name: 'Capítulo 10', number: 10 },
+      { url: '/old/x', name: 'Nada parecido', number: -1 },
+    ],
+    [ch(9), ch(10)],
+  );
+  assert.equal(map.get('/old/10'), '/c/10');
+  assert.equal(map.has('/old/x'), false);
+});
+
+test('two incomplete rows on one chapter: the newest wins, with its own page', () => {
+  const older = read(5, false, 4);
+  const newer = { ...read(5, false, 22), itemUrl: '/old/5-other-scan' };
+  const m = mapChapters([older, newer], [ch(5)]);
+  assert.equal(m.moves.length, 1);
+  assert.equal(m.moves[0].position, 22);
+  assert.equal(m.moves[0].from, newer);
 });
 
 test('two old rows on one chapter: finished wins', () => {

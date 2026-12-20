@@ -58,31 +58,30 @@ export function toggleChapterBookmark(mediaId: string, chapterUrl: string): bool
 
 /**
  * Gives `toMediaId` the bookmarks of `fromMediaId`, each moved to its chapter through `urlMap`
- * (old chapter URL → new one). Bookmarks without a counterpart are dropped. Returns how many were set.
+ * (old chapter URL → new one). Returns the old URLs that were saved on the new title; bookmarks
+ * without a counterpart, or nothing if storage failed.
  */
-export function copyChapterBookmarks(fromMediaId: string, toMediaId: string, urlMap: ReadonlyMap<string, string>): number {
+export function copyChapterBookmarks(fromMediaId: string, toMediaId: string, urlMap: ReadonlyMap<string, string>): string[] {
   const all = getBookmarks();
-  const moved = (all[fromMediaId] ?? []).flatMap((url) => {
-    const to = urlMap.get(url);
-    return to ? [to] : [];
-  });
-  if (!moved.length) return 0;
-  const next = [...new Set([...(all[toMediaId] ?? []), ...moved])];
+  const copied = (all[fromMediaId] ?? []).filter((url) => urlMap.has(url));
+  if (!copied.length) return [];
+  const next = [...new Set([...(all[toMediaId] ?? []), ...copied.map((url) => urlMap.get(url)!)])];
   try {
     localStorage.setItem(KEY, JSON.stringify({ ...all, [toMediaId]: next }));
   } catch {
-    return 0;
+    return [];
   }
   listeners.forEach((l) => l());
-  return moved.length;
+  return copied;
 }
 
-/** Forgets every bookmark of a title. */
-export function clearChapterBookmarks(mediaId: string): void {
-  const { [mediaId]: gone, ...others } = getBookmarks();
-  if (!gone) return;
+/** Removes some bookmarks of a title (all of them when `urls` is omitted). */
+export function removeChapterBookmarks(mediaId: string, urls?: readonly string[]): void {
+  const { [mediaId]: mine = [], ...others } = getBookmarks();
+  if (!mine.length) return;
+  const left = urls ? mine.filter((u) => !urls.includes(u)) : [];
   try {
-    localStorage.setItem(KEY, JSON.stringify(others));
+    localStorage.setItem(KEY, JSON.stringify(left.length ? { ...others, [mediaId]: left } : others));
   } catch {
     return;
   }

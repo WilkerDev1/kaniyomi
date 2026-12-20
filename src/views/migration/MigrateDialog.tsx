@@ -218,7 +218,7 @@ export function MigrateDialog({
                 checked={flags.deleteDownloads}
                 onChange={(v) => set({ deleteDownloads: v })}
                 label="Borrar descargas"
-                hint={`${plan.has.downloads} ${itemsNoun(subject.type, plan.has.downloads)} descargados de la fuente anterior (solo al migrar)`}
+                hint={`${plan.has.downloads} ${plan.has.downloads === 1 ? 'descarga' : 'descargas'} de la fuente anterior, también las pendientes (solo al migrar)`}
               />
             )}
           </div>

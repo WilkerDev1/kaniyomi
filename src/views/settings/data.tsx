@@ -4,6 +4,7 @@ import { CircleCheck, Download, History, Trash2, TriangleAlert } from 'lucide-re
 import type { StorageStats } from '@shared/types';
 import { api, errorMessage } from '@/lib/api';
 import { buildBackup, downloadBackup, parseBackup, restoreBackup } from '@/lib/backup';
+import { loadBackupSourceNames } from '@/lib/migration';
 import { formatCount, formatRelative } from '@/lib/format';
 import { formatBytes } from '@/views/DownloadsView';
 import { BACKUPS_EVENT, createBackup, dateStamp, deleteStoredBackup, downloadBlob, downloadText, listStoredBackups, restoreTachibk, type StoredBackup } from './backups';
@@ -152,6 +153,8 @@ async function restoreFile(file: Blob, name: string, ctx: SettingsCtx): Promise<
     };
   }
   const s = await restoreTachibk(file, name);
+  // The backup named the sources Kaniyomi lacks: Explorar → Migrar shows those names right away.
+  void loadBackupSourceNames(true);
   return {
     file: name,
     rows: [

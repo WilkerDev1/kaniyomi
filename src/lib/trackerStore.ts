@@ -325,17 +325,26 @@ export function unbindTracker(mediaId: string, provider: TrackerProviderId): voi
 }
 
 /**
- * Gives `toMediaId` the tracker links of `fromMediaId`, with no network call. With `move` the old
- * title loses them. Returns how many were copied.
+ * Gives `toMediaId` the tracker links of `fromMediaId`, with no network call. A provider the new
+ * title already links to another entry keeps that link. Returns the providers copied.
  */
-export function copyTrackerBindings(fromMediaId: string, toMediaId: string, move: boolean): number {
-  const from = state.bindings[fromMediaId] ?? [];
-  if (!from.length || fromMediaId === toMediaId) return 0;
-  const kept = (state.bindings[toMediaId] ?? []).filter((b) => !from.some((f) => f.provider === b.provider));
-  const bindings = { ...state.bindings, [toMediaId]: [...kept, ...from.map((b) => ({ ...b, localMediaId: toMediaId }))] };
-  if (move) delete bindings[fromMediaId];
+export function copyTrackerBindings(fromMediaId: string, toMediaId: string): TrackerProviderId[] {
+  if (fromMediaId === toMediaId) return [];
+  const mine = state.bindings[toMediaId] ?? [];
+  const copied = (state.bindings[fromMediaId] ?? []).filter((b) => !mine.some((m) => m.provider === b.provider && m.remoteId !== b.remoteId));
+  if (!copied.length) return [];
+  const kept = mine.filter((m) => !copied.some((b) => b.provider === m.provider));
+  setState({ bindings: { ...state.bindings, [toMediaId]: [...kept, ...copied.map((b) => ({ ...b, localMediaId: toMediaId }))] } });
+  return copied.map((b) => b.provider);
+}
+
+/** Unlinks `providers` from a title. */
+export function removeTrackerBindings(mediaId: string, providers: readonly TrackerProviderId[]): void {
+  const left = (state.bindings[mediaId] ?? []).filter((b) => !providers.includes(b.provider));
+  const bindings = { ...state.bindings };
+  if (left.length) bindings[mediaId] = left;
+  else delete bindings[mediaId];
   setState({ bindings });
-  return from.length;
 }
 
 /** Binds a local title to a remote entry and pulls the remote list state if logged in. */
