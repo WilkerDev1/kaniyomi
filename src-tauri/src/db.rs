@@ -457,7 +457,7 @@ impl Database {
 
     /// Names restored backups gave the sources that have no extension here (`backup:<id>` → name).
     pub fn get_backup_source_names(&self) -> DbResult<BTreeMap<String, String>> {
-        self.with(|c| read_backup_source_names(c))
+        self.with(read_backup_source_names)
     }
 
     pub fn remove_from_library(&self, media_id: &str) -> DbResult<()> {
