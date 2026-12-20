@@ -13,9 +13,10 @@
  */
 import { useSyncExternalStore } from 'react';
 import type { ChapterOrEpisode, ExtensionMeta, LibraryEntry, MediaItem, MediaType, ProgressEntry } from '@shared/types';
-import { api, errorMessage, rawApi } from '@/lib/api';
+import { api, errorMessage, rawApi, syncAccount } from '@/lib/api';
 import { copyChapterBookmarks, getBookmarks, removeChapterBookmarks } from '@/lib/bookmarks';
 import { hostGate, sourceHealth } from '@/lib/sourceHealth';
+import { queuePendingOp } from '@/lib/syncResolver';
 import { bindingsFor, copyTrackerBindings, removeTrackerBindings } from '@/lib/trackerStore';
 import { CONFIDENT_MATCH, MIN_MATCH, latestNumber, mapChapterUrls, mapChapters, smartQueries, titleSimilarity, type ChapterMapping } from '@/lib/migrationMatch';
 
@@ -29,15 +30,15 @@ export interface Store<T> {
   subscribe: (l: () => void) => () => void;
 }
 
-/** With `key` the value is kept as `kaniyomi:<key>` in localStorage; without it, only in memory. */
-function persisted<T>(key: string | null, initial: T, merge = false): Store<T> {
+/**
+ * With `key` the value is kept as `kaniyomi:<key>` in localStorage; without it, only in memory.
+ * `parse` turns what was stored (any JSON at all) into a valid value.
+ */
+function persisted<T>(key: string | null, initial: T, parse?: (stored: unknown) => T): Store<T> {
   let value = initial;
   try {
     const raw = key ? localStorage.getItem(`kaniyomi:${key}`) : null;
-    if (raw) {
-      const stored = JSON.parse(raw) as T;
-      value = merge && stored && typeof stored === 'object' ? { ...initial, ...stored } : stored;
-    }
+    if (raw && parse) value = parse(JSON.parse(raw));
   } catch {
     /* storage blocked or bad JSON: defaults */
   }
@@ -77,7 +78,24 @@ export interface MigrationFlags {
 }
 
 export const DEFAULT_FLAGS: MigrationFlags = { progress: true, bookmarks: true, category: true, trackers: true, deleteDownloads: false };
-export const migrationFlagsStore = persisted<MigrationFlags>('migrate.flags', DEFAULT_FLAGS, true);
+
+const isRecord = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+const bool = (v: unknown, fallback: boolean) => (typeof v === 'boolean' ? v : fallback);
+const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+
+/** Stored flags, field by field. Deleting downloads needs a literal `true`: anything else is off. */
+export function parseMigrationFlags(stored: unknown): MigrationFlags {
+  const v = isRecord(stored) ? stored : {};
+  return {
+    progress: bool(v.progress, DEFAULT_FLAGS.progress),
+    bookmarks: bool(v.bookmarks, DEFAULT_FLAGS.bookmarks),
+    category: bool(v.category, DEFAULT_FLAGS.category),
+    trackers: bool(v.trackers, DEFAULT_FLAGS.trackers),
+    deleteDownloads: v.deleteDownloads === true,
+  };
+}
+
+export const migrationFlagsStore = persisted<MigrationFlags>('migrate.flags', DEFAULT_FLAGS, parseMigrationFlags);
 
 /** How sources are searched; shared by the single search and mass migration. */
 export interface MigrationSearchPrefs {
@@ -99,11 +117,34 @@ export interface MigrationSearchPrefs {
   onlyWithNewChapters: boolean;
 }
 
-export const migrationPrefsStore = persisted<MigrationSearchPrefs>(
-  'migrate.search',
-  { scope: 'all', onlyHits: false, order: [], excluded: [], deep: false, preferMoreChapters: false, hideUnmatched: false, onlyWithNewChapters: false },
-  true,
-);
+export const DEFAULT_SEARCH_PREFS: MigrationSearchPrefs = {
+  scope: 'all',
+  onlyHits: false,
+  order: [],
+  excluded: [],
+  deep: false,
+  preferMoreChapters: false,
+  hideUnmatched: false,
+  onlyWithNewChapters: false,
+};
+
+/** Stored search preferences, field by field; anything of the wrong type is the default. */
+export function parseMigrationSearchPrefs(stored: unknown): MigrationSearchPrefs {
+  const v = isRecord(stored) ? stored : {};
+  const d = DEFAULT_SEARCH_PREFS;
+  return {
+    scope: v.scope === 'pinned' || v.scope === 'all' ? v.scope : d.scope,
+    onlyHits: bool(v.onlyHits, d.onlyHits),
+    order: [...new Set(strings(v.order))],
+    excluded: [...new Set(strings(v.excluded))],
+    deep: bool(v.deep, d.deep),
+    preferMoreChapters: bool(v.preferMoreChapters, d.preferMoreChapters),
+    hideUnmatched: bool(v.hideUnmatched, d.hideUnmatched),
+    onlyWithNewChapters: bool(v.onlyWithNewChapters, d.onlyWithNewChapters),
+  };
+}
+
+export const migrationPrefsStore = persisted<MigrationSearchPrefs>('migrate.search', DEFAULT_SEARCH_PREFS, parseMigrationSearchPrefs);
 
 /* ═════════════════════ Subjects ═════════════════════ */
 
@@ -153,17 +194,22 @@ export function subjectFromMedia(media: MediaItem, entry?: LibraryEntry | null):
 
 let backupNames: Record<string, string> | null = null;
 let backupNamesRequest: Promise<Record<string, string>> | null = null;
+/** Bumped by every request: only the answer of the latest one is kept. */
+let backupNamesSeq = 0;
 const backupNameListeners = new Set<() => void>();
 
 /** Names restored backups gave the sources without an extension (`backup:<id>`). Loaded once. */
 export function loadBackupSourceNames(force = false): Promise<Record<string, string>> {
   if (backupNames && !force) return Promise.resolve(backupNames);
   if (!backupNamesRequest || force) {
+    const seq = ++backupNamesSeq;
     backupNamesRequest = api()
       .getBackupSourceNames()
       .catch(() => ({}))
-      .then((names) => {
-        backupNames = names ?? {};
+      .then((names): Record<string, string> | Promise<Record<string, string>> => {
+        // An older request answering after a forced reload must not overwrite the fresh names.
+        if (seq !== backupNamesSeq) return backupNamesRequest ?? backupNames ?? {};
+        backupNames = isRecord(names) ? Object.fromEntries(Object.entries(names).filter(([, n]) => typeof n === 'string')) as Record<string, string> : {};
         backupNameListeners.forEach((l) => l());
         return backupNames;
       });
@@ -232,20 +278,25 @@ export interface MigrationPlan {
   bookmarkMap: Map<string, string>;
   /** What the old title has, so the dialog only offers what applies. */
   has: { bookmarks: number; trackers: number; downloads: number; library: boolean };
+  /** When the plan started reading: progress of the new title saved after it is never overwritten. */
+  plannedAt: number;
+  /** The downloads of the old title when planned: «Borrar descargas» deletes these and no other. */
+  downloadIds: string[];
 }
 
 /** Reads everything a migration needs. Nothing is written. */
 export async function planMigration(subject: MigrationSubject, result: MediaItem, signal?: AbortSignal): Promise<MigrationPlan> {
+  const plannedAt = Date.now();
   const bookmarked = getBookmarks()[subject.mediaId] ?? [];
-  const [details, chapters, progress, downloads, oldChapters] = await Promise.all([
+  const [details, chapters, progress, downloadIds, oldChapters] = await Promise.all([
     gated(result.sourceId, () => api().getDetails(result.sourceId, result.url), signal).catch(() => null),
     gated(result.sourceId, () => api().getChaptersOrEpisodes(result.sourceId, result.url), signal),
     api().getProgressForMedia(subject.mediaId),
     // Every download of the title, queued or finished: the ones «Borrar descargas» would delete.
     api()
       .listDownloads()
-      .then((all) => all.filter((t) => t.mediaId === subject.mediaId).length)
-      .catch(() => 0),
+      .then((all) => all.filter((t) => t.mediaId === subject.mediaId).map((t) => t.id))
+      .catch(() => [] as string[]),
     // Bookmarks are bare URLs: the old source's list says which chapter each one is, if it still answers.
     bookmarked.length
       ? gated(subject.sourceId, () => api().getChaptersOrEpisodes(subject.sourceId, subject.url), signal).catch(() => [] as ChapterOrEpisode[])
@@ -278,9 +329,11 @@ export async function planMigration(subject: MigrationSubject, result: MediaItem
     has: {
       bookmarks: bookmarked.length,
       trackers: bindingsFor(subject.mediaId).length,
-      downloads,
+      downloads: downloadIds.length,
       library: Boolean(subject.entry),
     },
+    plannedAt,
+    downloadIds,
   };
 }
 
@@ -291,14 +344,23 @@ export type MigrationMode = 'migrate' | 'copy';
 export interface MigrationOutcome {
   target: MediaItem;
   mode: MigrationMode;
-  /** Progress rows carried over, inferred ones included. */
+  /** Chapters of the new title whose progress this migration wrote, inferred ones included. */
   written: number;
+  /** Old progress rows now represented in the new title (written, or already there and as far). */
+  carried: number;
+  /** Saved rows that found their chapter in the new source (duplicates included; see `written`). */
   matched: number;
+  /** Chapters planned to be marked read because a later one was read. */
   inferred: number;
   /** Saved rows without a counterpart: they stay with the old title. */
   unmatched: number;
   bookmarks: number;
   trackers: number;
+  /**
+   * Migrate: whether the old title left the library (or was never in it) and lost what was carried.
+   * False when it stays as it was: copy mode, or its removal failed (see `warnings`).
+   */
+  oldRemoved: boolean;
   /** Things that did not work after the title itself was migrated (it still counts as done). */
   warnings: string[];
 }
@@ -316,23 +378,46 @@ function copyReaderSettings(from: string, to: string): void {
   }
 }
 
+/**
+ * Whether `now`, the row the new title has after carrying `from`, stands for it: finished if it was,
+ * else finished or at least as far. Only then may the old row be deleted; the database may have
+ * refused the write (a row finished, newer or read meanwhile), and then the old one stays.
+ */
+export function carriesProgress(from: Pick<ProgressEntry, 'completed' | 'position'>, now: Pick<ProgressEntry, 'completed' | 'position'> | null | undefined): boolean {
+  if (!now) return false;
+  if (from.completed) return now.completed;
+  return now.completed || now.position >= from.position;
+}
+
 /** One migration at a time, app-wide: two that share a title must not read each other's half-writes. */
 let applying: Promise<unknown> = Promise.resolve();
+/** Migrations queued or running, by `old → new`: a second tap gets the same one. */
+const applyingPairs = new Map<string, Promise<MigrationOutcome>>();
 
 /**
  * Writes the migration. The new title is saved first and the old one is only removed once
  * everything else worked, so an error leaves at worst a copy, never a loss.
  *
- * - Progress the new title already has is never overwritten, except by a chapter finished in the
- *   old one; chapters inferred as read never touch one that has progress.
+ * - Progress is carried by the database in one step that never overwrites a finished chapter of
+ *   the new title, a newer one, or one read after the plan; inferred chapters never touch one that
+ *   has progress.
  * - Migrate keeps the old date added, then removes the old title. Only after that does the old
- *   title lose what was carried: the progress rows that moved (if unchanged since the plan), the
- *   bookmarks that moved and its tracker links. Whatever had no counterpart stays with it.
+ *   title lose what was carried: the progress rows the new title now stands for (if unchanged since
+ *   the plan), the bookmarks that moved and its tracker links. Whatever had no counterpart stays.
  * - Tracker links the new title already has with another entry are kept.
+ * - The same `old → new` asked again while queued or running returns the same promise.
  */
 export function applyMigration(plan: MigrationPlan, flags: MigrationFlags, mode: MigrationMode, onStep?: (done: number, total: number) => void): Promise<MigrationOutcome> {
+  const key = `${plan.subject.mediaId} → ${plan.target.id}`;
+  const pending = applyingPairs.get(key);
+  if (pending) return pending;
   const run = applying.then(() => writeMigration(plan, flags, mode, onStep));
   applying = run.catch(() => undefined);
+  applyingPairs.set(key, run);
+  const done = () => {
+    if (applyingPairs.get(key) === run) applyingPairs.delete(key);
+  };
+  run.then(done, done);
   return run;
 }
 
@@ -355,16 +440,13 @@ async function writeMigration(plan: MigrationPlan, flags: MigrationFlags, mode: 
   }
   step();
 
-  const mine = new Map((await api().getProgressForMedia(target.id)).map((p) => [p.itemUrl, p]));
-  /** Old progress rows now represented in the new title (written, or already there and as far). */
+  /** Old progress rows now represented in the new title. */
   const carried = new Set<string>();
-  let written = 0;
+  const writtenTo = new Set<string>();
   for (const move of moves) {
-    const here = mine.get(move.to.url);
-    const skip = here && (!move.from || here.completed || (!move.completed && here.updatedAt >= move.from.updatedAt));
-    if (!skip) {
-      // rawApi: moving old progress is not new activity, so it must not be pushed to AniList / MAL.
-      await rawApi().saveProgress({
+    // rawApi: moving old progress is not new activity, so it must not be pushed to AniList / MAL.
+    const result = await rawApi().carryProgress(
+      {
         mediaId: target.id,
         sourceId: target.sourceId,
         type: target.type,
@@ -378,35 +460,55 @@ async function writeMigration(plan: MigrationPlan, flags: MigrationFlags, mode: 
         total: move.total,
         completed: move.completed,
         headers: target.headers,
-      });
-      written++;
-    }
-    if (move.from && (!skip || here?.completed || !move.from.completed)) carried.add(move.from.itemUrl);
+      },
+      { notAfter: plan.plannedAt, sourceUpdatedAt: move.from?.updatedAt },
+    );
+    if (result.written) writtenTo.add(move.to.url);
+    if (move.from && carriesProgress(move.from, result.entry)) carried.add(move.from.itemUrl);
     step();
   }
 
-  const movedBookmarks = flags.bookmarks ? copyChapterBookmarks(subject.mediaId, target.id, plan.bookmarkMap) : [];
-  const movedTrackers = flags.trackers ? copyTrackerBindings(subject.mediaId, target.id) : [];
+  // Storage helpers swallow their own errors; these guards are for the unexpected.
+  const attempt = <T,>(what: string, fallback: T, job: () => T): T => {
+    try {
+      return job();
+    } catch (err) {
+      warnings.push(`${what}: ${errorMessage(err)}`);
+      return fallback;
+    }
+  };
+  const movedBookmarks = flags.bookmarks ? attempt('Los marcadores no se copiaron', [] as string[], () => copyChapterBookmarks(subject.mediaId, target.id, plan.bookmarkMap)) : [];
+  const movedTrackers = flags.trackers ? attempt('Los trackers no se copiaron', [] as ReturnType<typeof copyTrackerBindings>, () => copyTrackerBindings(subject.mediaId, target.id)) : [];
   copyReaderSettings(subject.mediaId, target.id);
 
+  // From here on the new title is complete: nothing may throw, or the screen would say the migration
+  // failed while the old title may already be gone. Every failure is a warning instead.
+  let oldRemoved = false;
   if (mode === 'migrate') {
-    if (old) await api().removeFromLibrary(subject.mediaId);
-    if (movedTrackers.length) removeTrackerBindings(subject.mediaId, movedTrackers);
-    if (movedBookmarks.length) removeChapterBookmarks(subject.mediaId, movedBookmarks);
-    if (carried.size) {
-      // Only rows still as they were planned: progress synced in meanwhile stays.
-      const planned = new Map(plan.progress.map((p) => [p.itemUrl, p.updatedAt]));
-      const now = await api().getProgressForMedia(subject.mediaId);
+    oldRemoved = !old;
+    if (old) {
       try {
-        for (const row of now) if (carried.has(row.itemUrl) && planned.get(row.itemUrl) === row.updatedAt) await api().deleteHistoryEntry(subject.mediaId, row.itemUrl);
+        await api().removeFromLibrary(subject.mediaId);
+        oldRemoved = true;
       } catch (err) {
-        warnings.push(`El historial del título anterior no se pudo limpiar: ${errorMessage(err)}`);
+        warnings.push(`«${subject.title}» sigue en la biblioteca: ${errorMessage(err)}`);
       }
     }
-    if (flags.deleteDownloads && plan.has.downloads > 0) {
-      await api()
-        .clearDownloads('all', subject.mediaId)
-        .catch((err) => warnings.push(`No se borraron las descargas: ${errorMessage(err)}`));
+    // The old title stays whole if it could not leave the library: it is then a copy.
+    if (oldRemoved) {
+      if (movedTrackers.length) attempt('Los trackers del título anterior no se quitaron', undefined, () => removeTrackerBindings(subject.mediaId, movedTrackers));
+      if (movedBookmarks.length) attempt('Los marcadores del título anterior no se quitaron', undefined, () => removeChapterBookmarks(subject.mediaId, movedBookmarks));
+      if (carried.size) {
+        const failure = await clearCarriedHistory(subject.mediaId, plan.progress, carried);
+        if (failure) warnings.push(`El historial del título anterior no se pudo limpiar: ${failure}`);
+      }
+      if (flags.deleteDownloads && plan.downloadIds.length) {
+        try {
+          await api().clearDownloads('all', subject.mediaId, plan.downloadIds);
+        } catch (err) {
+          warnings.push(`No se borraron las descargas: ${errorMessage(err)}`);
+        }
+      }
     }
   }
   step();
@@ -414,25 +516,51 @@ async function writeMigration(plan: MigrationPlan, flags: MigrationFlags, mode: 
   return {
     target,
     mode,
-    written,
+    written: writtenTo.size,
+    carried: carried.size,
     matched: flags.progress ? mapping.matched : 0,
     inferred: flags.progress ? mapping.inferred : 0,
     unmatched: flags.progress ? mapping.unmatched.length : plan.progress.length,
     bookmarks: movedBookmarks.length,
     trackers: movedTrackers.length,
+    oldRemoved,
     warnings,
   };
 }
 
+/**
+ * Deletes the old progress rows that were carried, each only if it is still the row the plan read
+ * (progress synced or read in meanwhile stays). The sync hears of each one deleted, like
+ * «Marcar como no leído». Returns the first error, if any.
+ */
+async function clearCarriedHistory(mediaId: string, planned: readonly ProgressEntry[], carried: ReadonlySet<string>): Promise<string | null> {
+  const account = syncAccount();
+  let failure: string | null = null;
+  for (const row of planned) {
+    if (!carried.has(row.itemUrl)) continue;
+    try {
+      const deleted = await api().deleteProgressIfUnchanged(mediaId, row.itemUrl, row.updatedAt);
+      if (deleted && account) queuePendingOp({ kind: 'progress-reset', mediaId, itemUrl: row.itemUrl, at: Date.now(), account });
+    } catch (err) {
+      failure ??= errorMessage(err);
+    }
+  }
+  return failure;
+}
+
 /** One line for a toast. */
 export function describeOutcome(o: MigrationOutcome, sourceName: string): string {
-  const verb = o.mode === 'migrate' ? 'migrado' : 'copiado';
   const parts: string[] = [];
-  if (o.matched || o.inferred) parts.push(`${o.matched + o.inferred} ${o.target.type === 'anime' ? 'episodios' : 'capítulos'} con progreso`);
+  if (o.written) parts.push(`${o.written} ${o.target.type === 'anime' ? (o.written === 1 ? 'episodio' : 'episodios') : o.written === 1 ? 'capítulo' : 'capítulos'} con progreso`);
   if (o.trackers) parts.push(o.trackers === 1 ? '1 tracker' : `${o.trackers} trackers`);
   if (o.bookmarks) parts.push(o.bookmarks === 1 ? '1 marcador' : `${o.bookmarks} marcadores`);
+  const carriedWith = parts.length ? ` con ${parts.join(', ')}` : '';
   const warning = o.warnings.length ? `. ${o.warnings.join('. ')}` : '';
-  return `«${o.target.title}» ${verb} a ${sourceName}${parts.length ? ` con ${parts.join(', ')}` : ''}${warning}`;
+  if (o.mode === 'migrate' && !o.oldRemoved) {
+    // The new title was added, but the old one is still there: say so instead of «migrado».
+    return `«${o.target.title}» añadido desde ${sourceName}${carriedWith}, pero el título anterior no se quitó${warning}`;
+  }
+  return `«${o.target.title}» ${o.mode === 'migrate' ? 'migrado' : 'copiado'} a ${sourceName}${carriedWith}${warning}`;
 }
 
 /* ═════════════════════ Smart search (mass migration) ═════════════════════ */
@@ -456,26 +584,31 @@ export interface MatchOptions {
   onSource?: (source: ExtensionMeta) => void;
 }
 
-/** Best result of one source for `subject`, or null. Stops early on a confident match. */
-async function bestInSource(subject: MigrationSubject, source: ExtensionMeta, opts: MatchOptions): Promise<{ item: MediaItem; score: number } | null> {
-  let best: { item: MediaItem; score: number } | null = null;
+/** Candidates of one source to try, best first. */
+const CANDIDATES_PER_SOURCE = 3;
+
+/** Best results of one source for `subject`, best first (at most three). Stops early on a confident match. */
+async function bestInSource(subject: MigrationSubject, source: ExtensionMeta, opts: MatchOptions): Promise<Array<{ item: MediaItem; score: number }>> {
+  const found = new Map<string, { item: MediaItem; score: number }>();
+  const ranked = () => [...found.values()].sort((a, b) => b.score - a.score).slice(0, CANDIDATES_PER_SOURCE);
   for (const query of smartQueries(subject.title, opts.deep, opts.extra)) {
-    if (opts.signal?.aborted) return best;
+    if (opts.signal?.aborted) break;
     let items: MediaItem[] = [];
     try {
       items = (await gated(source.id, () => api().search(source.id, query, 1), opts.signal)).items;
     } catch {
-      // A source that fails or is paused simply has no match.
-      return best;
+      // A source that fails or is paused simply has no (more) matches.
+      break;
     }
     for (const item of items) {
       if (item.id === subject.mediaId || (item.sourceId === subject.sourceId && item.url === subject.url)) continue;
       const score = titleSimilarity(subject.title, item.title);
-      if (score >= MIN_MATCH && (!best || score > best.score)) best = { item, score };
+      const key = item.id || `${item.sourceId}::${item.url}`;
+      if (score >= MIN_MATCH && score > (found.get(key)?.score ?? -1)) found.set(key, { item, score });
     }
-    if (best && best.score >= CONFIDENT_MATCH) break;
+    if ((ranked()[0]?.score ?? 0) >= CONFIDENT_MATCH) break;
   }
-  return best;
+  return ranked();
 }
 
 async function withChapters(source: ExtensionMeta, found: { item: MediaItem; score: number }, signal?: AbortSignal): Promise<MatchResult | null> {
@@ -487,6 +620,16 @@ async function withChapters(source: ExtensionMeta, found: { item: MediaItem; sco
   } catch {
     return null;
   }
+}
+
+/** The best candidate of a source that has chapters: an empty first one does not hide the next. */
+async function matchInSource(subject: MigrationSubject, source: ExtensionMeta, opts: MatchOptions): Promise<MatchResult | null> {
+  for (const candidate of await bestInSource(subject, source, opts)) {
+    if (opts.signal?.aborted) return null;
+    const match = await withChapters(source, candidate, opts.signal);
+    if (match) return match;
+  }
+  return null;
 }
 
 /**
@@ -501,8 +644,7 @@ export async function findMatch(subject: MigrationSubject, sources: readonly Ext
     for (const source of sources) {
       if (opts.signal?.aborted) return null;
       opts.onSource?.(source);
-      const found = await bestInSource(subject, source, opts);
-      const match = found && (await withChapters(source, found, opts.signal));
+      const match = await matchInSource(subject, source, opts);
       if (match) return match;
     }
     return null;
@@ -513,8 +655,7 @@ export async function findMatch(subject: MigrationSubject, sources: readonly Ext
   const worker = async () => {
     for (let next = queue.shift(); next && !opts.signal?.aborted; next = queue.shift()) {
       opts.onSource?.(next.source);
-      const found = await bestInSource(subject, next.source, opts);
-      const match = found && (await withChapters(next.source, found, opts.signal));
+      const match = await matchInSource(subject, next.source, opts);
       if (match) results.push({ match, rank: next.rank });
     }
   };

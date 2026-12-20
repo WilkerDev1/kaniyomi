@@ -305,11 +305,13 @@ impl DownloadManager {
     }
 
     pub fn clear(&self, status: Option<&str>) -> Result<(), String> {
-        self.clear_matching(status, None)
+        self.clear_matching(status, None, None)
     }
 
     /// [`Self::clear`] limited to the downloads of one title when `media_id` is given.
-    pub fn clear_matching(&self, status: Option<&str>, media_id: Option<&str>) -> Result<(), String> {
+    /// Removes the tasks (and their files) of `status`; with `media_id` only those of that title, and
+    /// with `ids` only those tasks, so a task queued after the list was read is never touched.
+    pub fn clear_matching(&self, status: Option<&str>, media_id: Option<&str>, ids: Option<&[String]>) -> Result<(), String> {
         let status = status.unwrap_or("all");
         if !matches!(status, "completed" | "failed" | "all") {
             return Err("Invalid download status filter".into());
@@ -321,7 +323,9 @@ impl DownloadManager {
             .iter()
             .cloned()
             .partition(|entry| {
-                (status == "all" || entry.task.status == status) && media_id.map_or(true, |id| entry.task.media_id == id)
+                (status == "all" || entry.task.status == status)
+                    && media_id.map_or(true, |id| entry.task.media_id == id)
+                    && ids.map_or(true, |ids| ids.contains(&entry.task.id))
             });
         if removed.is_empty() {
             return Ok(());
@@ -2473,6 +2477,32 @@ mod tests {
         manager.clear(Some("failed")).unwrap();
         assert!(manager.list().is_empty());
         assert!(!staging.exists());
+        http.abort();
+    }
+
+    #[tokio::test]
+    async fn clearing_by_id_spares_tasks_queued_later() {
+        let (base, http) =
+            server(Router::new().route("/error", get(|| async { StatusCode::FORBIDDEN }))).await;
+        let storage = tempdir().unwrap();
+        let manager = Arc::new(DownloadManager::new(
+            storage.path().into(),
+            Client::new(),
+            HostGuard::new(None),
+            None,
+        ));
+        let planned = manager.enqueue(manga("planned", &base, "/error")).unwrap();
+        status(&manager, &planned.id, "failed").await;
+        // Queued for the same title after the migration read the list.
+        let later = manager.enqueue(manga("later", &base, "/error")).unwrap();
+        status(&manager, &later.id, "failed").await;
+        let media_id = planned.media_id.clone();
+        manager.clear_matching(None, Some(&media_id), Some(std::slice::from_ref(&planned.id))).unwrap();
+        let left: Vec<String> = manager.list().into_iter().map(|t| t.id).collect();
+        assert_eq!(left, vec![later.id.clone()]);
+        // An empty list clears nothing.
+        manager.clear_matching(None, Some(&media_id), Some(&[])).unwrap();
+        assert_eq!(manager.list().len(), 1);
         http.abort();
     }
 

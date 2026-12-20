@@ -109,6 +109,8 @@
 
     setLibraryCategory: function (mediaId, category) { return invoke('set_library_category', { mediaId: mediaId, category: category }); },
     deleteHistoryEntry: function (mediaId, itemUrl) { return invoke('delete_history_entry', { mediaId: mediaId, itemUrl: itemUrl }); },
+    carryProgress: function (entry, guard) { return invoke('carry_progress', { entry: entry, guard: guard }); },
+    deleteProgressIfUnchanged: function (mediaId, itemUrl, updatedAt) { return invoke('delete_progress_if_unchanged', { mediaId: mediaId, itemUrl: itemUrl, updatedAt: updatedAt }); },
     clearHistory: function (type) { return invoke('clear_history', { type: type }); },
     listCategories: function (type) { return invoke('list_categories', { type: type }); },
     createCategory: function (input) { return invoke('create_category', { input: input }); },
@@ -120,7 +122,7 @@
     listDownloads: function () { return invoke('list_downloads'); },
     enqueueDownload: function (input) { return invoke('enqueue_download', { input: input }); },
     cancelDownload: function (id) { return invoke('cancel_download', { id: id }); },
-    clearDownloads: function (status, mediaId) { return invoke('clear_downloads', { status: status, mediaId: mediaId }); },
+    clearDownloads: function (status, mediaId, ids) { return invoke('clear_downloads', { status: status, mediaId: mediaId, ids: ids }); },
     getStorageStats: function () { return invoke('get_storage_stats'); },
     clearChapterCache: function () { return invoke('clear_chapter_cache'); },
     getPlayerCapabilities: function () { return invoke('get_player_capabilities'); },

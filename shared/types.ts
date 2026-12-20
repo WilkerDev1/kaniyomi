@@ -124,6 +124,20 @@ export interface ProgressEntry {
   headers?: Record<string, string>;
 }
 
+/** See `KaniyomiApi.carryProgress`. */
+export interface CarryProgressGuard {
+  /** When the migration was planned: rows changed after it are never touched. */
+  notAfter: number;
+  /** `updatedAt` of the progress carried; absent for a chapter inferred as read. */
+  sourceUpdatedAt?: number;
+}
+
+export interface CarriedProgress {
+  written: boolean;
+  /** The row of the new title as it stands after the call. */
+  entry: ProgressEntry;
+}
+
 export interface ExternalRepoConfig {
   id: string;
   name: string;
@@ -510,6 +524,16 @@ export interface KaniyomiApi {
   /** An item already `completed` stays so, even when saved as not completed. To undo it: `deleteHistoryEntry`. */
   saveProgress(entry: Omit<ProgressEntry, 'updatedAt'>): Promise<ProgressEntry>;
   deleteHistoryEntry(mediaId: string, itemUrl?: string): Promise<void>;
+  /**
+   * Migration: carries one progress row to the new title, deciding and writing atomically. It is
+   * written only if the new title has no row for that chapter, or has one that is not finished,
+   * was not changed after `guard.notAfter` (the plan) and is older than `guard.sourceUpdatedAt`
+   * (a finished chapter wins regardless of age). Without `sourceUpdatedAt` (inferred progress) an
+   * existing row is never touched. Returns the row as it now stands and whether this call wrote it.
+   */
+  carryProgress(entry: Omit<ProgressEntry, 'updatedAt'>, guard: CarryProgressGuard): Promise<CarriedProgress>;
+  /** Deletes one progress row only if it is still the one saved at `updatedAt`. True if it deleted it. */
+  deleteProgressIfUnchanged(mediaId: string, itemUrl: string, updatedAt: number): Promise<boolean>;
   clearHistory(type?: MediaType): Promise<void>;
 
   // Categories (Anime & Manga)
@@ -538,8 +562,8 @@ export interface KaniyomiApi {
     headers?: Record<string, string>;
   }): Promise<DownloadTask>;
   cancelDownload(id: string): Promise<void>;
-  /** With `mediaId`, only the downloads of that title. */
-  clearDownloads(status?: 'completed' | 'failed' | 'all', mediaId?: string): Promise<void>;
+  /** With `mediaId`, only the downloads of that title; with `ids`, only those tasks (an empty list clears nothing). */
+  clearDownloads(status?: 'completed' | 'failed' | 'all', mediaId?: string, ids?: string[]): Promise<void>;
   getStorageStats(): Promise<StorageStats>;
   clearChapterCache(): Promise<{ freedBytes: number }>;
 

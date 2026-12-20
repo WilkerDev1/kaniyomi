@@ -84,14 +84,79 @@ const DEFAULT_STATE: TrackerState = {
   autoSync: true,
 };
 
+const PROVIDERS: readonly TrackerProviderId[] = ['anilist', 'mal'];
+const LIST_STATUSES: readonly string[] = ['CURRENT', 'COMPLETED', 'PLANNING', 'PAUSED', 'DROPPED'];
+
+const isRecord = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+const finite = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+const text = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
+
+/** A stored binding, or null when it is not one. Fields of the wrong type are dropped. */
+function parseBinding(v: unknown): TrackerBinding | null {
+  if (!isRecord(v) || !PROVIDERS.includes(v.provider as TrackerProviderId) || finite(v.remoteId) === undefined) return null;
+  if (v.type !== 'manga' && v.type !== 'anime') return null;
+  const binding: TrackerBinding = { provider: v.provider as TrackerProviderId, remoteId: v.remoteId as number, type: v.type };
+  if (text(v.localMediaId) !== undefined) binding.localMediaId = v.localMediaId as string;
+  if (text(v.title) !== undefined) binding.title = v.title as string;
+  if (finite(v.totalCount) !== undefined) binding.totalCount = v.totalCount as number;
+  if (finite(v.lastProgress) !== undefined) binding.lastProgress = v.lastProgress as number;
+  if (finite(v.score) !== undefined) binding.score = v.score as number;
+  if (typeof v.status === 'string' && LIST_STATUSES.includes(v.status)) binding.status = v.status as TrackerListStatus;
+  return binding;
+}
+
+/** Only the providers it knows, each with an object (credentials need their token). */
+function parseByProvider<T>(v: unknown, valid: (x: Record<string, unknown>) => boolean): Partial<Record<TrackerProviderId, T>> {
+  const out: Partial<Record<TrackerProviderId, T>> = {};
+  if (!isRecord(v)) return out;
+  for (const p of PROVIDERS) {
+    const x = v[p];
+    if (isRecord(x) && valid(x)) out[p] = x as T;
+  }
+  return out;
+}
+
+/**
+ * Reads the stored state field by field: whatever is missing or of the wrong type (a hand-edited
+ * or corrupted store) falls back to its default instead of breaking the app.
+ */
+export function parseTrackerState(raw: string | null): TrackerState {
+  let stored: unknown;
+  try {
+    stored = raw ? JSON.parse(raw) : null;
+  } catch {
+    return DEFAULT_STATE;
+  }
+  if (!isRecord(stored)) return DEFAULT_STATE;
+  const bindings: Record<string, TrackerBinding[]> = {};
+  if (isRecord(stored.bindings)) {
+    for (const [mediaId, list] of Object.entries(stored.bindings)) {
+      if (!Array.isArray(list)) continue;
+      const valid = list.map(parseBinding).filter((b): b is TrackerBinding => b !== null);
+      if (valid.length) bindings[mediaId] = valid;
+    }
+  }
+  const str = (key: 'anilistClientId' | 'malClientId' | 'malRedirectUri' | 'malProxyPrefix') => text(stored[key]) ?? DEFAULT_STATE[key];
+  return {
+    credentials: parseByProvider<TrackerCredentials>(stored.credentials, (c) => typeof c.accessToken === 'string'),
+    viewers: parseByProvider<TrackerUser>(stored.viewers, () => true),
+    bindings,
+    anilistClientId: str('anilistClientId'),
+    malClientId: str('malClientId'),
+    malRedirectUri: str('malRedirectUri'),
+    malProxyPrefix: str('malProxyPrefix'),
+    ...(text(stored.malPkceVerifier) ? { malPkceVerifier: stored.malPkceVerifier as string } : {}),
+    autoSync: typeof stored.autoSync === 'boolean' ? stored.autoSync : DEFAULT_STATE.autoSync,
+  };
+}
+
 function load(): TrackerState {
   try {
-    const raw = localStorage.getItem(STORE_KEY);
-    if (raw) return { ...DEFAULT_STATE, ...(JSON.parse(raw) as Partial<TrackerState>) };
+    return parseTrackerState(localStorage.getItem(STORE_KEY));
   } catch {
-    /* ignore */
+    /* storage blocked */
+    return DEFAULT_STATE;
   }
-  return DEFAULT_STATE;
 }
 
 let state: TrackerState = load();
@@ -316,6 +381,22 @@ function saveBinding(mediaId: string, binding: TrackerBinding): void {
   setState({ bindings: { ...state.bindings, [mediaId]: [...list, binding] } });
 }
 
+/** Same remote entry: what identifies a binding, whatever its progress or status. */
+export function sameTrackerEntry(a: Pick<TrackerBinding, 'provider' | 'remoteId' | 'type'>, b: Pick<TrackerBinding, 'provider' | 'remoteId' | 'type'>): boolean {
+  return a.provider === b.provider && a.remoteId === b.remoteId && a.type === b.type;
+}
+
+/**
+ * Saves the answer of a remote call made for `sent`, only if the title is still linked to that
+ * same entry: a link removed (a migration, «Desvincular») or changed meanwhile is not brought back.
+ */
+function saveBindingIfStill(mediaId: string, sent: TrackerBinding, next: TrackerBinding): boolean {
+  const now = (state.bindings[mediaId] ?? []).find((b) => b.provider === sent.provider);
+  if (!now || !sameTrackerEntry(now, sent)) return false;
+  saveBinding(mediaId, next);
+  return true;
+}
+
 export function unbindTracker(mediaId: string, provider: TrackerProviderId): void {
   const list = (state.bindings[mediaId] ?? []).filter((b) => b.provider !== provider);
   const bindings = { ...state.bindings };
@@ -324,23 +405,55 @@ export function unbindTracker(mediaId: string, provider: TrackerProviderId): voi
   setState({ bindings });
 }
 
-/**
- * Gives `toMediaId` the tracker links of `fromMediaId`, with no network call. A provider the new
- * title already links to another entry keeps that link. Returns the providers copied.
- */
-export function copyTrackerBindings(fromMediaId: string, toMediaId: string): TrackerProviderId[] {
-  if (fromMediaId === toMediaId) return [];
-  const mine = state.bindings[toMediaId] ?? [];
-  const copied = (state.bindings[fromMediaId] ?? []).filter((b) => !mine.some((m) => m.provider === b.provider && m.remoteId !== b.remoteId));
-  if (!copied.length) return [];
-  const kept = mine.filter((m) => !copied.some((b) => b.provider === m.provider));
-  setState({ bindings: { ...state.bindings, [toMediaId]: [...kept, ...copied.map((b) => ({ ...b, localMediaId: toMediaId }))] } });
-  return copied.map((b) => b.provider);
+/** Two bindings of the same entry, as one: the furthest progress and the newest list state. */
+function mergeSameEntry(mine: TrackerBinding, theirs: TrackerBinding): TrackerBinding {
+  const ahead = (theirs.lastProgress ?? -1) > (mine.lastProgress ?? -1) ? theirs : mine;
+  return {
+    ...theirs,
+    ...mine,
+    lastProgress: ahead.lastProgress,
+    // The state that goes with the furthest progress is the most recent one we know.
+    status: ahead.status ?? mine.status ?? theirs.status,
+    score: ahead.score ?? mine.score ?? theirs.score,
+    totalCount: mine.totalCount ?? theirs.totalCount,
+    title: mine.title || theirs.title,
+  };
 }
 
-/** Unlinks `providers` from a title. */
-export function removeTrackerBindings(mediaId: string, providers: readonly TrackerProviderId[]): void {
-  const left = (state.bindings[mediaId] ?? []).filter((b) => !providers.includes(b.provider));
+/**
+ * Gives `toMediaId` the tracker links of `fromMediaId`, with no network call.
+ * - A provider the new title already links to another entry keeps that link (nothing copied).
+ * - Both linked to the same entry: the new title keeps its link, merged with the furthest progress.
+ * Returns the links of the old title that the new one now has, as they were (pass them to
+ * `removeTrackerBindings`).
+ */
+export function copyTrackerBindings(fromMediaId: string, toMediaId: string): TrackerBinding[] {
+  if (fromMediaId === toMediaId) return [];
+  const mine = state.bindings[toMediaId] ?? [];
+  const copied = (state.bindings[fromMediaId] ?? []).filter((b) => {
+    const here = mine.find((m) => m.provider === b.provider);
+    return !here || sameTrackerEntry(here, b);
+  });
+  if (!copied.length) return [];
+  const next = [
+    ...mine.filter((m) => !copied.some((b) => b.provider === m.provider)),
+    ...copied.map((b) => {
+      const here = mine.find((m) => m.provider === b.provider);
+      return here ? mergeSameEntry(here, b) : { ...b, localMediaId: toMediaId };
+    }),
+  ];
+  setState({ bindings: { ...state.bindings, [toMediaId]: next } });
+  return copied.map((b) => ({ ...b }));
+}
+
+/**
+ * Unlinks from a title the `copied` links (see `copyTrackerBindings`), only those still linking
+ * the same entry: a link changed meanwhile to another entry stays.
+ */
+export function removeTrackerBindings(mediaId: string, copied: readonly TrackerBinding[]): void {
+  const list = state.bindings[mediaId] ?? [];
+  const left = list.filter((b) => !copied.some((c) => sameTrackerEntry(c, b)));
+  if (left.length === list.length) return;
   const bindings = { ...state.bindings };
   if (left.length) bindings[mediaId] = left;
   else delete bindings[mediaId];
@@ -388,7 +501,8 @@ export async function refreshBinding(mediaId: string, provider: TrackerProviderI
   if (!binding || !creds) return binding;
   const entry = await trackerClient(provider).getEntry(creds, binding.type, binding.remoteId);
   const next = entry ? mergeItem(binding, entry) : binding;
-  saveBinding(mediaId, next);
+  // Unlinked or moved to another entry while it was asking: the answer is stale.
+  if (!saveBindingIfStill(mediaId, binding, next)) return bindingsFor(mediaId).find((b) => b.provider === provider);
   return next;
 }
 
@@ -411,6 +525,9 @@ export async function updateBindingEntry(
       progress: patch.status === 'COMPLETED' && binding.totalCount ? binding.totalCount : undefined,
     });
     next = mergeItem(next, item);
+    // The remote list has it; the local link is only saved if nothing unlinked it meanwhile.
+    saveBindingIfStill(mediaId, binding, next);
+    return next;
   }
   saveBinding(mediaId, next);
   return next;
@@ -439,7 +556,12 @@ export async function syncMediaProgress(mediaId: string, progress: number, force
       clients: { anilist: clients().anilist, mal: clients().mal },
       onCredentialsRefreshed: (creds) => setState({ credentials: { ...state.credentials, [creds.provider]: creds } }),
     });
-    results.forEach((r) => saveBinding(mediaId, r.updatedBinding));
+    const sent = new Map(bindings.map((b) => [b.provider, b]));
+    // Only links still as they were sent: a migration or «Desvincular» meanwhile must not be undone.
+    results.forEach((r) => {
+      const was = sent.get(r.updatedBinding.provider);
+      if (was) saveBindingIfStill(mediaId, was, r.updatedBinding);
+    });
     return results;
   } finally {
     inFlight.delete(key);

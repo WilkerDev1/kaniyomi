@@ -46,12 +46,12 @@ use tauri::{Emitter, Manager, RunEvent};
 use tokio::io::AsyncWriteExt;
 
 use crate::aniyomi::{is_aniyomi_bridge_source_id, AniyomiClient};
-use crate::db::{Database, SaveProgressInput};
+use crate::db::{CarriedProgress, CarryGuard, Database, SaveProgressInput};
 use crate::ext_host::{EventSink, ExtHost, DEFAULT_TIMEOUT};
 use crate::host_guard::{ClearMode, Cooldown, CooldownReason, HostGuard, TrafficClass};
 use crate::models::{
     AnimeBridgeStatus, AppSettings, BackupCreateResult, BackupRestoreSummary, CategoryEntry, CustomExtensionRecord, ExternalRepoConfig,
-    ExternalRepoExtension, LibraryEntry, PingTarget, ProgressEntry, SuwayomiStatus,
+    ExternalRepoExtension, LibraryEntry, PingTarget, ProgressEntry, ProgressInput, SuwayomiStatus,
 };
 use crate::suwayomi::{is_suwayomi_source_id, SuwayomiClient};
 
@@ -1146,6 +1146,21 @@ async fn save_progress(state: tauri::State<'_, AppState>, entry: SaveProgressInp
 }
 
 #[tauri::command]
+async fn carry_progress(state: tauri::State<'_, AppState>, entry: ProgressInput, guard: CarryGuard) -> CmdResult<CarriedProgress> {
+    state.db.carry_progress(entry, guard)
+}
+
+#[tauri::command]
+async fn delete_progress_if_unchanged(
+    state: tauri::State<'_, AppState>,
+    media_id: String,
+    item_url: String,
+    updated_at: i64,
+) -> CmdResult<bool> {
+    state.db.delete_progress_if_unchanged(&media_id, &item_url, updated_at)
+}
+
+#[tauri::command]
 async fn set_library_category(
     state: tauri::State<'_, AppState>,
     media_id: String,
@@ -1280,8 +1295,13 @@ async fn cancel_download(state: tauri::State<'_, AppState>, id: String) -> CmdRe
 }
 
 #[tauri::command]
-async fn clear_downloads(state: tauri::State<'_, AppState>, status: Option<String>, media_id: Option<String>) -> CmdResult<()> {
-    state.downloads.clear_matching(status.as_deref(), media_id.as_deref())
+async fn clear_downloads(
+    state: tauri::State<'_, AppState>,
+    status: Option<String>,
+    media_id: Option<String>,
+    ids: Option<Vec<String>>,
+) -> CmdResult<()> {
+    state.downloads.clear_matching(status.as_deref(), media_id.as_deref(), ids.as_deref())
 }
 
 #[tauri::command]
@@ -2119,8 +2139,10 @@ pub fn run() {
             get_history,
             get_progress_for_media,
             save_progress,
+            carry_progress,
             set_library_category,
             delete_history_entry,
+            delete_progress_if_unchanged,
             clear_history,
             list_categories,
             create_category,

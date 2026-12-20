@@ -409,7 +409,8 @@ impl Database {
     }
 
     /// `added_at`: the date a new row is saved with, such as the one of the title it replaces in a
-    /// migration. A row that already exists keeps its own.
+    /// migration. A row that already exists keeps its own, and keeps the details (cover, author,
+    /// description, genres, headers…) the new item comes without, such as when the source failed.
     pub fn add_to_library_at(&self, raw_item: &Value, category: Option<&str>, added_at: Option<i64>) -> DbResult<LibraryEntry> {
         let item: MediaItemInput = serde_json::from_value(raw_item.clone())
             .map_err(|e| format!("addToLibrary: invalid MediaItem ({e})"))?;
@@ -420,15 +421,26 @@ impl Database {
         let category = category.filter(|c| !c.trim().is_empty()).unwrap_or("Default");
         let now = now_ms();
         let added_at = added_at.filter(|at| *at > 0 && *at <= now).unwrap_or(now);
-        let data = raw_item.to_string();
         self.with(|c| {
-            c.execute(
+            let tx = c.unchecked_transaction()?;
+            let stored: Option<Option<String>> = tx
+                .query_row("SELECT data FROM library WHERE media_id = ?1", params![item.id], |r| r.get(0))
+                .optional()?;
+            let data = match stored.flatten().and_then(|text| serde_json::from_str::<Value>(&text).ok()) {
+                Some(old) => keep_media_details(&old, raw_item),
+                None => raw_item.clone(),
+            }
+            .to_string();
+            tx.execute(
                 "INSERT INTO library (media_id, source_id, type, url, title, thumbnail_url, author, status,
                                       category, added_at, last_updated_at, data)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?12, ?10, ?11)
                  ON CONFLICT(media_id) DO UPDATE SET
-                   title = excluded.title, thumbnail_url = excluded.thumbnail_url, author = excluded.author,
-                   status = excluded.status, category = excluded.category,
+                   title = excluded.title,
+                   thumbnail_url = COALESCE(NULLIF(excluded.thumbnail_url, ''), library.thumbnail_url),
+                   author = COALESCE(NULLIF(excluded.author, ''), library.author),
+                   status = COALESCE(NULLIF(excluded.status, ''), library.status),
+                   category = excluded.category,
                    last_updated_at = excluded.last_updated_at, data = excluded.data",
                 params![
                     item.id,
@@ -445,13 +457,15 @@ impl Database {
                     added_at
                 ],
             )?;
-            c.query_row(
+            let saved = tx.query_row(
                 "SELECT l.*,
                         (SELECT COUNT(*) FROM progress p WHERE p.media_id = l.media_id AND p.completed = 0) AS unread_count
                    FROM library l WHERE media_id = ?1",
                 params![item.id],
                 Self::row_to_library,
-            )
+            )?;
+            tx.commit()?;
+            Ok(saved)
         })
     }
 
@@ -533,79 +547,46 @@ impl Database {
 
     pub fn save_progress(&self, input: impl Into<SaveProgressInput>) -> DbResult<ProgressEntry> {
         let SaveProgressInput { progress: entry, updated_at, reset } = input.into();
-        if entry.media_id.is_empty() || entry.item_url.is_empty() {
-            return Err("saveProgress: mediaId and itemUrl are required".into());
-        }
-        validate_media_type(&entry.media_type)?;
-        let finite = |v: f64| if v.is_finite() { v } else { 0.0 };
         let updated_at = updated_at.filter(|&time| time > 0);
         let keep_completed = updated_at.is_none() && !reset;
-        let updated_at = updated_at.unwrap_or_else(now_ms);
-        let out = ProgressEntry {
-            media_id: entry.media_id,
-            source_id: entry.source_id,
-            media_type: entry.media_type,
-            media_title: entry.media_title,
-            media_url: entry.media_url,
-            thumbnail_url: entry.thumbnail_url,
-            item_url: entry.item_url,
-            item_name: entry.item_name,
-            item_number: finite(entry.item_number),
-            position: finite(entry.position),
-            total: finite(entry.total),
-            completed: entry.completed,
-            updated_at,
-            headers: entry.headers,
-        };
-        let headers_json = out.headers.as_ref().and_then(|h| serde_json::to_string(h).ok());
+        let out = progress_row(entry, updated_at.unwrap_or_else(now_ms))?;
         self.with(|c| {
             let tx = c.unchecked_transaction()?;
-            let changed = tx.execute(
-                "INSERT INTO progress (media_id, item_url, source_id, type, media_title, media_url, thumbnail_url,
-                                       item_name, item_number, position, total, completed, updated_at, headers)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-                 ON CONFLICT(media_id, item_url) DO UPDATE SET
-                   source_id = excluded.source_id, type = excluded.type, media_title = excluded.media_title,
-                   media_url = excluded.media_url, thumbnail_url = excluded.thumbnail_url,
-                   item_name = excluded.item_name, item_number = excluded.item_number,
-                   position = excluded.position, total = excluded.total,
-                   completed = excluded.completed OR (?16 AND progress.completed), updated_at = excluded.updated_at,
-                   headers = COALESCE(excluded.headers, progress.headers)
-                 WHERE excluded.updated_at >= progress.updated_at OR ?15",
-                params![
-                    out.media_id,
-                    out.item_url,
-                    out.source_id,
-                    out.media_type,
-                    out.media_title,
-                    out.media_url,
-                    out.thumbnail_url,
-                    out.item_name,
-                    out.item_number,
-                    out.position,
-                    out.total,
-                    out.completed as i64,
-                    out.updated_at,
-                    headers_json,
-                    reset,
-                    keep_completed,
-                ],
-            )?;
-            if changed > 0 {
-                // Synced progress should not move a library entry backwards.
-                tx.execute(
-                    "UPDATE library SET last_updated_at = MAX(last_updated_at, ?1) WHERE media_id = ?2",
-                    params![updated_at, out.media_id],
-                )?;
-            }
-            let saved = tx.query_row(
-                "SELECT * FROM progress WHERE media_id = ?1 AND item_url = ?2",
-                params![out.media_id, out.item_url],
-                Self::row_to_progress,
-            )?;
+            upsert_progress(&tx, &out, reset, keep_completed)?;
+            let saved = read_progress(&tx, &out.media_id, &out.item_url)?.expect("the row was just saved");
             tx.commit()?;
             Ok(saved)
         })
+    }
+
+    /// Migration: carries one progress row to the new title, deciding and writing in one
+    /// transaction (see [`may_carry`]), so a reader saving meanwhile is never overwritten.
+    /// Returns the row as it now stands and whether this call wrote it.
+    pub fn carry_progress(&self, entry: ProgressInput, guard: CarryGuard) -> DbResult<CarriedProgress> {
+        let out = progress_row(entry, now_ms())?;
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let here = read_progress(&tx, &out.media_id, &out.item_url)?;
+            let written = may_carry(here.as_ref(), out.completed, &guard);
+            if written {
+                // The decision is taken: write regardless of the clock of the row it replaces.
+                upsert_progress(&tx, &out, true, false)?;
+            }
+            let entry = read_progress(&tx, &out.media_id, &out.item_url)?.expect("the row exists");
+            tx.commit()?;
+            Ok(CarriedProgress { written, entry })
+        })
+    }
+
+    /// Deletes one progress row only if it is still the one saved at `updated_at`. True if deleted.
+    pub fn delete_progress_if_unchanged(&self, media_id: &str, item_url: &str, updated_at: i64) -> DbResult<bool> {
+        self.with(|c| {
+            c.execute(
+                "DELETE FROM progress WHERE media_id = ?1 AND item_url = ?2 AND updated_at = ?3",
+                params![media_id, item_url, updated_at],
+            )
+        })
+        .map(|n| n > 0)
     }
 
     fn row_to_category(row: &Row) -> rusqlite::Result<CategoryEntry> {
@@ -1014,6 +995,142 @@ impl Database {
         })
         .map(|_| ())
     }
+}
+
+/// Details of a saved `MediaItem` that an update without them must not erase.
+const KEPT_MEDIA_DETAILS: [&str; 7] = ["thumbnailUrl", "author", "artist", "description", "genres", "status", "headers"];
+
+/// `incoming` with every detail it lacks (missing, null, "", [] or {}) taken from `old`.
+fn keep_media_details(old: &Value, incoming: &Value) -> Value {
+    let empty = |v: Option<&Value>| match v {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.trim().is_empty(),
+        Some(Value::Array(a)) => a.is_empty(),
+        Some(Value::Object(o)) => o.is_empty(),
+        Some(_) => false,
+    };
+    let mut merged = incoming.clone();
+    if let Some(out) = merged.as_object_mut() {
+        for key in KEPT_MEDIA_DETAILS {
+            if empty(out.get(key)) && !empty(old.get(key)) {
+                out.insert(key.to_string(), old[key].clone());
+            }
+        }
+    }
+    merged
+}
+
+/// What a migration knows about the progress it carries (see [`Database::carry_progress`]).
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CarryGuard {
+    /// When the migration was planned: a row of the new title changed after it is someone reading
+    /// right now, and is never touched.
+    pub not_after: i64,
+    /// When the carried progress was saved in the old title; absent for a chapter inferred as read.
+    #[serde(default)]
+    pub source_updated_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CarriedProgress {
+    pub written: bool,
+    pub entry: ProgressEntry,
+}
+
+/// Whether migrated progress may replace `here`, the row the new title has for that chapter:
+/// - no row: always;
+/// - a finished row, or one changed after the plan: never;
+/// - inferred progress never replaces progress of its own;
+/// - otherwise a finished chapter wins, else the newer row wins.
+pub fn may_carry(here: Option<&ProgressEntry>, completed: bool, guard: &CarryGuard) -> bool {
+    let Some(here) = here else { return true };
+    if here.completed || here.updated_at > guard.not_after {
+        return false;
+    }
+    match guard.source_updated_at {
+        None => false,
+        Some(from) => completed || here.updated_at < from,
+    }
+}
+
+fn progress_row(entry: ProgressInput, updated_at: i64) -> DbResult<ProgressEntry> {
+    if entry.media_id.is_empty() || entry.item_url.is_empty() {
+        return Err("saveProgress: mediaId and itemUrl are required".into());
+    }
+    validate_media_type(&entry.media_type)?;
+    let finite = |v: f64| if v.is_finite() { v } else { 0.0 };
+    Ok(ProgressEntry {
+        media_id: entry.media_id,
+        source_id: entry.source_id,
+        media_type: entry.media_type,
+        media_title: entry.media_title,
+        media_url: entry.media_url,
+        thumbnail_url: entry.thumbnail_url,
+        item_url: entry.item_url,
+        item_name: entry.item_name,
+        item_number: finite(entry.item_number),
+        position: finite(entry.position),
+        total: finite(entry.total),
+        completed: entry.completed,
+        updated_at,
+        headers: entry.headers,
+    })
+}
+
+fn read_progress(conn: &Connection, media_id: &str, item_url: &str) -> rusqlite::Result<Option<ProgressEntry>> {
+    conn.query_row(
+        "SELECT * FROM progress WHERE media_id = ?1 AND item_url = ?2",
+        params![media_id, item_url],
+        Database::row_to_progress,
+    )
+    .optional()
+}
+
+/// Saves `out` unless the row is newer (`force` skips that check); `keep_completed` never takes a
+/// finished mark away. Returns whether it wrote.
+fn upsert_progress(conn: &Connection, out: &ProgressEntry, force: bool, keep_completed: bool) -> rusqlite::Result<bool> {
+    let headers_json = out.headers.as_ref().and_then(|h| serde_json::to_string(h).ok());
+    let changed = conn.execute(
+        "INSERT INTO progress (media_id, item_url, source_id, type, media_title, media_url, thumbnail_url,
+                               item_name, item_number, position, total, completed, updated_at, headers)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+         ON CONFLICT(media_id, item_url) DO UPDATE SET
+           source_id = excluded.source_id, type = excluded.type, media_title = excluded.media_title,
+           media_url = excluded.media_url, thumbnail_url = excluded.thumbnail_url,
+           item_name = excluded.item_name, item_number = excluded.item_number,
+           position = excluded.position, total = excluded.total,
+           completed = excluded.completed OR (?16 AND progress.completed), updated_at = excluded.updated_at,
+           headers = COALESCE(excluded.headers, progress.headers)
+         WHERE excluded.updated_at >= progress.updated_at OR ?15",
+        params![
+            out.media_id,
+            out.item_url,
+            out.source_id,
+            out.media_type,
+            out.media_title,
+            out.media_url,
+            out.thumbnail_url,
+            out.item_name,
+            out.item_number,
+            out.position,
+            out.total,
+            out.completed as i64,
+            out.updated_at,
+            headers_json,
+            force,
+            keep_completed,
+        ],
+    )?;
+    if changed > 0 {
+        // Synced progress should not move a library entry backwards.
+        conn.execute(
+            "UPDATE library SET last_updated_at = MAX(last_updated_at, ?1) WHERE media_id = ?2",
+            params![out.updated_at, out.media_id],
+        )?;
+    }
+    Ok(changed > 0)
 }
 
 fn is_default_category(name: &str) -> bool {
@@ -1467,6 +1584,36 @@ mod tests {
     }
 
     #[test]
+    fn an_existing_title_keeps_its_details_when_the_update_lacks_them() {
+        let db = db();
+        let full = json!({
+            "id": "s::/a", "sourceId": "s", "type": "manga", "url": "/a", "title": "A",
+            "thumbnailUrl": "https://img/a.jpg", "author": "Autor", "description": "Sinopsis",
+            "genres": ["Acción"], "status": "ongoing", "headers": { "Referer": "https://s/" }
+        });
+        db.add_to_library_at(&full, None, None).unwrap();
+        // The source failed: only what the search gave.
+        let bare = json!({
+            "id": "s::/a", "sourceId": "s", "type": "manga", "url": "/a", "title": "A (nuevo)",
+            "thumbnailUrl": "", "author": null, "genres": [], "headers": {}
+        });
+        let saved = db.add_to_library_at(&bare, Some("Leyendo"), None).unwrap();
+        assert_eq!(saved.title, "A (nuevo)");
+        assert_eq!(saved.category, "Leyendo");
+        assert_eq!(saved.thumbnail_url.as_deref(), Some("https://img/a.jpg"));
+        assert_eq!(saved.author.as_deref(), Some("Autor"));
+        assert_eq!(saved.status.as_deref(), Some("ongoing"));
+        assert_eq!(saved.headers.as_ref().and_then(|h| h.get("Referer")).map(String::as_str), Some("https://s/"));
+        let data: Value = db.with(|c| c.query_row("SELECT data FROM library WHERE media_id = 's::/a'", [], |r| r.get::<_, String>(0))).map(|t| serde_json::from_str(&t).unwrap()).unwrap();
+        assert_eq!(data["description"], "Sinopsis");
+        assert_eq!(data["genres"], json!(["Acción"]));
+        assert_eq!(data["title"], "A (nuevo)");
+        // New details still replace the old ones.
+        let newer = json!({ "id": "s::/a", "sourceId": "s", "type": "manga", "url": "/a", "title": "A", "author": "Otro" });
+        assert_eq!(db.add_to_library_at(&newer, None, None).unwrap().author.as_deref(), Some("Otro"));
+    }
+
+    #[test]
     fn restored_backups_name_the_sources_kaniyomi_lacks() {
         let db = db();
         let mut parsed = ParsedBackup::default();
@@ -1702,6 +1849,105 @@ mod tests {
             db.delete_history_entry(&media_id, Some("/c/1")).unwrap();
             assert!(!save(json!({ "position": 0, "completed": false })).completed);
         }
+    }
+
+    /// A row of the new title as `save_progress` would leave it, at `updated_at`.
+    fn seed(db: &Database, item_url: &str, position: f64, completed: bool, updated_at: i64) -> ProgressEntry {
+        db.save_progress(
+            serde_json::from_value::<SaveProgressInput>(json!({
+                "mediaId": "new::/m", "itemUrl": item_url, "position": position, "total": 10,
+                "completed": completed, "updatedAt": updated_at, "reset": true,
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn carry(db: &Database, item_url: &str, position: f64, completed: bool, guard: CarryGuard) -> CarriedProgress {
+        let entry = serde_json::from_value(json!({
+            "mediaId": "new::/m", "itemUrl": item_url, "position": position, "total": 10, "completed": completed,
+        }))
+        .unwrap();
+        db.carry_progress(entry, guard).unwrap()
+    }
+
+    #[test]
+    fn save_progress_refuses_an_older_row_and_returns_the_one_kept() {
+        let db = db();
+        // The new title's row was synced with a clock ahead of this one.
+        let future = now_ms() + 3_600_000;
+        let kept = seed(&db, "/c/1", 4.0, false, future);
+        let answer = db
+            .save_progress(
+                serde_json::from_value::<SaveProgressInput>(json!({
+                    "mediaId": "new::/m", "itemUrl": "/c/1", "position": 0, "total": 10,
+                    "completed": true, "updatedAt": future - 1,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        // The caller must read this answer: it is not what was asked for.
+        assert_eq!(answer, kept);
+        assert!(!answer.completed);
+    }
+
+    #[test]
+    fn carried_progress_never_overwrites_what_the_new_title_has() {
+        let db = db();
+        let plan = now_ms() - 10_000;
+        let real = |from: i64| CarryGuard { not_after: plan, source_updated_at: Some(from) };
+        let inferred = CarryGuard { not_after: plan, source_updated_at: None };
+
+        // Nothing there: written.
+        let fresh = carry(&db, "/c/1", 3.0, false, real(plan - 50));
+        assert!(fresh.written);
+        assert_eq!(fresh.entry.position, 3.0);
+
+        // A finished row is never touched, not even by a finished one.
+        seed(&db, "/c/2", 0.0, true, plan - 500);
+        let r = carry(&db, "/c/2", 9.0, true, real(plan - 100));
+        assert!(!r.written && r.entry.completed);
+
+        // Inferred progress never touches a row of its own.
+        seed(&db, "/c/3", 2.0, false, plan - 500);
+        let r = carry(&db, "/c/3", 0.0, true, inferred);
+        assert!(!r.written && !r.entry.completed && r.entry.position == 2.0);
+
+        // The newer row wins, unless the old one finished the chapter.
+        seed(&db, "/c/4", 6.0, false, plan - 100);
+        assert!(!carry(&db, "/c/4", 2.0, false, real(plan - 200)).written);
+        assert!(carry(&db, "/c/4", 8.0, false, real(plan - 50)).written);
+        seed(&db, "/c/5", 6.0, false, plan - 100);
+        let r = carry(&db, "/c/5", 0.0, true, real(plan - 200));
+        assert!(r.written && r.entry.completed);
+    }
+
+    #[test]
+    fn carried_progress_spares_a_chapter_read_after_the_plan() {
+        let db = db();
+        let plan = now_ms() - 10_000;
+        // The reader saved page 50 after the plan was made.
+        seed(&db, "/c/1", 50.0, false, plan + 1);
+        let r = carry(&db, "/c/1", 5.0, false, CarryGuard { not_after: plan, source_updated_at: Some(plan - 1) });
+        assert!(!r.written);
+        assert_eq!(r.entry.position, 50.0);
+        // Nor does a finished old chapter, or an inferred one, take it over.
+        assert!(!carry(&db, "/c/1", 0.0, true, CarryGuard { not_after: plan, source_updated_at: Some(plan - 1) }).written);
+        assert!(!carry(&db, "/c/1", 0.0, true, CarryGuard { not_after: plan, source_updated_at: None }).written);
+        assert!(!db.get_progress_for_media("new::/m").unwrap()[0].completed);
+    }
+
+    #[test]
+    fn a_changed_history_row_survives_the_conditional_delete() {
+        let db = db();
+        let row = seed(&db, "/c/1", 3.0, false, 1_000);
+        // Read again elsewhere since the migration read it.
+        seed(&db, "/c/1", 7.0, false, 2_000);
+        assert!(!db.delete_progress_if_unchanged("new::/m", "/c/1", row.updated_at).unwrap());
+        assert_eq!(db.get_progress_for_media("new::/m").unwrap()[0].position, 7.0);
+        assert!(db.delete_progress_if_unchanged("new::/m", "/c/1", 2_000).unwrap());
+        assert!(db.get_progress_for_media("new::/m").unwrap().is_empty());
+        assert!(!db.delete_progress_if_unchanged("new::/m", "/c/1", 2_000).unwrap());
     }
 
     #[test]

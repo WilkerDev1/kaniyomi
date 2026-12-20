@@ -16,11 +16,18 @@ const listeners = new Set<() => void>();
 let raw: string | null = null;
 let parsed: Bookmarks = {};
 
-function parse(text: string | null): Bookmarks {
+/** What is stored, keeping only titles with a list of URLs and, in it, only the strings. */
+export function parseBookmarks(text: string | null): Bookmarks {
   try {
     const value: unknown = JSON.parse(text ?? '{}');
     if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
-    return Object.fromEntries(Object.entries(value).filter(([, urls]) => Array.isArray(urls))) as Bookmarks;
+    const out: Record<string, readonly string[]> = {};
+    for (const [mediaId, urls] of Object.entries(value)) {
+      if (!Array.isArray(urls)) continue;
+      const valid = [...new Set(urls.filter((u): u is string => typeof u === 'string' && u.length > 0))];
+      if (valid.length) out[mediaId] = valid;
+    }
+    return out;
   } catch {
     return {};
   }
@@ -31,7 +38,7 @@ export function getBookmarks(): Bookmarks {
     const stored = localStorage.getItem(KEY);
     if (stored !== raw) {
       raw = stored;
-      parsed = parse(stored);
+      parsed = parseBookmarks(stored);
     }
   } catch {
     /* storage blocked → last known value */

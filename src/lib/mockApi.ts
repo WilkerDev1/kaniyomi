@@ -445,8 +445,27 @@ export function createMockApi(): KaniyomiApi {
 
     async getLibrary() { await wait(150); return [...library.values()].sort((a, b) => b.lastUpdatedAt - a.lastUpdatedAt); },
     async addToLibrary(item, category = 'Default', addedAt) {
-      const kept = library.get(item.id)?.addedAt ?? (addedAt && addedAt > 0 ? addedAt : Date.now());
-      const entry: LibraryEntry = { mediaId: item.id, sourceId: item.sourceId, type: item.type, url: item.url, title: item.title, thumbnailUrl: item.thumbnailUrl, author: item.author, status: item.status, category, addedAt: kept, lastUpdatedAt: Date.now(), ...(item.headers ? { headers: item.headers } : {}) };
+      const now = Date.now();
+      const old = library.get(item.id);
+      // Like Rust: a date only counts when it is a real one in the past; an existing row keeps its own.
+      const kept = old?.addedAt ?? (addedAt && addedAt > 0 && addedAt <= now ? addedAt : now);
+      // Like Rust: an update without some detail (the source failed) keeps the one saved.
+      const keep = <T,>(next: T | undefined, prev: T | undefined): T | undefined => (next === undefined || next === null || (next as unknown) === '' ? prev : next);
+      const headers = item.headers && Object.keys(item.headers).length ? item.headers : old?.headers;
+      const entry: LibraryEntry = {
+        mediaId: item.id,
+        sourceId: item.sourceId,
+        type: item.type,
+        url: item.url,
+        title: item.title,
+        thumbnailUrl: keep(item.thumbnailUrl, old?.thumbnailUrl),
+        author: keep(item.author, old?.author),
+        status: keep(item.status, old?.status),
+        category: category || 'Default',
+        addedAt: kept,
+        lastUpdatedAt: now,
+        ...(headers ? { headers } : {}),
+      };
       library.set(item.id, entry);
       return entry;
     },
@@ -473,6 +492,25 @@ export function createMockApi(): KaniyomiApi {
     },
     async deleteHistoryEntry(mediaId, itemUrl) {
       for (const [key, p] of progress) if (p.mediaId === mediaId && (!itemUrl || p.itemUrl === itemUrl)) progress.delete(key);
+    },
+    async carryProgress(entry, guard) {
+      const key = `${entry.mediaId}|${entry.itemUrl}`;
+      const here = progress.get(key);
+      const written =
+        !here ||
+        (!here.completed && here.updatedAt <= guard.notAfter && guard.sourceUpdatedAt !== undefined && (entry.completed || here.updatedAt < guard.sourceUpdatedAt));
+      if (written) {
+        progress.set(key, { ...entry, updatedAt: Date.now() });
+        const lib = library.get(entry.mediaId);
+        if (lib) lib.lastUpdatedAt = Date.now();
+      }
+      return { written, entry: { ...progress.get(key)! } };
+    },
+    async deleteProgressIfUnchanged(mediaId, itemUrl, updatedAt) {
+      const key = `${mediaId}|${itemUrl}`;
+      if (progress.get(key)?.updatedAt !== updatedAt) return false;
+      progress.delete(key);
+      return true;
     },
     async clearHistory(type) {
       for (const [key, p] of progress) if (!type || p.type === type) progress.delete(key);
@@ -555,8 +593,8 @@ export function createMockApi(): KaniyomiApi {
       return { ...task };
     },
     async cancelDownload(id) { downloads.delete(id); },
-    async clearDownloads(status = 'all', mediaId) {
-      for (const [id, t] of downloads) if ((status === 'all' || t.status === status) && (!mediaId || t.mediaId === mediaId)) downloads.delete(id);
+    async clearDownloads(status = 'all', mediaId, ids) {
+      for (const [id, t] of downloads) if ((status === 'all' || t.status === status) && (!mediaId || t.mediaId === mediaId) && (!ids || ids.includes(id))) downloads.delete(id);
     },
     async getBackupSourceNames() { return {}; },
     async getStorageStats() {
