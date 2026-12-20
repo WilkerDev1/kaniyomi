@@ -99,7 +99,8 @@
 
     // Library & History & Progress
     getLibrary: function () { return invoke('get_library'); },
-    addToLibrary: function (item, category) { return invoke('add_to_library', { item: item, category: category }); },
+    addToLibrary: function (item, category, addedAt) { return invoke('add_to_library', { item: item, category: category, addedAt: addedAt }); },
+    getBackupSourceNames: function () { return invoke('get_backup_source_names'); },
     removeFromLibrary: function (mediaId) { return invoke('remove_from_library', { mediaId: mediaId }); },
     isInLibrary: function (mediaId) { return invoke('is_in_library', { mediaId: mediaId }); },
     getHistory: function (limit) { return invoke('get_history', { limit: limit }); },
@@ -119,7 +120,7 @@
     listDownloads: function () { return invoke('list_downloads'); },
     enqueueDownload: function (input) { return invoke('enqueue_download', { input: input }); },
     cancelDownload: function (id) { return invoke('cancel_download', { id: id }); },
-    clearDownloads: function (status) { return invoke('clear_downloads', { status: status }); },
+    clearDownloads: function (status, mediaId) { return invoke('clear_downloads', { status: status, mediaId: mediaId }); },
     getStorageStats: function () { return invoke('get_storage_stats'); },
     clearChapterCache: function () { return invoke('clear_chapter_cache'); },
     getPlayerCapabilities: function () { return invoke('get_player_capabilities'); },

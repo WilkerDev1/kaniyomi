@@ -50,6 +50,14 @@ npx tsx tests/format.test.mts
 
 Timestamps in seconds and in milliseconds must give the same date, also before 2001.
 
+## Source migration matching (offline, ~1 s)
+
+```sh
+npx tsx tests/migration.test.mts
+```
+
+Checks `src/lib/migrationMatch.ts`: titles that differ only in case, accents, punctuation, spacing or bracketed notes count as the same title, while different titles stay below the match threshold. Checks that deep search builds Mihon-like queries. Checks the chapter mapping: progress moves by number, or by name when there is no number. It keeps the page, fills the earlier gaps after the progress that has its own chapter, reports rows that have no counterpart, and lets a finished row win over a duplicate.
+
 ## Passive source health & cooldowns (offline, ~1 s)
 
 ```sh

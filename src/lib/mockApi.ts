@@ -444,8 +444,9 @@ export function createMockApi(): KaniyomiApi {
     },
 
     async getLibrary() { await wait(150); return [...library.values()].sort((a, b) => b.lastUpdatedAt - a.lastUpdatedAt); },
-    async addToLibrary(item, category = 'Default') {
-      const entry: LibraryEntry = { mediaId: item.id, sourceId: item.sourceId, type: item.type, url: item.url, title: item.title, thumbnailUrl: item.thumbnailUrl, author: item.author, status: item.status, category, addedAt: Date.now(), lastUpdatedAt: Date.now(), ...(item.headers ? { headers: item.headers } : {}) };
+    async addToLibrary(item, category = 'Default', addedAt) {
+      const kept = library.get(item.id)?.addedAt ?? (addedAt && addedAt > 0 ? addedAt : Date.now());
+      const entry: LibraryEntry = { mediaId: item.id, sourceId: item.sourceId, type: item.type, url: item.url, title: item.title, thumbnailUrl: item.thumbnailUrl, author: item.author, status: item.status, category, addedAt: kept, lastUpdatedAt: Date.now(), ...(item.headers ? { headers: item.headers } : {}) };
       library.set(item.id, entry);
       return entry;
     },
@@ -554,9 +555,10 @@ export function createMockApi(): KaniyomiApi {
       return { ...task };
     },
     async cancelDownload(id) { downloads.delete(id); },
-    async clearDownloads(status = 'all') {
-      for (const [id, t] of downloads) if (status === 'all' || t.status === status) downloads.delete(id);
+    async clearDownloads(status = 'all', mediaId) {
+      for (const [id, t] of downloads) if ((status === 'all' || t.status === status) && (!mediaId || t.mediaId === mediaId)) downloads.delete(id);
     },
+    async getBackupSourceNames() { return {}; },
     async getStorageStats() {
       await wait(120);
       return {

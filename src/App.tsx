@@ -13,6 +13,8 @@ import { Spinner } from '@/components/ui';
 import { rawApi, syncAccount } from '@/lib/api';
 import { BACK_EXIT_PROMPT_EVENT, BACK_EXIT_WINDOW_MS, BACK_PRIORITY, installGlobalBackListener, useBackHandler } from '@/lib/backHandler';
 import { cn } from '@/lib/cn';
+import { migrationRequestStore, startMigration, subjectFromEntry, subjectFromMedia, useMigrationStore } from '@/lib/migration';
+import { MigrationHost } from '@/views/migration/MigrationHost';
 import { animeBridgeAccess, useSocial } from '@/lib/socialClient';
 import { LibraryView } from '@/views/LibraryView';
 import { UpdatesView, useScheduledLibraryRefresh } from '@/views/UpdatesView';
@@ -88,6 +90,7 @@ function Shell() {
   const { view, detail, reader, player, isDesktop, isMobile, navigate, goBack, openSettings, openMigration, setMode, toast, refreshExtensions, bumpData, settings } = app;
   const { downloadedOnly } = useMoreFlags();
   const { exitPrompt, hideExitPrompt } = useShellBack();
+  const migrating = useMigrationStore(migrationRequestStore) !== null;
   const { session } = useSocial(); // `syncAccount()` follows the session too
   const canUseAnimeBridge = Boolean(settings?.animeBridgeEnabled) && animeBridgeAccess(settings?.animeBridgeUrl, session) === 'ok';
   useScheduledLibraryRefresh();
@@ -102,9 +105,20 @@ function Shell() {
     setMode(type); // Categorías opens on the tab of the current type
     navigate('categories');
   };
-  const migrate = (item: { type: MediaType; title: string }) => {
-    openMigration(item.type);
-    toast(`Para migrar «${item.title}», elige su fuente de origen`);
+  /** Titles of a missing source found by sync: their own search, or Explorar → Migrar if none is saved here. */
+  const migrateMissing = (item: { type: MediaType; mediaIds: string[]; titles: string[] }, query: string) => {
+    void rawApi()
+      .getLibrary()
+      .catch(() => [])
+      .then((library) => {
+        const subjects = item.mediaIds.flatMap((id) => {
+          const entry = library.find((e) => e.mediaId === id);
+          return entry ? [subjectFromEntry(entry)] : [];
+        });
+        if (subjects.length) return startMigration(subjects, subjects.length === 1 ? query : undefined);
+        openMigration(item.type);
+        toast(`Para migrar «${query || item.titles[0] || 'el título'}», elige su fuente de origen`);
+      });
   };
   const openFromMore = (dest: string) => {
     switch (dest as MoreDestination) {
@@ -131,7 +145,7 @@ function Shell() {
             mediaType={key}
             downloadedOnly={downloadedOnly}
             onManageCategories={manageCategories}
-            onMigrate={migrate}
+            onMigrate={(entry) => startMigration(subjectFromEntry(entry))}
             onRestoreBackup={() => openSettings('data')}
           />
         );
@@ -197,14 +211,15 @@ function Shell() {
                 key={`${detail.sourceId}::${detail.url}`}
                 target={detail}
                 downloadedOnly={downloadedOnly}
-                onMigrate={migrate}
+                onMigrate={(media, entry) => startMigration(subjectFromMedia(media, entry))}
                 onManageCategories={manageCategories}
               />
             </section>
           )}
+          <MigrationHost />
         </main>
       </div>
-      {isMobile && !detail && !reader && !player && <MobileNavBar />}
+      {isMobile && !detail && !migrating && !reader && !player && <MobileNavBar />}
 
       <Suspense
         fallback={
@@ -219,7 +234,7 @@ function Shell() {
       <UpdateModal />
       <SyncInterventionModal
         account={syncAccount()}
-        onMigrate={(item, query) => migrate({ type: item.type, title: query })}
+        onMigrate={(item, query) => migrateMissing(item, query)}
         onInstallAnimeBridge={
           canUseAnimeBridge
             ? async (input) => {

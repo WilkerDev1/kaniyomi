@@ -305,6 +305,11 @@ impl DownloadManager {
     }
 
     pub fn clear(&self, status: Option<&str>) -> Result<(), String> {
+        self.clear_matching(status, None)
+    }
+
+    /// [`Self::clear`] limited to the downloads of one title when `media_id` is given.
+    pub fn clear_matching(&self, status: Option<&str>, media_id: Option<&str>) -> Result<(), String> {
         let status = status.unwrap_or("all");
         if !matches!(status, "completed" | "failed" | "all") {
             return Err("Invalid download status filter".into());
@@ -315,7 +320,9 @@ impl DownloadManager {
             .entries
             .iter()
             .cloned()
-            .partition(|entry| status == "all" || entry.task.status == status);
+            .partition(|entry| {
+                (status == "all" || entry.task.status == status) && media_id.map_or(true, |id| entry.task.media_id == id)
+            });
         if removed.is_empty() {
             return Ok(());
         }

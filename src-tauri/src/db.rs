@@ -405,6 +405,12 @@ impl Database {
     }
 
     pub fn add_to_library(&self, raw_item: &Value, category: Option<&str>) -> DbResult<LibraryEntry> {
+        self.add_to_library_at(raw_item, category, None)
+    }
+
+    /// `added_at`: the date a new row is saved with, such as the one of the title it replaces in a
+    /// migration. A row that already exists keeps its own.
+    pub fn add_to_library_at(&self, raw_item: &Value, category: Option<&str>, added_at: Option<i64>) -> DbResult<LibraryEntry> {
         let item: MediaItemInput = serde_json::from_value(raw_item.clone())
             .map_err(|e| format!("addToLibrary: invalid MediaItem ({e})"))?;
         if item.id.is_empty() || item.source_id.is_empty() || item.url.is_empty() || item.title.is_empty() {
@@ -413,12 +419,13 @@ impl Database {
         validate_media_type(&item.media_type)?;
         let category = category.filter(|c| !c.trim().is_empty()).unwrap_or("Default");
         let now = now_ms();
+        let added_at = added_at.filter(|at| *at > 0 && *at <= now).unwrap_or(now);
         let data = raw_item.to_string();
         self.with(|c| {
             c.execute(
                 "INSERT INTO library (media_id, source_id, type, url, title, thumbnail_url, author, status,
                                       category, added_at, last_updated_at, data)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?12, ?10, ?11)
                  ON CONFLICT(media_id) DO UPDATE SET
                    title = excluded.title, thumbnail_url = excluded.thumbnail_url, author = excluded.author,
                    status = excluded.status, category = excluded.category,
@@ -434,7 +441,8 @@ impl Database {
                     item.status,
                     category,
                     now,
-                    data
+                    data,
+                    added_at
                 ],
             )?;
             c.query_row(
@@ -445,6 +453,11 @@ impl Database {
                 Self::row_to_library,
             )
         })
+    }
+
+    /// Names restored backups gave the sources that have no extension here (`backup:<id>` → name).
+    pub fn get_backup_source_names(&self) -> DbResult<BTreeMap<String, String>> {
+        self.with(|c| read_backup_source_names(c))
     }
 
     pub fn remove_from_library(&self, media_id: &str) -> DbResult<()> {
@@ -820,6 +833,7 @@ impl Database {
                 summary.progress_count += title.restore_progress(&tx, episodes, &anime.history)?;
             }
             summary.sources_mapped = mapped_sources.len();
+            remember_backup_source_names(&tx, parsed)?;
             tx.commit()?;
             Ok(summary)
         })
@@ -1047,6 +1061,46 @@ fn backup_category_name<'a>(names: &HashMap<i64, &'a str>, orders: &[i64]) -> &'
         .iter()
         .find_map(|order| names.get(order).copied())
         .unwrap_or("Default")
+}
+
+/// Settings row (outside [`AppSettings`]) with the names backups gave the sources Kaniyomi has
+/// no extension for: `{"backup:<id>": "<name>"}`.
+const BACKUP_SOURCE_NAMES_KEY: &str = "backupSourceNames";
+
+/// Keeps the name of every `backup:<id>` source of `parsed`, so they are not shown as bare numbers.
+fn remember_backup_source_names(conn: &Connection, parsed: &ParsedBackup) -> rusqlite::Result<()> {
+    let mut found = BTreeMap::new();
+    let mut add = |id: i64, own: Option<&str>, sources: &BTreeMap<i64, String>, anime: bool| {
+        let name = own.or_else(|| sources.get(&id).map(String::as_str)).map(str::trim).filter(|n| !n.is_empty());
+        let source_id = backup::map_source_id_to_kaniyomi(id, name, anime);
+        if let (Some(name), true) = (name, source_id.starts_with(backup::BACKUP_SOURCE_PREFIX)) {
+            found.insert(source_id, name.to_owned());
+        }
+    };
+    for manga in &parsed.manga {
+        add(manga.source_id, manga.source_name.as_deref(), &parsed.manga_sources, false);
+    }
+    for anime in &parsed.anime {
+        add(anime.source_id, anime.source_name.as_deref(), &parsed.anime_sources, true);
+    }
+    if found.is_empty() {
+        return Ok(());
+    }
+    let mut names = read_backup_source_names(conn)?;
+    names.extend(found);
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![BACKUP_SOURCE_NAMES_KEY, serde_json::to_string(&names).unwrap_or_else(|_| "{}".into())],
+    )?;
+    Ok(())
+}
+
+fn read_backup_source_names(conn: &Connection) -> rusqlite::Result<BTreeMap<String, String>> {
+    let raw: Option<String> = conn
+        .query_row("SELECT value FROM settings WHERE key = ?1", params![BACKUP_SOURCE_NAMES_KEY], |r| r.get(0))
+        .optional()?;
+    Ok(raw.and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default())
 }
 
 fn backup_identity(
@@ -1398,6 +1452,40 @@ mod tests {
 
     fn db() -> Database {
         Database::open_in_memory(AppSettings::defaults("/tmp/kaniyomi-ext".into())).unwrap()
+    }
+
+    #[test]
+    fn a_migrated_title_keeps_the_date_it_was_added() {
+        let db = db();
+        let item = json!({ "id": "s::/a", "sourceId": "s", "type": "manga", "url": "/a", "title": "A" });
+        let saved = db.add_to_library_at(&item, None, Some(1_000)).unwrap();
+        assert_eq!(saved.added_at, 1_000);
+        // An existing row keeps its own date; a date in the future is ignored.
+        assert_eq!(db.add_to_library_at(&item, None, Some(5)).unwrap().added_at, 1_000);
+        let other = json!({ "id": "s::/b", "sourceId": "s", "type": "manga", "url": "/b", "title": "B" });
+        assert!(db.add_to_library_at(&other, None, Some(i64::MAX)).unwrap().added_at < i64::MAX);
+    }
+
+    #[test]
+    fn restored_backups_name_the_sources_kaniyomi_lacks() {
+        let db = db();
+        let mut parsed = ParsedBackup::default();
+        parsed.manga_sources.insert(1203917935, "Lector Manga".into());
+        parsed.manga.push(ParsedBackupManga { source_id: 1203917935, url: "/x".into(), title: "X".into(), favorite: true, ..Default::default() });
+        parsed.manga.push(ParsedBackupManga { source_id: 77, url: "/y".into(), title: "Y".into(), favorite: true, source_name: Some("TuMangaOnline".into()), ..Default::default() });
+        // Known sources are mapped to an extension, so they need no name.
+        parsed.manga.push(ParsedBackupManga { source_id: 2499283573021220255, url: "/title/z".into(), title: "Z".into(), favorite: true, ..Default::default() });
+        db.restore_parsed_backup(&parsed).unwrap();
+        let names = db.get_backup_source_names().unwrap();
+        assert_eq!(names.len(), 2);
+        assert_eq!(names["backup:1203917935"], "Lector Manga");
+        assert_eq!(names["backup:77"], "TuMangaOnline");
+        // A later backup adds names without forgetting the earlier ones, and settings ignore the row.
+        let mut later = ParsedBackup::default();
+        later.anime.push(ParsedBackupAnime { source_id: 5, url: "/e".into(), title: "E".into(), favorite: true, source_name: Some("AnimeFLV".into()), ..Default::default() });
+        db.restore_parsed_backup(&later).unwrap();
+        assert_eq!(db.get_backup_source_names().unwrap().len(), 3);
+        db.get_settings().unwrap();
     }
 
     #[test]

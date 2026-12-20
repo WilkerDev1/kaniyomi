@@ -324,6 +324,20 @@ export function unbindTracker(mediaId: string, provider: TrackerProviderId): voi
   setState({ bindings });
 }
 
+/**
+ * Gives `toMediaId` the tracker links of `fromMediaId`, with no network call. With `move` the old
+ * title loses them. Returns how many were copied.
+ */
+export function copyTrackerBindings(fromMediaId: string, toMediaId: string, move: boolean): number {
+  const from = state.bindings[fromMediaId] ?? [];
+  if (!from.length || fromMediaId === toMediaId) return 0;
+  const kept = (state.bindings[toMediaId] ?? []).filter((b) => !from.some((f) => f.provider === b.provider));
+  const bindings = { ...state.bindings, [toMediaId]: [...kept, ...from.map((b) => ({ ...b, localMediaId: toMediaId }))] };
+  if (move) delete bindings[fromMediaId];
+  setState({ bindings });
+  return from.length;
+}
+
 /** Binds a local title to a remote entry and pulls the remote list state if logged in. */
 export async function bindTracker(mediaId: string, result: TrackerSearchResult): Promise<TrackerBinding> {
   let binding: TrackerBinding = {

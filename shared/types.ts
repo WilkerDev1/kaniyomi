@@ -498,7 +498,10 @@ export interface KaniyomiApi {
 
   // Library & History & Progress & Categories
   getLibrary(): Promise<LibraryEntry[]>;
-  addToLibrary(item: MediaItem, category?: string): Promise<LibraryEntry>;
+  /** `addedAt`: date of a new row (a migrated title keeps the one of the title it replaces). */
+  addToLibrary(item: MediaItem, category?: string, addedAt?: number): Promise<LibraryEntry>;
+  /** Names that restored backups gave the sources without an extension here: `backup:<id>` → name. */
+  getBackupSourceNames(): Promise<Record<string, string>>;
   removeFromLibrary(mediaId: string): Promise<void>;
   isInLibrary(mediaId: string): Promise<boolean>;
   setLibraryCategory(mediaId: string, category: string): Promise<LibraryEntry>;
@@ -535,7 +538,8 @@ export interface KaniyomiApi {
     headers?: Record<string, string>;
   }): Promise<DownloadTask>;
   cancelDownload(id: string): Promise<void>;
-  clearDownloads(status?: 'completed' | 'failed' | 'all'): Promise<void>;
+  /** With `mediaId`, only the downloads of that title. */
+  clearDownloads(status?: 'completed' | 'failed' | 'all', mediaId?: string): Promise<void>;
   getStorageStats(): Promise<StorageStats>;
   clearChapterCache(): Promise<{ freedBytes: number }>;
 

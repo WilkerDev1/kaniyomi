@@ -233,8 +233,9 @@ export function BrowseView({ active, initialTab }: { active: boolean; initialTab
       <LanguageFilterSheet open={dialog === 'filter'} onClose={() => setDialog(null)} />
       {installer.ui}
       <M3Dialog open={dialog === 'help'} onClose={() => setDialog(null)} title="Migrar de fuente">
-        <p>Elige la fuente de origen y después un título. Kaniyomi lo busca en todas tus fuentes instaladas y, al tocar Migrar, mueve la categoría, el progreso y los trackers.</p>
-        <p className="mt-3">El triángulo marca fuentes que no tienes instaladas, por ejemplo las de una copia de Aniyomi o Mihon.</p>
+        <p>Elige la fuente de origen y después uno o varios títulos. Kaniyomi los busca en tus fuentes por orden de prioridad.</p>
+        <p className="mt-3">Tú decides qué se lleva: progreso, marcadores, categoría y trackers. El título antiguo solo se quita cuando todo lo demás se ha guardado.</p>
+        <p className="mt-3">Arriba aparecen, con un triángulo, las fuentes que no tienes instaladas (por ejemplo las de una copia de Aniyomi o Mihon): esas son las que conviene migrar.</p>
       </M3Dialog>
     </div>
   );

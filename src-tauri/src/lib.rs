@@ -1110,8 +1110,14 @@ async fn add_to_library(
     state: tauri::State<'_, AppState>,
     item: Value,
     category: Option<String>,
+    added_at: Option<i64>,
 ) -> CmdResult<LibraryEntry> {
-    state.db.add_to_library(&item, category.as_deref())
+    state.db.add_to_library_at(&item, category.as_deref(), added_at)
+}
+
+#[tauri::command]
+async fn get_backup_source_names(state: tauri::State<'_, AppState>) -> CmdResult<std::collections::BTreeMap<String, String>> {
+    state.db.get_backup_source_names()
 }
 
 #[tauri::command]
@@ -1274,8 +1280,8 @@ async fn cancel_download(state: tauri::State<'_, AppState>, id: String) -> CmdRe
 }
 
 #[tauri::command]
-async fn clear_downloads(state: tauri::State<'_, AppState>, status: Option<String>) -> CmdResult<()> {
-    state.downloads.clear(status.as_deref())
+async fn clear_downloads(state: tauri::State<'_, AppState>, status: Option<String>, media_id: Option<String>) -> CmdResult<()> {
+    state.downloads.clear_matching(status.as_deref(), media_id.as_deref())
 }
 
 #[tauri::command]
@@ -2127,6 +2133,7 @@ pub fn run() {
             enqueue_download,
             cancel_download,
             clear_downloads,
+            get_backup_source_names,
             get_storage_stats,
             clear_chapter_cache,
             get_player_capabilities,

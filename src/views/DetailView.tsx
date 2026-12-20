@@ -28,7 +28,7 @@ import {
   X,
   type LucideIcon,
 } from 'lucide-react';
-import type { ChapterOrEpisode, DownloadTask, ExtensionMeta, MediaItem, MediaStatus, MediaType, ProgressEntry } from '@shared/types';
+import type { ChapterOrEpisode, DownloadTask, ExtensionMeta, LibraryEntry, MediaItem, MediaStatus, MediaType, ProgressEntry } from '@shared/types';
 import { useApp, type DetailTarget } from '@/context/AppContext';
 import { api, errorMessage } from '@/lib/api';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
@@ -44,7 +44,10 @@ import { Cover } from '@/components/Cover';
 import { requestSyncIntervention } from '@/components/SyncInterventionModal';
 import { TrackerBar } from '@/components/TrackerBar';
 import { RecommendModal } from '@/components/social/RecommendModal';
-import { CooldownCard, HealthPill, knownSourceName, loadRepoEntries } from './ExtensionsView';
+import { CooldownCard, HealthPill, M3Button as BrowseButton, M3Dialog, knownSourceName, loadRepoEntries } from './ExtensionsView';
+import { MigrateDialog } from './migration/MigrateDialog';
+import { useSourceLabel } from './migration/common';
+import { SAME_TITLE, subjectFromEntry, titleSimilarity } from '@/lib/migration';
 import { sourceContextFor } from './settings/sync';
 import {
   BarButton,
@@ -82,7 +85,8 @@ export interface DetailViewProps {
   /** Defaults to the live «Solo descargados» switch of Más. */
   downloadedOnly?: boolean;
   /** Falls back to searching the title in Explorar. */
-  onMigrate?: (media: MediaItem) => void;
+  /** «Migrar»: `entry` is its library row, if it has one. */
+  onMigrate?: (media: MediaItem, entry: LibraryEntry | null) => void;
   /** Falls back to Ajustes → Biblioteca. */
   onManageCategories?: (type: MediaType) => void;
 }
@@ -422,10 +426,29 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
       `«${media.title}» añadido a ${categoryValue(category) === category ? category : 'tu biblioteca'}${ext?.nsfw && !prefs.showNsfw ? HIDDEN_NSFW_HINT : ''}`,
     );
 
+  const addWithCategory = () => {
+    if (categories.data?.length) setOverlay('category');
+    else void addToLibrary(categoryName(getPreferences().defaultCategory));
+  };
+
+  /** The same work already saved from another source (Mihon's duplicate check): offer to migrate it here. */
+  const [duplicate, setDuplicate] = useState<{ entry: LibraryEntry; migrating: boolean } | null>(null);
+  const sourceLabel = useSourceLabel();
+  const findDuplicate = async (): Promise<LibraryEntry | null> => {
+    if (!ext || !media.title) return null;
+    const saved = await api()
+      .getLibrary()
+      .catch(() => []);
+    return saved.find((e) => e.type === type && e.mediaId !== mediaId && titleSimilarity(e.title, media.title) >= SAME_TITLE) ?? null;
+  };
+
   const toggleLibrary = () => {
     if (entry) void run(() => api().removeFromLibrary(mediaId), `«${media.title}» quitado de la biblioteca`);
-    else if (categories.data?.length) setOverlay('category');
-    else void addToLibrary(categoryName(getPreferences().defaultCategory));
+    else
+      void findDuplicate().then((found) => {
+        if (found) setDuplicate({ entry: found, migrating: false });
+        else addWithCategory();
+      });
   };
 
   const webUrl = useMemo(() => {
@@ -455,7 +478,7 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
     }
   };
 
-  const migrate = () => (onMigrate ? onMigrate(media) : searchInBrowse(media.title));
+  const migrate = () => (onMigrate ? onMigrate(media, entry) : searchInBrowse(media.title));
   const retrySource = () => void refreshExtensions(true).then(lookup.reload);
   // With a session, it is of another server: signing in again does not help.
   const signIn = session
@@ -777,6 +800,44 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
         </Sheet>
       )}
       <RecommendModal open={overlay === 'share'} onClose={() => setOverlay(null)} media={media} />
+      {duplicate && !duplicate.migrating && ext && (
+        <M3Dialog
+          open
+          title="Ya está en tu biblioteca"
+          onClose={() => setDuplicate(null)}
+          actions={
+            <>
+              <BrowseButton onClick={() => setDuplicate(null)}>Cancelar</BrowseButton>
+              <BrowseButton
+                onClick={() => {
+                  setDuplicate(null);
+                  addWithCategory();
+                }}
+              >
+                Añadir igualmente
+              </BrowseButton>
+              <BrowseButton variant="filled" onClick={() => setDuplicate({ ...duplicate, migrating: true })}>
+                Migrar aquí
+              </BrowseButton>
+            </>
+          }
+        >
+          <p>
+            «{duplicate.entry.title}» ya está guardado desde {sourceLabel(duplicate.entry.sourceId).name}. Puedes migrarlo a {ext.name} con su progreso, marcadores, categoría y trackers, o
+            tener los dos.
+          </p>
+        </M3Dialog>
+      )}
+      {duplicate?.migrating && ext && (
+        <MigrateDialog
+          subject={subjectFromEntry(duplicate.entry)}
+          item={media}
+          source={ext}
+          showPreview={false}
+          onClose={() => setDuplicate(null)}
+          onDone={() => setDuplicate(null)}
+        />
+      )}
     </div>
   );
 }

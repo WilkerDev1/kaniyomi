@@ -1201,6 +1201,88 @@ mod tests {
 
     const NEGATIVE_ID: i64 = -6_912_345_678_901_234_567;
 
+    /// Writes an Aniyomi-style backup whose titles come from sources Kaniyomi has no extension for,
+    /// with read chapters and categories: the fixture used to try «Migrar» by hand.
+    /// `KANIYOMI_MIGRATION_FIXTURE=/tmp/x.tachibk cargo test write_migration_fixture -- --ignored`
+    #[test]
+    #[ignore]
+    fn write_migration_fixture() {
+        let Ok(path) = std::env::var("KANIYOMI_MIGRATION_FIXTURE") else { return };
+        const MANGAONI: i64 = 1_203_917_935_502_126_753;
+        const LECTOR: i64 = 4_097_111_295_486_074_350;
+        const ANIMEFLV: i64 = 7_570_101_320_206_504_111;
+        let manga = |source: i64, title: &str, read: i64, partial: Option<i64>, categories: Vec<i64>| {
+            let slug: String = title.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
+            let mut chapters: Vec<ParsedBackupChapter> = (1..=read)
+                .map(|n| ParsedBackupChapter {
+                    url: format!("/{slug}/capitulo-{n}"),
+                    name: format!("Capítulo {n}"),
+                    read: true,
+                    chapter_number: n as f64,
+                    last_modified_at: 1_700_000_000_000 + n * 60_000,
+                    ..Default::default()
+                })
+                .collect();
+            if let Some(page) = partial {
+                let n = read + 1;
+                chapters.push(ParsedBackupChapter {
+                    url: format!("/{slug}/capitulo-{n}"),
+                    name: format!("Capítulo {n}"),
+                    last_page_read: page,
+                    chapter_number: n as f64,
+                    last_modified_at: 1_700_000_000_000 + n * 60_000,
+                    ..Default::default()
+                });
+            }
+            let history = chapters.iter().map(|c| ParsedBackupHistory { url: c.url.clone(), last_read: c.last_modified_at, read_duration: 0 }).collect();
+            ParsedBackupManga {
+                source_id: source,
+                url: format!("/manga/{slug}"),
+                title: title.into(),
+                favorite: true,
+                date_added: 1_650_000_000_000,
+                categories,
+                chapters,
+                history,
+                ..Default::default()
+            }
+        };
+        let mut b = ParsedBackup { format: FORMAT_ANIYOMI.into(), ..Default::default() };
+        b.manga_categories = vec![category("Viendo", 0, 0), category("Pendientes", 1, 0)];
+        b.anime_categories = vec![category("Viendo", 0, 0)];
+        b.manga_sources.insert(MANGAONI, "MangaOni".into());
+        b.manga_sources.insert(LECTOR, "Lector Manga".into());
+        b.anime_sources.insert(ANIMEFLV, "AnimeFLV".into());
+        b.manga.push(manga(MANGAONI, "Super no Ura de Yani Suu Futari", 30, Some(5), vec![0]));
+        b.manga.push(manga(MANGAONI, "Sono Bisque Doll wa Koi wo Suru", 20, None, vec![0]));
+        b.manga.push(manga(MANGAONI, "Dandadan", 12, Some(3), vec![1]));
+        b.manga.push(manga(LECTOR, "Kaguya-sama wa Kokurasetai: Tensai-tachi no Renai Zunousen", 50, None, vec![]));
+        b.manga.push(manga(LECTOR, "Chainsaw Man", 10, Some(8), vec![1]));
+        b.anime.push(ParsedBackupAnime {
+            source_id: ANIMEFLV,
+            url: "/anime/sousou-no-frieren".into(),
+            title: "Sousou no Frieren".into(),
+            favorite: true,
+            date_added: 1_650_000_000_000,
+            categories: vec![0],
+            episodes: (1..=5)
+                .map(|n| ParsedBackupEpisode {
+                    url: format!("/ver/sousou-no-frieren-{n}"),
+                    name: format!("Episodio {n}"),
+                    seen: n < 5,
+                    last_second_seen: if n < 5 { 0 } else { 600_000 },
+                    total_seconds: 1_440_000,
+                    episode_number: n as f64,
+                    last_modified_at: 1_700_000_000_000 + n * 60_000,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        std::fs::write(&path, encode_backup_bytes(&b).unwrap()).unwrap();
+        assert_eq!(decode_backup_bytes(&std::fs::read(&path).unwrap()).unwrap().manga.len(), 5);
+    }
+
     fn s(v: &str) -> Option<String> {
         Some(v.into())
     }

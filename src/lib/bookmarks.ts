@@ -56,6 +56,39 @@ export function toggleChapterBookmark(mediaId: string, chapterUrl: string): bool
   return true;
 }
 
+/**
+ * Gives `toMediaId` the bookmarks of `fromMediaId`, each moved to its chapter through `urlMap`
+ * (old chapter URL → new one). Bookmarks without a counterpart are dropped. Returns how many were set.
+ */
+export function copyChapterBookmarks(fromMediaId: string, toMediaId: string, urlMap: ReadonlyMap<string, string>): number {
+  const all = getBookmarks();
+  const moved = (all[fromMediaId] ?? []).flatMap((url) => {
+    const to = urlMap.get(url);
+    return to ? [to] : [];
+  });
+  if (!moved.length) return 0;
+  const next = [...new Set([...(all[toMediaId] ?? []), ...moved])];
+  try {
+    localStorage.setItem(KEY, JSON.stringify({ ...all, [toMediaId]: next }));
+  } catch {
+    return 0;
+  }
+  listeners.forEach((l) => l());
+  return moved.length;
+}
+
+/** Forgets every bookmark of a title. */
+export function clearChapterBookmarks(mediaId: string): void {
+  const { [mediaId]: gone, ...others } = getBookmarks();
+  if (!gone) return;
+  try {
+    localStorage.setItem(KEY, JSON.stringify(others));
+  } catch {
+    return;
+  }
+  listeners.forEach((l) => l());
+}
+
 function subscribe(listener: () => void): () => void {
   // `storage` only fires for changes made by other windows; `key` is null after a clear().
   const onStorage = (e: StorageEvent) => {
