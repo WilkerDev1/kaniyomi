@@ -5,6 +5,8 @@ import {
   CONFIDENT_MATCH,
   MIN_MATCH,
   SAME_TITLE,
+  findDuplicates,
+  hasNewChapters,
   itemNumber,
   itemNumberInfo,
   latestNumber,
@@ -24,7 +26,7 @@ test('the same title written differently is the same title', () => {
   assert.equal(titleSimilarity('Sono Bisque Doll wa Koi o Suru', 'Sono Bisque Doll wa Koi wo Suru!'), titleSimilarity('Sono Bisque Doll wa Koi wo Suru', 'Sono Bisque Doll wa Koi o Suru'));
   assert.equal(titleSimilarity('Kaguya-sama: Love is War', 'Kaguya sama Love is War'), 1);
   assert.equal(titleSimilarity('Pokémon Adventures', 'Pokemon Adventures'), 1);
-  assert.equal(titleSimilarity('One Piece (Official Colored) [Español]', 'One Piece'), 1);
+  assert.equal(titleSimilarity('One Piece (Official) [Español]', 'One Piece'), 1);
   assert.ok(titleSimilarity('Super no Ura de Yanisuu Futari', 'Super no Ura de Yani Suu Futari') >= SAME_TITLE);
 });
 
@@ -401,4 +403,67 @@ test('P-4: long titles and long chapter lists stay fast', () => {
   const inferredOnly = mapChapters([row('/o', 9_000, 'Capítulo 9000')], target);
   assert.equal(inferredOnly.inferred, 8_999);
   assert.equal(new Set(inferredOnly.moves.map((x) => x.to.url)).size, inferredOnly.moves.length);
+});
+
+/* ───────────── R1: editions, duplicates, new chapters ───────────── */
+
+test('R1: colored, fan-made, remake and novel editions are not «the same title»', () => {
+  const editions: Array<[string, string]> = [
+    ['Chainsaw Man (Official Colored)', 'CHAINSAW MAN'],
+    ['Chainsaw Man', 'CHAINSAW MAN (Fan Comic)'],
+    ['One Piece (Official Colored) [Español]', 'One Piece'],
+    ['One Piece - Full Color', 'One Piece'],
+    ['Dr. Stone (Digital Colored Comics)', 'Dr. Stone'],
+    ['Naruto (Doujinshi)', 'Naruto'],
+    ['Fullmetal Alchemist Remake', 'Fullmetal Alchemist'],
+    ['Kimetsu no Yaiba (Novel)', 'Kimetsu no Yaiba'],
+  ];
+  for (const [a, b] of editions) {
+    const score = titleSimilarity(a, b);
+    assert.ok(score < CONFIDENT_MATCH, `${a} vs ${b} = ${score}`);
+  }
+  assert.ok(titleMarkers('Chainsaw Man (Official Colored)').includes('colored'));
+  assert.ok(titleMarkers('Boruto (Fan comic)').includes('fan'));
+  assert.ok(titleMarkers('Naruto Doujinshi').includes('fan'));
+  // The same edition on both sides is still the same title; a word that is part of the name too.
+  assert.equal(titleSimilarity('Chainsaw Man (Official Colored)', 'Chainsaw Man [Official Colored]'), 1);
+  assert.equal(titleSimilarity('Bokutachi no Remake', 'Bokutachi no Remake'), 1);
+  assert.deepEqual(titleMarkers('Chainsaw Man'), []);
+});
+
+test('R1: the duplicate check catches romanizations, never other seasons', () => {
+  const lib = [
+    { mediaId: 'a::1', type: 'manga', title: 'Sono Bisque Doll wa Koi wo Suru' },
+    { mediaId: 'b::1', type: 'manga', title: 'Sono Bisque Doll wa Koi o Suru!' },
+    { mediaId: 'c::1', type: 'anime', title: 'Sono Bisque Doll wa Koi o Suru' },
+    { mediaId: 'd::1', type: 'manga', title: 'Sono Bisque Doll wa Koi o Suru' },
+    { mediaId: 'e::1', type: 'manga', title: 'Kaguya-sama wa Kokurasetai' },
+  ];
+  const found = findDuplicates(lib, 'Sono Bisque Doll wa Koi o Suru', 'manga', 'd::1');
+  // Every copy, best first; not the title itself, not the anime, not another work.
+  assert.deepEqual(found.map((d) => d.entry.mediaId), ['b::1', 'a::1']);
+  assert.ok(found.every((d) => d.score >= CONFIDENT_MATCH && d.score <= 1));
+  assert.ok(titleSimilarity('Sono Bisque Doll wa Koi o Suru', 'Sono Bisque Doll wa Koi wo Suru') < SAME_TITLE, 'below the old threshold: it was missed');
+
+  const seasons = [
+    { mediaId: 's1', type: 'anime', title: 'Spy x Family' },
+    { mediaId: 's2', type: 'anime', title: 'Spy x Family Season 2' },
+    { mediaId: 'mv', type: 'anime', title: 'Spy x Family Movie' },
+  ];
+  assert.deepEqual(findDuplicates(seasons, 'Spy x Family Season 2', 'anime', 'new').map((d) => d.entry.mediaId), ['s2']);
+  assert.deepEqual(findDuplicates(seasons, 'Spy x Family', 'anime', 'new').map((d) => d.entry.mediaId), ['s1']);
+  assert.deepEqual(findDuplicates(seasons, 'Spy x Family (Season 1)', 'anime', 'new').map((d) => d.entry.mediaId), ['s1']);
+  assert.deepEqual(findDuplicates([{ mediaId: 'x', type: 'manga', title: 'Chainsaw Man' }], 'Chainsaw Man (Official Colored)', 'manga', 'new'), []);
+  assert.deepEqual(findDuplicates(lib, '   ', 'manga', 'new'), []);
+});
+
+test('R1: «solo con capítulos nuevos» keeps a title it cannot judge', () => {
+  assert.equal(hasNewChapters(12, 10), true);
+  assert.equal(hasNewChapters(10, 10), false);
+  assert.equal(hasNewChapters(9, 10), false);
+  // Unnumbered chapters on either side, or nothing read: kept.
+  assert.equal(hasNewChapters(-1, -1), true);
+  assert.equal(hasNewChapters(-1, 10), true);
+  assert.equal(hasNewChapters(10, -1), true);
+  assert.equal(hasNewChapters(Number.NaN, 3), true);
 });

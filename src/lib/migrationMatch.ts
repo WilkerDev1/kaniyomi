@@ -146,7 +146,8 @@ function trailingNumber(normalized: string): string | null {
  * What tells apart seasons, parts and spin-offs of one work, even inside brackets: «Naruto
  * (Season 2)» → `season 2`; «Attack on Titan Final Season» → `season 99`; «Kaguya-sama III» → `season 3`;
  * «Rurouni Kenshin (第2期)» → `season 2`; «One Piece 2» → `season 2`; «One Piece [Oneshot]» → `oneshot`;
- * «… Movie» / «OVA» / «Special» → `movie` / `ova` / `special`. A season 1 mark is the same as none.
+ * «… Movie» / «OVA» / «Special» → `movie` / `ova` / `special`. Editions too: «(Official Colored)» / «Full
+ * Color» → `colored`, «Fan comic» / «Doujinshi» → `fan`, «Remake», «Novel». A season 1 mark is the same as none.
  */
 export function titleMarkers(title: string): string[] {
   const t = basic(title);
@@ -174,6 +175,10 @@ export function titleMarkers(title: string): string[] {
   const trailing = trailingNumber(bare);
   if (trailing && !marked()) out.add(trailing);
   if (/\bone ?shot\b/.test(t) || t.includes('読切') || t.includes('読み切り')) out.add('oneshot');
+  // Editions of the same work: never «the same title» as the plain one.
+  if (/\b(?:(?:official|digital|digitally|fully)\s+)?colou?red\b|\bfull\s+colou?r\b|\bcolou?r\s+edition\b|\bcoloreado\b|\ba\s+(?:todo\s+)?color\b|フルカラー/.test(t)) out.add('colored');
+  if (/\bfan\s*(?:comic|made|manga)\b|\bfancomic\b|\bdoujin(?:shi)?\b|同人/.test(t)) out.add('fan');
+  if (/\bremake\b/.test(t)) out.add('remake');
   for (const w of ['movie', 'pelicula', 'film', 'ova', 'ona', 'special', 'especial', 'recap', 'spin off', 'spinoff', 'gaiden', 'novel', 'novela']) {
     if (new RegExp(`\\b${w}\\b`).test(t)) out.add(w === 'pelicula' || w === 'film' ? 'movie' : w === 'especial' ? 'special' : w === 'spinoff' ? 'spin off' : w === 'novela' ? 'novel' : w);
   }
@@ -582,4 +587,34 @@ export function mapChapterUrls(old: ReadonlyArray<{ url: string } & Numbered>, t
 /** Highest chapter number of a list, or -1. */
 export function latestNumber(items: ReadonlyArray<{ number?: number; name?: string }>): number {
   return items.reduce((max, it) => Math.max(max, itemNumber(it)), -1);
+}
+
+/**
+ * Whether a match has chapters past the last one read, for «Solo con capítulos nuevos». Unknown on
+ * either side (-1: unnumbered chapters, or nothing read) keeps the title: it cannot be ruled out.
+ */
+export function hasNewChapters(latest: number, lastRead: number): boolean {
+  if (!(latest >= 0) || !(lastRead >= 0)) return true;
+  return latest > lastRead;
+}
+
+/**
+ * Library titles that look like the same work as `title` (Mihon's duplicate check), best first.
+ * Romanizations that differ a little («Koi o» / «Koi wo») count; other seasons, parts and editions
+ * never do (`titleSimilarity` keeps them below `CONFIDENT_MATCH`). `self` is the title itself. Ties go
+ * to the copy updated last.
+ */
+export function findDuplicates<E extends { mediaId: string; type: string; title: string; lastUpdatedAt?: number }>(
+  entries: readonly E[],
+  title: string,
+  type: string,
+  self: string,
+): Array<{ entry: E; score: number }> {
+  if (!title.trim()) return [];
+  return entries
+    .filter((e) => e.type === type && e.mediaId !== self)
+    .map((entry) => ({ entry, score: titleSimilarity(entry.title, title) }))
+    .filter((d) => d.score >= CONFIDENT_MATCH)
+    // Equally alike: the one used last first.
+    .sort((a, b) => b.score - a.score || (b.entry.lastUpdatedAt ?? 0) - (a.entry.lastUpdatedAt ?? 0));
 }
