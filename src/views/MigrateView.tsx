@@ -19,11 +19,11 @@ import { classifyError, hostGate, sourceHealth } from '@/lib/sourceHealth';
 import { startMigration, subjectFromEntry } from '@/lib/migration';
 import { cn } from '@/lib/cn';
 import { Cover } from '@/components/Cover';
-import { M3ExtendedFab } from '@/components/m3';
-import { ErrorState, Spinner } from '@/components/ui';
-import { isEnabled, ListNote, M3Button, M3IconButton, M3TopBar, RetryPausedButton, SectionHeader, SourceGlyph } from './ExtensionsView';
+import { M3ExtendedFab, M3KaomojiEmpty, m3Ripple } from '@/components/m3';
+import { ErrorState, Skeleton } from '@/components/ui';
+import { isEnabled, M3Button, M3IconButton, M3TopBar, RetryPausedButton, SectionHeader, SourceGlyph } from './ExtensionsView';
 import { seedOf } from './UpdatesView';
-import { useCatalogNames, useSourceLabel } from './migration/common';
+import { useAppear, useCatalogNames, useSourceLabel } from './migration/common';
 
 /* ═════════════════════ Multi-source search (also used by global search) ═════════════════════ */
 
@@ -190,11 +190,9 @@ export function MigrateView({ mediaType, active = true }: { mediaType: MediaType
             <ErrorState compact message={library.error} onRetry={library.reload} />
           </div>
         ) : !library.data || (extensionsLoading && extensions.length === 0) ? (
-          <div className="flex justify-center py-12">
-            <Spinner size={26} />
-          </div>
+          <SourceListSkeleton />
         ) : groups.length === 0 ? (
-          <ListNote>Tu biblioteca no tiene {mediaType === 'anime' ? 'anime' : 'manga'} que migrar. Aquí verás las fuentes de los títulos que guardes o restaures de una copia.</ListNote>
+          <M3KaomojiEmpty message={`No tienes ${mediaType === 'anime' ? 'anime' : 'manga'} en la biblioteca que migrar.`} />
         ) : (
           <>
             {missing.length > 0 && (
@@ -220,6 +218,26 @@ export function MigrateView({ mediaType, active = true }: { mediaType: MediaType
   );
 }
 
+function SourceListSkeleton() {
+  return (
+    <div aria-hidden>
+      {[0, 1, 2, 3, 4].map((i) => (
+        <div key={i} className="flex min-h-[68px] items-center gap-4 px-4 py-2">
+          <Skeleton className="size-10 shrink-0 rounded-lg" />
+          <div className="flex flex-1 flex-col gap-1.5">
+            <Skeleton className="h-3.5 w-2/5" />
+            <Skeleton className="h-3 w-1/4" />
+          </div>
+          <Skeleton className="h-[22px] w-7 shrink-0 rounded-md" />
+        </div>
+      ))}
+      <p role="status" className="sr-only">
+        Cargando la biblioteca…
+      </p>
+    </div>
+  );
+}
+
 function GroupHeader({ id, hint, children }: { id: string; hint?: string; children: ReactNode }) {
   return (
     <div className="px-4 pt-3 pb-1">
@@ -238,8 +256,9 @@ function SourceList({ groups, onOpen }: { groups: SourceGroup[]; onOpen: (id: st
         <li key={g.id}>
           <button
             type="button"
+            onPointerDown={m3Ripple}
             onClick={() => onOpen(g.id)}
-            className="flex min-h-[68px] w-full items-center gap-4 px-4 py-2 text-left hover:bg-(--md-on-surface)/4 focus-visible:-outline-offset-2"
+            className="m3-state-layer flex min-h-[68px] w-full items-center gap-4 px-4 py-2 text-left text-(--md-on-surface) focus-visible:-outline-offset-2"
           >
             {g.missing || !g.ext ? (
               <TriangleAlert size={40} className="shrink-0 fill-(--md-error) stroke-(--md-surface)" strokeWidth={1.6} aria-hidden />
@@ -305,9 +324,10 @@ function TitlesScreen({ group, onBack }: { group: SourceGroup; onBack: () => voi
     clear();
   };
   const stop = (e: MouseEvent) => e.stopPropagation();
+  const appear = useAppear(0, 'animate-slide-in-right');
 
   return (
-    <div data-no-tab-swipe className="absolute inset-0 z-[5] flex flex-col bg-(--md-surface)">
+    <div data-no-tab-swipe className={cn('absolute inset-0 z-[5] flex flex-col bg-(--md-surface)', appear.className)} onAnimationEnd={appear.onAnimationEnd}>
       <M3TopBar title={group.name} subtitle={chosen.length ? `${chosen.length} de ${titlesLabel(entries.length)} seleccionados` : 'Selecciona los títulos que quieres migrar'} onBack={onBack}>
         {!allVisibleSelected && <M3IconButton icon={ListChecks} label="Seleccionar todo" disabled={visible.length === 0} onClick={selectVisible} />}
         {chosen.length > 0 && <M3IconButton icon={ListX} label="Quitar selección" onClick={clear} />}
@@ -331,7 +351,7 @@ function TitlesScreen({ group, onBack }: { group: SourceGroup; onBack: () => voi
 
       <div className="k-scroll m3-fab-clearance min-h-0 flex-1 overflow-y-auto">
         {visible.length === 0 ? (
-          <ListNote>Ningún título de esta fuente coincide con «{query.trim()}».</ListNote>
+          <M3KaomojiEmpty message={`Ningún título coincide con «${query.trim()}».`} action={{ label: 'Limpiar búsqueda', icon: X, onClick: () => setQuery('') }} />
         ) : (
           <ul className="mx-auto w-full max-w-[920px]">
             {visible.map((e) => {
@@ -342,8 +362,8 @@ function TitlesScreen({ group, onBack }: { group: SourceGroup; onBack: () => voi
                   key={e.mediaId}
                   onClick={() => toggle(e.mediaId)}
                   className={cn(
-                    'flex cursor-pointer items-center gap-3 py-2 pr-1.5 pl-2 [contain-intrinsic-size:auto_80px] [content-visibility:auto] hover:bg-(--md-on-surface)/4',
-                    on && 'bg-(--md-primary)/8 hover:bg-(--md-primary)/12',
+                    'flex cursor-pointer items-center gap-3 py-2 pr-1.5 pl-2 transition-colors duration-150 [contain-intrinsic-size:auto_80px] [content-visibility:auto] hover:bg-(--md-on-surface)/4',
+                    on && 'bg-(--md-secondary-container)/60 hover:bg-(--md-secondary-container)/75',
                   )}
                 >
                   <button
@@ -359,11 +379,11 @@ function TitlesScreen({ group, onBack }: { group: SourceGroup; onBack: () => voi
                   >
                     <span
                       className={cn(
-                        'flex size-[18px] items-center justify-center rounded-[3px] border-2 transition-colors',
+                        'flex size-[18px] items-center justify-center rounded-[3px] border-2 transition-colors duration-150',
                         on ? 'border-(--md-primary) bg-(--md-primary) text-(--md-on-primary)' : 'border-(--md-on-surface-variant)',
                       )}
                     >
-                      {on && <Check size={14} strokeWidth={3.5} />}
+                      <Check size={14} strokeWidth={3.5} className={cn('m3-spring transition-[scale,opacity]', on ? 'scale-100 opacity-100' : 'scale-50 opacity-0')} />
                     </span>
                   </button>
                   <button

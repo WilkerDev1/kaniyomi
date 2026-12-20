@@ -32,6 +32,7 @@ export type SettingsSection =
   | 'sync'
   | 'profile'
   | 'browse'
+  | 'migration'
   | 'data'
   | 'security'
   | 'advanced'

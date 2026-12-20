@@ -47,7 +47,7 @@ import { RecommendModal } from '@/components/social/RecommendModal';
 import { CooldownCard, HealthPill, M3Button as BrowseButton, M3Dialog, knownSourceName, loadRepoEntries } from './ExtensionsView';
 import { MigrateDialog } from './migration/MigrateDialog';
 import { useSourceLabel } from './migration/common';
-import { SAME_TITLE, subjectFromEntry, titleSimilarity } from '@/lib/migration';
+import { SAME_TITLE, loadBackupSourceNames, subjectFromEntry, titleSimilarity } from '@/lib/migration';
 import { sourceContextFor } from './settings/sync';
 import {
   BarButton,
@@ -139,8 +139,11 @@ async function findEquivalent(target: DetailTarget, extensions: readonly Extensi
   if (found.status === 'missing') {
     const { intervention } = found;
     if (!target.sourceId.startsWith('backup:')) return { status: 'missing', intervention };
-    const name = knownSourceName(target.sourceId) ?? target.sourceId.replace(/^backup:/, '');
-    return { status: 'missing', intervention: { ...intervention, title: name, extensionName: name } };
+    const restored = (await loadBackupSourceNames())[target.sourceId];
+    const name = restored ?? knownSourceName(target.sourceId) ?? target.sourceId.replace(/^backup:/, '');
+    // A backup only names the source: there is no package to import, so point to migrating instead.
+    const hint = `Esta obra viene de una copia de seguridad y ${name} no está instalada. Instala su extensión o mígrala a otra fuente.`;
+    return { status: 'missing', intervention: { ...intervention, title: name, extensionName: name, hint } };
   }
 
   const sourceId = found.resolvedSourceId;

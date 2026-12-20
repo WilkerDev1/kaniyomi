@@ -249,6 +249,17 @@ export function gated<T>(sourceId: string, job: () => Promise<T>, signal?: Abort
  * Orders sources by the priority the user chose in mass migration; those not in it go after,
  * pinned first and then by name. Excluded ones are left out.
  */
+/**
+ * Default rank of a source when the user has not ordered them: MangaDex first (full catalogue, every
+ * scanlation), official sites that only host the first and latest chapters (MANGA Plus) last.
+ */
+export function defaultSourceTier(source: Pick<ExtensionMeta, 'name'>): number {
+  const name = source.name.toLowerCase();
+  if (/mangadex/.test(name)) return 0;
+  if (/manga\s*plus/.test(name)) return 2;
+  return 1;
+}
+
 export function orderSources(sources: readonly ExtensionMeta[], prefs: Pick<MigrationSearchPrefs, 'order' | 'excluded'>, pinned: readonly string[] = []): ExtensionMeta[] {
   const rank = new Map(prefs.order.map((id, i) => [id, i]));
   const excluded = new Set(prefs.excluded);
@@ -260,7 +271,7 @@ export function orderSources(sources: readonly ExtensionMeta[], prefs: Pick<Migr
       if (ra !== rb) return ra - rb;
       const pa = pinned.includes(a.id) ? 0 : 1;
       const pb = pinned.includes(b.id) ? 0 : 1;
-      return pa - pb || a.name.localeCompare(b.name, 'es');
+      return pa - pb || defaultSourceTier(a) - defaultSourceTier(b) || a.name.localeCompare(b.name, 'es');
     });
 }
 

@@ -4,12 +4,16 @@
  * Opened with `startMigration` (src/lib/migration.ts). «Ver» on a result shows its detail screen;
  * meanwhile these screens stay mounted but hidden, and come back as they were when it is closed.
  */
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useApp, type DetailTarget } from '@/context/AppContext';
 import { cn } from '@/lib/cn';
-import { closeMigration, migrationPreviewStore, migrationRequestStore, useMigrationStore, type MigrationOutcome } from '@/lib/migration';
+import { closeMigration, migrationPreviewStore, migrationRequestStore, useMigrationStore, type MigrationOutcome, type MigrationRequest } from '@/lib/migration';
 import { MigrationSearchScreen } from './SearchScreen';
 import { BatchMigrationScreen } from './BatchScreen';
+import { useReducedMotion } from './common';
+
+/** How long the overlay takes to fade out once closed (the CSS transition below). */
+const EXIT_MS = 180;
 
 const keyOf = (t: { sourceId: string; url: string }) => `${t.sourceId}::${t.url}`;
 
@@ -51,7 +55,25 @@ export function MigrationHost() {
     if (!request) underneath.current = null;
   }, [request]);
 
-  if (!request) return null;
+  /*
+   * Enter: slides in from the right. Exit: the last request stays on screen, inert, while it
+   * fades out, so closing (or the new title opening under it) does not cut abruptly.
+   */
+  const reduced = useReducedMotion();
+  const [displayed, setDisplayed] = useState<MigrationRequest | null>(request);
+  const [entered, setEntered] = useState(false);
+  if (request && request !== displayed) {
+    setDisplayed(request);
+    if (!displayed) setEntered(false);
+  }
+  const leaving = !request && displayed !== null;
+  useEffect(() => {
+    if (!leaving) return;
+    const t = window.setTimeout(() => setDisplayed(null), reduced ? 0 : EXIT_MS);
+    return () => window.clearTimeout(t);
+  }, [leaving, reduced]);
+
+  if (!displayed) return null;
 
   const migrated = (outcome: MigrationOutcome) => {
     closeMigration();
@@ -61,11 +83,21 @@ export function MigrationHost() {
   };
 
   return (
-    <section aria-label="Migrar" className={cn('absolute inset-0 z-20 bg-(--md-surface) text-(--md-on-surface)', preview && 'hidden')}>
-      {request.kind === 'single' ? (
-        <MigrationSearchScreen key={request.nonce} subject={request.subject} initialQuery={request.query} onClose={closeMigration} onMigrated={migrated} />
+    <section
+      aria-label="Migrar"
+      inert={leaving}
+      onAnimationEnd={(e) => e.target === e.currentTarget && setEntered(true)}
+      className={cn(
+        'absolute inset-0 z-20 bg-(--md-surface) text-(--md-on-surface) transition-[opacity,translate] duration-[180ms] ease-m3-standard',
+        !entered && 'animate-slide-in-right',
+        leaving && 'pointer-events-none translate-x-6 opacity-0',
+        preview && 'hidden',
+      )}
+    >
+      {displayed.kind === 'single' ? (
+        <MigrationSearchScreen key={displayed.nonce} subject={displayed.subject} initialQuery={displayed.query} onClose={closeMigration} onMigrated={migrated} />
       ) : (
-        <BatchMigrationScreen key={request.nonce} subjects={request.subjects} onClose={closeMigration} active={!preview} />
+        <BatchMigrationScreen key={displayed.nonce} subjects={displayed.subjects} onClose={closeMigration} active={!preview && !leaving} />
       )}
     </section>
   );

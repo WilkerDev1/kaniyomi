@@ -9,7 +9,7 @@
  * previewed with `previewFromMigration`; `active` is then false so Back goes to the preview.
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
-import { ArrowRight, ArrowRightLeft, ChevronDown, ChevronUp, Copy, EllipsisVertical, GripVertical, Pin, Search, TriangleAlert, X, type LucideIcon } from 'lucide-react';
+import { ArrowRight, ArrowRightLeft, Check, ChevronDown, CircleAlert, ChevronRight, ChevronUp, Copy, EllipsisVertical, GripVertical, Gauge, Languages, ListOrdered, Pin, Search, SearchX, Settings2, Trash2, TriangleAlert, X, type LucideIcon } from 'lucide-react';
 import type { ChapterOrEpisode, ExtensionMeta, MediaItem, MediaType } from '@shared/types';
 import { useApp } from '@/context/AppContext';
 import { api } from '@/lib/api';
@@ -40,11 +40,28 @@ import {
   type MigrationSubject,
 } from '@/lib/migration';
 import { Cover } from '@/components/Cover';
-import { Spinner } from '@/components/ui';
+import { M3KaomojiEmpty, M3Snackbar, m3Ripple } from '@/components/m3';
+import { Skeleton, Spinner } from '@/components/ui';
 import { SwitchRow, SwitchTrack } from '../settings/kit';
-import { M3Button, M3Chip, M3Dialog, M3IconButton, M3TopBar, ListNote, SectionHeader, SourceGlyph, enabledLangsStore, isEnabled, langKey, langName, pinnedStore, useStore } from '../ExtensionsView';
-import { itemsNoun, percent, useSourceLabel } from './common';
+import {
+  LanguageFilterSheet,
+  M3Button,
+  M3Chip,
+  M3Dialog,
+  M3IconButton,
+  M3TopBar,
+  SectionHeader,
+  SourceGlyph,
+  enabledLangsStore,
+  isEnabled,
+  langKey,
+  langName,
+  pinnedStore,
+  useStore,
+} from '../ExtensionsView';
+import { LinearProgress, Notice, itemsNoun, reducedMotionNow, useAppear, useSourceLabel } from './common';
 import { MigrationSearchScreen } from './SearchScreen';
+import { MigrationSettingsPanel } from './SettingsPanel';
 
 /** Titles searched at the same time. `findMatch` already spaces the requests of each host. */
 const CONCURRENT_TITLES = 2;
@@ -65,10 +82,22 @@ export function BatchMigrationScreen({ subjects, onClose, active = true }: { sub
   return (
     <div data-no-tab-swipe className="absolute inset-0 z-[5] flex flex-col bg-(--md-surface)">
       {settings ? (
-        <BatchList subjects={subjects} settings={settings} active={active} onClose={onClose} />
+        <Stage>
+          <BatchList subjects={subjects} settings={settings} active={active} onClose={onClose} />
+        </Stage>
       ) : (
         <BatchConfig subjects={subjects} active={active} onClose={onClose} onStart={setSettings} />
       )}
+    </div>
+  );
+}
+
+/** A step of the screen sliding in (config → list). */
+function Stage({ children }: { children: ReactNode }) {
+  const appear = useAppear(0, 'animate-slide-in-right');
+  return (
+    <div className={cn('flex min-h-0 flex-1 flex-col', appear.className)} onAnimationEnd={appear.onAnimationEnd}>
+      {children}
     </div>
   );
 }
@@ -100,8 +129,12 @@ function BatchConfig({ subjects, active, onClose, onStart }: { subjects: Migrati
   const langs = useStore(enabledLangsStore);
   const hideNsfw = usePreference('hideNsfwSources');
   const [extra, setExtra] = useState('');
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [langsOpen, setLangsOpen] = useState(false);
+  const [editing, setEditing] = useState<MediaType | null>(null);
+  const [moreOpen, setMoreOpen] = useState(false);
 
-  useBackHandler(active, BACK_PRIORITY.DETAIL + 6, () => {
+  useBackHandler(active && !settingsOpen && !editing, BACK_PRIORITY.DETAIL + 6, () => {
     onClose();
     return true;
   });
@@ -159,101 +192,210 @@ function BatchConfig({ subjects, active, onClose, onStart }: { subjects: Migrati
   const progressLabel = types.length > 1 ? 'Progreso' : allAnime ? 'Progreso de visionado' : 'Progreso de lectura';
   const loading = extensionsLoading && extensions.length === 0;
 
+  const noun = itemsNoun(allAnime ? 'anime' : 'manga');
+  const advanced = [
+    extra.trim() && `«${extra.trim()}»`,
+    prefs.hideUnmatched && 'Ocultar sin coincidencia',
+    prefs.onlyWithNewChapters && `Solo con ${noun} nuevos`,
+    prefs.deep && 'Búsqueda avanzada',
+    prefs.preferMoreChapters && `Más ${noun}`,
+    flags.deleteDownloads && 'Borrar descargas',
+  ].filter(Boolean) as string[];
+
   return (
     <>
-      <M3TopBar title="Migración masiva" subtitle={plural(subjects.length, 'título', 'títulos')} onBack={onClose} />
+      <M3TopBar title="Migración masiva" subtitle={plural(subjects.length, 'título', 'títulos')} onBack={onClose}>
+        <M3IconButton icon={Settings2} label="Ajustes de migración" onClick={() => setSettingsOpen(true)} />
+      </M3TopBar>
       <div className="k-scroll min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto w-full max-w-[920px] pb-6">
-          <SectionHeader>Datos a incluir</SectionHeader>
-          <div className="flex flex-wrap gap-2 px-4 pb-1">
-            <M3Chip selected={flags.progress} onClick={() => setFlag('progress', !flags.progress)}>
-              {progressLabel}
-            </M3Chip>
-            <M3Chip selected={flags.bookmarks} onClick={() => setFlag('bookmarks', !flags.bookmarks)}>
-              Marcadores
-            </M3Chip>
-            <M3Chip selected={flags.category} onClick={() => setFlag('category', !flags.category)}>
-              Categoría
-            </M3Chip>
-            <M3Chip selected={flags.trackers} onClick={() => setFlag('trackers', !flags.trackers)}>
-              Trackers
-            </M3Chip>
-          </div>
-          <SwitchRow
-            title="Borrar descargas de la fuente anterior"
-            subtitle="Solo al migrar; al copiar se conservan"
-            checked={flags.deleteDownloads}
-            onChange={(v) => setFlag('deleteDownloads', v)}
-          />
-
-          <SectionHeader>Búsqueda</SectionHeader>
-          <div className="px-4 pb-2">
-            <label className="flex flex-col gap-1.5">
-              <span className="text-[12.5px] font-medium text-(--md-on-surface-variant)">Palabras adicionales</span>
-              <input
-                value={extra}
-                onChange={(e) => setExtra(e.target.value)}
-                placeholder="p. ej. manhwa"
-                autoCapitalize="off"
-                spellCheck={false}
-                className="h-12 w-full rounded-lg border border-(--md-outline-variant) bg-transparent px-3.5 text-[15px] text-(--md-on-surface) placeholder:text-(--md-on-surface-variant)/70 focus:border-(--md-primary) focus:outline-none"
-              />
-              <span className="text-[12px] text-(--md-on-surface-variant)">Se añaden a cada búsqueda. Solo para esta migración.</span>
-            </label>
-          </div>
-          <SwitchRow title="Ocultar sin coincidencia" subtitle="Quita de la lista los títulos que no se encuentren" checked={prefs.hideUnmatched} onChange={(v) => setPrefs({ hideUnmatched: v })} />
-          <SwitchRow
-            title={`Solo con ${itemsNoun(allAnime ? 'anime' : 'manga')} nuevos`}
-            subtitle={`Quita los que no tengan nada más allá de lo ${allAnime ? 'visto' : 'leído'}`}
-            checked={prefs.onlyWithNewChapters}
-            onChange={(v) => setPrefs({ onlyWithNewChapters: v })}
-          />
-          <SwitchRow title="Búsqueda avanzada" subtitle="Prueba también variantes del título" checked={prefs.deep} onChange={(v) => setPrefs({ deep: v })} />
-          <SwitchRow
-            title={`Elegir la fuente con más ${itemsNoun(allAnime ? 'anime' : 'manga')}`}
-            subtitle="Busca en todas en vez de quedarse con la primera que coincida"
-            checked={prefs.preferMoreChapters}
-            onChange={(v) => setPrefs({ preferMoreChapters: v })}
-          />
-          {(prefs.deep || prefs.preferMoreChapters) && (
-            <p className="mx-4 my-2 flex items-start gap-3 rounded-xl bg-amber/12 px-4 py-3 text-[13px] leading-relaxed text-(--md-on-surface)">
-              <TriangleAlert size={18} className="mt-0.5 shrink-0 text-amber" aria-hidden />
-              <span>Estas opciones son más lentas y envían más peticiones a las fuentes. Úsalas con pocas fuentes seleccionadas.</span>
-            </p>
-          )}
-
-          {loading ? (
-            <div className="flex justify-center py-12">
-              <Spinner size={26} />
+        <div className="mx-auto flex w-full max-w-[920px] flex-col gap-2 pb-6">
+          <section aria-labelledby="batch-data">
+            <SectionHeader>
+              <span id="batch-data">Datos que se llevan</span>
+            </SectionHeader>
+            <div role="group" aria-labelledby="batch-data" className="flex flex-wrap gap-2 px-4">
+              <FilterChip selected={flags.progress} onClick={() => setFlag('progress', !flags.progress)}>
+                {progressLabel}
+              </FilterChip>
+              <FilterChip selected={flags.bookmarks} onClick={() => setFlag('bookmarks', !flags.bookmarks)}>
+                Marcadores
+              </FilterChip>
+              <FilterChip selected={flags.category} onClick={() => setFlag('category', !flags.category)}>
+                Categoría
+              </FilterChip>
+              <FilterChip selected={flags.trackers} onClick={() => setFlag('trackers', !flags.trackers)}>
+                Trackers
+              </FilterChip>
             </div>
-          ) : (
-            types.map((type) => (
-              <PrioritySection
-                key={type}
-                title={types.length > 1 ? `Prioridad de fuentes de ${typeNoun(type)}` : 'Prioridad de fuentes'}
-                type={type}
-                sources={listed.get(type) ?? []}
-                excluded={excluded}
-                pinned={pinned}
-                onMove={(from, to) => move(type, from, to)}
-                onToggle={toggle}
-                onSelect={(which) => select(type, which)}
-              />
-            ))
-          )}
+          </section>
+
+          <section aria-labelledby="batch-sources">
+            <SectionHeader>
+              <span id="batch-sources">Dónde buscar</span>
+            </SectionHeader>
+            {loading ? (
+              <div aria-hidden className="mx-4">
+                <Skeleton className="h-[72px] w-full rounded-3xl" />
+              </div>
+            ) : (
+              <div className="flex flex-col gap-2 px-4">
+                {types.map((type) => {
+                  const all = listed.get(type) ?? [];
+                  const on = selectedOf(type).length;
+                  if (all.length === 0) {
+                    return (
+                      <Notice
+                        key={type}
+                        tone="warning"
+                        icon={Languages}
+                        title={`No hay fuentes de ${typeNoun(type)} en tus idiomas`}
+                        actions={<M3Button onClick={() => setLangsOpen(true)}>Elegir idiomas</M3Button>}
+                      />
+                    );
+                  }
+                  return (
+                    <button
+                      key={type}
+                      type="button"
+                      onPointerDown={m3Ripple}
+                      onClick={() => setEditing(type)}
+                      className="m3-state-layer m3-press flex min-h-[72px] w-full items-center gap-4 rounded-3xl bg-(--md-surface-container) px-4 py-3 text-left text-(--md-on-surface)"
+                    >
+                      <span className="flex size-10 shrink-0 items-center justify-center rounded-full bg-(--md-secondary-container) text-(--md-on-secondary-container)">
+                        <ListOrdered size={20} aria-hidden />
+                      </span>
+                      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                        <span className="text-[16px] leading-6">{types.length > 1 ? `Fuentes de ${typeNoun(type)}` : 'Fuentes y prioridad'}</span>
+                        <span className={cn('truncate text-[13px]', on ? 'text-(--md-on-surface-variant)' : 'text-(--md-error)')}>
+                          {on ? `${on} de ${all.length} · ${prefs.order.length ? 'orden personalizado' : 'orden por defecto'}` : 'Ninguna seleccionada'}
+                        </span>
+                      </span>
+                      <ChevronRight size={20} aria-hidden className="shrink-0 text-(--md-on-surface-variant)" />
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          <section aria-label="Más opciones" className="mx-4 mt-2 overflow-hidden rounded-3xl bg-(--md-surface-container-low)">
+            <button
+              type="button"
+              aria-expanded={moreOpen}
+              aria-controls="batch-more"
+              onPointerDown={m3Ripple}
+              onClick={() => setMoreOpen((o) => !o)}
+              className="m3-state-layer flex min-h-[64px] w-full items-center gap-4 px-4 py-3 text-left text-(--md-on-surface)"
+            >
+              <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                <span className="text-[16px] leading-6">Más opciones</span>
+                <span className="truncate text-[13px] text-(--md-on-surface-variant)">{advanced.length ? advanced.join(' · ') : 'Búsqueda, filtros y descargas'}</span>
+              </span>
+              <ChevronDown size={20} aria-hidden className={cn('m3-spring shrink-0 text-(--md-on-surface-variant) transition-[rotate]', moreOpen && 'rotate-180')} />
+            </button>
+            {moreOpen && (
+              <div id="batch-more" className="animate-fade-up pb-2">
+                <div className="px-4 pt-1 pb-2">
+                  <label className="flex flex-col gap-1.5">
+                    <span className="text-[13px] font-medium text-(--md-on-surface-variant)">Palabras adicionales</span>
+                    <input
+                      value={extra}
+                      onChange={(e) => setExtra(e.target.value)}
+                      placeholder="p. ej. manhwa"
+                      autoCapitalize="off"
+                      spellCheck={false}
+                      className="h-12 w-full rounded-xl bg-(--md-surface-container-highest) px-4 text-[15px] text-(--md-on-surface) placeholder:text-(--md-on-surface-variant) focus:outline-2 focus:outline-(--md-primary)"
+                    />
+                    <span className="text-[12.5px] text-(--md-on-surface-variant)">Se añaden a cada búsqueda, solo esta vez.</span>
+                  </label>
+                </div>
+                <SwitchRow title="Ocultar sin coincidencia" subtitle="Quita los títulos que no se encuentren" checked={prefs.hideUnmatched} onChange={(v) => setPrefs({ hideUnmatched: v })} />
+                <SwitchRow
+                  title={`Solo con ${noun} nuevos`}
+                  subtitle={`Quita los que no tengan nada sin ${allAnime ? 'ver' : 'leer'}`}
+                  checked={prefs.onlyWithNewChapters}
+                  onChange={(v) => setPrefs({ onlyWithNewChapters: v })}
+                />
+                <SwitchRow title="Búsqueda avanzada" subtitle="Prueba también variantes del título" checked={prefs.deep} onChange={(v) => setPrefs({ deep: v })} />
+                <SwitchRow
+                  title={`Elegir la fuente con más ${noun}`}
+                  subtitle="Busca en todas, no solo hasta la primera"
+                  checked={prefs.preferMoreChapters}
+                  onChange={(v) => setPrefs({ preferMoreChapters: v })}
+                />
+                {(prefs.deep || prefs.preferMoreChapters) && (
+                  <Notice tone="warning" icon={Gauge} className="mx-4 my-2">
+                    Más lento y con más peticiones. Úsalo con pocas fuentes.
+                  </Notice>
+                )}
+                <SwitchRow title="Borrar descargas" subtitle="De la fuente anterior, solo al migrar" checked={flags.deleteDownloads} onChange={(v) => setFlag('deleteDownloads', v)} />
+              </div>
+            )}
+          </section>
         </div>
       </div>
-      <div className="shrink-0 border-t border-(--md-outline-variant) bg-(--md-surface)">
+      <div className="m3-safe-bottom shrink-0 bg-(--md-surface-container)">
         <div className="mx-auto flex w-full max-w-[920px] items-center gap-3 px-4 py-3">
-          <span role="status" className="min-w-0 flex-1 text-[13px] text-(--md-on-surface-variant)">
-            {missingType ? `Elige al menos una fuente de ${typeNoun(missingType)}` : plural(selectedCount, 'fuente seleccionada', 'fuentes seleccionadas')}
+          <span role="status" className={cn('min-w-0 flex-1 text-[13px]', missingType ? 'text-(--md-error)' : 'text-(--md-on-surface-variant)')}>
+            {missingType ? `Elige al menos una fuente de ${typeNoun(missingType)}` : plural(selectedCount, 'fuente', 'fuentes')}
           </span>
-          <M3Button variant="filled" icon={ArrowRight} disabled={Boolean(missingType) || loading} onClick={start} label="Iniciar la búsqueda">
-            Iniciar
+          <M3Button variant="filled" icon={Search} disabled={Boolean(missingType) || loading} onClick={start} label="Iniciar la búsqueda">
+            Buscar
           </M3Button>
         </div>
       </div>
+
+      {editing && (
+        <SourcesEditor onClose={() => setEditing(null)}>
+          <PrioritySection
+            title={types.length > 1 ? `Fuentes de ${typeNoun(editing)}` : undefined}
+            type={editing}
+            sources={listed.get(editing) ?? []}
+            excluded={excluded}
+            pinned={pinned}
+            onMove={(from, to) => move(editing, from, to)}
+            onToggle={toggle}
+            onSelect={(which) => select(editing, which)}
+            onLangs={() => setLangsOpen(true)}
+          />
+        </SourcesEditor>
+      )}
+      {settingsOpen && <MigrationSettingsPanel onClose={() => setSettingsOpen(false)} />}
+      <LanguageFilterSheet open={langsOpen} onClose={() => setLangsOpen(false)} />
     </>
+  );
+}
+
+/** «Fuentes y prioridad»: the full list, over the config, with its own way back. */
+function SourcesEditor({ onClose, children }: { onClose: () => void; children: ReactNode }) {
+  const appear = useAppear(0, 'animate-slide-in-right');
+  useBackHandler(true, BACK_PRIORITY.DETAIL + 8, () => {
+    onClose();
+    return true;
+  });
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Fuentes y prioridad"
+      className={cn('absolute inset-0 z-10 flex flex-col bg-(--md-surface)', appear.className)}
+      onAnimationEnd={appear.onAnimationEnd}
+    >
+      <M3TopBar title="Fuentes y prioridad" subtitle="Se busca en este orden" onBack={onClose} />
+      <div className="k-scroll m3-safe-bottom min-h-0 flex-1 overflow-y-auto">
+        <div className="mx-auto w-full max-w-[920px] pb-6">{children}</div>
+      </div>
+    </div>
+  );
+}
+
+/** M3 filter chip: a check appears when it is on. */
+function FilterChip({ selected, onClick, children }: { selected: boolean; onClick: () => void; children: ReactNode }) {
+  return (
+    <M3Chip selected={selected} onClick={onClick}>
+      <Check size={14} aria-hidden className={cn('m3-spring -ml-0.5 transition-[width,opacity,scale]', selected ? 'w-3.5 scale-100 opacity-100' : 'w-0 scale-50 opacity-0')} />
+      {children}
+    </M3Chip>
   );
 }
 
@@ -266,8 +408,10 @@ function PrioritySection({
   onMove,
   onToggle,
   onSelect,
+  onLangs,
 }: {
-  title: string;
+  /** Header, when the editor shows more than one type. */
+  title?: string;
   type: MediaType;
   sources: ExtensionMeta[];
   excluded: Set<string>;
@@ -275,6 +419,7 @@ function PrioritySection({
   onMove: (from: number, to: number) => void;
   onToggle: (id: string) => void;
   onSelect: (which: 'all' | 'none' | 'pinned') => void;
+  onLangs: () => void;
 }) {
   const refs = useRef(new Map<string, HTMLLIElement>());
   const origin = useRef<{ y: number; mids: number[] } | null>(null);
@@ -312,26 +457,28 @@ function PrioritySection({
   };
 
   return (
-    <section aria-label={title}>
-      <SectionHeader>{title}</SectionHeader>
+    <section aria-label={title ?? 'Fuentes'} className={title ? undefined : 'pt-2'}>
+      {title && <SectionHeader>{title}</SectionHeader>}
       {sources.length === 0 ? (
-        <ListNote>
-          No hay fuentes de {typeNoun(type)} en los idiomas que usas. Instala una en Extensiones o activa más idiomas en «Filtrar idiomas».
-        </ListNote>
+        <M3KaomojiEmpty
+          className="min-h-0 py-6"
+          message={`No hay fuentes de ${typeNoun(type)} en los idiomas que usas. Activa más idiomas o instala una extensión en Explorar → Extensiones.`}
+          action={{ label: 'Elegir idiomas', icon: Languages, onClick: onLangs }}
+        />
       ) : (
         <>
-          <p className="px-4 pb-1 text-[12.5px] text-(--md-on-surface-variant)">Se busca en este orden. Arrastra para cambiarlo.</p>
-          <div className="flex flex-wrap gap-1 px-2 pb-1">
-            <M3Button onClick={() => onSelect('all')} label={`Seleccionar todas las fuentes de ${typeNoun(type)}`}>
+          <div className="flex flex-wrap items-center gap-2 px-4 pb-2">
+            <M3Button variant="tonal" onClick={() => onSelect('all')} label={`Seleccionar todas las fuentes de ${typeNoun(type)}`}>
               Todas
+            </M3Button>
+            <M3Button variant="tonal" disabled={!sources.some((x) => pinned.includes(x.id))} onClick={() => onSelect('pinned')} label={`Seleccionar solo las fuentes fijadas de ${typeNoun(type)}`}>
+              Solo fijadas
             </M3Button>
             <M3Button onClick={() => onSelect('none')} label={`No seleccionar ninguna fuente de ${typeNoun(type)}`}>
               Ninguna
             </M3Button>
-            <M3Button onClick={() => onSelect('pinned')} label={`Seleccionar solo las fuentes fijadas de ${typeNoun(type)}`}>
-              Fijadas
-            </M3Button>
           </div>
+          <p className="px-4 pb-2 text-[13px] text-(--md-on-surface-variant)">Arrastra desde el asa para cambiar el orden.</p>
           <ul className="relative">
             {sources.map((s, i) => {
               const on = !excluded.has(s.id);
@@ -431,6 +578,8 @@ interface Run {
   total: number;
   title: string;
   stopping: boolean;
+  /** Every title went through: the check shows briefly before the screen closes. */
+  finished?: boolean;
 }
 
 function BatchList({ subjects, settings, active, onClose }: { subjects: MigrationSubject[]; settings: RunSettings; active: boolean; onClose: () => void }) {
@@ -442,6 +591,8 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
   const [confirmStop, setConfirmStop] = useState(false);
   const [confirmMode, setConfirmMode] = useState<MigrationMode | null>(null);
   const [run, setRun] = useState<Run | null>(null);
+  /** «No migrar» on a finished row can be undone from the snackbar. */
+  const [skipped, setSkipped] = useState<{ row: Row; index: number } | null>(null);
 
   const controllers = useRef(new Map<string, AbortController>());
   const removed = useRef(new Set<string>());
@@ -549,7 +700,8 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
 
   /* ── Empty list: nothing left to do ── */
   useEffect(() => {
-    if (rows.length > 0 || closed.current) return;
+    // While «Migrar» runs it closes the screen itself, after its «Listo».
+    if (rows.length > 0 || closed.current || run) return;
     closed.current = true;
     if (!reported.current && (hidden.unmatched || hidden.noNew)) {
       const parts = [];
@@ -558,7 +710,7 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
       toast(`No queda nada que migrar: ${parts.join(', ')}`);
     }
     onClose();
-  }, [rows.length, hidden, subjects, toast, onClose]);
+  }, [rows.length, hidden, subjects, toast, onClose, run]);
 
   /* ── Manual pick ── */
   const pick = async (id: string, item: MediaItem, source: ExtensionMeta) => {
@@ -646,6 +798,12 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
     const left = todo.length - ok - failed.length;
     bumpData();
     reported.current = true;
+    const clean = !failed.length && !left;
+    if (clean && mounted.current) {
+      // A short check before the screen goes away.
+      setRun((r) => (r ? { ...r, index: r.total, finished: true } : r));
+      await new Promise((resolve) => window.setTimeout(resolve, reducedMotionNow() ? 300 : 800));
+    }
     if (mounted.current) setRun(null);
 
     const verb = mode === 'migrate' ? (ok === 1 ? 'migrado' : 'migrados') : ok === 1 ? 'copiado' : 'copiados';
@@ -656,10 +814,24 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
     if (failed.length) message += `. «${failed[0].title}»: ${failed[0].message}`;
     toast(message, failed.length ? 'error' : 'success');
     // Failed or untouched rows stay, so they can be retried or reviewed.
-    if (!failed.length && !left && mounted.current) {
+    if (clean && mounted.current) {
       closed.current = true;
       onClose();
     }
+  };
+
+  const skip = (row: Row) => {
+    const index = rows.findIndex((r) => r.subject.mediaId === row.subject.mediaId);
+    // Only a finished row can come back as it was; one still searching would need a new search.
+    setSkipped(row.status === 'done' && rows.length > 1 ? { row, index } : null);
+    drop(row.subject.mediaId);
+  };
+  const undoSkip = () => {
+    if (!skipped) return;
+    const { row, index } = skipped;
+    removed.current.delete(row.subject.mediaId);
+    setRows((rs) => (rs.some((r) => r.subject.mediaId === row.subject.mediaId) ? rs : [...rs.slice(0, index), row, ...rs.slice(index)]));
+    setSkipped(null);
   };
 
   const stopAll = () => {
@@ -671,8 +843,9 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
   const done = rows.filter((r) => r.status === 'done').length;
   const allDone = done === rows.length;
   const matched = rows.filter((r) => r.match);
-  const doubtful = matched.filter((r) => r.match!.score < CONFIDENT_MATCH).length;
-  const skipped = rows.length - matched.length;
+  const doubtfulRows = matched.filter((r) => r.match!.score < CONFIDENT_MATCH);
+  const doubtful = doubtfulRows.length;
+  const noMatch = rows.length - matched.length;
   const busy = run !== null || rows.some((r) => r.busy);
   const canApply = allDone && matched.length > 0 && !busy;
   const manualRow = manualFor ? rows.find((r) => r.subject.mediaId === manualFor) : undefined;
@@ -680,76 +853,96 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
   const flags = useMigrationStore(migrationFlagsStore);
   const carried = [flags.progress && 'progreso', flags.bookmarks && 'marcadores', flags.category && 'categoría', flags.trackers && 'trackers'].filter(Boolean) as string[];
 
-  const statusText = !allDone
-    ? `Buscando: ${done} de ${rows.length}`
+  const statusText = rows.length === 0
+    ? ''
+    : !allDone
+    ? `Buscando… ${done} de ${rows.length}`
     : matched.length === 0
       ? 'Ningún título tiene alternativa'
-      : `${plural(matched.length, 'título encontrado', 'títulos encontrados')}${skipped ? `, ${skipped} sin alternativa` : ''}`;
+      : [plural(matched.length, 'encontrado', 'encontrados'), noMatch && `${noMatch} sin alternativa`, doubtful && `${doubtful} por revisar`].filter(Boolean).join(' · ');
+
+  /** «Revisar»: takes the user to the first doubtful row. */
+  const review = () => {
+    setConfirmMode(null);
+    const first = doubtfulRows[0];
+    if (!first) return;
+    window.requestAnimationFrame(() => {
+      const el = document.getElementById(rowDomId(first.subject.mediaId));
+      el?.scrollIntoView({ block: 'center', behavior: reducedMotionNow() ? 'auto' : 'smooth' });
+      el?.querySelector<HTMLElement>('button')?.focus({ preventScroll: true });
+    });
+  };
 
   return (
     <>
-      <M3TopBar title={`Migración (${done}/${rows.length})`} onBack={() => setConfirmStop(true)}>
-        <M3Button className="max-sm:hidden" icon={Copy} disabled={!canApply} onClick={() => setConfirmMode('copy')} label="Copiar los títulos encontrados">
-          Copiar
-        </M3Button>
-        <M3Button className="max-sm:hidden" variant="tonal" icon={ArrowRightLeft} disabled={!canApply} onClick={() => setConfirmMode('migrate')} label="Migrar los títulos encontrados">
-          Migrar
-        </M3Button>
-        <M3IconButton className="sm:hidden" icon={Copy} label="Copiar los títulos encontrados" disabled={!canApply} onClick={() => setConfirmMode('copy')} />
-        <M3IconButton
-          className={cn('sm:hidden', canApply && 'text-(--md-primary)')}
-          icon={ArrowRightLeft}
-          label="Migrar los títulos encontrados"
-          disabled={!canApply}
-          onClick={() => setConfirmMode('migrate')}
-        />
-      </M3TopBar>
+      <M3TopBar title="Migración masiva" subtitle={plural(rows.length, 'título', 'títulos')} onBack={() => setConfirmStop(true)} />
 
       <div className="shrink-0">
-        <div className="mx-auto w-full max-w-[920px] px-4 pb-2">
-          <p role="status" aria-live="polite" className="text-[13px] text-(--md-on-surface-variant)">
+        <div className="mx-auto w-full max-w-[920px] px-4 pb-3">
+          <p role="status" aria-live="polite" className="text-[13px] text-(--md-on-surface-variant) tabular-nums">
             {statusText}
             {hiddenTotal > 0 && ` · ${plural(hiddenTotal, 'oculto', 'ocultos')}`}
           </p>
-          {!allDone && (
-            <div className="mt-2 h-1 overflow-hidden rounded-full bg-(--md-surface-container-highest)" aria-hidden>
-              <div className="h-full rounded-full bg-(--md-primary) transition-[width] duration-300" style={{ width: `${rows.length ? (done / rows.length) * 100 : 0}%` }} />
-            </div>
-          )}
+          <LinearProgress
+            value={rows.length ? done / rows.length : 0}
+            label="Títulos buscados"
+            className={cn('mt-2 transition-opacity duration-300', allDone && 'opacity-0')}
+          />
         </div>
       </div>
 
       <div className="k-scroll min-h-0 flex-1 overflow-y-auto">
-        <ul aria-label="Títulos a migrar" className="mx-auto w-full max-w-[920px] pb-10">
-          {rows.map((row) => (
+        <ul aria-label="Títulos a migrar" className="mx-auto w-full max-w-[920px] pb-6">
+          {rows.map((row, i) => (
             <RowItem
               key={row.subject.mediaId}
+              index={i}
               row={row}
               sourceName={label(row.subject.sourceId).name}
               locked={run !== null}
               onManual={() => setManualFor(row.subject.mediaId)}
-              onSkip={() => drop(row.subject.mediaId)}
+              onSkip={() => skip(row)}
               onApply={(mode) => void migrateOne(row, mode)}
             />
           ))}
         </ul>
       </div>
 
+      {/* One primary action: Migrar. Copiar stays beside it, quieter. */}
+      <div className="m3-safe-bottom shrink-0 bg-(--md-surface-container)">
+        <div className="mx-auto flex w-full max-w-[920px] items-center justify-end gap-2 px-4 py-3">
+          <M3Button icon={Copy} disabled={!canApply} onClick={() => setConfirmMode('copy')} label="Copiar los títulos encontrados">
+            Copiar
+          </M3Button>
+          <M3Button variant="filled" icon={ArrowRightLeft} disabled={!canApply} onClick={() => setConfirmMode('migrate')} label="Migrar los títulos encontrados">
+            {canApply ? `Migrar ${matched.length}` : 'Migrar'}
+          </M3Button>
+        </div>
+      </div>
+
       {manualRow && (
-        <div className="absolute inset-0 z-10 flex flex-col bg-(--md-surface)">
+        <ManualLayer>
           <MigrationSearchScreen
             subject={manualRow.subject}
             initialQuery={settings.extra ? `${manualRow.subject.title} ${settings.extra}` : undefined}
             onClose={() => setManualFor(null)}
             onPick={(item, source) => void pick(manualRow.subject.mediaId, item, source)}
           />
-        </div>
+        </ManualLayer>
       )}
+
+      <M3Snackbar
+        open={skipped !== null && run === null}
+        message={skipped ? `«${skipped.row.subject.title}» no se migrará` : ''}
+        action={{ label: 'Deshacer', onClick: undoSkip }}
+        onClose={() => setSkipped(null)}
+        className="mb-[72px]"
+      />
 
       <M3Dialog
         open={confirmStop}
         onClose={() => setConfirmStop(false)}
-        title="¿Detener la migración?"
+        title="¿Salir de la migración?"
         actions={
           <>
             <M3Button onClick={() => setConfirmStop(false)}>Seguir</M3Button>
@@ -762,12 +955,12 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
                 onClose();
               }}
             >
-              Detener
+              Salir
             </M3Button>
           </>
         }
       >
-        <p>{allDone ? 'Se descartan los resultados y no se migra ningún título.' : 'Se cancelan las búsquedas y no se migra ningún título.'}</p>
+        <p>{allDone ? 'Se pierden los resultados. No se migra ningún título.' : 'Se cancela la búsqueda. No se migra ningún título.'}</p>
       </M3Dialog>
 
       <M3Dialog
@@ -776,6 +969,11 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
         title={`¿${confirmMode === 'copy' ? 'Copiar' : 'Migrar'} ${plural(matched.length, 'título', 'títulos')}?`}
         actions={
           <>
+            {doubtful > 0 && (
+              <M3Button onClick={review} className="mr-auto">
+                Revisar
+              </M3Button>
+            )}
             <M3Button onClick={() => setConfirmMode(null)}>Cancelar</M3Button>
             <M3Button variant="filled" onClick={() => confirmMode && void migrateAll(confirmMode)}>
               {confirmMode === 'copy' ? 'Copiar' : 'Migrar'}
@@ -783,55 +981,83 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
           </>
         }
       >
-        <div className="flex flex-col gap-2">
+        <div className="flex flex-col gap-3">
           <p>
-            {confirmMode === 'copy'
-              ? 'Cada título se añade desde la fuente encontrada y el original se queda como está.'
-              : 'Cada título pasa a la fuente encontrada y se quita de la anterior.'}{' '}
-            {carried.length ? `Se lleva: ${carried.join(', ')}.` : 'No se lleva progreso, marcadores, categoría ni trackers.'}
-            {confirmMode === 'migrate' && flags.deleteDownloads && ' Se borran las descargas de la fuente anterior.'}
+            {confirmMode === 'copy' ? 'Se añaden desde la nueva fuente; los originales se quedan.' : 'Pasan a la nueva fuente y salen de la anterior.'}{' '}
+            {carried.length ? `Con ${carried.join(', ')}.` : 'Sin progreso, marcadores, categoría ni trackers.'}
           </p>
-          {skipped > 0 && <p>{plural(skipped, 'título sin alternativa se queda', 'títulos sin alternativa se quedan')} como está{skipped === 1 ? '' : 'n'}.</p>}
-          {doubtful > 0 && (
-            <p className="flex items-start gap-2 text-(--md-on-surface)">
-              <TriangleAlert size={16} className="mt-1 shrink-0 text-amber" aria-hidden />
-              <span>{doubtful === 1 ? '1 coincidencia es dudosa: revísala antes.' : `${doubtful} coincidencias son dudosas: revísalas antes.`}</span>
-            </p>
+          {confirmMode === 'migrate' && flags.deleteDownloads && (
+            <Notice tone="info" icon={Trash2}>
+              Se borran las descargas de la fuente anterior.
+            </Notice>
           )}
+          {doubtful > 0 && (
+            <Notice tone="warning" title={doubtful === 1 ? '1 coincidencia por revisar' : `${doubtful} coincidencias por revisar`}>
+              Su título no coincide del todo. Compruébalas con «Revisar».
+            </Notice>
+          )}
+          {noMatch > 0 && <p className="text-[13px]">{plural(noMatch, 'título sin alternativa no cambia', 'títulos sin alternativa no cambian')}.</p>}
         </div>
       </M3Dialog>
 
       <M3Dialog
         open={run !== null}
-        onClose={stopAll}
-        title={run?.mode === 'copy' ? 'Copiando…' : 'Migrando…'}
+        onClose={run?.finished ? () => undefined : stopAll}
+        title={run?.finished ? 'Listo' : run?.mode === 'copy' ? 'Copiando…' : 'Migrando…'}
         actions={
-          <M3Button onClick={stopAll} disabled={run?.stopping}>
-            {run?.stopping ? 'Deteniendo…' : 'Cancelar'}
-          </M3Button>
+          run?.finished ? (
+            <span />
+          ) : (
+            <M3Button onClick={stopAll} disabled={run?.stopping}>
+              {run?.stopping ? 'Deteniendo…' : 'Detener'}
+            </M3Button>
+          )
         }
       >
-        {run && (
-          <div className="flex flex-col gap-3">
-            <p role="status" aria-live="polite" className="text-(--md-on-surface)">
-              {run.index + 1} de {run.total}
-            </p>
-            <p className="line-clamp-2">«{run.title}»</p>
-            <div className="h-1 overflow-hidden rounded-full bg-(--md-surface-container-highest)" aria-hidden>
-              <div className="h-full rounded-full bg-(--md-primary) transition-[width] duration-300" style={{ width: `${((run.index + 1) / run.total) * 100}%` }} />
+        {run &&
+          (run.finished ? (
+            <div role="status" className="flex flex-col items-center gap-3 pt-1 pb-2 text-center">
+              <span className="m3-pop flex size-16 items-center justify-center rounded-full bg-(--md-primary) text-(--md-on-primary)">
+                <Check size={34} strokeWidth={3} aria-hidden className="m3-pop [animation-delay:120ms]" />
+              </span>
+              <p className="text-[16px] text-(--md-on-surface)">
+                {plural(run.total, 'título', 'títulos')} {run.mode === 'copy' ? (run.total === 1 ? 'copiado' : 'copiados') : run.total === 1 ? 'migrado' : 'migrados'}
+              </p>
             </div>
-            {run.stopping && <p className="text-[13px]">Se detiene al terminar este título.</p>}
-          </div>
-        )}
+          ) : (
+            <div className="flex flex-col gap-3">
+              <p role="status" aria-live="polite" className="flex items-baseline justify-between gap-3 text-(--md-on-surface) tabular-nums">
+                <span className="min-w-0 truncate">«{run.title}»</span>
+                <span className="shrink-0 text-[14px] text-(--md-on-surface-variant)">
+                  {run.index + 1}/{run.total}
+                </span>
+              </p>
+              <LinearProgress value={run.index / run.total} label={run.mode === 'copy' ? 'Copiando títulos' : 'Migrando títulos'} />
+              {run.stopping && <p className="text-[13px]">Se detiene al terminar este título.</p>}
+            </div>
+          ))}
       </M3Dialog>
     </>
   );
 }
 
+/** The manual search for one row, sliding in over the list. */
+function ManualLayer({ children }: { children: ReactNode }) {
+  const appear = useAppear(0, 'animate-slide-in-right');
+  return (
+    <div className={cn('absolute inset-0 z-10 flex flex-col bg-(--md-surface)', appear.className)} onAnimationEnd={appear.onAnimationEnd}>
+      {children}
+    </div>
+  );
+}
+
+const rowDomId = (mediaId: string) => `migrate-row-${mediaId.replace(/[^\w-]/g, '_')}`;
+
 /* ═════════════════════ Row ═════════════════════ */
 
 function RowItem({
   row,
+  index,
   sourceName,
   locked,
   onManual,
@@ -839,6 +1065,7 @@ function RowItem({
   onApply,
 }: {
   row: Row;
+  index: number;
   sourceName: string;
   locked: boolean;
   onManual: () => void;
@@ -847,8 +1074,9 @@ function RowItem({
 }) {
   const { subject, match } = row;
   const anime = subject.type === 'anime';
+  const appear = useAppear(index);
   const read =
-    row.lastRead === undefined ? '' : row.lastRead < 0 ? (anime ? 'Sin ver' : 'Sin leer') : `${anime ? 'Visto hasta ep.' : 'Leído hasta cap.'} ${fmtNumber(row.lastRead)}`;
+    row.lastRead === undefined ? '' : row.lastRead < 0 ? (anime ? 'Sin ver' : 'Sin leer') : `${anime ? 'Visto hasta el' : 'Leído hasta el'} ${fmtNumber(row.lastRead)}`;
 
   const items: RowMenuItem[] = [{ label: 'Buscar manualmente', icon: Search, onClick: onManual }];
   if (match) {
@@ -858,7 +1086,12 @@ function RowItem({
   items.push({ label: 'No migrar', icon: X, onClick: onSkip });
 
   return (
-    <li className="flex items-center gap-1.5 py-3 pl-3 sm:gap-3 sm:pl-4">
+    <li
+      id={rowDomId(subject.mediaId)}
+      className={cn('flex items-center gap-1.5 py-2 pl-3 sm:gap-3 sm:pl-4', appear.className)}
+      style={appear.style}
+      onAnimationEnd={appear.onAnimationEnd}
+    >
       <div className="min-w-0 flex-1">
         <TitleCard
           title={subject.title}
@@ -886,63 +1119,95 @@ function RowItem({
 }
 
 function ResultSide({ row }: { row: Row }) {
-  const { match, subject } = row;
-  if (match) {
-    const same = match.score >= SAME_TITLE;
-    const doubtful = match.score < CONFIDENT_MATCH;
-    const count = match.chapters.length;
-    return (
-      <div className="flex flex-col gap-1">
-        <TitleCard
-          title={match.item.title}
-          cover={match.item.thumbnailUrl}
-          headers={match.item.headers}
-          sourceId={match.item.sourceId}
-          label={`Ver «${match.item.title}» en ${match.source.name}`}
-          warn={doubtful}
-          badge={
-            <span
-              className={cn(
-                'inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] font-medium',
-                same ? 'bg-(--md-primary) text-(--md-on-primary)' : doubtful ? 'bg-amber text-black' : 'bg-(--md-secondary-container) text-(--md-on-secondary-container)',
-              )}
-            >
-              {doubtful && <TriangleAlert size={11} aria-hidden />}
-              {same ? 'Mismo título' : `Coincidencia ${percent(match.score)}`}
-            </span>
-          }
-          onOpen={() => previewFromMigration({ sourceId: match.item.sourceId, url: match.item.url, seed: match.item })}
-          lines={[
-            `${match.source.name} · ${langName(match.source.lang)}`,
-            `${count} ${itemsNoun(subject.type, count)}${match.latest >= 0 ? ` · último ${fmtNumber(match.latest)}` : ''}${row.manual ? ' · elegido a mano' : ''}`,
-          ]}
-        />
-        {row.busy && (
-          <span className="flex items-center gap-1.5 text-[12px] text-(--md-on-surface-variant)">
-            <Spinner size={12} /> Migrando…
-          </span>
-        )}
-        {row.error && !row.busy && <span className="line-clamp-3 text-[12px] break-words text-(--md-error)">Falló: {row.error}</span>}
-      </div>
-    );
-  }
+  if (row.match) return <MatchSide key={`${row.match.source.id}:${row.match.item.id}`} row={row} match={row.match} />;
+  return <PendingSide row={row} />;
+}
 
+/** What the search found; fades in when it arrives. */
+function MatchSide({ row, match }: { row: Row; match: MatchResult }) {
+  const { subject } = row;
+  const appear = useAppear(0, 'animate-fade-in');
+  const same = match.score >= SAME_TITLE;
+  const doubtful = match.score < CONFIDENT_MATCH;
+  const count = match.chapters.length;
+  return (
+    <div className={cn('flex flex-col gap-1', appear.className)} onAnimationEnd={appear.onAnimationEnd}>
+      <TitleCard
+        title={match.item.title}
+        cover={match.item.thumbnailUrl}
+        headers={match.item.headers}
+        sourceId={match.item.sourceId}
+        label={`Ver «${match.item.title}» en ${match.source.name}${doubtful ? '. Por revisar: el título no coincide del todo' : ''}`}
+        warn={doubtful}
+        badge={
+          same ? (
+            <span className="inline-flex items-center rounded-full bg-(--md-primary) px-2 py-0.5 text-[10.5px] font-medium text-(--md-on-primary)">Mismo título</span>
+          ) : doubtful ? (
+            <span className="inline-flex items-center gap-1 rounded-full bg-(--md-tertiary-container) px-2 py-0.5 text-[10.5px] font-medium text-(--md-on-tertiary-container)">
+              <TriangleAlert size={11} aria-hidden /> Revisar
+            </span>
+          ) : undefined
+        }
+        onOpen={() => previewFromMigration({ sourceId: match.item.sourceId, url: match.item.url, seed: match.item })}
+        lines={[
+          match.source.name,
+          `${count} ${itemsNoun(subject.type, count)}`,
+          row.manual ? 'Elegido a mano' : '',
+        ]}
+      />
+      {row.busy && (
+        <span role="status" className="flex items-center gap-1.5 px-1 text-[12px] text-(--md-on-surface-variant)">
+          <Spinner size={12} /> Migrando…
+        </span>
+      )}
+      {row.error && !row.busy && (
+        <span className="flex items-start gap-1 px-1 text-[12px] text-(--md-error)">
+          <CircleAlert size={13} aria-hidden className="mt-px shrink-0" />
+          <span className="line-clamp-2 break-words">No se pudo: {row.error}</span>
+        </span>
+      )}
+    </div>
+  );
+}
+
+/** Queued, searching, or nothing usable found. */
+function PendingSide({ row }: { row: Row }) {
+  const { subject } = row;
   let content: ReactNode;
   if (row.status === 'queued') content = <span>En cola</span>;
   else if (row.status === 'searching')
+    content = <span className="line-clamp-3 break-words">{row.searchingIn ? (row.manual ? `Leyendo ${row.searchingIn}…` : `Buscando en ${row.searchingIn}…`) : 'Buscando…'}</span>;
+  else if (row.noChapters)
     content = (
       <>
-        <Spinner size={20} />
-        <span className="line-clamp-3 break-words">{row.searchingIn ? (row.manual ? `Leyendo ${row.searchingIn}…` : `Buscando en ${row.searchingIn}…`) : 'Buscando…'}</span>
+        <CircleAlert size={18} aria-hidden className="shrink-0 text-(--md-error)" />
+        <span>Sin {itemsNoun(subject.type)}: no sirve</span>
       </>
     );
-  else if (row.noChapters) content = <span className="text-(--md-error)">Sin {itemsNoun(subject.type)}: no sirve para migrar</span>;
-  else if (row.error) content = <span className="line-clamp-4 break-words text-(--md-error)">{row.error}</span>;
-  else content = <span>Sin alternativas</span>;
+  else if (row.error)
+    content = (
+      <>
+        <CircleAlert size={18} aria-hidden className="shrink-0 text-(--md-error)" />
+        <span className="line-clamp-3 break-words">{row.error}</span>
+      </>
+    );
+  else
+    content = (
+      <>
+        <SearchX size={18} aria-hidden className="shrink-0" />
+        <span>Sin alternativa</span>
+      </>
+    );
 
+  const searching = row.status === 'searching';
   return (
     <div className="mx-auto w-full max-w-[168px] sm:max-w-none">
-      <div className="flex aspect-[2/3] w-full flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-(--md-outline-variant) p-2 text-center text-[12.5px] leading-snug text-(--md-on-surface-variant) sm:aspect-auto sm:h-24 sm:flex-row sm:justify-start sm:px-3 sm:text-left">
+      <div
+        className={cn(
+          'flex aspect-[2/3] w-full flex-col items-center justify-center gap-2 rounded-xl p-2 text-center text-[12.5px] leading-snug text-(--md-on-surface-variant) sm:aspect-auto sm:h-24 sm:flex-row sm:justify-start sm:px-3 sm:text-left',
+          searching ? 'k-skeleton' : 'bg-(--md-surface-container-low)',
+        )}
+      >
         {content}
       </div>
     </div>
@@ -975,17 +1240,18 @@ function TitleCard({
     <button
       type="button"
       aria-label={label}
+      onPointerDown={m3Ripple}
       onClick={onOpen}
       className={cn(
-        'mx-auto flex w-full max-w-[168px] flex-col gap-1.5 rounded-xl p-1 text-left transition-colors hover:bg-(--md-on-surface)/6 sm:max-w-none sm:flex-row sm:items-center sm:gap-3',
-        warn && 'bg-amber/10 ring-1 ring-amber/45',
+        'm3-state-layer m3-press mx-auto flex w-full max-w-[168px] flex-col gap-1.5 rounded-xl p-1 text-left text-(--md-on-surface) sm:max-w-none sm:flex-row sm:items-center sm:gap-3',
+        warn && 'bg-(--md-tertiary-container)/40',
       )}
     >
       <span className="relative block aspect-[2/3] w-full shrink-0 overflow-hidden rounded-lg sm:w-16">
         <Cover url={cover} headers={headers} sourceId={sourceId} title={title} className="absolute inset-0 h-full w-full" />
         {badge && <span className="absolute top-1 left-1 sm:hidden">{badge}</span>}
       </span>
-      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+      <span className="flex min-w-0 flex-1 flex-col gap-0.5 px-0.5">
         {badge && <span className="max-sm:hidden">{badge}</span>}
         <span className="line-clamp-2 text-[13.5px] leading-snug text-(--md-on-surface) sm:text-[14.5px]">{title}</span>
         {lines.filter(Boolean).map((line, i) => (

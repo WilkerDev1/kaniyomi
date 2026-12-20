@@ -2,11 +2,15 @@
  * Pieces shared by the migration screens (Explorar → Migrar, the search for one title and mass
  * migration).
  */
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type AnimationEvent, type CSSProperties, type ReactNode, type RefObject } from 'react';
+import { CircleAlert, Info, TriangleAlert, type LucideIcon } from 'lucide-react';
 import type { ExtensionMeta, MediaType } from '@shared/types';
 import { useApp } from '@/context/AppContext';
+import { cn } from '@/lib/cn';
+import { usePreference } from '@/lib/preferences';
 import { useBackupSourceNames, type MigrationSubject } from '@/lib/migration';
 import { Cover } from '@/components/Cover';
+import { Skeleton } from '@/components/ui';
 import { knownSourceName, langName, loadRepoEntries } from '../ExtensionsView';
 
 export interface SourceLabel {
@@ -63,7 +67,7 @@ function readableId(sourceId: string): string {
 }
 
 /** Cover, title and «Ahora en …» of the title being migrated. */
-export function SubjectHeader({ subject, sourceName, children }: { subject: MigrationSubject; sourceName: string; children?: React.ReactNode }) {
+export function SubjectHeader({ subject, sourceName, children }: { subject: MigrationSubject; sourceName: string; children?: ReactNode }) {
   return (
     <div className="flex items-center gap-4 px-4 py-3">
       <Cover url={subject.thumbnailUrl} headers={subject.headers} sourceId={subject.sourceId} title={subject.title} className="relative h-[72px] w-12 shrink-0 rounded" />
@@ -81,3 +85,147 @@ export const itemsNoun = (type: MediaType, n = 2) => (type === 'anime' ? (n === 
 
 /** Percent of title similarity, for badges. */
 export const percent = (score: number) => `${Math.round(score * 100)} %`;
+
+/* ═════════════════════ Motion ═════════════════════ */
+
+const REDUCED_QUERY = '(prefers-reduced-motion: reduce)';
+const subscribeReduced = (cb: () => void) => {
+  const mq = window.matchMedia(REDUCED_QUERY);
+  mq.addEventListener('change', cb);
+  return () => mq.removeEventListener('change', cb);
+};
+
+/**
+ * The system setting or Ajustes → Apariencia → Reducir animaciones. The CSS already shortens every
+ * animation then; this is for what CSS cannot cancel (delays, Web Animations, waits).
+ */
+export function useReducedMotion(): boolean {
+  const pref = usePreference('reducedMotion');
+  const system = useSyncExternalStore(subscribeReduced, () => window.matchMedia(REDUCED_QUERY).matches, () => false);
+  return pref || system;
+}
+
+/** Same as `useReducedMotion`, outside React. */
+export function reducedMotionNow(): boolean {
+  return document.documentElement.classList.contains('k-reduced-motion') || window.matchMedia(REDUCED_QUERY).matches;
+}
+
+/**
+ * Plays an entrance once: the class is dropped when it ends, so a screen hidden and shown again
+ * (the «Ver» preview) does not replay it. `index` staggers siblings, capped so long lists do not wait.
+ */
+export function useAppear(
+  index = 0,
+  animation = 'animate-fade-up',
+): { className: string; style?: CSSProperties; onAnimationEnd: (e: AnimationEvent<HTMLElement>) => void } {
+  const reduced = useReducedMotion();
+  const [done, setDone] = useState(reduced);
+  return {
+    className: done ? '' : animation,
+    style: done || index <= 0 ? undefined : { animationDelay: `${Math.min(index, 8) * 35}ms` },
+    onAnimationEnd: (e) => {
+      if (e.target === e.currentTarget) setDone(true);
+    },
+  };
+}
+
+/**
+ * Animates the direct children marked with `data-flip="<key>"` from where they were to where they
+ * are after a render (FLIP), so a list that reorders as sources answer slides instead of jumping.
+ */
+export function useFlip(ref: RefObject<HTMLElement | null>): void {
+  const tops = useRef(new Map<string, number>());
+  useLayoutEffect(() => {
+    const root = ref.current;
+    // Hidden behind a preview: positions are all 0 there, keep the last real ones.
+    if (!root || root.offsetParent === null) return;
+    const animate = !reducedMotionNow();
+    const next = new Map<string, number>();
+    for (const child of root.querySelectorAll<HTMLElement>(':scope > [data-flip]')) {
+      const key = child.dataset.flip ?? '';
+      const top = child.offsetTop;
+      next.set(key, top);
+      const before = tops.current.get(key);
+      if (animate && before !== undefined && before !== top) {
+        child.animate([{ transform: `translateY(${before - top}px)` }, { transform: 'none' }], { duration: 320, easing: 'cubic-bezier(0.2, 0, 0, 1)' });
+      }
+    }
+    tops.current = next;
+  });
+}
+
+/* ═════════════════════ Feedback ═════════════════════ */
+
+const NOTICE: Record<'info' | 'warning' | 'error', { icon: LucideIcon; box: string; icon_: string }> = {
+  info: { icon: Info, box: 'bg-(--md-secondary-container) text-(--md-on-secondary-container)', icon_: '' },
+  warning: { icon: TriangleAlert, box: 'bg-amber/12 text-(--md-on-surface)', icon_: 'text-amber' },
+  error: { icon: CircleAlert, box: 'bg-(--md-error-container) text-(--md-on-error-container)', icon_: '' },
+};
+
+/** M3 tonal notice: icon, text and optional actions. */
+export function Notice({
+  tone = 'info',
+  icon,
+  title,
+  children,
+  actions,
+  className,
+}: {
+  tone?: 'info' | 'warning' | 'error';
+  icon?: LucideIcon;
+  title?: ReactNode;
+  children?: ReactNode;
+  actions?: ReactNode;
+  className?: string;
+}) {
+  const look = NOTICE[tone];
+  const Icon = icon ?? look.icon;
+  return (
+    <div role={tone === 'error' ? 'alert' : undefined} className={cn('flex gap-3 rounded-2xl px-4 py-3 text-[13.5px] leading-snug', look.box, className)}>
+      <Icon size={18} aria-hidden className={cn('mt-px shrink-0', look.icon_)} />
+      <div className="flex min-w-0 flex-1 flex-col gap-0.5 break-words">
+        {title && <p className="font-medium">{title}</p>}
+        {children && <div className={title ? 'opacity-90' : undefined}>{children}</div>}
+        {actions && <div className="-mb-1 -ml-3 flex flex-wrap items-center gap-1 pt-1">{actions}</div>}
+      </div>
+    </div>
+  );
+}
+
+/** M3 linear progress indicator: determinate with `value` (0–1), indeterminate without it. */
+export function LinearProgress({ value, label, flat, className }: { value?: number; label: string; /** Square ends, for a bar across the screen. */ flat?: boolean; className?: string }) {
+  const pct = value === undefined ? undefined : Math.round(Math.max(0, Math.min(1, value)) * 100);
+  return (
+    <div
+      role="progressbar"
+      aria-label={label}
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={pct}
+      className={cn('relative h-1 overflow-hidden bg-(--md-surface-container-highest)', !flat && 'rounded-full', className)}
+    >
+      {pct === undefined ? (
+        <div className="k-skeleton absolute inset-0 rounded-full opacity-80 [background-image:linear-gradient(90deg,transparent,var(--md-primary),transparent)]" />
+      ) : (
+        <div className={cn('h-full bg-(--md-primary) transition-[width] duration-300 ease-m3-standard', !flat && 'rounded-full')} style={{ width: `${pct}%` }} />
+      )}
+    </div>
+  );
+}
+
+/** Placeholder of a row of result covers, the size of the real ones so nothing jumps when they come. */
+export function CoverRowSkeleton({ count = 4 }: { count?: number }) {
+  return (
+    <div aria-hidden className="flex gap-3 overflow-hidden px-4 pb-3">
+      {Array.from({ length: count }, (_, i) => (
+        <div key={i} className="flex w-[116px] shrink-0 flex-col gap-1.5">
+          <Skeleton className="aspect-[2/3] w-full rounded-lg" />
+          <div className="flex h-[34px] flex-col justify-center gap-1.5">
+            <Skeleton className="h-3 w-[85%]" />
+            <Skeleton className="h-3 w-1/2" />
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}

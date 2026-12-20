@@ -39,6 +39,7 @@ jobs:
       - run: npx tsx tests/host-guard.test.mts
       - run: npx tsx tests/reader-player.test.mts
       - run: npx tsx tests/migration.test.mts
+      - run: npx tsx tests/migration-write.test.mts
       - run: npm run test:trackers
         env:
           OFFLINE: '1'

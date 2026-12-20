@@ -7,6 +7,7 @@ import { browseScreen } from './browse';
 import { dataScreen } from './data';
 import { downloadsScreen } from './downloads';
 import { libraryScreen } from './library';
+import { migrationScreen } from './migration';
 import type { ScreenDef, SettingsSection } from './model';
 import { playerScreens } from './player';
 import { readerScreen } from './reader';
@@ -23,6 +24,7 @@ export const SCREENS: readonly ScreenDef[] = [
   trackingScreen,
   syncScreen,
   browseScreen,
+  migrationScreen,
   dataScreen,
   securityScreen,
   advancedScreen,
