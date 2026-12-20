@@ -6,6 +6,7 @@ import {
   MIN_MATCH,
   SAME_TITLE,
   itemNumber,
+  itemNumberInfo,
   latestNumber,
   mapChapterUrls,
   mapChapters,
@@ -185,4 +186,219 @@ test('two old rows on one chapter: finished wins', () => {
   const m = mapChapters([a, b], [ch(5)]);
   assert.equal(m.moves.length, 1);
   assert.equal(m.moves[0].completed, true);
+});
+
+/* ───────────── edge cases (EC-6 … EC-14, P-4) ───────────── */
+
+/** A progress row with its own URL and name. */
+const row = (itemUrl: string, itemNumber: number, itemName: string, completed = true, position = 0): ProgressEntry => ({ ...read(itemNumber, completed, position, itemName), itemUrl });
+const bookmarkOf = (p: ProgressEntry) => ({ url: p.itemUrl, itemNumber: p.itemNumber, itemName: p.itemName });
+
+test('EC-6: seasons that restart their numbering stay apart, in either target order', () => {
+  const s1e1 = ch(1, '/s1e1', 'S01E01');
+  const s1e2 = ch(2, '/s1e2', 'S01E02');
+  const s2e1 = ch(1, '/s2e1', 'S02E01');
+  const s2e2 = ch(2, '/s2e2', 'S02E02');
+  for (const target of [
+    [s1e1, s1e2, s2e1, s2e2],
+    [s2e2, s2e1, s1e2, s1e1],
+  ]) {
+    // S02E01 completed: it lands on S02E01, and nothing of season 1 is inferred.
+    const done = row('/old/s2e1', 1, 'S02E01');
+    const m = mapChapters([done], target);
+    assert.equal(m.urlMap.get('/old/s2e1'), '/s2e1');
+    assert.deepEqual(
+      m.moves.map((x) => x.to.url),
+      ['/s2e1'],
+    );
+    assert.equal(mapChapterUrls([bookmarkOf(done)], target).get('/old/s2e1'), '/s2e1');
+
+    // Partial position on S02E02 + S02E02 completed elsewhere: inference stays inside season 2.
+    const partial = row('/old/s2e2', 2, 'S02E02', false, 321);
+    const m2 = mapChapters([row('/old/s2e2-done', 2, 'S02E02'), partial], target);
+    assert.deepEqual(m2.moves.filter((x) => !x.from).map((x) => x.to.url), ['/s2e1']);
+    const real = m2.moves.find((x) => x.from)!;
+    assert.equal(real.to.url, '/s2e2');
+
+    // Partial S02E01 only: the page goes to S02E01, never to S01E01.
+    const m3 = mapChapters([row('/old/p', 1, 'S02E01', false, 77)], target);
+    assert.equal(m3.moves.length, 1);
+    assert.equal(m3.moves[0].to.url, '/s2e1');
+    assert.equal(m3.moves[0].position, 77);
+
+    // Season 1 read up to E02 infers S01E01 only.
+    const m4 = mapChapters([row('/old/s1e2', 2, 'S01E02')], target);
+    assert.deepEqual(m4.moves.map((x) => x.to.url), ['/s1e1', '/s1e2']);
+  }
+});
+
+test('EC-6: long-form seasons, absolute numbering and chapters without season', () => {
+  const target = [ch(3, '/s1e3', 'Season 1 - Ep 3'), ch(3, '/s2e3', 'Season 2 - Ep 3')];
+  assert.equal(mapChapters([row('/o', 3, 'Temporada 2 Episodio 3')], target).urlMap.get('/o'), '/s2e3');
+  // A source that numbers across seasons (S02E01 = 13) still meets one that numbers within them.
+  const absolute = [ch(12, '/s1e12', 'S01E12'), ch(13, '/s2e1', 'S02E01')];
+  assert.equal(mapChapters([row('/o', 1, 'S02E01')], absolute).urlMap.get('/o'), '/s2e1');
+  assert.equal(mapChapters([row('/o', 13, 'Episode 13')], absolute).urlMap.get('/o'), '/s2e1');
+  // No season on the old side = season 1; season 2 never lands on an episode without season.
+  assert.equal(mapChapters([row('/o', 1, 'Episode 1')], [ch(1, '/s1e1', 'S01E01'), ch(1, '/s2e1', 'S02E01')]).urlMap.get('/o'), '/s1e1');
+  assert.equal(mapChapters([row('/o', 1, 'S02E01')], [ch(1, '/e1', 'Episode 1')]).matched, 0);
+  // A new source that is all one season («S02E01»…) takes an old title without seasons.
+  assert.equal(mapChapters([row('/o', 1, 'Episodio 1')], [ch(1, '/s2e1', 'S02E01'), ch(2, '/s2e2', 'S02E02')]).urlMap.get('/o'), '/s2e1');
+});
+
+test('EC-7: a label needs a word boundary («Bleach» has no «ch»)', () => {
+  assert.equal(itemNumberInfo({ number: -1, name: 'Bleach 2024' }).sure, false);
+  assert.deepEqual(itemNumberInfo({ number: -1, name: 'Bleach 12' }), { n: 12, sure: false, extra: false });
+  assert.deepEqual(itemNumberInfo({ number: -1, name: 'Ch.12' }), { n: 12, sure: true, extra: false });
+  assert.deepEqual(itemNumberInfo({ number: -1, name: 'Vol.3 Ch.25' }), { n: 25, sure: true, extra: false });
+  assert.deepEqual(itemNumberInfo({ number: -1, name: 'Capítulo 7' }), { n: 7, sure: true, extra: false });
+  assert.deepEqual(itemNumberInfo({ number: -1, name: 'Ep 3' }), { n: 3, sure: true, extra: false });
+  assert.deepEqual(itemNumberInfo({ number: -1, name: 'Cap. 4' }), { n: 4, sure: true, extra: false });
+  assert.equal(itemNumber({ number: -1, name: 'Ch 10.5' }), 10.5);
+  assert.equal(itemNumber({ number: -1, name: 'Episode 1080p' }), -1);
+  // «Bleach 2024» completed must not mark 2 023 earlier episodes as seen.
+  const m = mapChapters([row('/o', -1, 'Bleach 2024')], [ch(1), ch(2), ch(3)]);
+  assert.equal(m.inferred, 0);
+  assert.equal(m.lastRead, -1);
+});
+
+test('EC-8: decimal episodes inside SxxEyy', () => {
+  assert.deepEqual(itemNumberInfo({ number: -1, name: 'S02E03.5' }), { n: 3.5, sure: true, season: 2, extra: false });
+  const target = [ch(-1, '/e3', 'S02E03'), ch(-1, '/e35', 'S02E03.5'), ch(-1, '/e4', 'S02E04')];
+  for (const [name, url] of [
+    ['S02E03', '/e3'],
+    ['S02E03.5', '/e35'],
+    ['S02E04', '/e4'],
+  ]) {
+    assert.equal(mapChapters([row('/o', -1, name, false, 5)], target).urlMap.get('/o'), url, name);
+  }
+});
+
+test('EC-9: times are not numbers; extras keep to themselves; guesses need no contradiction', () => {
+  assert.deepEqual(itemNumberInfo({ number: -1, name: '12 - 00:16:45' }), { n: 12, sure: false, extra: false });
+  // A lone guess finds the single sure chapter with it…
+  assert.equal(mapChapters([row('/o', -1, '12 - 00:16:45', false, 1005)], [ch(12), ch(45)]).urlMap.get('/o'), '/c/12');
+  // …but never another guess, nor a name with several stray numbers.
+  assert.equal(mapChapters([row('/o', -1, 'Bleach 12', false)], [ch(-1, '/g12', 'Batalla 12')]).matched, 0);
+  assert.equal(mapChapters([row('/o', -1, 'Kingdom 2 - 45', false)], [ch(2), ch(45)]).matched, 0);
+  // Scanlator duplicates of the chapter are no contradiction; a guessed chapter with the number is.
+  assert.equal(mapChapters([row('/o', -1, 'Bleach 12', false)], [ch(12, '/a'), ch(12, '/b')]).urlMap.get('/o'), '/a');
+  assert.equal(mapChapters([row('/o', -1, 'Bleach 12', false)], [ch(12, '/a'), ch(-1, '/g', 'Batalla 12')]).matched, 0);
+  // Extras only meet extras (or their own name), never the regular chapter with the same number.
+  assert.equal(itemNumberInfo({ number: 2, name: 'Extra 2' }).extra, true);
+  assert.equal(itemNumberInfo({ number: 10, name: 'Capítulo 10: Special training' }).extra, false);
+  assert.equal(mapChapters([row('/o', 2, 'Extra 2')], [ch(1), ch(2)]).matched, 0);
+  assert.equal(mapChapters([row('/o', 2, 'Extra 2')], [ch(2), ch(2, '/x2', 'Extra 2')]).urlMap.get('/o'), '/x2');
+  assert.equal(mapChapters([row('/o', 2, 'Omake 2')], [ch(2), ch(2, '/x', 'Side story 2')]).urlMap.get('/o'), '/x');
+  // A finished extra marks nothing else read, and extras are never inferred.
+  const m = mapChapters([row('/o', 5, 'OVA 5')], [ch(1), ch(2), ch(3, '/ova3', 'OVA 3')]);
+  assert.equal(m.inferred, 0);
+  assert.equal(m.lastRead, -1);
+  const m2 = mapChapters([row('/o', 4, 'Capítulo 4')], [ch(1), ch(3, '/sp', 'Especial 3'), ch(4)]);
+  assert.deepEqual(m2.moves.filter((x) => !x.from).map((x) => x.to.url), ['/c/1']);
+});
+
+test('EC-10: a bookmark and its progress land on the same chapter', () => {
+  const target = [ch(12, '/c/12', 'Final'), ch(25, '/c/25', 'Capítulo 25'), ch(7), ch(3, '/s2e3', 'S02E03'), ch(3, '/s1e3', 'S01E03')];
+  const rows = [
+    row('/old/final', -1, 'Final'),
+    row('/old/bleach', -1, 'Bleach 7', false, 3),
+    row('/old/s2', 3, 'S02E03'),
+    row('/old/25', 25, 'Capítulo 25'),
+    row('/old/none', 99, 'Capítulo 99'),
+  ];
+  const progress = mapChapters(rows, target).urlMap;
+  const bookmarks = mapChapterUrls(rows.map(bookmarkOf), target);
+  assert.deepEqual([...bookmarks].sort(), [...progress].sort());
+  // migration.ts passes the progress rows first, then the old source's chapters: the row wins even
+  // when the old source numbers the same URL differently.
+  const both = mapChapterUrls([bookmarkOf(rows[0]), { url: '/old/final', number: 25, name: 'Final' }], target);
+  assert.equal(both.get('/old/final'), progress.get('/old/final'));
+});
+
+test('EC-11: close decimals keep their own keys', () => {
+  const target = [ch(10.001, '/a'), ch(10.004, '/b')];
+  assert.equal(mapChapters([row('/o', 10.004, 'x', false)], target).urlMap.get('/o'), '/b');
+  assert.equal(mapChapters([row('/o', 10.001, 'x', false)], target).urlMap.get('/o'), '/a');
+});
+
+test('EC-12: a shared name does not beat two sure numbers that disagree', () => {
+  assert.equal(mapChapters([row('/o', 25, 'Final')], [ch(12, '/c/12', 'Final')]).matched, 0);
+  assert.equal(mapChapterUrls([{ url: '/o', number: 25, name: 'Final' }], [ch(12, '/c/12', 'Final')]).size, 0);
+  // Without a number of its own, the name is still enough.
+  assert.equal(mapChapters([row('/o', -1, 'Final')], [ch(12, '/c/12', 'Final')]).urlMap.get('/o'), '/c/12');
+});
+
+test('EC-13: other instalments stay below a confident match', () => {
+  for (const [a, b] of [
+    ['One Piece', 'One Piece [Oneshot]'],
+    ['One Piece', 'One-Shot: One Piece'],
+    ['One Piece', 'One Piece 読切'],
+    ['One Piece', 'One Piece (Season VII)'],
+    ['Rurouni Kenshin (第2期)', 'Rurouni Kenshin (第3期)'],
+    ['Rurouni Kenshin', 'Rurouni Kenshin 第二期'],
+    ['Kenshin', 'Kenshin シーズン2'],
+    ['Kenshin', 'Kenshin 2nd Season'],
+    ['Kenshin', 'Kenshin (III)'],
+    ['One Piece', 'One Piece 2'],
+    ['One Piece 2', 'One Piece 3'],
+    ['Mob Psycho 100', 'Mob Psycho 100 II'],
+    ['Naruto', 'Naruto Season 2'],
+    ['Naruto', 'Naruto 2ª temporada'],
+    ['Overlord', 'Overlord Part II'],
+    ['Slime', 'Slime (Novela)'],
+  ]) {
+    assert.ok(titleSimilarity(a, b) < CONFIDENT_MATCH, `${a} / ${b} = ${titleSimilarity(a, b)}`);
+  }
+  assert.deepEqual(titleMarkers('Rurouni Kenshin (第2期)'), ['season 2']);
+  assert.deepEqual(titleMarkers('One Piece (Season VII)'), ['season 7']);
+  assert.deepEqual(titleMarkers('Kaiju No. 8 Season 2'), ['season 2']);
+  // A number that is part of the name still matches itself.
+  for (const t of ['Mob Psycho 100', '86', 'Kaiju No. 8', 'Chainsaw Man', 'Steins;Gate 0']) assert.equal(titleSimilarity(t, t), 1, t);
+  assert.equal(titleSimilarity('Mob Psycho 100', 'Mob Psycho 100 (Official) [Español]'), 1);
+  assert.equal(titleSimilarity('Mob Psycho 100', 'Mob Psycho 100 (Season 1)'), 1);
+  assert.equal(titleSimilarity('Kaguya-sama 2', 'Kaguya-sama II'), 1);
+  assert.equal(titleSimilarity('Mob Psycho 100 II', 'Mob Psycho 100 2nd Season'), 1);
+});
+
+test('EC-14: kana voicing marks are part of the word', () => {
+  assert.ok(titleSimilarity('がっこう', 'かっこう') < SAME_TITLE);
+  assert.notEqual(normalizeTitle('がっこう'), normalizeTitle('かっこう'));
+  assert.equal(normalizeTitle('ｶﾞｯｺｳ'), normalizeTitle('ガッコウ'));
+  assert.equal(titleSimilarity('Pokémon', 'Pokemon'), 1);
+  assert.equal(normalizeTitle('Ёлка Ελλάδα'), 'елка ελλαδα');
+});
+
+test('reviewed behaviour that must hold: 0, NaN, reversed and shorter targets', () => {
+  // 0 is a chapter (prologue); NaN / -1 fall back to the name.
+  assert.equal(mapChapters([row('/o', 0, 'Prólogo')], [ch(0, '/p', 'Prologue'), ch(1)]).urlMap.get('/o'), '/p');
+  assert.equal(mapChapters([row('/o', Number.NaN, 'Capítulo 3')], [ch(-1, '/n', 'Capítulo 3')]).urlMap.get('/o'), '/n');
+  const reversed = mapChapters([row('/o', 3, 'Capítulo 3')], [ch(4), ch(3), ch(2), ch(1)]);
+  assert.deepEqual(reversed.moves.map((x) => x.to.url), ['/c/1', '/c/2', '/c/3']);
+  const shorter = mapChapters([row('/a', 2, 'Capítulo 2'), row('/b', 9, 'Capítulo 9')], [ch(1), ch(2)]);
+  assert.equal(shorter.matched, 1);
+  assert.equal(shorter.unmatched.length, 1);
+});
+
+test('P-4: long titles and long chapter lists stay fast', () => {
+  const t0 = performance.now();
+  const long = 'Isekai '.repeat(2000);
+  titleSimilarity(long, `${long}x`);
+  assert.ok(performance.now() - t0 < 100, `long titles took ${performance.now() - t0} ms`);
+
+  const target = Array.from({ length: 10_000 }, (_, i) => ch(i + 1));
+  const progress = Array.from({ length: 10_000 }, (_, i) => row(`/old/${i}`, i + 1, `Capítulo ${i + 1}`, i < 9_000));
+  const t1 = performance.now();
+  const m = mapChapters(progress, target);
+  const t2 = performance.now();
+  const urls = mapChapterUrls(progress.map(bookmarkOf), target);
+  const t3 = performance.now();
+  assert.equal(m.matched, 10_000);
+  assert.equal(urls.size, 10_000);
+  assert.ok(t2 - t1 < 200, `mapChapters on 10 000 chapters took ${t2 - t1} ms`);
+  assert.ok(t3 - t2 < 200, `mapChapterUrls on 10 000 chapters took ${t3 - t2} ms`);
+  // Only the read ones, never twice.
+  const inferredOnly = mapChapters([row('/o', 9_000, 'Capítulo 9000')], target);
+  assert.equal(inferredOnly.inferred, 8_999);
+  assert.equal(new Set(inferredOnly.moves.map((x) => x.to.url)).size, inferredOnly.moves.length);
 });
