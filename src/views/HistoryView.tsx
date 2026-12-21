@@ -6,9 +6,9 @@ import { useApp } from '@/context/AppContext';
 import { api, errorMessage } from '@/lib/api';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { useAsync } from '@/lib/hooks';
-import { HIDDEN_NSFW_HINT, formatPreferredDate, usePreferences, type Preferences } from '@/lib/preferences';
+import { HIDDEN_NSFW_HINT, formatPreferredDate, usePreferences } from '@/lib/preferences';
 import { cn } from '@/lib/cn';
-import { formatNumber, itemShort, normalizeTs } from '@/lib/format';
+import { formatClock, formatNumber, itemShort } from '@/lib/format';
 import { Cover } from '@/components/Cover';
 
 /* ───────────── Material 3 pieces shared by the «Más» sub-screens ───────────── */
@@ -280,23 +280,11 @@ export function M3Dialog({
 /* ───────────── Historial ───────────── */
 
 const HISTORY_LIMIT = 500;
-const clockFmt = new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit' });
-
-/** «Hoy», «Ayer», then dd/MM/yy — or the format picked in Ajustes → Apariencia. */
-function dayLabel(ts: number, { dateFormat, relativeTimestamps }: Pick<Preferences, 'dateFormat' | 'relativeTimestamps'>): string {
-  if (relativeTimestamps) {
-    const day = new Date(normalizeTs(ts)).toDateString();
-    const now = new Date();
-    if (day === now.toDateString()) return 'Hoy';
-    if (day === new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).toDateString()) return 'Ayer';
-  }
-  return formatPreferredDate(ts, { relativeTimestamps: false, dateFormat: dateFormat === 'relative' ? 'dd/MM/yy' : dateFormat });
-}
 
 function entrySubtitle(entry: ProgressEntry): string {
-  const time = clockFmt.format(new Date(normalizeTs(entry.updatedAt)));
+  const time = formatClock(entry.updatedAt);
   const hasNumber = Number.isFinite(entry.itemNumber) && entry.itemNumber >= 0;
-  return hasNumber ? `${itemShort(entry.type)} ${formatNumber(entry.itemNumber)} - ${time}` : time;
+  return hasNumber ? `${itemShort(entry.type)} ${formatNumber(entry.itemNumber)} · ${time}` : time;
 }
 
 export function HistoryView({ active = true, onBack }: SubScreenProps) {
@@ -315,7 +303,7 @@ export function HistoryView({ active = true, onBack }: SubScreenProps) {
   const groups: Array<{ day: string; items: ProgressEntry[] }> = [];
   for (const h of inTab) {
     if (q && !h.mediaTitle.toLowerCase().includes(q) && !h.itemName.toLowerCase().includes(q)) continue;
-    const day = dayLabel(h.updatedAt, prefs);
+    const day = formatPreferredDate(h.updatedAt, prefs);
     const last = groups[groups.length - 1];
     if (last?.day === day) last.items.push(h);
     else groups.push({ day, items: [h] });

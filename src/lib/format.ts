@@ -64,9 +64,16 @@ const dateFmt = new Intl.DateTimeFormat('es', { day: '2-digit', month: 'short', 
 const timeFmt = new Intl.DateTimeFormat('es', { hour: '2-digit', minute: '2-digit' });
 const rtf = new Intl.RelativeTimeFormat('es', { numeric: 'auto' });
 
+let preferredDate = (ts: number): string => dateFmt.format(new Date(normalizeTs(ts)));
+
+/** `preferences.ts` gives «Formato de fecha» here (it needs `normalizeTs`, so it cannot be imported). */
+export function setDateFormatter(format: (ts: number) => string): void {
+  preferredDate = format;
+}
+
+/** A day with the format of Ajustes → Apariencia, never «Hoy». */
 export function formatDate(ts?: number): string {
-  if (!ts) return '';
-  return dateFmt.format(new Date(normalizeTs(ts)));
+  return ts ? preferredDate(ts) : '';
 }
 
 export function formatClock(ts: number): string {
@@ -94,7 +101,7 @@ export function dayBucket(ts: number): string {
   if (delta === 0) return 'Hoy';
   if (delta === 1) return 'Ayer';
   if (delta < 7) return new Intl.DateTimeFormat('es', { weekday: 'long' }).format(d);
-  return new Intl.DateTimeFormat('es', { day: 'numeric', month: 'long', year: 'numeric' }).format(d);
+  return formatDate(ts);
 }
 
 export function formatTime(totalSeconds: number): string {
