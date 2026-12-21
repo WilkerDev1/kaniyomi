@@ -664,7 +664,7 @@ export function formatPreferredDate(ts: number, p: Pick<Preferences, 'dateFormat
     case 'yyyy-MM-dd':
       return `${d.getFullYear()}-${MM}-${dd}`;
     default:
-      return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+      return d.toLocaleDateString('es', { day: 'numeric', month: 'short', year: 'numeric' });
   }
 }
 
