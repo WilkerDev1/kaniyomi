@@ -7,6 +7,8 @@ Cómo decide Kaniyomi qué versión conservar cuando dos dispositivos no coincid
 | Reglas (funciones puras) y almacenamiento local | `src/lib/syncResolver.ts` |
 | Popup de intervención (M3) y su store | `src/components/SyncInterventionModal.tsx` |
 | HTTP y snapshot | `src/lib/socialClient.ts` |
+| Subida por partes | `src/lib/syncUpload.ts` |
+| Registros de migración: reglas y mudanza | `src/lib/migrationRecords.ts`, `src/lib/migrationFollow.ts` |
 
 Principio general: **nunca perder avance ni biblioteca en silencio, y preguntar solo si ninguna regla puede decidir.**
 
@@ -19,10 +21,11 @@ Principio general: **nunca perder avance ni biblioteca en silencio, y preguntar 
 | 3 | Fuente de otro dispositivo | APK ↔ Suwayomi ↔ puente de Anime ↔ nativa | Si no hay equivalente instalado |
 | 4 | Categorías distintas | Cambio en un solo lado, o `Default` frente a una con nombre | Si hay dos categorías propias cambiadas a la vez |
 | 5 | Misma obra desde dos fuentes | Se conservan ambas hasta que el usuario elija | Sí, una vez |
-| 6 | Sin conexión o envío a medias | Cola idempotente | No |
+| 6 | Sin conexión, envío a medias o biblioteca enorme | Cola idempotente y subida por partes | No |
 | 7 | Reconciliación | `reconcileSyncState` reúne todo lo anterior | — |
 | 8 | La base local cambia las fechas al guardar | Registro de fechas originales | No |
-| 9 | Migrar una obra a otra fuente | Avisos `library-carried`, `progress-carried` y `progress-moved` | No |
+| 9 | Migrar una obra a otra fuente | Registros de migración, iguales en todos los dispositivos | No |
+| 10 | App demasiado antigua para el servidor | Pausa sin perder nada | Un aviso con «Actualizar» |
 
 ## 1. Reloj y avance
 
@@ -31,7 +34,8 @@ Principio general: **nunca perder avance ni biblioteca en silencio, y preguntar 
 - Para el mismo `(mediaId, itemUrl)`:
   1. Si el usuario lo marcó como no leído (`resetAt`), se descarta todo lo anterior a ese momento, salvo lo que una migración trajo después (caso 9).
   2. Si un lado está terminado, queda `completed = true` con la mayor `position`.
-  3. Si no, gana el `updatedAt` más reciente. En un empate, la posición más avanzada.
+  3. Si no, gana el `updatedAt` más reciente que tenga posición. En un empate, la más avanzada.
+- Los puntos 2 y 3 son la misma regla con la que se restaura una copia (`src/lib/joinProgress.ts`), con los mismos casos de prueba.
 - «Marcar como no leído» borra la fila local, así que hay que encolar `progress-reset`. `resetAt` viaja en el propio avance: el servidor conserva los campos que no conoce.
 - **Popup:** solo si otro dispositivo (`deviceId` distinto) iba más de un 25 % por delante y ambos avanzaron desde la última sincronización. Mientras tanto vale lo más reciente.
 
@@ -39,7 +43,7 @@ Principio general: **nunca perder avance ni biblioteca en silencio, y preguntar 
 
 - Cada borrado se guarda en `kaniyomi:sync.tombstones` como `{ mediaId, deletedAt }`.
 - `addedAt > deletedAt`: se volvió a añadir y se conserva. En otro caso sigue borrada, aunque se haya leído después en otro dispositivo. El historial no se borra.
-- El servidor compara con `lastUpdatedAt`, que también cambia al leer. Por eso el tombstone se envía con una fecha que no sea anterior a esa.
+- El servidor compara con `lastUpdatedAt`, que también cambia al leer. Por eso el tombstone se envía con una fecha que no sea anterior a esa, y con la verdadera aparte (`removedAt`): si no, volver a añadir la obra justo después parecería anterior a quitarla.
 
 «Borrar historial» encola un solo aviso, `progress-cleared`, con el tipo y la fecha: es un «no leído» para todas las filas de ese tipo hasta entonces, aquí y en la nube. El historial y las marcas de leído son **las mismas filas** en la base local, así que los capítulos también quedan sin leer, y así lo dice el diálogo. Lo que se lea después, en cualquier dispositivo, se conserva. Sin sesión solo afecta a este dispositivo.
 
@@ -48,11 +52,13 @@ Protección contra vaciados:
 - La **primera sincronización** de una cuenta (sin `lastSyncAt`) solo añade: no envía ningún borrado.
 - Una obra que falta respecto al baseline **sin tombstone** se perdió aquí (una base dañada, una copia antigua restaurada) y se recupera de la nube, aunque queden otras. Todo lo que quita obras a petición del usuario deja un tombstone, así que el baseline nunca provoca borrados.
 
-Restaurar una copia de seguridad (`noteRestore`):
+Restaurar una copia de seguridad (`noteRestore`, que llaman `restoreTachibk` y `restoreBackupFile`):
 
 - Las filas vuelven con sus fechas antiguas, así que un borrado o un «no leído» posterior las desharía. Se encola un aviso `restored` con todas las obras que recuperaron algo: para el servidor vuelven a añadirse en `at` y su avance lleva `carriedAt = at` (caso 9).
 - Lo que se leyó, se marcó o se quitó **después** de restaurar, aquí o en otro dispositivo, sigue ganando. Un avance más reciente o ya terminado también.
 - Es un solo aviso agrupado por fuente (6.000 obras ocupan unos 300 KB), sirve sin sesión y se confirma como el resto de la cola. Si una mitad está desactivada, espera a que se active.
+- Se anota **antes** de escribir la primera fila de un `.json`, con todas las obras de la copia, y al terminar o al detenerse, con las que se restauraron: si la app se cierra a medias, lo escrito también cuenta.
+- Mientras se restaura, la sincronización espera (`restoreTurn`). Si ya había leído la base, empieza de nuevo.
 - Si la biblioteca estaba vacía, se descarta el baseline: lo acordado con el servidor no dice nada de una copia antigua.
 
 ## 3. Fuentes
@@ -93,17 +99,18 @@ Mientras el conflicto sigue abierto, la obra conserva su categoría local, no se
 ## 5. Obras duplicadas
 
 - Se detectan por tipo y título normalizado (sin mayúsculas, tildes ni signos) cuando llega de la nube una obra que aquí ya existe con otra fuente. Dos copias que ya estaban en el dispositivo se respetan.
-- **Combinar** conserva la de este dispositivo y mueve el avance por número de capítulo. Lo que no tenga equivalente se queda en el historial. Si la fuente no responde, no se toca nada.
+- **Combinar** conserva la de este dispositivo, deja un registro de migración (si en otro se eligió lo contrario, se queda una de las dos) y mueve el avance por número de capítulo. Lo que no tenga equivalente se queda en el historial. Si la fuente no responde, no se toca nada.
 - **Conservar ambas** no cambia nada.
 
 ## 6. Sin conexión
 
-- `kaniyomi:sync.pendingOps` guarda `library-upsert`, `library-delete`, `category-set`, `progress`, `progress-reset` y los tres avisos de una migración (caso 9).
+- `kaniyomi:sync.pendingOps` guarda `library-upsert`, `library-delete`, `category-set`, `progress`, `progress-reset`, `progress-cleared`, `restored` y los tres avisos de una migración (caso 9).
 - Solo queda el último cambio de cada elemento, y aplicar la cola dos veces da el mismo resultado. Los avisos de una migración son la excepción: cada uno se conserva, porque cada migración mueve capítulos distintos.
 - Para varios cambios a la vez, `queuePendingOps` escribe la cola una sola vez. Devuelve `false` si no cupo en `localStorage`.
 - Se confirma **después** de que el servidor acepte el envío (`confirmPendingOps`). Lo que cambió mientras se enviaba sigue en la cola.
 - Sin `localStorage` (bloqueado o lleno), la cola dura lo que dure la sesión.
-
+- La subida va en partes de hasta 1 MB o 2.500 filas (`uploadPlan`): primero lo que se añade, después las migraciones y al final lo que desaparece, así que un corte en cualquier punto deja un estado válido. No se guarda por dónde iba: la siguiente vez se compara con el servidor y solo se envía lo que falta.
+- Si una parte resulta demasiado grande (`413`) o lenta, se divide en dos. A un servidor anterior, que contesta a cada parte con todo lo que tiene, se le envían partes de 8 MB.
 - Si la sincronización automática falla, el siguiente intento espera el doble que el anterior (1, 2, 4… hasta 30 minutos). Se reintenta enseguida al recuperar la conexión, al volver a la app o con «Sincronizar ahora».
 
 ## 7. Orden de una sincronización
@@ -116,14 +123,15 @@ const result = reconcileSyncState(
   { library, progress, categories, tombstones: readTombstones(account) },
   remote,
   { lastSyncAt, baseline, applied: readAppliedLedger(), pendingOps: ops, deviceId: getDeviceId(),
-    installedExtensions, context, snoozed: readSnoozedInterventions() },
+    installedExtensions, context, snoozed: readSnoozedInterventions(), migrations: unsentMigrations(account) },
 );
 // 2. escribir result.plan.local con rawApi() y anotar las fechas originales (caso 8)
-await pushSnapshot({ ...result.plan.push, deviceId: getDeviceId() });   // 3. enviar
+await uploadPlan(result.plan.push, externalRepos, getDeviceId());       // 3. enviar, por partes
 confirmPendingOps(ops);                             // 4. confirmar
 saveTombstones(result.tombstones, account);
 // baseline: buildSyncBaseline(await rawApi().getLibrary(), result.unsettledMediaIds, baseline)
 publishSyncInterventions(result.interventions);     // 5. preguntar lo que quede
+await followMigrations({ follow: result.follow, … });  // 6. mudar lo leído en obras migradas; si hubo algo, otra vuelta
 ```
 
 - El antiguo `syncNow()` (ya eliminado) enviaba antes de leer. Con ese orden, el servidor aplicaba su «gana el último» y estas reglas llegaban tarde; por eso todo pasa por `runFullSync`.
@@ -141,25 +149,72 @@ Tras cada escritura hay que llamar a `recordAppliedLibrary` o `recordAppliedProg
 
 ## 9. Migrar a otra fuente
 
-Lo migrado conserva sus fechas originales (`addedAt`, `updatedAt`), que son las que ve el usuario. Pueden ser anteriores a un borrado o a un «marcar como no leído» del título nuevo, así que por sí solas perderían. Por eso `applyMigration` encola avisos, uno por obra y de unos bytes por capítulo:
+Cada migración deja un **registro** («esta obra ahora es aquella») en `kaniyomi:sync.migrations`, también sin sesión. Viaja al servidor, que solo lo guarda y lo reparte, y cada dispositivo saca de todos ellos la misma conclusión (`src/lib/migrationRecords.ts`):
+
+| Campo | Para qué |
+| --- | --- |
+| `id`, `from`, `to`, `at`, `device` | Qué obra pasó a ser cuál y cuándo. El primero que llega con un `id` no cambia nunca |
+| `after` | Registros que ese dispositivo ya conocía de esas obras: este se decidió después, diga lo que diga el reloj |
+| `category`, `leave` | La categoría que tenía, y lo que el usuario eligió no llevarse |
+| `entry` | Datos de la obra nueva, por si hay que crearla donde no se ha recibido |
+
+`resolveMigrations` los repasa por orden de fecha (y siempre después de los que cada uno conocía). El resultado no depende del orden de llegada ni de cuántas veces lleguen:
+
+| Caso | Resultado |
+| --- | --- |
+| A→B y luego B→C, aunque sea en dos dispositivos | Todo en C |
+| A→B y A→C sin conexión, sin saber el uno del otro | Gana la última, y lo de la otra va detrás |
+| A→B aquí y B→A allí | Gana la última; la otra desaparece y nunca se pierden las dos |
+| B→A después de A→B | A vuelve a ser una obra normal |
+| A vuelve a añadirse a propósito | Se conservan las dos |
+| B se quita después | No vuelven ni A ni B |
+| «Copiar» | No es una migración: no deja registro |
+| «Combinar» dos obras repetidas (caso 5) | Deja el mismo registro que una migración |
+
+Con eso, cada sincronización:
+
+1. Quita de la biblioteca lo que ya es otra obra, y añade la nueva si aquí faltaba.
+2. Lleva a la obra nueva lo que quede en la anterior (`src/lib/migrationFollow.ts`): capítulos leídos después en otro dispositivo, posiciones, marcadores, categoría y seguimiento. Se empareja por número de capítulo, como en «Migrar», y nunca retrocede lo que la nueva ya tenga.
+3. Si algo se movió, sincroniza otra vez para que llegue al resto.
+
+Lo que no se puede emparejar **sigue visible en la obra anterior** y se vuelve a intentar: si la fuente no responde, entre 5 minutos y 6 horas después; si no tiene ese capítulo, entre 12 horas y 14 días después. «Sincronizar ahora» lo intenta enseguida.
+
+El servidor guarda 5.000 registros (o 4 MB) por usuario y quita los más antiguos. Es seguro: el tombstone de la obra anterior sigue ahí, y solo dejaría de mudarse lo que leyera en ella un dispositivo desconectado desde entonces. Aquí se conservan 2.000 ya enviados por cuenta. Los que se hicieron sin sesión pasan a la primera cuenta que sincronice, y solo a esa.
+
+### Fechas
+
+Lo migrado conserva sus fechas originales (`addedAt`, `updatedAt`), que son las que ve el usuario. Pueden ser anteriores a un borrado o a un «marcar como no leído» del título nuevo, así que por sí solas perderían. Por eso `applyMigration` encola además unos avisos, de unos bytes por capítulo:
 
 | Aviso | Qué dice | Efecto |
 | --- | --- | --- |
 | `library-carried` | La obra entró en la biblioteca en `at` | Se sube con `addedAt` no anterior a `at` y anula un borrado previo. Si ya no está aquí, no hace nada: nunca devuelve una obra quitada después |
 | `progress-carried` | El avance de la obra se trajo en `at` | Sus filas llevan `carriedAt` / `keptAt`, y un «no leído» o una migración decididos antes no las borran |
-| `progress-moved` | Estas filas salieron del título anterior | Se borran solo hasta la fecha y el punto que se llevaron (`moved`). Si otro dispositivo leyó más, lo suyo se conserva |
+| `progress-moved` | Estas filas salieron del título anterior | Se borran solo hasta la fecha y el punto que se llevaron (`moved`). Si otro dispositivo leyó más, lo suyo se conserva y pasa a la obra nueva |
 
 - `carriedAt`, `keptAt` y `moved` viajan en el avance, como `resetAt`. Una versión anterior de la app los ignora sin perder nada.
 - Los avisos se encolan **antes** de escribir y otra vez al terminar: si la app se cierra a medias no falta ninguno, y una sincronización en curso no los confirma antes de tiempo.
 - Una fila que no se pudo leer (`unreadable` en `getProgressPage`) no cuenta como borrada, y el `progress-carried` de su obra no se confirma hasta que se lea.
-- Sin sesión también se encolan los dos primeros, sin cuenta, y valen para la primera que inicie sesión. `progress-moved` no: la primera sincronización de una cuenta solo añade.
 - Si la cola no cabe en `localStorage`, la migración avisa de que hay que sincronizar antes de cerrar la app.
+- `quietMediaIds` dice al servidor qué obras de la subida no son novedad (migradas o restauradas), para que los amigos no las vean como recién añadidas. Los capítulos traídos se reconocen por `carriedAt`.
 
-Límites conocidos:
+### Límites conocidos
 
-- Lo que otro dispositivo leyó en el título anterior después de migrar se queda en su historial; no pasa solo al título nuevo.
-- Migrar sin sesión no limpia en la nube el avance del título anterior, que vuelve al historial al iniciar sesión.
-- Si dos dispositivos sin conexión migran la misma obra a fuentes distintas, quedan las dos.
+- Marcadores y seguimiento solo están en cada dispositivo: cada uno muda los suyos.
+- Un capítulo a medias en A, más adelantado pero más antiguo que el de B, se queda en A.
+- Con un servidor anterior a los registros todo funciona como en la 0.4.2: lo que otro dispositivo lea después en A se queda en A. Los registros esperan y se envían cuando el servidor los admite.
+- Si la base del servidor se restaura de una copia antigua, los registros posteriores a ella no se vuelven a enviar.
+- Una fila restaurada que en la nube estaba borrada se sube con una fecha posterior a ese borrado: en el Historial de los **otros** dispositivos aparece con esa fecha.
+
+## 10. Versión del protocolo
+
+Cada petición lleva `?protocol=<n>` (`SYNC_PROTOCOL` en `socialClient.ts` y en `sync-server/src/api.rs`). Va en la dirección y no en una cabecera porque el CORS de los servidores anteriores solo deja pasar tres. Hasta la 0.4.2 no se enviaba: cuenta como 1.
+
+Si el servidor exige una más alta (`KANIYOMI_MIN_SYNC_PROTOCOL`), responde `426` antes de leer o guardar nada:
+
+- La app muestra **un** aviso por sesión, «Actualiza Kaniyomi para seguir sincronizando», con el botón «Actualizar». Nunca durante un capítulo o un episodio.
+- La sincronización queda en pausa: lo intenta cada hora, y enseguida al volver a la app o con «Sincronizar ahora».
+- Todo lo demás funciona igual y los cambios se quedan en la cola. No se cierra la sesión.
+- La 0.4.2 recibe el mismo texto como error, no pierde nada y al actualizar sube todo lo pendiente, también sus migraciones (`tests/sync-server.test.mts`).
 
 ## Popup de intervención
 

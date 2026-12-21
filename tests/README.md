@@ -115,6 +115,32 @@ npx tsx tests/sync-restore.test.mts
 
 What the next sync does after a backup is restored, a database is lost or «Borrar historial» is used, and how much this device has to remember with a huge library.
 
+```sh
+npx tsx tests/sync-backup.test.mts
+```
+
+The same with the real `restoreTachibk` and `restoreBackupFile`: signed in or not, stopped halfway, the app closed halfway, twice, over a lost database, with a sync in the middle, 5,000 titles. Also that two rows join in the sync as in a restore (`restore-progress-vectors.json`).
+
+```sh
+npx tsx tests/sync-migrations.test.mts
+RUNS=300 SEED=7 npx tsx tests/sync-migrations.test.mts   # more random histories
+```
+
+Migration records: every device ends with the same title and everything that was read, whatever was migrated offline, in any order. Two and three devices, and random histories that also remove, add again, copy, cut uploads and have wrong clocks.
+
+```sh
+npx tsx tests/sync-upload.test.mts
+```
+
+Uploads in pieces (up to 60,000 rows), cut anywhere, refused for their size, and what the app does when the server asks to update.
+
+```sh
+cargo build --manifest-path sync-server/Cargo.toml
+npx tsx tests/sync-server.test.mts
+```
+
+The same app against the real server, running on this machine: also killed halfway through an upload, with the friends' feed and with a second account. Kaniyomi 0.4.2 takes part with its own code, taken from the git tag `v0.4.2` (`old-app.mts`): with and without the server asking to update, and what happens to its data after updating. With `KANIYOMI_OLD_SYNC_BIN` (the server of that version, compiled), it also goes from that server to this one, back and forward again. What is missing is skipped, except in CI.
+
 ## Passive source health & cooldowns (offline, ~1 s)
 
 ```sh
