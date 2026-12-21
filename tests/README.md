@@ -70,7 +70,23 @@ Runs the real sync, `.json` backups, library update, server client and command w
 npx tsx tests/migration.test.mts
 ```
 
-Checks `src/lib/migrationMatch.ts`: titles that differ only in case, accents, punctuation, spacing or bracketed notes count as the same title, while different titles stay below the match threshold. Checks that deep search builds Mihon-like queries. Checks the chapter mapping: progress moves by number, or by name when there is no number. It keeps the page, fills the earlier gaps after the progress that has its own chapter, reports rows that have no counterpart, and lets a finished row win over a duplicate.
+Checks `src/lib/migrationMatch.ts`: titles that differ only in case, accents, punctuation, spacing or bracketed notes count as the same title, while different titles stay below the match threshold. Checks that deep search builds Mihon-like queries. Checks the chapter mapping: progress moves by number, or by name when there is no number. It keeps the page, fills the earlier gaps after the progress that has its own chapter, reports rows that have no counterpart, and lets a finished row win over a duplicate. Another year, letter or word in the title is another work. Volumes never count as chapters, numbers that start again in each volume keep their volume, and numbers across seasons meet the ones inside each season.
+
+## Source migration writes (offline, ~10 s)
+
+```sh
+npx tsx tests/migration-write.test.mts
+```
+
+Runs the real `applyMigration` and `findMatch` against fake sources: what is written, what is left behind, and the warnings about it.
+
+## Source migration and sync (offline, ~2 s)
+
+```sh
+npx tsx tests/migration-sync.test.mts
+```
+
+Two devices with their own database, a port of the sync server and the real `applyMigration` and `runFullSync`. No title or chapter may disappear, whatever the order: offline devices, opposite migrations, an app closed halfway, signing in later, full storage. It ends with random sequences.
 
 ## Passive source health & cooldowns (offline, ~1 s)
 

@@ -22,13 +22,14 @@ Principio general: **nunca perder avance ni biblioteca en silencio, y preguntar 
 | 6 | Sin conexión o envío a medias | Cola idempotente | No |
 | 7 | Reconciliación | `reconcileSyncState` reúne todo lo anterior | — |
 | 8 | La base local cambia las fechas al guardar | Registro de fechas originales | No |
+| 9 | Migrar una obra a otra fuente | Avisos `library-carried`, `progress-carried` y `progress-moved` | No |
 
 ## 1. Reloj y avance
 
 - Las fechas se comparan en hora del servidor (`serverTime`). Con menos de 2 minutos de diferencia no se corrige nada.
 - Un reloj **atrasado** se compensa. Uno **adelantado** solo se limita a la hora actual: restarle la diferencia podría dejar el último avance por detrás de lo que el mismo dispositivo ya subió.
 - Para el mismo `(mediaId, itemUrl)`:
-  1. Si el usuario lo marcó como no leído (`resetAt`), se descarta todo lo anterior a ese momento.
+  1. Si el usuario lo marcó como no leído (`resetAt`), se descarta todo lo anterior a ese momento, salvo lo que una migración trajo después (caso 9).
   2. Si un lado está terminado, queda `completed = true` con la mayor `position`.
   3. Si no, gana el `updatedAt` más reciente. En un empate, la posición más avanzada.
 - «Marcar como no leído» borra la fila local, así que hay que encolar `progress-reset`. `resetAt` viaja en el propio avance: el servidor conserva los campos que no conoce.
@@ -88,16 +89,18 @@ Mientras el conflicto sigue abierto, la obra conserva su categoría local, no se
 
 ## 6. Sin conexión
 
-- `kaniyomi:sync.pendingOps` guarda `library-upsert`, `library-delete`, `category-set`, `progress` y `progress-reset`.
-- Solo queda el último cambio de cada elemento, y aplicar la cola dos veces da el mismo resultado.
+- `kaniyomi:sync.pendingOps` guarda `library-upsert`, `library-delete`, `category-set`, `progress`, `progress-reset` y los tres avisos de una migración (caso 9).
+- Solo queda el último cambio de cada elemento, y aplicar la cola dos veces da el mismo resultado. Los avisos de una migración son la excepción: cada uno se conserva, porque cada migración mueve capítulos distintos.
+- Para varios cambios a la vez, `queuePendingOps` escribe la cola una sola vez. Devuelve `false` si no cupo en `localStorage`.
 - Se confirma **después** de que el servidor acepte el envío (`confirmPendingOps`). Lo que cambió mientras se enviaba sigue en la cola.
 - Sin `localStorage` (bloqueado o lleno), la cola dura lo que dure la sesión.
 
 ## 7. Orden de una sincronización
 
 ```ts
-const ops = readPendingOps(account);
 const remote = await fetchSnapshot();               // 1. leer antes de enviar
+const { library, progress, categories } = await collectLocalSyncData();
+const ops = readPendingOps(account);                // después de la base: así no falta el aviso de nada de lo leído
 const result = reconcileSyncState(
   { library, progress, categories, tombstones: readTombstones(account) },
   remote,
@@ -122,6 +125,27 @@ publishSyncInterventions(result.interventions);     // 5. preguntar lo que quede
 `addToLibrary` y `saveProgress` guardan siempre la hora actual. Sin corregirlo, recibir una obra parecería añadirla (y anularía un borrado anterior), y recibir un avance lo haría más nuevo que el real.
 
 Tras cada escritura hay que llamar a `recordAppliedLibrary` o `recordAppliedProgress` y guardar el resultado con `saveAppliedLedger` (`kaniyomi:sync.applied`). La fecha original se usa mientras la fila no vuelva a cambiar.
+
+## 9. Migrar a otra fuente
+
+Lo migrado conserva sus fechas originales (`addedAt`, `updatedAt`), que son las que ve el usuario. Pueden ser anteriores a un borrado o a un «marcar como no leído» del título nuevo, así que por sí solas perderían. Por eso `applyMigration` encola avisos, uno por obra y de unos bytes por capítulo:
+
+| Aviso | Qué dice | Efecto |
+| --- | --- | --- |
+| `library-carried` | La obra entró en la biblioteca en `at` | Se sube con `addedAt` no anterior a `at` y anula un borrado previo. Si ya no está aquí, no hace nada: nunca devuelve una obra quitada después |
+| `progress-carried` | El avance de la obra se trajo en `at` | Sus filas llevan `carriedAt` / `keptAt`, y un «no leído» o una migración decididos antes no las borran |
+| `progress-moved` | Estas filas salieron del título anterior | Se borran solo hasta la fecha y el punto que se llevaron (`moved`). Si otro dispositivo leyó más, lo suyo se conserva |
+
+- `carriedAt`, `keptAt` y `moved` viajan en el avance, como `resetAt`. Una versión anterior de la app los ignora sin perder nada.
+- Los avisos se encolan **antes** de escribir y otra vez al terminar: si la app se cierra a medias no falta ninguno, y una sincronización en curso no los confirma antes de tiempo.
+- Sin sesión también se encolan los dos primeros, sin cuenta, y valen para la primera que inicie sesión. `progress-moved` no: la primera sincronización de una cuenta solo añade.
+- Si la cola no cabe en `localStorage`, la migración avisa de que hay que sincronizar antes de cerrar la app.
+
+Límites conocidos:
+
+- Lo que otro dispositivo leyó en el título anterior después de migrar se queda en su historial; no pasa solo al título nuevo.
+- Migrar sin sesión no limpia en la nube el avance del título anterior, que vuelve al historial al iniciar sesión.
+- Si dos dispositivos sin conexión migran la misma obra a fuentes distintas, quedan las dos.
 
 ## Popup de intervención
 
