@@ -1,8 +1,11 @@
-import { useState } from 'react';
-import { ExternalLink, KeyRound, LogOut, RefreshCw } from 'lucide-react';
+/** Ajustes → Seguimiento: the accounts of AniList and MyAnimeList, in the words of whoever connects them. */
+import { useEffect, useId, useRef, useState, type InputHTMLAttributes, type ReactNode } from 'react';
+import { ChevronDown, ChevronRight, Copy, ExternalLink } from 'lucide-react';
 import type { TrackerProviderId, TrackerUser } from '../../packages/trackers';
 import { useApp } from '@/context/AppContext';
-import { api, errorMessage } from '@/lib/api';
+import { api } from '@/lib/api';
+import { cn } from '@/lib/cn';
+import { formatCount } from '@/lib/format';
 import {
   ANILIST_PIN_REDIRECT,
   PROVIDER_LABEL,
@@ -16,268 +19,331 @@ import {
   updateTrackerConfig,
   useTrackers,
 } from '@/lib/trackerStore';
-import { DEFAULT_SYNC_SERVER_URL, LAN_SYNC_SERVER_URL } from '@/lib/socialClient';
-import { formatCount } from '@/lib/format';
-import { Button, Pill, Switch, TextInput } from './ui';
+import { ConfirmDialog, Dialog, Row, SwitchRow, TextButton, TextDialog, fieldCls } from '@/views/settings/kit';
 import { Avatar } from './social/SocialBits';
 
-const openUrl = (url: string) => api().openExternalUrl(url).catch(() => window.open(url, '_blank', 'noopener'));
+const openUrl = (url: string) => void api().openExternalUrl(url).catch(() => window.open(url, '_blank', 'noopener'));
 
-const textareaCls =
-  'k-scroll w-full resize-none rounded-lg border border-line bg-panel px-3 py-2 font-mono text-[12.5px] text-bone placeholder:text-faint focus:border-crab/60 focus:outline-none';
+export const AUTO_SYNC = { title: 'Actualizar el progreso automáticamente', subtitle: 'Al terminar un capítulo o episodio' };
+export const ADVANCED = { title: 'Opciones avanzadas', subtitle: 'Casi nadie las necesita' };
 
-function SubHead({ provider, connected }: { provider: TrackerProviderId; connected: boolean }) {
+export function AutoSyncRow() {
+  const { autoSync } = useTrackers();
+  return <SwitchRow {...AUTO_SYNC} checked={autoSync} onChange={(v) => updateTrackerConfig({ autoSync: v })} />;
+}
+
+/** One service: whether it is connected, and its dialog. */
+export function ServiceRow({ provider }: { provider: TrackerProviderId }) {
+  const t = useTrackers();
+  const [open, setOpen] = useState(false);
+  const viewer = t.credentials[provider] ? t.viewers[provider] : undefined;
+  const pending = provider === 'mal' && Boolean(t.malPkceVerifier);
   return (
-    <div className="flex items-center gap-2">
-      <span
-        className="inline-flex size-6 items-center justify-center rounded-md font-display text-[10px] font-bold text-[#FFFFFF]"
-        style={{ background: provider === 'anilist' ? '#0277BD' : '#2e51a2' }}
+    <>
+      <Row
+        title={PROVIDER_LABEL[provider]}
+        subtitle={viewer ? `Conectado como ${viewer.name}` : pending ? 'Falta terminar de conectar' : 'Sin conectar'}
+        onClick={() => setOpen(true)}
+        trailing={<ChevronRight size={20} aria-hidden className="shrink-0 text-[var(--md-on-surface-variant)]" />}
+      />
+      {open &&
+        (viewer ? <AccountDialog provider={provider} viewer={viewer} onClose={() => setOpen(false)} /> : <ConnectDialog provider={provider} onClose={() => setOpen(false)} />)}
+    </>
+  );
+}
+
+/* ───────────── connected ───────────── */
+
+/** «120 animes · 340 capítulos · nota media 7,8». */
+function describeStats({ stats: { anime, manga } }: TrackerUser): string {
+  const count = (n: number | undefined, one: string, many: string) => (n ? `${formatCount(n)} ${n === 1 ? one : many}` : '');
+  const mean = anime?.meanScore || manga?.meanScore;
+  return [
+    count(anime?.count, 'anime', 'animes'),
+    count(anime?.episodesWatched, 'episodio', 'episodios'),
+    anime?.minutesWatched ? count(Math.round(anime.minutesWatched / 60), 'hora vista', 'horas vistas') : '',
+    count(manga?.count, 'manga', 'mangas'),
+    count(manga?.chaptersRead, 'capítulo', 'capítulos'),
+    mean ? `nota media ${mean.toLocaleString('es', { maximumFractionDigits: 1 })}` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+}
+
+function AccountDialog({ provider, viewer, onClose }: { provider: TrackerProviderId; viewer: TrackerUser; onClose: () => void }) {
+  const { toast } = useApp();
+  const name = PROVIDER_LABEL[provider];
+  const [busy, setBusy] = useState(false);
+  const [asking, setAsking] = useState(false);
+  const [message, setMessage] = useState<{ text: string; error: boolean } | null>(null);
+  const stats = describeStats(viewer);
+  const refresh = async () => {
+    setBusy(true);
+    setMessage(null);
+    // Said here: the dialog covers the toasts.
+    await refreshViewer(provider).then(
+      () => setMessage({ text: 'Datos actualizados', error: false }),
+      (e) => setMessage({ text: trackerErrorMessage(e, provider), error: true }),
+    );
+    setBusy(false);
+  };
+  if (asking)
+    return (
+      <ConfirmDialog
+        title={`¿Desconectar ${name}?`}
+        confirm="Desconectar"
+        danger
+        onClose={() => setAsking(false)}
+        onConfirm={() => {
+          onClose();
+          disconnectTracker(provider);
+          toast(`${name} desconectado`);
+        }}
       >
-        {provider === 'anilist' ? 'AL' : 'MAL'}
-      </span>
-      <span className="text-[14px] font-semibold text-bone">{PROVIDER_LABEL[provider]}</span>
-      <Pill tone={connected ? 'jade' : 'neutral'}>{connected ? 'conectado' : 'sin conectar'}</Pill>
-    </div>
-  );
-}
-
-function ViewerCard({ viewer, onRefresh, onDisconnect }: { viewer: TrackerUser; onRefresh: () => void; onDisconnect: () => void }) {
-  const a = viewer.stats.anime;
-  const m = viewer.stats.manga;
-  const items: Array<[string, string]> = [];
-  if (a) {
-    items.push([formatCount(a.count), 'animes']);
-    if (a.episodesWatched !== undefined) items.push([formatCount(a.episodesWatched), 'episodios']);
-    if (a.minutesWatched !== undefined) items.push([`${Math.round(a.minutesWatched / 60)} h`, 'vistas']);
-  }
-  if (m) {
-    items.push([formatCount(m.count), 'mangas']);
-    if (m.chaptersRead !== undefined) items.push([formatCount(m.chaptersRead), 'capítulos']);
-  }
-  const mean = a?.meanScore || m?.meanScore;
-  if (mean) items.push([mean.toFixed(1), 'nota media']);
+        Tu progreso deja de enviarse. Las obras vinculadas se conservan por si vuelves a conectarlo.
+      </ConfirmDialog>
+    );
   return (
-    <div className="flex flex-col gap-3 rounded-xl border border-line bg-canvas/50 p-3.5">
-      <div className="flex flex-wrap items-center gap-3">
-        <Avatar url={viewer.avatarUrl} name={viewer.name} size={42} />
-        <div className="flex min-w-0 flex-1 basis-40 flex-col">
-          <span className="truncate font-semibold text-bone">{viewer.name}</span>
-          <button onClick={() => openUrl(viewer.siteUrl)} className="flex items-center gap-1 truncate text-left font-mono text-[11px] text-faint hover:text-glow">
-            {viewer.siteUrl.replace(/^https?:\/\//, '')} <ExternalLink size={10} />
-          </button>
+    <Dialog
+      title={name}
+      onClose={onClose}
+      actions={
+        <>
+          <TextButton danger className="mr-auto" onClick={() => setAsking(true)}>
+            Desconectar
+          </TextButton>
+          <TextButton onClick={onClose}>Cerrar</TextButton>
+        </>
+      }
+    >
+      <div className="flex items-center gap-4">
+        <Avatar url={viewer.avatarUrl} name={viewer.name} size={48} />
+        <div className="flex min-w-0 flex-1 flex-col">
+          <span className="text-[16px] leading-6 break-words text-[var(--md-on-surface)]">{viewer.name}</span>
+          {stats && <span className="text-[13px] leading-[18px]">{stats}</span>}
         </div>
-        <Button size="sm" variant="ghost" icon={RefreshCw} onClick={onRefresh}>
-          Actualizar
-        </Button>
-        <Button size="sm" variant="danger" icon={LogOut} onClick={onDisconnect}>
-          Desconectar
-        </Button>
       </div>
-      {items.length > 0 && (
-        <div className="flex flex-wrap gap-2">
-          {items.map(([v, l]) => (
-            <span key={l} className="rounded-lg bg-card/70 px-2.5 py-1.5 text-[11px] text-faint">
-              <span className="mr-1 font-display text-[14px] font-semibold text-bone">{v}</span>
-              {l}
-            </span>
-          ))}
-        </div>
-      )}
+      <div className="-mx-4 flex flex-wrap gap-y-2 pt-3">
+        <TextButton onClick={() => openUrl(viewer.siteUrl)}>
+          <ExternalLink size={18} aria-hidden /> Ver perfil
+        </TextButton>
+        <TextButton busy={busy} onClick={() => void refresh()}>
+          Actualizar datos
+        </TextButton>
+      </div>
+      <p role="status" className={cn('min-h-5 text-[13px]', message?.error && 'text-[var(--md-error)]')}>
+        {message?.text}
+      </p>
+    </Dialog>
+  );
+}
+
+/* ───────────── connecting ───────────── */
+
+function Step({ n, title, children }: { n: number; title: string; children?: ReactNode }) {
+  return (
+    <li className="flex gap-3">
+      <span aria-hidden className="mt-0.5 flex size-[1.85em] shrink-0 items-center justify-center self-start rounded-full bg-[var(--md-secondary-container)] text-[13px] font-medium text-[var(--md-on-secondary-container)]">
+        {n}
+      </span>
+      <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+        <h3 className="font-[inherit] text-[16px] leading-7 font-normal tracking-normal text-[var(--md-on-surface)]">{title}</h3>
+        {children}
+      </div>
+    </li>
+  );
+}
+
+function LinkButton({ children, ...rest }: { onClick: () => void; disabled?: boolean; 'data-autofocus'?: boolean; children: ReactNode }) {
+  return (
+    <TextButton className="-ml-4 self-start text-left" {...rest}>
+      <ExternalLink size={18} aria-hidden className="shrink-0" /> <span className="min-w-0">{children}</span>
+    </TextButton>
+  );
+}
+
+const Field = (props: InputHTMLAttributes<HTMLInputElement>) => <input type="text" spellCheck={false} autoCapitalize="off" autoCorrect="off" autoComplete="off" {...props} className={cn(fieldCls, 'min-h-12')} />;
+
+/** An address to paste in the other site, with a button that copies it. */
+function CopyLine({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <div className="flex items-center gap-1 rounded-lg bg-[color-mix(in_srgb,var(--md-on-surface)_7%,transparent)] pl-3">
+      <span className="min-w-0 flex-1 py-2 text-[13px] leading-[18px] break-all text-[var(--md-on-surface)] select-text">{text}</span>
+      <TextButton
+        className="min-h-12"
+        aria-label={copied ? 'Dirección copiada' : 'Copiar la dirección'}
+        onClick={() =>
+          void navigator.clipboard.writeText(text).then(
+            () => setCopied(true),
+            () => undefined, // it can still be selected
+          )
+        }
+      >
+        {copied ? 'Copiada' : <Copy size={18} aria-hidden />}
+      </TextButton>
     </div>
   );
 }
 
-/** Body of the "Trackers (AniList & MyAnimeList)" settings card. */
-export function TrackerSettings() {
+/** What each service calls its things, and where they are. */
+const GUIDE = {
+  anilist: {
+    site: 'https://anilist.co/settings/developer',
+    create: 'Pulsa «Create New Client», ponle el nombre que quieras y pega esto en «Redirect URL»:',
+    redirect: ANILIST_PIN_REDIRECT,
+    granted: 'Al aceptar, AniList te enseña una clave larga. Cópiala entera.',
+    paste: 'Pega aquí la clave',
+    wrong: 'AniList no aceptó la clave. Comprueba que la has copiado entera',
+  },
+  mal: {
+    site: 'https://myanimelist.net/apiconfig',
+    create: 'Pulsa «Create ID», elige «other» en «App Type» y pega esto en «App Redirect URL»:',
+    redirect: 'http://localhost',
+    granted: 'Al aceptar se abre otra página, que puede salir en blanco. Copia su dirección, la que aparece arriba en el navegador.',
+    paste: 'Pega aquí esa dirección',
+    wrong: 'MyAnimeList no la aceptó. Vuelve a dar permiso en el paso 3 y pega la dirección nueva entera',
+  },
+} as const;
+
+function ConnectDialog({ provider, onClose }: { provider: TrackerProviderId; onClose: () => void }) {
   const { toast } = useApp();
   const t = useTrackers();
-  const [alToken, setAlToken] = useState('');
-  const [malCode, setMalCode] = useState('');
-  const [busy, setBusy] = useState<string | null>(null);
+  const guide = GUIDE[provider];
+  const name = PROVIDER_LABEL[provider];
+  const mal = provider === 'mal';
+  const [answer, setAnswer] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const errorId = useId();
+  const errorRef = useRef<HTMLParagraphElement>(null);
+  useEffect(() => {
+    if (error) errorRef.current?.scrollIntoView({ block: 'nearest' }); // it may be under the fold of the dialog
+  }, [error]);
+  const clientId = mal ? t.malClientId : t.anilistClientId;
+  /** MyAnimeList only takes the answer to the permission asked from here. */
+  const ready = Boolean(answer.trim()) && (!mal || Boolean(t.malPkceVerifier));
 
-  const run = async (key: string, fn: () => Promise<unknown>, ok?: string, provider?: TrackerProviderId) => {
-    setBusy(key);
+  const authorize = () => {
+    setError(null);
     try {
-      await fn();
-      if (ok) toast(ok, 'success');
+      const url = mal ? startMalAuth() : anilistTokenUrl(clientId);
+      if (url) openUrl(url);
     } catch (e) {
-      toast(trackerErrorMessage(e, provider), 'error');
-    } finally {
-      setBusy(null);
+      setError(trackerErrorMessage(e, provider));
+    }
+  };
+  const connect = async () => {
+    if (!ready || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const viewer = await (mal ? finishMalAuth(answer) : connectAniList(answer));
+      onClose();
+      toast(`${name} conectado como ${viewer.name}`, 'success');
+    } catch (e) {
+      setError(trackerErrorMessage(e, provider, guide.wrong));
+      setBusy(false);
     }
   };
 
-  const alUrl = anilistTokenUrl(t.anilistClientId);
-
   return (
-    <>
-      <div className="flex items-center justify-between gap-4">
-        <div className="flex min-w-0 flex-1 flex-col">
-          <span className="text-[13.5px] font-medium text-bone">Sincronización automática</span>
-          <span className="text-xs text-faint">Al completar un capítulo o episodio se actualiza el progreso en los servicios de seguimiento vinculados.</span>
-        </div>
-        <Switch checked={t.autoSync} onChange={(v) => updateTrackerConfig({ autoSync: v })} label="Sincronización automática" />
-      </div>
+    <Dialog
+      title={`Conectar ${name}`}
+      busy={busy}
+      onClose={onClose}
+      actions={
+        <>
+          <TextButton onClick={onClose} disabled={busy}>
+            Cancelar
+          </TextButton>
+          <TextButton filled busy={busy} disabled={!ready} onClick={() => void connect()}>
+            Conectar
+          </TextButton>
+        </>
+      }
+    >
+      <ol className="flex flex-col gap-5 pb-1">
+        <Step n={1} title={`Crea tu acceso en ${name}`}>
+          <LinkButton data-autofocus onClick={() => openUrl(guide.site)}>Abrir {name}</LinkButton>
+          <p className="text-[13px] leading-[19px]">{guide.create}</p>
+          <CopyLine text={(mal && t.malRedirectUri) || guide.redirect} />
+        </Step>
+        <Step n={2} title="Pega el «Client ID» que te da">
+          <Field
+            value={clientId}
+            aria-label={`«Client ID» de ${name}`}
+            onChange={(e) => updateTrackerConfig(mal ? { malClientId: e.target.value.trim() } : { anilistClientId: e.target.value.trim() })}
+          />
+        </Step>
+        <Step n={3} title="Da permiso a Kaniyomi">
+          <LinkButton disabled={!clientId} onClick={authorize}>
+            Dar permiso en {name}
+          </LinkButton>
+          <p className="text-[13px] leading-[19px]">{guide.granted}</p>
+        </Step>
+        <Step n={4} title={guide.paste}>
+          <Field
+            value={answer}
+            aria-label={guide.paste}
+            aria-invalid={Boolean(error)}
+            aria-describedby={error ? errorId : undefined}
+            onChange={(e) => setAnswer(e.target.value)}
+            onKeyDown={(e) => e.key === 'Enter' && void connect()}
+          />
+          {mal && answer.trim() && !t.malPkceVerifier && <p className="text-[13px] leading-[19px]">Antes da permiso en el paso 3.</p>}
+        </Step>
+      </ol>
+      {error && (
+        <p id={errorId} ref={errorRef} role="alert" className="pt-3 text-[13px] leading-[19px] text-[var(--md-error)]">
+          {error}
+        </p>
+      )}
+    </Dialog>
+  );
+}
 
-      {/* AniList */}
-      <div className="flex flex-col gap-3 border-t border-line pt-4">
-        <SubHead provider="anilist" connected={Boolean(t.credentials.anilist)} />
-        {t.credentials.anilist && t.viewers.anilist ? (
-          <ViewerCard
-            viewer={t.viewers.anilist}
-            onRefresh={() => run('al:refresh', () => refreshViewer('anilist'), 'Perfil de AniList actualizado', 'anilist')}
-            onDisconnect={() => {
-              disconnectTracker('anilist');
-              toast('AniList desconectado');
-            }}
-          />
-        ) : (
-          <>
-            <p className="text-xs leading-relaxed text-faint">
-              1) Crea un cliente en{' '}
-              <button className="text-glow hover:underline" onClick={() => openUrl('https://anilist.co/settings/developer')}>
-                anilist.co/settings/developer
-              </button>{' '}
-              con redirect <span className="font-mono text-muted">{ANILIST_PIN_REDIRECT}</span>. 2) Abre el enlace PIN y autoriza. 3) Pega el token (o la URL
-              completa) aquí.
-            </p>
-            <div className="flex flex-wrap gap-2">
-              <TextInput
-                mono
-                value={t.anilistClientId}
-                onChange={(e) => updateTrackerConfig({ anilistClientId: e.target.value.trim() })}
-                placeholder="Client ID de AniList"
-                className="min-w-0 flex-1 basis-48 sm:max-w-72"
-              />
-              <Button icon={ExternalLink} disabled={!alUrl} onClick={() => alUrl && openUrl(alUrl)}>
-                Abrir enlace PIN
-              </Button>
-            </div>
-            <textarea
-              rows={2}
-              value={alToken}
-              onChange={(e) => setAlToken(e.target.value)}
-              placeholder="Pega tu token personal de AniList (o la URL …#access_token=…)"
-              className={textareaCls}
-            />
-            <Button
-              variant="primary"
-              icon={KeyRound}
-              className="self-start"
-              loading={busy === 'al:connect'}
-              disabled={!alToken.trim()}
-              onClick={() =>
-                run(
-                  'al:connect',
-                  async () => {
-                    const v = await connectAniList(alToken);
-                    setAlToken('');
-                    toast(`AniList conectado como ${v.name}`, 'success');
-                  },
-                  undefined,
-                  'anilist',
-                )
-              }
-            >
-              Verificar y conectar
-            </Button>
-          </>
-        )}
-      </div>
+/* ───────────── advanced ───────────── */
 
-      {/* MyAnimeList */}
-      <div className="flex flex-col gap-3 border-t border-line pt-4">
-        <SubHead provider="mal" connected={Boolean(t.credentials.mal)} />
-        {t.credentials.mal && t.viewers.mal ? (
-          <ViewerCard
-            viewer={t.viewers.mal}
-            onRefresh={() => run('mal:refresh', () => refreshViewer('mal'), 'Perfil de MAL actualizado', 'mal')}
-            onDisconnect={() => {
-              disconnectTracker('mal');
-              toast('MyAnimeList desconectado');
-            }}
-          />
-        ) : (
-          <>
-            <p className="text-xs leading-relaxed text-faint">
-              Registra una app en{' '}
-              <button className="text-glow hover:underline" onClick={() => openUrl('https://myanimelist.net/apiconfig')}>
-                myanimelist.net/apiconfig
-              </button>{' '}
-              (tipo «other»). Kaniyomi usa OAuth2 + PKCE: abre la autorización, acepta y pega el <span className="font-mono">code</span> (o la URL de
-              retorno completa).
-            </p>
-            <div className="grid gap-2 sm:grid-cols-2">
-              <TextInput
-                mono
-                value={t.malClientId}
-                onChange={(e) => updateTrackerConfig({ malClientId: e.target.value.trim() })}
-                placeholder="Client ID de MAL"
-              />
-              <TextInput
-                mono
-                value={t.malRedirectUri}
-                onChange={(e) => updateTrackerConfig({ malRedirectUri: e.target.value.trim() })}
-                placeholder="Redirect URI registrada (opcional)"
-              />
-            </div>
-            <div className="flex flex-wrap gap-2">
-              <Button
-                icon={ExternalLink}
-                disabled={!t.malClientId}
-                onClick={() => {
-                  try {
-                    void openUrl(startMalAuth());
-                  } catch (e) {
-                    toast(errorMessage(e), 'error');
-                  }
-                }}
-              >
-                Abrir autorización MAL
-              </Button>
-              {t.malPkceVerifier && <Pill tone="amber">PKCE listo · esperando código</Pill>}
-            </div>
-            <div className="flex flex-wrap gap-2">
-              <TextInput mono value={malCode} onChange={(e) => setMalCode(e.target.value)} placeholder="code=… o URL de retorno" className="min-w-0 flex-1 basis-48" />
-              <Button
-                variant="primary"
-                icon={KeyRound}
-                loading={busy === 'mal:connect'}
-                disabled={!malCode.trim() || !t.malPkceVerifier}
-                onClick={() =>
-                  run(
-                    'mal:connect',
-                    async () => {
-                      const v = await finishMalAuth(malCode);
-                      setMalCode('');
-                      toast(`MyAnimeList conectado como ${v.name}`, 'success');
-                    },
-                    undefined,
-                    'mal',
-                  )
-                }
-              >
-                Canjear código
-              </Button>
-            </div>
-          </>
-        )}
-        <div className="flex flex-col gap-1.5 rounded-xl border border-amber/20 bg-amber/[0.04] p-3">
-          <span className="text-[12.5px] font-medium text-amber">Proxy CORS para MAL</span>
-          <span className="text-[11.5px] leading-relaxed text-faint">
-            La API de MyAnimeList no admite CORS desde el navegador/renderer. Indica un prefijo de proxy al que se añade la URL codificada (p. ej.{' '}
-            <span className="font-mono text-muted">{DEFAULT_SYNC_SERVER_URL}/api/proxy?url=</span> o, en LAN,{' '}
-            <span className="font-mono text-muted">{LAN_SYNC_SERVER_URL}/api/proxy?url=</span>). Déjalo vacío si tu entorno ya permite peticiones directas.
-            AniList no lo necesita.
-          </span>
-          <TextInput
-            mono
-            value={t.malProxyPrefix}
-            onChange={(e) => updateTrackerConfig({ malProxyPrefix: e.target.value.trim() })}
-            placeholder="(directo)"
-          />
-        </div>
-      </div>
-    </>
+const isAddress = (v: string) => (!v.trim() || /^[a-z][\w+.-]*:\/\/\S+$/i.test(v.trim()) ? null : 'Escribe la dirección entera, con http:// o https://');
+
+/** Closed: what the app needs only in a browser, or for whoever registered another address. */
+export function AdvancedRows() {
+  const t = useTrackers();
+  const [editing, setEditing] = useState<'redirect' | 'proxy' | null>(null);
+  return (
+    <details className="group">
+      <summary className="flex min-h-14 cursor-pointer list-none items-center gap-4 px-4 py-3.5 transition-colors hover:bg-[color-mix(in_srgb,var(--md-on-surface)_6%,transparent)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--md-primary)] [&::-webkit-details-marker]:hidden">
+        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className="text-[16px] leading-6 text-[var(--md-on-surface)]">{ADVANCED.title}</span>
+          <span className="text-[13px] leading-[18px] text-[var(--md-on-surface-variant)]">{ADVANCED.subtitle}</span>
+        </span>
+        <ChevronDown size={20} aria-hidden className="shrink-0 text-[var(--md-on-surface-variant)] transition-transform group-open:rotate-180" />
+      </summary>
+      <Row title="Dirección de retorno de MyAnimeList" subtitle={t.malRedirectUri || 'La que hayas puesto en MyAnimeList'} onClick={() => setEditing('redirect')} />
+      <Row title="Proxy propio para MyAnimeList" subtitle={t.malProxyPrefix || 'No se usa'} onClick={() => setEditing('proxy')} />
+      {editing === 'redirect' && (
+        <TextDialog
+          title="Dirección de retorno de MyAnimeList"
+          info="Solo hace falta si pusiste varias en «App Redirect URL»: escribe la que quieres usar."
+          value={t.malRedirectUri}
+          placeholder="http://localhost"
+          validate={isAddress}
+          onSave={(v) => updateTrackerConfig({ malRedirectUri: v.trim() })}
+          onClose={() => setEditing(null)}
+        />
+      )}
+      {editing === 'proxy' && (
+        <TextDialog
+          title="Proxy propio para MyAnimeList"
+          info="Solo se usa al abrir Kaniyomi en un navegador; la app no lo necesita. La dirección de cada petición se añade al final de la que escribas."
+          value={t.malProxyPrefix}
+          placeholder="https://ejemplo.com/proxy?url="
+          validate={isAddress}
+          onSave={(v) => updateTrackerConfig({ malProxyPrefix: v.trim() })}
+          onClose={() => setEditing(null)}
+        />
+      )}
+    </details>
   );
 }

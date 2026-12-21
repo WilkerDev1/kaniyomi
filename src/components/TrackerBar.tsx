@@ -167,7 +167,7 @@ function BoundRow({
           {binding.title || `#${binding.remoteId}`}
         </button>
         <Pill mono tone={binding.status === 'COMPLETED' ? 'jade' : 'neutral'}>
-          {progress}/{binding.totalCount ?? '?'}
+          {progress} de {binding.totalCount ?? '?'}
         </Pill>
         {logged && <IconButton icon={RefreshCw} label="Actualizar desde el servicio" size={13} className={cn('size-7', busy === `${p}:refresh` && 'animate-spin')} onClick={onRefresh} />}
         <IconButton icon={Link2Off} label="Desvincular" size={13} className="size-7" onClick={onUnbind} />

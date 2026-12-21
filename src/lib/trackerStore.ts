@@ -34,6 +34,7 @@ import {
 import { getProxyBaseUrl, hasDesktopBridge } from './api';
 import { log } from './diagnostics';
 import { stripCooldownPrefix } from './sourceHealth';
+import { plainSentence } from './plainErrors';
 import { writeLargest, writeStored } from './storage';
 
 const STORE_KEY = 'kaniyomi:trackers.v1';
@@ -218,7 +219,7 @@ async function fetchThroughCore(proxyBaseUrl: string, url: string, init?: Reques
     signal: init?.signal,
   });
   const reply = (await res.json().catch(() => null)) as ProxyFetchReply | null;
-  if (!reply?.status) throw new Error(`Sin conexión con MyAnimeList: ${reply?.error ?? `el proxy local respondió ${res.status}`}`);
+  if (!reply?.status) throw new Error(`Sin conexión con MyAnimeList. (${reply?.error ?? `el proxy local respondió ${res.status}`})`);
   const body =
     reply.bodyEncoding === 'base64' ? Uint8Array.from(atob(reply.body ?? ''), (c) => c.charCodeAt(0)) : (reply.body ?? '');
   // The body arrives decoded, so the upstream's transfer headers no longer describe it.
@@ -258,16 +259,18 @@ export function trackerClient(provider: TrackerProviderId): TrackerClient {
   return clients()[provider];
 }
 
-/** Human-friendly error text, with the MAL/CORS hint when relevant. */
-export function trackerErrorMessage(err: unknown, provider?: TrackerProviderId): string {
+/** The error in plain words; the technical one is in the logs (see `logFailure`). `otherwise`: when nothing more is known. */
+export function trackerErrorMessage(err: unknown, provider?: TrackerProviderId, otherwise?: string): string {
   const msg = stripCooldownPrefix(err);
-  if (err instanceof TrackerError && err.isAuthError) {
-    return `${PROVIDER_LABEL[err.provider]}: sesión caducada o token inválido. Vuelve a conectar la cuenta en Ajustes.`;
+  // While connecting there is no session yet: `otherwise` says what to check.
+  if (!otherwise && err instanceof TrackerError && err.isAuthError) {
+    return `${PROVIDER_LABEL[err.provider]}: la sesión ha caducado o la clave no es válida. Vuelve a conectar la cuenta en Ajustes → Seguimiento.`;
   }
   if ((provider === 'mal' || (err instanceof TrackerError && err.provider === 'mal')) && !hasDesktopBridge() && /fetch|network|cors/i.test(msg)) {
-    return 'MyAnimeList bloquea CORS desde el navegador. Usa la app de escritorio o Android, o configura un proxy MAL en Ajustes → Trackers.';
+    return 'MyAnimeList no funciona desde un navegador. Usa la app de escritorio o de Android, o pon un proxy en Ajustes → Seguimiento → Opciones avanzadas.';
   }
-  return msg;
+  const from = provider ?? (err instanceof TrackerError ? err.provider : undefined);
+  return plainSentence(err, otherwise ?? `${from ? PROVIDER_LABEL[from] : 'el servicio'} no aceptó la petición. Vuelve a intentarlo más tarde`);
 }
 
 /** A failed request to a tracker: which one, what for and which title. Never the credentials. */
@@ -302,7 +305,7 @@ export const ANILIST_PIN_REDIRECT = ANILIST_PIN_REDIRECT_URI;
 /** Accepts a raw token or the full redirect URL (`…#access_token=…`). */
 export async function connectAniList(tokenOrUrl: string): Promise<TrackerUser> {
   const input = tokenOrUrl.trim();
-  if (!input) throw new Error('Pega tu token de AniList.');
+  if (!input) throw new Error('Pega la clave que te dio AniList.');
   const creds = input.includes('access_token=') ? AniListTracker.parseImplicitRedirect(input) : AniListTracker.fromToken(input);
   const viewer = await logged('connect', 'anilist', clients().anilist.getViewer(creds));
   setState({
@@ -315,7 +318,7 @@ export async function connectAniList(tokenOrUrl: string): Promise<TrackerUser> {
 /** Starts MAL PKCE: stores the verifier and returns the authorize URL. */
 export function startMalAuth(): string {
   const clientId = state.malClientId.trim();
-  if (!clientId) throw new Error('Introduce primero el Client ID de tu app MAL.');
+  if (!clientId) throw new Error('Escribe primero el «Client ID» de MyAnimeList.');
   const pkce = generatePkcePair();
   setState({ malPkceVerifier: pkce.codeVerifier });
   return clients().mal.getAuthUrl({
@@ -329,8 +332,8 @@ export function startMalAuth(): string {
 /** Accepts the bare `code` or the full redirect URL (`…?code=…&state=…`). */
 export async function finishMalAuth(codeOrUrl: string): Promise<TrackerUser> {
   const input = codeOrUrl.trim();
-  if (!input) throw new Error('Pega el código de autorización de MAL.');
-  if (!state.malPkceVerifier) throw new Error('Pulsa primero «Abrir autorización MAL» para generar el PKCE.');
+  if (!input) throw new Error('Pega la dirección que se abrió al dar permiso.');
+  if (!state.malPkceVerifier) throw new Error('Pulsa primero «Dar permiso en MyAnimeList».');
   let code = input;
   const m = /[?&]code=([^&#]+)/.exec(input);
   if (m) code = decodeURIComponent(m[1]);
@@ -375,7 +378,7 @@ export async function searchTracker(provider: TrackerProviderId, query: string, 
   if (provider === 'mal') {
     const creds = state.credentials.mal;
     if (!creds && !state.malClientId.trim()) {
-      throw new Error('Para buscar en MAL necesitas un Client ID o conectar tu cuenta (Ajustes → Trackers).');
+      throw new Error('Para buscar en MyAnimeList, conecta antes tu cuenta en Ajustes → Seguimiento.');
     }
     const search = clients().mal.search(q.slice(0, 64), type, {
       accessToken: creds?.accessToken,
