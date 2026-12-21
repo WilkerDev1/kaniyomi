@@ -248,7 +248,8 @@ test('apply: a write the database refuses keeps the old row (EC-1, EC-3)', async
   const { api, plan } = await setup([row({ itemUrl: '/c/1', completed: true, position: 0 }), row({ itemUrl: '/c/2', itemNumber: 2, itemName: 'Capítulo 2', position: 7 })], target);
   // Read in the new title after the plan: page 50 of chapter 2, chapter 1 just opened.
   await new Promise((r) => setTimeout(r, 5));
-  const reading = { ...row(), mediaId: target.id, sourceId: 'new' };
+  const { updatedAt: _now, ...opened } = row();
+  const reading = { ...opened, mediaId: target.id, sourceId: 'new' };
   await api.saveProgress({ ...reading, itemUrl: '/new/c/1', itemNumber: 1, position: 1, completed: false });
   await api.saveProgress({ ...reading, itemUrl: '/new/c/2', itemNumber: 2, position: 50, completed: false });
 

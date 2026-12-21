@@ -12,5 +12,10 @@
     { "title": "bad Two", "source": "Dead Scans", "reason": "Tiene datos que no son válidos" },
     { "title": "Sin título", "source": "Dead Scans", "reason": "La copia no guarda su dirección" },
     { "title": "One", "source": "Dead Scans", "reason": "1 capítulo con datos dañados" }
-  ]
+  ],
+  "reposCount": 0,
+  "restoredIds": ["backup:77::/1"],
+  "libraryWasEmpty": true,
+  "bookmarks": [],
+  "tracking": []
 }

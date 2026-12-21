@@ -34,7 +34,7 @@ import {
 import { getProxyBaseUrl, hasDesktopBridge } from './api';
 import { log } from './diagnostics';
 import { stripCooldownPrefix } from './sourceHealth';
-import { writeStored } from './storage';
+import { writeLargest, writeStored } from './storage';
 
 const STORE_KEY = 'kaniyomi:trackers.v1';
 
@@ -473,6 +473,35 @@ export function removeTrackerBindings(mediaId: string, copied: readonly TrackerB
   if (left.length) bindings[mediaId] = left;
   else delete bindings[mediaId];
   setState({ bindings });
+}
+
+/**
+ * Adds the links of a copy, each one for its `localMediaId`, in order while they fit and with no
+ * network call. A title already linked to another entry of that provider keeps its link; the same
+ * entry keeps the furthest progress. `kept`: links of the copy that are here now.
+ */
+export function importTrackerBindings(copy: readonly unknown[]): { kept: number; leftOut: number } {
+  const links = copy.map(parseBinding).filter((b): b is TrackerBinding => Boolean(b?.localMediaId));
+  const changes: Array<[mediaId: string, binding: TrackerBinding]> = [];
+  let already = 0;
+  for (const link of links) {
+    const here = (state.bindings[link.localMediaId!] ?? []).find((b) => b.provider === link.provider);
+    if (here && !sameTrackerEntry(here, link)) continue;
+    const next = here ? mergeSameEntry(here, link) : link;
+    if (here && JSON.stringify(parseBinding(next)) === JSON.stringify(parseBinding(here))) already++;
+    else changes.push([link.localMediaId!, next]);
+  }
+  const withFirst = (n: number): TrackerState => {
+    const bindings = { ...state.bindings };
+    for (const [id, link] of changes.slice(0, n)) bindings[id] = [...(bindings[id] ?? []).filter((b) => b.provider !== link.provider), link];
+    return { ...state, bindings };
+  };
+  const stored = writeLargest(STORE_KEY, changes.length, (n) => JSON.stringify(withFirst(n)));
+  if (stored) {
+    state = withFirst(stored);
+    listeners.forEach((l) => l());
+  }
+  return { kept: already + stored, leftOut: changes.length - stored };
 }
 
 /** Binds a local title to a remote entry and pulls the remote list state if logged in. */

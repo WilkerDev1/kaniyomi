@@ -5,10 +5,12 @@
  * with Aniyomi's limit of four. Manual copies are downloaded *and* kept, so a webview that
  * ignores the download still leaves the copy reachable from «Copias guardadas».
  */
-import type { BackupRestoreSummary } from '@shared/types';
+import type { BackupRestoreSummary, ExtensionMeta, InstalledSource } from '@shared/types';
 import { api } from '@/lib/api';
+import { getBookmarks } from '@/lib/bookmarks';
 import { log } from '@/lib/diagnostics';
 import { setPreferences } from '@/lib/preferences';
+import { restoreLocal } from '@/lib/restoreLocal';
 
 export type BackupKind = 'auto' | 'manual';
 export interface StoredBackup {
@@ -130,7 +132,8 @@ export interface CreatedBackup {
  * library is empty: it would push out copies that do have something in them.
  */
 export async function createBackup(kind: BackupKind): Promise<CreatedBackup | null> {
-  const r = await api().createBackup();
+  const r = await api().createBackup({ bookmarks: getBookmarks() });
+  if (r.bookmarksLeftOut) log.warn('backup', 'backup.bookmarks_left_out', 'Marcadores de obras que Kaniyomi ya no conoce: no van en la copia', { count: r.bookmarksLeftOut, op: kind });
   const entries = r.mangaCount + r.animeCount;
   if (kind === 'auto' && entries === 0) return null;
   const blob = base64ToBlob(r.dataBase64);
@@ -152,6 +155,26 @@ export async function createBackup(kind: BackupKind): Promise<CreatedBackup | nu
   return { fileName, size: blob.size, mangaCount: r.mangaCount, animeCount: r.animeCount, categoriesCount: r.categoriesCount };
 }
 
-export async function restoreTachibk(file: Blob, fileName: string): Promise<BackupRestoreSummary> {
-  return api().restoreBackup({ dataBase64: await blobToBase64(file), fileName });
+/** What the user reads of a restored `.tachibk`: bookmarks and links to trackers, already in place, as numbers. */
+export interface TachibkSummary extends Omit<BackupRestoreSummary, 'bookmarks' | 'tracking'> {
+  bookmarks: number;
+  trackers: number;
+}
+
+/** The Android sources behind the extensions of this device, whose ids are those that a copy uses. */
+function installedSources(extensions: readonly Pick<ExtensionMeta, 'id' | 'type'>[]): InstalledSource[] {
+  const out = new Map<string, InstalledSource>();
+  for (const { id: sourceId, type } of extensions) {
+    const id = /^(?:apk-(?:manga|anime)::.+|aniyomi-bridge)::(-?\d+)$/.exec(sourceId)?.[1];
+    // The same source can be in both: the one of this device is better than the remote bridge.
+    if (id && (!out.has(`${type}:${id}`) || sourceId.startsWith('apk-'))) out.set(`${type}:${id}`, { type, id, sourceId });
+  }
+  return [...out.values()];
+}
+
+/** `extensions`: those of this device, so that the titles of a copy go straight to their source. */
+export async function restoreTachibk(file: Blob, fileName: string, extensions: readonly Pick<ExtensionMeta, 'id' | 'type'>[] = []): Promise<TachibkSummary> {
+  const { bookmarks, tracking, ...summary } = await api().restoreBackup({ dataBase64: await blobToBase64(file), fileName, installedSources: installedSources(extensions) });
+  const local = restoreLocal(bookmarks, tracking);
+  return { ...summary, bookmarks: local.bookmarks, trackers: local.trackers, warnings: [...summary.warnings, ...local.warnings] };
 }

@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 
 use super::redact::MAX_SAMPLES;
 use crate::backup::{self, BackupFault, ParsedBackup, ParsedBackupCategory, ParsedBackupHistory};
+use crate::db::InstalledSources;
 
 /// Unknown sources logged one by one, at most; the rest only count.
 const SOURCES_LOGGED: usize = 200;
@@ -29,7 +30,7 @@ pub struct Finding {
 }
 
 impl Finding {
-    fn add(&mut self, sample: impl FnOnce() -> Value) {
+    pub(crate) fn add(&mut self, sample: impl FnOnce() -> Value) {
         self.count += 1;
         if self.samples.len() < MAX_SAMPLES {
             self.samples.push(sample());
@@ -69,8 +70,11 @@ struct Title<'a> {
 }
 
 impl RestoreAudit {
-    fn title(&mut self, t: Title<'_>) {
-        let source = backup::map_source_id_to_kaniyomi(t.source, t.source_name, t.anime);
+    fn title(&mut self, t: Title<'_>, installed: &InstalledSources) {
+        let mut source = backup::map_source_id_to_kaniyomi(t.source, t.source_name, t.anime);
+        if let (true, Some(id)) = (source.starts_with(backup::BACKUP_SOURCE_PREFIX), installed.get(&(t.anime, t.source))) {
+            source.clone_from(id);
+        }
         if source.starts_with(backup::BACKUP_SOURCE_PREFIX) {
             let slot = self.unknown_sources.entry(source.clone()).or_insert_with(|| UnknownSource {
                 name: t.source_name.map(str::to_owned),
@@ -105,7 +109,8 @@ impl RestoreAudit {
     }
 }
 
-pub fn audit(parsed: &ParsedBackup) -> RestoreAudit {
+/// `installed`: extensions of this device; the sources they serve are not unknown.
+pub fn audit(parsed: &ParsedBackup, installed: &InstalledSources) -> RestoreAudit {
     let mut audit = RestoreAudit::default();
     for (m, index) in parsed.manga.iter().zip(parsed.file_positions(false)) {
         audit.title(Title {
@@ -121,7 +126,7 @@ pub fn audit(parsed: &ParsedBackup) -> RestoreAudit {
             categories: &m.categories,
             known_categories: &parsed.manga_categories,
             trackers: m.tracking.iter().map(|t| t.sync_id).collect(),
-        });
+        }, installed);
     }
     for (a, index) in parsed.anime.iter().zip(parsed.file_positions(true)) {
         audit.title(Title {
@@ -137,7 +142,7 @@ pub fn audit(parsed: &ParsedBackup) -> RestoreAudit {
             categories: &a.categories,
             known_categories: &parsed.anime_categories,
             trackers: a.tracking.iter().map(|t| t.sync_id).collect(),
-        });
+        }, installed);
     }
     audit
 }
@@ -186,7 +191,8 @@ pub fn log_audit(parsed: &ParsedBackup, a: &RestoreAudit) {
             area = "restore",
             event = "restore.entry_skipped",
             error.kind = "backup.malformed",
-            reason = %warning,
+            step = ?warning.kind,
+            error = %warning.error,
             backup.format = %parsed.format,
             "Categoría, fuente o repositorio de la copia ilegible: se omitió"
         );
@@ -219,23 +225,40 @@ pub fn log_audit(parsed: &ParsedBackup, a: &RestoreAudit) {
         ("restore.category_mismatch", &a.missing_category_refs, "Obras con categorías que no existen en la copia: van a «Por defecto»"),
     ];
     for (event, found, message) in counted {
-        if found.count > 0 {
-            let samples = Value::Array(found.samples.clone());
-            tracing::warn!(area = "restore", event = event, count = found.count, samples = %samples, "{message}");
-        }
+        log_finding(event, found, message);
     }
-    if a.tracking_entries > 0 {
-        let stats: serde_json::Map<String, Value> =
-            a.trackers.iter().map(|(id, n)| (format!("tracker_{id}"), json!(n))).collect();
+    let others: serde_json::Map<String, Value> =
+        a.trackers.iter().filter(|(id, _)| !matches!(id, 1 | 2)).map(|(id, n)| (format!("tracker_{id}"), json!(n))).collect();
+    if !others.is_empty() {
         tracing::info!(
             area = "restore",
             event = "restore.trackers_not_imported",
             key = true,
-            count = a.tracking_entries,
-            stats = %serde_json::Value::Object(stats),
-            "Los seguimientos de la copia no se importan: vuelve a vincular AniList o MyAnimeList"
+            count = others.values().filter_map(serde_json::Value::as_u64).sum::<u64>(),
+            stats = %serde_json::Value::Object(others),
+            "Seguimientos de servicios que Kaniyomi no tiene: no se importan"
         );
     }
+}
+
+/// Titles or rows with the same thing to tell, if there are any.
+pub fn log_finding(event: &str, found: &Finding, message: &str) {
+    if found.count > 0 {
+        let samples = Value::Array(found.samples.clone());
+        tracing::warn!(area = "restore", event = event, count = found.count, samples = %samples, "{message}");
+    }
+}
+
+/// A category the database refused.
+pub fn log_category(name: &str, media_type: &str, error: &str) {
+    tracing::warn!(
+        area = "restore",
+        event = "restore.category_failed",
+        category = name,
+        media.type = media_type,
+        error = error,
+        "Una categoría no se pudo guardar: sus obras van a «Por defecto»"
+    );
 }
 
 #[cfg(test)]
@@ -266,11 +289,10 @@ mod tests {
             manga_sources: BTreeMap::from([(222, "Dead Scans".to_owned())]),
             ..Default::default()
         };
-        let a = audit(&parsed);
-        assert_eq!(a.unknown_sources.len(), 3);
+        let a = audit(&parsed, &InstalledSources::from([((true, 333), "apk-anime::x::333".to_owned())]));
+        assert_eq!(a.unknown_sources.len(), 2);
         assert_eq!(a.unknown_sources["backup:111"].titles, 2);
         assert_eq!(a.unknown_sources["backup:222"].name.as_deref(), Some("Dead Scans"));
-        assert_eq!(a.unknown_sources["backup:333"].media_type, "anime");
         assert_eq!(a.titles, 4);
         assert_eq!(a.titles_without_url.count, 2, "the second manga and the anime");
         assert_eq!(a.items_without_url.count, 3);

@@ -56,7 +56,8 @@ pub struct ParsedBackup {
     pub manga_extension_repos: Vec<ParsedBackupExtensionRepo>,
     pub anime_extension_repos: Vec<ParsedBackupExtensionRepo>,
     /// Categories, sources and repositories that could not be read (never encoded).
-    pub warnings: Vec<String>,
+    #[serde(skip)]
+    pub warnings: Vec<BackupWarning>,
     /// Titles, and rows inside them, that could not be read.
     #[serde(skip)]
     pub faults: Vec<BackupFault>,
@@ -69,6 +70,49 @@ impl ParsedBackup {
         let unreadable: std::collections::HashSet<usize> =
             self.faults.iter().filter(|f| f.anime == anime && f.item.is_none()).map(|f| f.title_index).collect();
         (0..).filter(move |i| !unreadable.contains(i))
+    }
+}
+
+/// Something of a backup that is not a title and could not be read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BackupWarning {
+    pub kind: WarningKind,
+    /// Technical, for the log.
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WarningKind {
+    Category,
+    Source,
+    Repository,
+}
+
+/// What the user reads of `warnings`, one line for each kind.
+pub fn describe_warnings(warnings: &[BackupWarning]) -> Vec<String> {
+    [(WarningKind::Category, "categoría", "categorías"), (WarningKind::Source, "fuente", "fuentes"), (WarningKind::Repository, "repositorio", "repositorios")]
+        .into_iter()
+        .filter_map(|(kind, one, many)| match warnings.iter().filter(|w| w.kind == kind).count() {
+            0 => None,
+            1 => Some(format!("No se pudo leer 1 {one} de la copia")),
+            n => Some(format!("No se pudieron leer {n} {many} de la copia")),
+        })
+        .collect()
+}
+
+/// What the user reads when a decoder of this module fails. Its error is technical, for the log.
+pub fn user_message(error: &str) -> &'static str {
+    let says = |text: &str| error.contains(text);
+    if says("JSON backups") {
+        "Las copias .json de Tachiyomi son de una versión muy antigua y no se pueden restaurar"
+    } else if says("larger than") || says("exceeds") {
+        "La copia es demasiado grande para restaurarla"
+    } else if says("it is empty") {
+        "El archivo está vacío"
+    } else if says("not an Aniyomi") {
+        "Este archivo no es una copia de Aniyomi, Mihon ni Tachiyomi"
+    } else {
+        "Este archivo no es una copia válida o está dañado"
     }
 }
 
@@ -837,7 +881,7 @@ fn gunzip(raw: &[u8], limit: u64) -> Result<Vec<u8>, String> {
 #[derive(Default)]
 struct Collector {
     decoded: usize,
-    failed: Vec<String>,
+    failed: Vec<BackupWarning>,
     faults: Vec<BackupFault>,
     /// Titles of each kind seen so far, readable or not.
     manga: usize,
@@ -845,14 +889,14 @@ struct Collector {
 }
 
 impl Collector {
-    fn decode<T>(&mut self, kind: &str, v: Value, decode: fn(&[u8]) -> PResult<T>) -> Option<T> {
-        match v.bytes(kind).and_then(decode) {
+    fn decode<T>(&mut self, kind: WarningKind, v: Value, decode: fn(&[u8]) -> PResult<T>) -> Option<T> {
+        match v.bytes("entry").and_then(decode) {
             Ok(item) => {
                 self.decoded += 1;
                 Some(item)
             }
-            Err(e) => {
-                self.failed.push(format!("Skipped an unreadable {kind} entry: {e}"));
+            Err(error) => {
+                self.failed.push(BackupWarning { kind, error });
                 None
             }
         }
@@ -937,22 +981,22 @@ pub fn decode_backup_bytes(raw: &[u8]) -> Result<ParsedBackup, String> {
     for (field, v) in fields {
         match (field, legacy) {
             (1, _) => out.manga.extend(c.title(false, v, decode_manga)),
-            (2, _) => out.manga_categories.extend(c.decode("manga category", v, decode_category)),
-            (101, _) => out.manga_sources.extend(c.decode("manga source", v, decode_source)),
+            (2, _) => out.manga_categories.extend(c.decode(WarningKind::Category, v, decode_category)),
+            (101, _) => out.manga_sources.extend(c.decode(WarningKind::Source, v, decode_source)),
             (3, true) | (501, false) => out.anime.extend(c.title(true, v, decode_anime)),
-            (4, true) | (502, false) => out.anime_categories.extend(c.decode("anime category", v, decode_category)),
-            (103, true) | (503, false) => out.anime_sources.extend(c.decode("anime source", v, decode_source)),
+            (4, true) | (502, false) => out.anime_categories.extend(c.decode(WarningKind::Category, v, decode_category)),
+            (103, true) | (503, false) => out.anime_sources.extend(c.decode(WarningKind::Source, v, decode_source)),
             (108, true) | (106, false) => {
-                out.manga_extension_repos.extend(c.decode("manga extension repo", v, decode_extension_repo));
+                out.manga_extension_repos.extend(c.decode(WarningKind::Repository, v, decode_extension_repo));
             }
             (107, true) | (505, false) => {
-                out.anime_extension_repos.extend(c.decode("anime extension repo", v, decode_extension_repo));
+                out.anime_extension_repos.extend(c.decode(WarningKind::Repository, v, decode_extension_repo));
             }
             _ => {}
         }
     }
     if c.decoded == 0 {
-        if let Some(first) = c.failed.first().or(c.faults.first().map(|f| &f.error)) {
+        if let Some(first) = c.failed.first().map(|w| &w.error).or(c.faults.first().map(|f| &f.error)) {
             return Err(format!("Invalid backup file: nothing in it could be read. {first}"));
         }
     }
@@ -1592,6 +1636,13 @@ mod tests {
         }
         assert!(decode_backup_base64("¡no!").unwrap_err().contains("base64"));
         assert!(decode_backup_base64("").unwrap_err().contains("empty"));
+        // The user reads a plain sentence; the technical one is only for the log.
+        let read = |file: &str| user_message(&decode_backup_base64(file).unwrap_err());
+        assert_eq!(read(""), "El archivo está vacío");
+        assert_eq!(read("¡no!"), "Este archivo no es una copia válida o está dañado");
+        assert!(read("e30=").contains(".json"));
+        assert!(read("MA8=").starts_with("Este archivo no es una copia de"), "{}", read("MA8="));
+        assert!(user_message("Invalid backup file: the backup is larger than 128 MiB").contains("grande"));
     }
 
     /// Bytes written by hand from the Kotlin models, so a mistake shared by our encoder and
@@ -1756,7 +1807,7 @@ mod tests {
         });
         let b = decode_backup_bytes(&bytes).unwrap();
         assert_eq!(b.format, "mihon");
-        assert_eq!(b.warnings, Vec::<String>::new());
+        assert_eq!(b.warnings, []);
         let mut expected = sample_manga();
         expected.chapters.truncate(1);
         expected.source_name = None;

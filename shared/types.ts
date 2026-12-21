@@ -300,6 +300,35 @@ export interface BackupRestoreSummary {
   skippedItems: number;
   /** Up to 100 of them, titles first. `source` is empty when the backup does not name it. */
   skipped: Array<{ title: string; source: string; reason: string }>;
+  /** Repositories of extensions added. */
+  reposCount: number;
+  /** Media id of every title written, or already here and in the copy. */
+  restoredIds: string[];
+  /** Whether the library had nothing before starting. */
+  libraryWasEmpty: boolean;
+  /** Bookmarked chapters by title, those of the library first. The database has no place for them. */
+  bookmarks: Array<[mediaId: string, urls: string[]]>;
+  /** Links to AniList and MyAnimeList, with the fields of `TrackerBinding`. Nor for these. */
+  tracking: Array<{ localMediaId: string; provider: string; remoteId: number; type: MediaType; title: string; totalCount?: number; lastProgress: number; status?: string; score?: number }>;
+}
+
+/** An extension of this device that can serve the titles of a copy. */
+export interface InstalledSource {
+  type: MediaType;
+  /** Id of the Android source: 64 bits, so it is text. */
+  id: string;
+  /** The one Kaniyomi uses. */
+  sourceId: string;
+}
+
+/** How `saveProgress` treats the row that is already there. */
+export interface SaveProgressOptions {
+  /** When it was read; now if it is missing. A row of an older date than the stored one is ignored. */
+  updatedAt?: number;
+  /** Allows taking `completed` away. */
+  reset?: boolean;
+  /** A row of a copy: it joins the one that is here and never takes anything away (`joinProgress`). */
+  merge?: boolean;
 }
 
 export interface ProgressPage {
@@ -316,6 +345,8 @@ export interface BackupCreateResult {
   mangaCount: number;
   animeCount: number;
   categoriesCount: number;
+  /** Bookmarks that are not in the copy: their title is not known here. */
+  bookmarksLeftOut: number;
 }
 
 export interface DownloadTask {
@@ -613,8 +644,8 @@ export interface KaniyomiApi {
 
   // Library & History & Progress & Categories
   getLibrary(): Promise<LibraryEntry[]>;
-  /** `addedAt`: date of a new row (a migrated title keeps the one of the title it replaces). */
-  addToLibrary(item: MediaItem, category?: string, addedAt?: number): Promise<LibraryEntry>;
+  /** `addedAt`: date of a new row (a migrated title keeps the one of the title it replaces). `lastUpdatedAt`: the same, now if it is missing. */
+  addToLibrary(item: MediaItem, category?: string, addedAt?: number, lastUpdatedAt?: number): Promise<LibraryEntry>;
   /** Names that restored backups gave the sources without an extension here: `backup:<id>` → name. */
   getBackupSourceNames(): Promise<Record<string, string>>;
   removeFromLibrary(mediaId: string): Promise<void>;
@@ -626,7 +657,7 @@ export interface KaniyomiApi {
   getProgressPage(after?: number, limit?: number): Promise<ProgressPage>;
   getProgressForMedia(mediaId: string): Promise<ProgressEntry[]>;
   /** An item already `completed` stays so, even when saved as not completed. To undo it: `deleteHistoryEntry`. */
-  saveProgress(entry: Omit<ProgressEntry, 'updatedAt'>): Promise<ProgressEntry>;
+  saveProgress(entry: Omit<ProgressEntry, 'updatedAt'> & SaveProgressOptions): Promise<ProgressEntry>;
   deleteHistoryEntry(mediaId: string, itemUrl?: string): Promise<void>;
   /**
    * Migration: carries one progress row to the new title, deciding and writing atomically. It is
@@ -648,8 +679,10 @@ export interface KaniyomiApi {
   reorderCategories(type: MediaType, orderedIds: number[]): Promise<CategoryEntry[]>;
 
   // Backups (Aniyomi & Mihon .tachibk / .proto.gz compatible)
-  restoreBackup(input: { dataBase64: string; fileName?: string }): Promise<BackupRestoreSummary>;
-  createBackup(): Promise<BackupCreateResult>;
+  /** `installedSources`: titles of a source that Kaniyomi does not have by itself go straight to its extension. */
+  restoreBackup(input: { dataBase64: string; fileName?: string; installedSources?: InstalledSource[] }): Promise<BackupRestoreSummary>;
+  /** `bookmarks`: chapters by media id (the renderer keeps them). */
+  createBackup(input?: { bookmarks?: Readonly<Record<string, readonly string[]>> }): Promise<BackupCreateResult>;
 
   // Offline Downloads & Storage
   listDownloads(): Promise<DownloadTask[]>;

@@ -504,9 +504,9 @@ test('damaged rows are skipped, counted and listed; the rest is restored', async
       ['Sin título', 'No tiene título'],
       ['Sin título', 'No tiene título'],
       ['Título 5', 'No es ni manga ni anime'],
-      ['Título 3', 'addToLibrary: invalid MediaItem'],
+      ['Título 3', 'No se pudo guardar en la biblioteca'],
       ['Título 4', 'No indica el capítulo o episodio'],
-      ['Título 2 · Capítulo 1', 'constraint failed'],
+      ['Título 2 · Capítulo 1', 'No se pudo guardar su progreso'],
     ],
   );
   assert.match(value!.warnings[0], /repositorios/);

@@ -1137,8 +1137,9 @@ async fn add_to_library(
     item: Value,
     category: Option<String>,
     added_at: Option<i64>,
+    last_updated_at: Option<i64>,
 ) -> CmdResult<LibraryEntry> {
-    state.db.add_to_library_at(&item, category.as_deref(), added_at)
+    state.db.add_to_library_at(&item, category.as_deref(), added_at, last_updated_at)
 }
 
 #[tauri::command]
@@ -1265,6 +1266,32 @@ async fn reorder_categories(
 #[serde(rename_all = "camelCase")]
 struct RestoreBackupInput {
     data_base64: String,
+    /// Extensions of this device that can serve the titles of a copy.
+    #[serde(default)]
+    installed_sources: Vec<InstalledSource>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InstalledSource {
+    #[serde(rename = "type")]
+    media_type: String,
+    /// Id of the Android source: a 64-bit number, as text.
+    id: String,
+    source_id: String,
+}
+
+/// Bookmarks are kept by the renderer: chapters by media id.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct CreateBackupInput {
+    bookmarks: std::collections::HashMap<String, Vec<String>>,
+}
+
+/// Why a copy could not be restored: what the log keeps and what the user reads.
+struct RestoreFailure {
+    error: String,
+    message: String,
 }
 
 #[tauri::command]
@@ -1276,10 +1303,18 @@ async fn restore_backup(app: tauri::AppHandle, input: RestoreBackupInput, trace_
         let started = Instant::now();
         let bytes = input.data_base64.len() as u64 * 3 / 4;
         tracing::info!(area = "restore", event = "run.start", stats = %json!({ "bytes": bytes }), "Restauración iniciada");
-        let restored = backup::decode_backup_base64(&input.data_base64).and_then(|parsed| {
-            let audit = diagnostics::restore::audit(&parsed);
+        let installed: db::InstalledSources = input
+            .installed_sources
+            .into_iter()
+            .filter_map(|s| Some(((s.media_type == "anime", s.id.parse().ok()?), s.source_id)))
+            .collect();
+        let decoded = backup::decode_backup_base64(&input.data_base64)
+            .map_err(|error| RestoreFailure { message: backup::user_message(&error).into(), error });
+        let restored = decoded.and_then(|parsed| {
+            let audit = diagnostics::restore::audit(&parsed, &installed);
             diagnostics::restore::log_audit(&parsed, &audit);
-            let summary = app.state::<AppState>().db.restore_parsed_backup(&parsed)?;
+            let restored = app.state::<AppState>().db.restore_backup_with(&parsed, &installed);
+            let summary = restored.map_err(|error| RestoreFailure { message: error.clone(), error })?;
             Ok((summary, audit))
         });
         let duration_ms = started.elapsed().as_millis() as u64;
@@ -1304,34 +1339,43 @@ async fn restore_backup(app: tauri::AppHandle, input: RestoreBackupInput, trace_
                     "itemsWithoutUrl": audit.items_without_url.count,
                     "historyMismatch": audit.orphan_history.count,
                     "categoryMismatch": audit.missing_category_refs.count,
-                    "trackersNotImported": audit.tracking_entries,
+                    "trackers": audit.tracking_entries,
+                    "trackersImported": summary.tracking.len(),
+                    "bookmarks": summary.bookmarks.iter().map(|(_, urls)| urls.len()).sum::<usize>(),
+                    "repositories": summary.repos_count,
+                    "libraryWasEmpty": summary.library_was_empty,
                     "notInLibrary": audit.not_in_library,
                     "durationMs": duration_ms,
                 }),
                 "Restauración terminada"
             ),
-            Err(error) => {
+            Err(RestoreFailure { error, .. }) => {
                 tracing::error!(area = "restore", event = "restore.failed", error = %error, duration_ms, "La restauración falló");
                 tracing::info!(area = "restore", event = "run.end", outcome = "failed", duration_ms, stats = %json!({ "durationMs": duration_ms }), "Restauración terminada con error");
             }
         }
-        restored.map(|(summary, _)| summary)
+        restored.map(|(summary, _)| summary).map_err(|failure| failure.message)
     })
     .await
-    .map_err(|error| error.to_string())?
+    .map_err(|error| {
+        tracing::error!(area = "restore", event = "restore.failed", error = %error, "La restauración se interrumpió");
+        "La restauración se interrumpió por un error de Kaniyomi. No se restauró nada".to_owned()
+    })?
 }
 
 #[tauri::command]
 #[tracing::instrument(level = "debug", skip_all, fields(area = "backup", code.function = "create_backup"))]
-async fn create_backup(app: tauri::AppHandle) -> CmdResult<BackupCreateResult> {
+async fn create_backup(app: tauri::AppHandle, input: Option<CreateBackupInput>) -> CmdResult<BackupCreateResult> {
     tokio::task::spawn_blocking(move || {
-        let parsed = app.state::<AppState>().db.export_to_parsed_backup()?;
+        let bookmarks = input.unwrap_or_default().bookmarks;
+        let (parsed, bookmarks_left_out) = app.state::<AppState>().db.export_to_parsed_backup(&bookmarks)?;
         Ok(BackupCreateResult {
             file_name: format!("kaniyomi-{}.tachibk", models::now_ms()),
             data_base64: backup::encode_backup_base64(&parsed)?,
             manga_count: parsed.manga.iter().filter(|entry| entry.favorite).count(),
             anime_count: parsed.anime.iter().filter(|entry| entry.favorite).count(),
             categories_count: parsed.manga_categories.len() + parsed.anime_categories.len(),
+            bookmarks_left_out,
         })
     })
     .await

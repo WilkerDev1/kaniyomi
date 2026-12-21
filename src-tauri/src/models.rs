@@ -286,6 +286,36 @@ pub struct BackupRestoreSummary {
     pub skipped_items: usize,
     /// Up to [`MAX_SKIPPED`] of them, titles first.
     pub skipped: Vec<SkippedEntry>,
+    /// Repositories of extensions added.
+    pub repos_count: usize,
+    /// Media id of every title written, or already here and in the copy.
+    pub restored_ids: Vec<String>,
+    /// Whether the library had nothing before starting.
+    pub library_was_empty: bool,
+    /// Bookmarked chapters by title, `[mediaId, urls]`. The renderer keeps them.
+    pub bookmarks: Vec<(String, Vec<String>)>,
+    /// Links to AniList and MyAnimeList. The renderer keeps them.
+    pub tracking: Vec<RestoredTracking>,
+}
+
+/// A link to a tracker, with the fields of `TrackerBinding` in packages/trackers.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoredTracking {
+    pub local_media_id: String,
+    /// `mal` or `anilist`.
+    pub provider: String,
+    pub remote_id: i64,
+    #[serde(rename = "type")]
+    pub media_type: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_count: Option<i32>,
+    pub last_progress: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
 }
 
 /// A page of `get_progress_page`.
@@ -327,6 +357,8 @@ pub struct BackupCreateResult {
     pub manga_count: usize,
     pub anime_count: usize,
     pub categories_count: usize,
+    /// Bookmarks of titles that are not known here, so they are not in the copy.
+    pub bookmarks_left_out: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]

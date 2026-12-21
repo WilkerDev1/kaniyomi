@@ -6,7 +6,7 @@
  * right now, so the detail screen, the reader and other windows can never overwrite each other.
  */
 import { useSyncExternalStore } from 'react';
-import { writeStored } from './storage';
+import { writeLargest, writeStored } from './storage';
 
 export type Bookmarks = Readonly<Record<string, readonly string[]>>;
 
@@ -82,6 +82,38 @@ export function removeChapterBookmarks(mediaId: string, urls?: readonly string[]
   const left = urls ? mine.filter((u) => !urls.includes(u)) : [];
   if (!writeStored(KEY, left.length ? { ...others, [mediaId]: left } : others)) return;
   listeners.forEach((l) => l());
+}
+
+/**
+ * Adds the bookmarks of a copy to those that are here, in order while they fit. `kept`: how many of
+ * them are here now, also those that already were; `leftOut`: the rest.
+ */
+export function importBookmarks(copy: ReadonlyArray<readonly [mediaId: string, urls: readonly string[]]>): { kept: number; leftOut: number; titlesLeftOut: string[] } {
+  const here = new Map(Object.entries(getBookmarks()).map(([id, urls]) => [id, new Set(urls)]));
+  const fresh: Array<[mediaId: string, url: string]> = [];
+  let already = 0;
+  const asked = new Set<string>();
+  for (const [mediaId, urls] of copy) {
+    if (!mediaId || !Array.isArray(urls)) continue;
+    for (const url of urls as readonly unknown[]) {
+      const key = `${mediaId}\n${String(url)}`;
+      if (typeof url !== 'string' || !url || asked.has(key)) continue;
+      asked.add(key);
+      if (here.get(mediaId)?.has(url)) already++;
+      else fresh.push([mediaId, url]);
+    }
+  }
+  const stored = writeLargest(KEY, fresh.length, (n) => {
+    const next = new Map([...here].map(([id, urls]) => [id, [...urls]]));
+    for (const [id, url] of fresh.slice(0, n)) {
+      const mine = next.get(id);
+      if (mine) mine.push(url);
+      else next.set(id, [url]);
+    }
+    return JSON.stringify(Object.fromEntries(next));
+  });
+  if (stored) listeners.forEach((l) => l());
+  return { kept: already + stored, leftOut: fresh.length - stored, titlesLeftOut: [...new Set(fresh.slice(stored).map(([id]) => id))] };
 }
 
 function subscribe(listener: () => void): () => void {

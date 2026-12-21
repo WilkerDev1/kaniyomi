@@ -154,6 +154,8 @@ export async function restoreFile(file: Blob, name: string, ctx: SettingsCtx): P
       rows: [
         ['Obras nuevas', formatCount(s.library)],
         ['Progreso / Historial', formatCount(s.progress)],
+        ['Marcadores', formatCount(s.bookmarks)],
+        ['Seguimientos', formatCount(s.trackers)],
         ['Repositorios', formatCount(s.repos)],
         ['Preferencias', s.preferences ? 'Restauradas' : 'No incluidas'],
         ['Omitidos (ya existían)', formatCount(s.existing)],
@@ -163,7 +165,7 @@ export async function restoreFile(file: Blob, name: string, ctx: SettingsCtx): P
       migrate: false,
     };
   }
-  const s = await restoreTachibk(file, name);
+  const s = await restoreTachibk(file, name, ctx.app?.extensions);
   // The backup named the sources Kaniyomi lacks: Explorar → Migrar shows those names right away.
   void loadBackupSourceNames(true);
   return {
@@ -174,6 +176,9 @@ export async function restoreFile(file: Blob, name: string, ctx: SettingsCtx): P
       ['Animes', formatCount(s.animeCount)],
       ['Categorías', formatCount(s.categoriesCount)],
       ['Progreso / Historial', formatCount(s.progressCount)],
+      ['Marcadores', formatCount(s.bookmarks)],
+      ['Seguimientos', formatCount(s.trackers)],
+      ['Repositorios', formatCount(s.reposCount)],
       ['Fuentes mapeadas', formatCount(s.sourcesMapped)],
     ],
     warnings: s.warnings,
