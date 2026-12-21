@@ -23,7 +23,9 @@ function Question({ about: { username, owner, titles } }: { about: OtherLibrary 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const me = `@${username}`;
-  const them = owner ? `@${owner}` : 'la otra cuenta';
+  // An account made again keeps its name, but it is another one.
+  const namesake = owner === username;
+  const them = owner && !namesake ? `@${owner}` : 'la otra cuenta';
 
   const submit = async () => {
     if (!answer || busy) return;
@@ -50,7 +52,7 @@ function Question({ about: { username, owner, titles } }: { about: OtherLibrary 
       ]}
     >
       <p className="px-6 break-words">
-        Es de {owner ? them : 'otra cuenta'}
+        Es de {namesake ? `otra cuenta que también se llama ${me}` : owner ? them : 'otra cuenta'}
         {titles > 0 && ` y tiene ${formatCount(titles)} ${titles === 1 ? 'título' : 'títulos'}`}. ¿Qué quieres hacer ahora que has entrado como {me}?
       </p>
       <fieldset disabled={busy} className="mt-3 flex min-w-0 flex-col px-3">

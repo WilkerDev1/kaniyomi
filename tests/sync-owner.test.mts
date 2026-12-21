@@ -6,10 +6,11 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { S, Social, add, api, both, chaptersOf, cloud, done, g, later, migrate, read, runFullSync, settle, signIn, site, sync, tablesOf, titles, type Any, type Device } from './sync-harness.mts';
+import { M, S, Social, add, api, both, chaptersOf, cloud, done, g, later, migrate, read, runFullSync, settle, signIn, site, sync, tablesOf, titles, type Any, type Device } from './sync-harness.mts';
 
 cloud.records = true;
 const { getSyncState, settleLibrary } = await import('../src/views/settings/sync.tsx');
+const { createBackup } = await import('../src/views/settings/backups.ts');
 const open = () => 'abc'.split('').forEach((s) => site.set(s, chaptersOf(s, 40)));
 
 /* Just enough IndexedDB to keep the copies. */
@@ -102,7 +103,7 @@ test('«Usar solo lo de esta cuenta»: a copy is kept, this device has only its 
   assert.equal((await settleLibrary('replace')).ok, true);
   assert.deepEqual([titles(one), done(one, 'a'), done(one, 'c')], ['c', 0, 5]);
   assert.deepEqual(categories.get(one), []);
-  assert.deepEqual(copies.map((c) => [c.kind, c.entries]), [['auto', 1]]);
+  assert.deepEqual(copies.map((c) => [c.kind, c.entries]), [['switch', 1]]);
   assert.deepEqual([getSyncState().otherLibrary, getSyncState().asking], [null, false]);
   assert.deepEqual([S.readPendingOps().length, S.readTombstones().length], [0, 0]);
   await settle(one, two);
@@ -210,4 +211,61 @@ test('a device that last synced with 0.4.2, which did not write down whose libra
   one.storage.items.delete('kaniyomi:sync.owner');
   assert.equal((await tryToSync(one)).asked, true);
   assert.deepEqual([getSyncState().otherLibrary?.owner, titles(one), sizes('u2')], [undefined, 'a', [1, 5]]);
+});
+
+test('only history, which counts as an empty library: it is copied before it goes, and automatic copies do not push it out', async () => {
+  const [one] = await meeting();
+  await other('u1');
+  await api().removeFromLibrary('a::/m');
+  await other('u2');
+  assert.equal((await tryToSync(one)).asked, true);
+  assert.equal((await settleLibrary('replace')).ok, true);
+  assert.deepEqual(copies.map((c) => c.kind), ['switch']);
+  for (let i = 0; i < 5; i++) await createBackup('auto');
+  assert.equal(copies.filter((c) => c.kind === 'switch').length, 1);
+});
+
+test('the history is cleared while the question waits, and then joined: the account keeps its own', async () => {
+  const [one, two] = await meeting();
+  assert.equal((await tryToSync(one)).asked, true);
+  await read(one, 'c', 1, 2);
+  await api().deleteHistoryEntry('c::/m');
+  await api().clearHistory();
+  assert.equal((await settleLibrary('join')).ok, true);
+  await settle(one, two);
+  for (const d of [one, two]) assert.equal(done(d, 'c'), 5, d.name);
+});
+
+test('a title that was being migrated does not come back with the new library', async () => {
+  const [one] = await meeting();
+  one.use();
+  const [entry] = await api().getLibrary();
+  M.startMigration(M.subjectFromMedia({ id: entry.mediaId, ...entry }, entry));
+  assert.equal((await tryToSync(one)).asked, true);
+  assert.equal((await settleLibrary('replace')).ok, true);
+  assert.equal(M.migrationRequestStore.get(), null);
+});
+
+test('one single user is never asked: not after a session that 0.4.2 stored without its user', async () => {
+  const [one] = await meeting();
+  await other('u1');
+  one.use();
+  one.storage.items.delete('kaniyomi:sync.owner');
+  const marks = JSON.parse(one.storage.items.get('kaniyomi:sync.lastSync') as string);
+  one.storage.items.set('kaniyomi:sync.lastSync', JSON.stringify({ ...marks, 'https://sync.example|undefined': { library: Date.now(), history: Date.now() } }));
+  await sync(one);
+});
+
+test('no room to write down the answer: nothing goes up, and it can be asked again', async () => {
+  const [one] = await meeting();
+  one.storage.items.delete('kaniyomi:sync.log');
+  one.storage.items.set('kaniyomi:sync.owner', JSON.stringify({ account: Social.syncPeer()?.account.replace('u2', 'u1') }));
+  assert.equal((await tryToSync(one)).asked, true);
+  one.storage.quota = 0;
+  await assert.rejects(settleLibrary('join'), /espacio/);
+  assert.equal((await tryToSync(one)).asked, true);
+  assert.deepEqual(sizes('u2'), [1, 5]);
+  one.storage.quota = Infinity;
+  assert.equal((await settleLibrary('join')).ok, true);
+  assert.deepEqual(sizes('u2'), [2, 25]);
 });

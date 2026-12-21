@@ -9,7 +9,7 @@ import { loadBackupSourceNames, useBackupSourceNames } from '@/lib/migration';
 import { plainSentence, plainSentences, withReason } from '@/lib/plainErrors';
 import { formatCount, formatRelative } from '@/lib/format';
 import { formatBytes } from '@/views/DownloadsView';
-import { BACKUPS_EVENT, createBackup, dateStamp, deleteStoredBackup, downloadBlob, downloadText, listStoredBackups, restoreTachibk, type StoredBackup } from './backups';
+import { BACKUPS_EVENT, createBackup, dateStamp, deleteStoredBackup, downloadBlob, downloadText, listStoredBackups, restoreTachibk, type BackupKind, type StoredBackup } from './backups';
 import { BarButton, ConfirmDialog, Dialog, Disclosure, Row, Segmented, Spinner, TextButton } from './kit';
 import { EXPORT_CONTENTS, exportLogs } from './logExport';
 import { EXPORT_COLUMNS, EXPORT_MIME, exportLibrary, type ExportColumn, type ExportFormat } from './libraryExport';
@@ -307,6 +307,8 @@ function ResultDialog({ result, ctx, onClose }: { result: RestoreResult; ctx: Se
   );
 }
 
+const COPY_KIND: Record<BackupKind, string> = { auto: 'Automática', manual: 'Manual', switch: 'Al cambiar de cuenta' };
+
 function StoredCopies({ onRestore, onClose, ctx }: { onRestore: (b: StoredBackup) => void; onClose: () => void; ctx: SettingsCtx }) {
   const [copies, setCopies] = useState<StoredBackup[] | null>(null);
   const [removing, setRemoving] = useState<StoredBackup | null>(null);
@@ -322,7 +324,7 @@ function StoredCopies({ onRestore, onClose, ctx }: { onRestore: (b: StoredBackup
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
   return (
     <Dialog wide title="Copias guardadas" onClose={onClose} actions={<TextButton onClick={onClose}>Cerrar</TextButton>}>
-      <p className="pb-2">Se guardan dentro de la aplicación: las 4 últimas automáticas y las 2 últimas manuales. Descárgalas para conservarlas fuera de este dispositivo.</p>
+      <p className="pb-2">Se guardan dentro de la aplicación: las 4 últimas automáticas, las 2 últimas manuales y las 2 últimas hechas al cambiar de cuenta. Descárgalas para conservarlas fuera de este dispositivo.</p>
       {!copies ? (
         <div className="flex justify-center py-8">
           <Spinner />
@@ -336,7 +338,7 @@ function StoredCopies({ onRestore, onClose, ctx }: { onRestore: (b: StoredBackup
               <div className="flex min-w-0 flex-1 flex-col">
                 <span className="text-[16px] leading-6 text-[var(--md-on-surface)]">{new Date(b.createdAt).toLocaleString('es', { dateStyle: 'medium', timeStyle: 'short' })}</span>
                 <span className="text-[13px]">
-                  {b.kind === 'auto' ? 'Automática' : 'Manual'} · {b.entries === 1 ? '1 obra' : `${b.entries} obras`} · {formatBytes(b.size)}
+                  {COPY_KIND[b.kind]} · {b.entries === 1 ? '1 obra' : `${b.entries} obras`} · {formatBytes(b.size)}
                 </span>
               </div>
               <BarButton icon={History} size={20} label="Restaurar esta copia" onClick={() => onRestore(b)} />

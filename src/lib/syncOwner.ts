@@ -5,11 +5,13 @@
 import { rawApi } from '@/lib/api';
 import { getSession, mustBeSignedInAs, type SyncPeer } from '@/lib/socialClient';
 import { writeStored } from '@/lib/storage';
-import { BASELINE_KEY, SYNC_STORAGE_KEYS, changeTurn, forgetChanges, readTombstones, writeSyncStorage } from '@/lib/syncResolver';
+import { BASELINE_KEY, SYNC_STORAGE_KEYS, changeTurn, forgetChanges, queuePendingOps, readPendingOps, readTombstones, writeSyncStorage, type PendingOp } from '@/lib/syncResolver';
 
 const OWNER_KEY = 'kaniyomi:sync.owner';
 /** When each account last synced here: `{ [account]: { library?, history? } }`. */
 export const MARKS_KEY = 'kaniyomi:sync.lastSync';
+/** What was decided without asking (`addToLog`). */
+export const LOG_KEY = 'kaniyomi:sync.log';
 
 export interface LibraryOwner {
   account: string;
@@ -32,14 +34,22 @@ const userOf = (account: string) => account.slice(account.lastIndexOf('|') + 1);
 export function libraryOwner(): LibraryOwner | null {
   const owner = read<LibraryOwner>(OWNER_KEY);
   if (typeof owner?.account === 'string') return owner;
-  const [last] = Object.entries(marks()).sort(([, a], [, b]) => Math.max(b.library ?? 0, b.history ?? 0) - Math.max(a.library ?? 0, a.history ?? 0));
+  // `undefined`: 0.4.2 could keep a session without its user (`healSession`).
+  const [last] = Object.entries(marks())
+    .filter(([account]) => userOf(account) !== 'undefined')
+    .sort(([, a], [, b]) => Math.max(b.library ?? 0, b.history ?? 0) - Math.max(a.library ?? 0, a.history ?? 0));
   return last ? { account: last[0] } : null;
 }
 
-export function ownLibrary(peer: SyncPeer): void {
+/** Before anything of `peer` is mixed with what is here. Returns whether it is written down: without room it is tried again in the next round. */
+export function ownLibrary(peer: SyncPeer): boolean {
   const username = getSession()?.user.username;
   const owner = read<LibraryOwner>(OWNER_KEY);
-  if (owner?.account !== peer.account || owner.username !== username) writeStored(OWNER_KEY, { account: peer.account, username } satisfies LibraryOwner);
+  if (owner?.account === peer.account && owner.username === username) return true;
+  const next: LibraryOwner = { account: peer.account, username };
+  if (writeStored(OWNER_KEY, next)) return true;
+  writeStored(LOG_KEY, null); // it is shorter, and only information
+  return writeStored(OWNER_KEY, next);
 }
 
 /** The library here is of another account. Null when it is of `peer`, or when there is nothing to mix. */
@@ -64,14 +74,19 @@ function forgetSync(): void {
   forgetChanges();
 }
 
-/** What is here goes to `peer` too, with the next sync, which joins both as a first one does. */
+/** Of the queue, what only takes things away from the account. */
+const takesAway = (op: PendingOp, account: string) => op.account === account && (op.kind === 'progress-cleared' || op.kind === 'progress-reset');
+
+/** What is here goes to `peer` too, with the next sync, which joins both as a first one does: nothing is taken from either. */
 export function joinLibrary(peer: SyncPeer): void {
   mustBeSignedInAs(peer);
+  if (!ownLibrary(peer)) throw new Error('No queda espacio en este dispositivo para guardar la respuesta.');
   const { [peer.account]: _old, ...others } = marks();
   writeStored(MARKS_KEY, others);
   // What was removed without a session was not removed from this account.
   writeSyncStorage(SYNC_STORAGE_KEYS.tombstones, readTombstones().filter((t) => t.account));
-  ownLibrary(peer);
+  // «Borrar historial» while the question was waiting was about the history that is here, not about the one in the account.
+  queuePendingOps([], readPendingOps().filter((op) => takesAway(op, peer.account)));
 }
 
 /** Leaves the device without library, history or categories, for those of `peer`. Extensions, downloads and settings stay. */

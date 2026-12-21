@@ -7,7 +7,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DAY, Device, HOUR, OLD, S, Social, add, both, chaptersOf, cloud, done, g, later, migrate, now, range, read, runFullSync, settle, site, sync, titles, world, type Any } from './sync-harness.mts';
-import { parseRecord, resolveMigrations, type MigrationRecord } from '../src/lib/migrationRecords.ts';
+import { RECORD_LIMITS, fitRecord, parseRecord, resolveMigrations, type MigrationRecord } from '../src/lib/migrationRecords.ts';
 
 cloud.records = true;
 const { UPLOAD_LIMITS } = await import('../src/lib/syncUpload.ts');
@@ -155,4 +155,23 @@ test('records: 5 000 of them take a moment, and nothing invalid gets in', () => 
   assert.ok(performance.now() - from < 1_500, `${Math.round(performance.now() - from)} ms`);
   for (const bad of [null, 1, {}, rec('', 'a', 'b', 1), rec('1', 'a', 'a', 1), rec('1', 'a', 'b', NaN), rec('1', 'a', 'b'.repeat(3_000), 1), { ...rec('1', 'a', 'b', 1), at: '5' }]) assert.equal(parseRecord(bad), null);
   assert.deepEqual(parseRecord({ ...rec('1', 'a', 'b', 1), leave: ['progress', 'x'], after: [1, 'z'], entry: { title: 'only' }, other: 1 }), { ...rec('1', 'a', 'b', 1, ['z']), leave: ['progress'] });
+});
+
+test('a record is never longer than what the server takes: it loses what other devices can ask for', () => {
+  const long = (n: number, x = 'x') => x.repeat(n);
+  const make = (id: number, extra: number, title = 'Título'): MigrationRecord => ({
+    id: 'r', from: long(id, 'a'), to: long(id, 'b'), at: 1, after: Array.from({ length: 20 }, (_, i) => long(23) + (i % 10)),
+    entry: { sourceId: 'b', type: 'manga', url: long(id - 3, 'c'), title, thumbnailUrl: long(extra / 2), headers: { Cookie: long(extra / 2) } },
+  });
+  const size = (r: MigrationRecord) => JSON.stringify(r).length;
+  const small = make(100, 200);
+  assert.equal(fitRecord(small), small);
+  const codex = make(1_430, 3_800);
+  assert.ok(size(codex) > RECORD_LIMITS.chars);
+  const fitted = fitRecord(codex);
+  assert.ok(size(fitted) <= RECORD_LIMITS.chars);
+  assert.deepEqual([fitted.entry?.thumbnailUrl, fitted.entry?.headers, fitted.entry?.title], [undefined, codex.entry?.headers, 'Título']);
+  const huge = fitRecord(make(2_048, 4_000, long(2_000)));
+  assert.ok(size(huge) <= RECORD_LIMITS.chars);
+  assert.deepEqual([huge.entry, huge.after?.length, parseRecord(huge)?.to], [undefined, 20, huge.to]);
 });

@@ -58,6 +58,22 @@ export function parseRecord(v: unknown): MigrationRecord | null {
   };
 }
 
+/** What another device can do without, from the first to go: it asks for it when it opens the title. */
+const SPARE = [['thumbnailUrl', 'author', 'status'], ['headers'], ['sourceId', 'type', 'url', 'title']] as const;
+
+/** The record as the server takes it: a longer one would be refused there, and no device would hear of the migration. */
+export function fitRecord<R extends MigrationRecord>(record: R): R {
+  let { entry } = record;
+  const fits = () => JSON.stringify({ ...record, entry }).length <= RECORD_LIMITS.chars;
+  for (const fields of SPARE) {
+    if (!entry || fits()) break;
+    entry = fields[0] === 'sourceId' ? undefined : { ...entry, ...Object.fromEntries(fields.map((f) => [f, undefined])) };
+  }
+  if (entry === record.entry) return record;
+  const { entry: _entry, ...rest } = record;
+  return { ...rest, ...(entry ? { entry } : null) } as R;
+}
+
 /** One of each id, the first of them. */
 export function mergeRecords(...lists: ReadonlyArray<readonly MigrationRecord[]>): MigrationRecord[] {
   const byId = new Map<string, MigrationRecord>();

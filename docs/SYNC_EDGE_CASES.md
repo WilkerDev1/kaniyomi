@@ -230,8 +230,8 @@ Si el servidor exige una más alta (`KANIYOMI_MIN_SYNC_PROTOCOL`), responde `426
 
 **La biblioteca del dispositivo es de otra cuenta** (`syncOwner.ts`, `mustOwnLibrary`). La primera ronda de una cuenta se queda con la biblioteca que encuentra y lo anota en `kaniyomi:sync.owner`; con una versión anterior, la dueña es la última cuenta que sincronizó. Si entra otra, ninguna ronda llega a preguntar al servidor: la automática abre la pregunta una vez y «Sincronizar ahora» siempre. La misma persona desde otra dirección del servidor no cuenta como otra.
 
-- **Usar solo lo de esta cuenta**: comprueba que la nube responde, guarda una copia automática y vacía biblioteca, historial y categorías. Antes de quitar la primera obra olvida baseline, fechas, tombstones, cola y migraciones de todas las cuentas: el dispositivo queda como recién instalado, y si la app se cierra a medias nada de lo que falta parece quitado por el usuario.
-- **Unir las dos bibliotecas**: como una primera sincronización. Lo que se quitó sin sesión iniciada no se quita de la cuenta.
+- **Usar solo lo de esta cuenta**: comprueba que la nube responde, guarda una copia «Al cambiar de cuenta» (aparte de las automáticas, que no la desplazan) y vacía biblioteca, historial y categorías. Antes de quitar la primera obra olvida baseline, fechas, tombstones, cola y migraciones de todas las cuentas: el dispositivo queda como recién instalado, y si la app se cierra a medias nada de lo que falta parece quitado por el usuario.
+- **Unir las dos bibliotecas**: como una primera sincronización. Lo que se quitó sin sesión iniciada, o el historial borrado mientras esperaba la pregunta, no se quita de la cuenta.
 - Sin biblioteca ni historial no hay nada que mezclar, y no pregunta.
 
 **Una migración o una restauración.** Las que escriben en la base se turnan (`databaseTurn`, `changeTurn`):

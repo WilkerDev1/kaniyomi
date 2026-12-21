@@ -15,12 +15,12 @@ import { cn } from '@/lib/cn';
 import { connection } from '@/lib/connection';
 import { log } from '@/lib/diagnostics';
 import { formatCount, formatRelative, hostOf } from '@/lib/format';
-import { loadBackupSourceNames } from '@/lib/migration';
+import { closeMigration, loadBackupSourceNames } from '@/lib/migration';
 import { followMigrations, type FollowInput } from '@/lib/migrationFollow';
 import { logReconciled, startRunLog, statusOf, type RunLog } from '@/lib/runLog';
 import { isBackgroundCut, throughCuts } from '@/lib/sourceHealth';
 import { onStorageFailure, writeStored } from '@/lib/storage';
-import { MARKS_KEY, clearLibraryFor, joinLibrary, libraryOfAnother, ownLibrary } from '@/lib/syncOwner';
+import { LOG_KEY, MARKS_KEY, clearLibraryFor, joinLibrary, libraryOfAnother, ownLibrary } from '@/lib/syncOwner';
 import { cleanLibraryEntry, cleanProgressEntry, cleanRows, type LeftOutRow } from '@/lib/syncRows';
 import { OLD_SERVER_LIMITS, UPLOAD_LIMITS, uploadPlan } from '@/lib/syncUpload';
 import {
@@ -93,7 +93,6 @@ import { group, type ScreenDef, type SettingsCtx } from './model';
 /* ───────────── store ───────────── */
 
 const PREFS_KEY = 'kaniyomi:sync.prefs';
-const LOG_KEY = 'kaniyomi:sync.log';
 const TOKEN_KEY = 'kaniyomi:sync.suwayomiToken';
 
 export interface SyncPrefs {
@@ -442,7 +441,8 @@ export async function settleLibrary(how: 'replace' | 'join'): Promise<{ ok: bool
       if (how === 'join') return joinLibrary(peer);
       // Nothing is removed until it is known that there is something to put in its place, and a way back.
       await throughCuts(() => fetchSnapshot(peer));
-      await createBackup('auto');
+      await createBackup('switch');
+      closeMigration(); // it would bring titles that are gone to the new library
       await clearLibraryFor(peer);
     });
     lastSeen = null;

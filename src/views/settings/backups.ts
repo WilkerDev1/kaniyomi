@@ -13,7 +13,8 @@ import { setPreferences } from '@/lib/preferences';
 import { restoreLocal } from '@/lib/restoreLocal';
 import { noteRestore, restoreTurn } from '@/lib/syncResolver';
 
-export type BackupKind = 'auto' | 'manual';
+/** `switch`: what there was before the library of another account took its place. */
+export type BackupKind = 'auto' | 'manual' | 'switch';
 export interface StoredBackup {
   id: number;
   kind: BackupKind;
@@ -24,7 +25,7 @@ export interface StoredBackup {
   blob: Blob;
 }
 
-const MAX_KEPT: Record<BackupKind, number> = { auto: 4, manual: 2 };
+const MAX_KEPT: Record<BackupKind, number> = { auto: 4, manual: 2, switch: 2 };
 /** Fired on `window` when the stored copies change. */
 export const BACKUPS_EVENT = 'kaniyomi:backups-changed';
 

@@ -20,7 +20,7 @@ import type {
   ProgressEntry,
 } from '@shared/types';
 import { joinProgress } from './joinProgress';
-import { mergeRecords, parseRecord, recordsAbout, resolveMigrations, type LeftOut, type MigrationRecord } from './migrationRecords';
+import { fitRecord, mergeRecords, parseRecord, recordsAbout, resolveMigrations, type LeftOut, type MigrationRecord } from './migrationRecords';
 import { writeRaw } from './storage';
 import { cleanLibraryEntry, cleanProgressEntry } from './syncRows';
 
@@ -1653,7 +1653,7 @@ export function noteMigration(record: Omit<MigrationRecord, 'after'>, account = 
   const book = recordBook();
   const mine = book[account] ?? [];
   const after = recordsAbout([...mine, ...(account ? (book[''] ?? []) : [])], [record.from, record.to]);
-  const list: StoredRecord[] = [...mine, { ...record, ...(after.length ? { after } : null) }];
+  const list: StoredRecord[] = [...mine, fitRecord<StoredRecord>({ ...record, ...(after.length ? { after } : null) })];
   book[account] = account ? list : newest(list, MAX_UNOWNED_RECORDS);
   writeSyncStorage(SYNC_STORAGE_KEYS.migrations, book);
   return !memory.has(SYNC_STORAGE_KEYS.migrations);
