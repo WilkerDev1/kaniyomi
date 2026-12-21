@@ -784,3 +784,18 @@ test('three devices in any order, with sources that come and go: they end the sa
     }
   }
 });
+
+test('what another device read in a source whose volumes start again does not go to a wrong chapter (Codex)', async () => {
+  const [one, two] = await both();
+  site.set('b', chaptersOf('b', 40));
+  site.set('a', [1, 2].flatMap((v) => range(1, 8).map((n) => ({ ...chaptersOf('a', 8)[n - 1], url: `/a/${v}/${n}`, name: `Tomo ${v} Capítulo ${n}` }))));
+  for (const d of [one, two]) d.db.progress.clear();
+  for (const t of [cloud.progress]) t.clear();
+  await migrate(one, 'a', 'b');
+  await sync(one);
+  two.use();
+  const it = item('a');
+  await rawApi().saveProgress({ mediaId: it.id, sourceId: 'a', type: 'manga', mediaTitle: it.title, mediaUrl: it.url, itemUrl: '/a/2/3', itemName: 'Tomo 2 Capítulo 3', itemNumber: 3, position: 0, total: 20, completed: true, updatedAt: Date.now() } as Any);
+  await settle(two, one);
+  assert.deepEqual([titles(two), done(two, 'b'), done(two, 'a')], ['b', 0, 1], 'it stays in the history of the old one');
+});

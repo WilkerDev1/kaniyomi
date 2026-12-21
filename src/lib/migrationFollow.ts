@@ -13,7 +13,7 @@ import { isSignedInAs, type SyncPeer } from '@/lib/socialClient';
 import { copyChapterBookmarks, getBookmarks, removeChapterBookmarks } from '@/lib/bookmarks';
 import { log } from '@/lib/diagnostics';
 import { betweenMigrations, carriedOps, carriesProgress, clearCarriedHistory, copyReaderSettings, gated, withDeadline } from '@/lib/migration';
-import { mapChapterUrls, mapChapters } from '@/lib/migrationMatch';
+import { mapChapterUrls, mapChapters, needsOldList } from '@/lib/migrationMatch';
 import { writeStored } from '@/lib/storage';
 import { queuePendingOps, type FollowMigration, type PendingOp, type SyncReconcileResult } from '@/lib/syncResolver';
 import { bindingsFor, copyTrackerBindings, removeTrackerBindings } from '@/lib/trackerStore';
@@ -99,10 +99,11 @@ export async function followMigrations({ follow, withProgress, extensions, sourc
       log.warn('migration', 'migration.follow_waits', 'La nueva fuente no dio sus capítulos: lo leído en el título anterior espera', { 'media.id': to.mediaId, 'media.title': to.title, 'source.id': source, count: rows.length }, err);
       return postpone('failed');
     }
-    // A bookmark is only an address: unless that chapter was read, the old source has to say which one it is.
+    // A bookmark is only an address: unless that chapter was read, the old source has to say which one it is. Also what
+    // the number of a chapter means, when its volumes may start again (`needsOldList`).
     const cut = from.lastIndexOf('::');
     const oldSource = from.slice(0, cut);
-    const unknown = marks.some((url) => !rows.some((p) => p.itemUrl === url));
+    const unknown = marks.some((url) => !rows.some((p) => p.itemUrl === url)) || needsOldList(rows, chapters);
     const old = unknown && installed.has(oldSource) ? await list(oldSource, from.slice(cut + 2)).catch((): ChapterOrEpisode[] => []) : [];
 
     if (!isSignedInAs(peer)) return;
