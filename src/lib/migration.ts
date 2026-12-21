@@ -15,6 +15,7 @@
 import { useSyncExternalStore } from 'react';
 import type { ChapterOrEpisode, ExtensionMeta, LibraryEntry, MediaItem, MediaType, ProgressEntry } from '@shared/types';
 import { api, errorMessage, rawApi, sourceContext, syncAccount } from '@/lib/api';
+import { withReason } from '@/lib/plainErrors';
 import { copyChapterBookmarks, getBookmarks, removeChapterBookmarks } from '@/lib/bookmarks';
 import { log } from '@/lib/diagnostics';
 import { hostGate, sourceHealth } from '@/lib/sourceHealth';
@@ -632,7 +633,7 @@ async function writeMigration(plan: MigrationPlan, flags: MigrationFlags, mode: 
       return job();
     } catch (err) {
       log.error('migration', 'migration.step_failed', what, { 'media.id': subject.mediaId, 'media.title': subject.title }, err);
-      warnings.push(`${what}: ${errorMessage(err)}`);
+      warnings.push(withReason(what, err));
       return fallback;
     }
   };
@@ -650,8 +651,9 @@ async function writeMigration(plan: MigrationPlan, flags: MigrationFlags, mode: 
       try {
         await api().removeFromLibrary(subject.mediaId);
         oldRemoved = true;
-      } catch (err) {
-        warnings.push(`«${subject.title}» sigue en la biblioteca: ${errorMessage(err)}`);
+      } catch {
+        // `api()` has logged why.
+        warnings.push('El título anterior sigue en tu biblioteca: no se pudo quitar. Puedes quitarlo a mano');
       }
     }
     // The old title stays whole if it could not leave the library: it is then a copy.
@@ -661,13 +663,13 @@ async function writeMigration(plan: MigrationPlan, flags: MigrationFlags, mode: 
       if (carried.size) {
         const { failure, stored } = await clearCarriedHistory(subject.mediaId, progress, carried);
         queued = stored;
-        if (failure) warnings.push(`El historial del título anterior no se pudo limpiar: ${failure}`);
+        if (failure) warnings.push(withReason('El historial del título anterior no se pudo limpiar', failure));
       }
       if (flags.deleteDownloads && plan.downloadIds.length) {
         try {
           await api().clearDownloads('all', subject.mediaId, plan.downloadIds);
         } catch (err) {
-          warnings.push(`No se borraron las descargas: ${errorMessage(err)}`);
+          warnings.push(withReason('No se borraron las descargas', err));
         }
       }
     }
@@ -688,9 +690,9 @@ async function writeMigration(plan: MigrationPlan, flags: MigrationFlags, mode: 
   if (mode === 'migrate' && flags.progress && left.length) {
     const missing = left.filter((p) => !mapping.urlMap.has(p.itemUrl)).length;
     const where = oldRemoved ? 'solo queda en el Historial' : 'sigue en el título anterior';
-    if (missing) warnings.push(`${readItems(target.type, missing)} no ${missing === 1 ? 'está' : 'están'} en la nueva fuente. Su progreso ${where}`);
+    if (missing) warnings.push(`${progressItems(target.type, missing)} no ${missing === 1 ? 'está' : 'están'} en la nueva fuente. Su progreso ${where}`);
     const refused = left.length - missing;
-    if (refused) warnings.push(`${readItems(target.type, refused)} ya ${refused === 1 ? 'tenía' : 'tenían'} otro progreso en el nuevo título. El anterior ${where}`);
+    if (refused) warnings.push(`${progressItems(target.type, refused)} ya ${refused === 1 ? 'tenía' : 'tenían'} otro progreso en el nuevo título. El anterior ${where}`);
   }
 
   return {
@@ -754,14 +756,15 @@ export function countItems(type: MediaType, n: number): string {
   return `${n} ${type === 'anime' ? (n === 1 ? 'episodio' : 'episodios') : n === 1 ? 'capítulo' : 'capítulos'}`;
 }
 
-/** «1 capítulo leído», «3 episodios vistos». */
-export function readItems(type: MediaType, n: number): string {
-  return `${countItems(type, n)} ${type === 'anime' ? (n === 1 ? 'visto' : 'vistos') : n === 1 ? 'leído' : 'leídos'}`;
-}
+/** «3 capítulos con progreso»: read, or started. «Leído hasta el 12» may go with 13 of them. */
+export const progressItems = (type: MediaType, n: number): string => `${countItems(type, n)} con progreso`;
+
+/** The new title is there, but the old one could not leave the library. */
+export const isKept = (o: Pick<MigrationOutcome, 'mode' | 'oldRemoved'>): boolean => o.mode === 'migrate' && !o.oldRemoved;
 
 /** Whether the outcome needs a second look: a warning, or a migration that left the old title in place. */
 export function hasWarnings(o: Pick<MigrationOutcome, 'mode' | 'oldRemoved' | 'warnings'>): boolean {
-  return o.warnings.length > 0 || (o.mode === 'migrate' && !o.oldRemoved);
+  return o.warnings.length > 0 || isKept(o);
 }
 
 /** «a, b y c». */
@@ -775,7 +778,7 @@ export function describeOutcome(o: MigrationOutcome, sourceName: string): string
   if (o.bookmarks) parts.push(o.bookmarks === 1 ? '1 marcador' : `${o.bookmarks} marcadores`);
   const carriedWith = parts.length ? ` con ${listed(parts)}` : '';
   const warning = o.warnings.length ? `. ${o.warnings.join('. ')}` : '';
-  if (o.mode === 'migrate' && !o.oldRemoved) {
+  if (isKept(o)) {
     // The new title was added, but the old one is still there: say so instead of «migrado».
     return `«${o.target.title}» añadido desde ${sourceName}${carriedWith}, pero el título anterior no se quitó${warning}`;
   }
@@ -824,7 +827,7 @@ export const missingOf = (c: Coverage): number => c.total - c.covered;
 export function reviewReason({ subject, match }: { subject: MigrationSubject; match: MatchResult | null }, carriesProgress: boolean): string | null {
   if (!match) return null;
   const { covered, total } = match.coverage;
-  if (carriesProgress && covered < total) return `${covered} de ${readItems(subject.type, total)} ${covered === 1 ? 'está' : 'están'} aquí`;
+  if (carriesProgress && covered < total) return `${covered} de ${progressItems(subject.type, total)} ${covered === 1 ? 'está' : 'están'} aquí`;
   return match.score < CONFIDENT_MATCH ? 'El título no coincide del todo' : null;
 }
 

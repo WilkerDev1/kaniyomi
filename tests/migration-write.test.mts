@@ -262,7 +262,7 @@ test('apply: a write the database refuses keeps the old row (EC-1, EC-3)', async
   // Chapter 2 is further in the new title: carried. Chapter 1's finished mark is not: it stays.
   assert.deepEqual((await api.getProgressForMedia('old::/m')).map((p) => p.itemUrl), ['/c/1']);
   assert.doesNotMatch(M.describeOutcome(outcome, 'Nueva'), /el progreso de/);
-  assert.deepEqual(outcome.warnings, ['1 capítulo leído ya tenía otro progreso en el nuevo título. El anterior solo queda en el Historial']);
+  assert.deepEqual(outcome.warnings, ['1 capítulo con progreso ya tenía otro progreso en el nuevo título. El anterior solo queda en el Historial']);
 });
 
 test('apply: the same pair tapped twice runs once (P-2)', async () => {
@@ -291,7 +291,9 @@ test('apply: an old title that cannot leave the library is not stripped (EC-20)'
   try {
     const outcome = await M.applyMigration(plan, M.DEFAULT_FLAGS, 'migrate');
     assert.equal(outcome.oldRemoved, false);
-    assert.ok(outcome.warnings.some((w) => w.includes('disco lleno')));
+    assert.deepEqual(outcome.warnings.filter((w) => w.includes('sigue en tu biblioteca')).length, 1);
+    assert.ok(!outcome.warnings.some((w) => w.includes('disco lleno')), 'why goes to the logs');
+    assert.equal(M.isKept(outcome), true);
     // Its progress was not deleted: it is now a copy.
     assert.equal((await api.getProgressForMedia('old::/m')).filter((p) => p.itemUrl === '/c/1').length, 1);
     assert.match(M.describeOutcome(outcome, 'Nueva'), /el título anterior no se quitó/);
@@ -508,7 +510,7 @@ test('no source has what was read: the best one is offered, short of coverage', 
     assert.equal(match?.source.id, 'n2');
     assert.deepEqual(match?.coverage, { covered: 3, total: 13 });
     // This is what sends the row to review and leaves it out of «Migrar N».
-    assert.equal(M.reviewReason({ subject, match }, true), '3 de 13 capítulos leídos están aquí');
+    assert.equal(M.reviewReason({ subject, match }, true), '3 de 13 capítulos con progreso están aquí');
     assert.equal(M.reviewReason({ subject, match }, false), null);
     assert.equal(M.isIncluded({ subject, match }, true), false);
     assert.equal(M.isIncluded({ subject, match, accepted: true }, true), true);
@@ -613,7 +615,7 @@ test('apply: progress left behind is a warning when migrating, and its rows stay
   const outcome = await M.applyMigration({ ...plan, target: again }, M.DEFAULT_FLAGS, 'migrate');
   assert.equal(outcome.leftBehind, 2);
   assert.equal(M.hasWarnings(outcome), true);
-  assert.deepEqual(outcome.warnings, ['2 capítulos leídos no están en la nueva fuente. Su progreso solo queda en el Historial']);
+  assert.deepEqual(outcome.warnings, ['2 capítulos con progreso no están en la nueva fuente. Su progreso solo queda en el Historial']);
   // True to the text: the rows are still there, under the old id.
   assert.deepEqual((await api.getProgressForMedia('old::/m')).map((p) => p.itemUrl).sort(), ['/c/50', '/c/51', '/c/51-b']);
   assert.ok((await api.getHistory(1000)).some((p) => p.mediaId === 'old::/m'));

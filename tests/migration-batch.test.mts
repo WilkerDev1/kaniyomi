@@ -304,14 +304,37 @@ test('filters: each row in one group; one included while reviewing stays under �
     row({ subject: id('empty'), noChapters: true }),
     row({ subject: id('queued'), status: 'queued' }),
   ];
-  assert.deepEqual(B.tally(rows, true), { pending: 1, ready: 2, review: 1, noAnswer: 2, noMatch: 2 });
+  assert.deepEqual(B.tally(rows, true), { pending: 1, ready: 2, review: 1, noAnswer: 1, notSearched: 1, noMatch: 2 });
   const shown = (f: Parameters<typeof B.filterRows>[1], progress = true) => B.filterRows(rows, f, progress).map((r) => r.subject.mediaId);
   assert.deepEqual(shown('review'), ['review', 'accepted']);
-  assert.deepEqual(shown('noAnswer'), ['failed', 'stopped']);
+  assert.deepEqual(shown('noAnswer'), ['failed']);
+  assert.deepEqual(shown('notSearched'), ['stopped']);
   assert.deepEqual(shown('noMatch'), ['none', 'empty']);
   assert.equal(shown('all').length, 8);
   // Without «Progreso» what is missing does not matter.
   assert.deepEqual(shown('review', false), []);
+});
+
+test('«Detener»: what was never searched is told apart from what had no answer', () => {
+  const failed = row({ failures: [fail('a')] });
+  const stopped = row({ stopped: true });
+  const notice = (...rows: ReturnType<typeof row>[]) => B.pendingNotice(rows, true);
+  assert.deepEqual(notice(stopped, stopped, stopped), { text: '3 títulos sin buscar.', action: 'Buscar', count: 3 });
+  assert.deepEqual(notice(failed), { text: 'A 1 título le falta la respuesta de alguna fuente.', action: 'Reintentar', count: 1 });
+  assert.deepEqual(notice(failed, failed, stopped), { text: 'A 2 títulos les falta la respuesta de alguna fuente. Otro sin buscar.', action: 'Reintentar', count: 3 });
+  assert.equal(notice(row({}), row({ match: found('a') })), null);
+  // Found in one source, with a better one still to answer: it is an answer missing, never «sin buscar».
+  assert.match(notice(row({ match: found('a'), failures: [fail('b')], stopped: true }))!.text, /falta la respuesta/);
+});
+
+test('end summary: a title whose old copy stayed is not counted as migrated', () => {
+  const end = (over: object) => B.endSummary({ mode: 'migrate', ok: 0, kept: 0, warned: 0, failed: 0, review: 0, left: 0, ...over });
+  assert.equal(end({ ok: 2 }).text, '2 títulos migrados');
+  assert.deepEqual(end({ ok: 3, kept: 1, warned: 1 }), { title: 'Migrado con avisos', text: '2 títulos migrados · 1 añadido sin quitar el anterior · 1 con avisos' });
+  assert.deepEqual(end({ ok: 1, kept: 1 }), { title: 'Migración incompleta', text: '1 título añadido sin quitar el anterior' });
+  assert.equal(end({ ok: 2, kept: 2, failed: 1 }).text, '2 títulos añadidos sin quitar el anterior · 1 con error');
+  assert.equal(end({ failed: 2, review: 1, left: 4 }).text, 'Ningún título migrado · 2 con error · 1 por revisar · 4 sin hacer');
+  assert.deepEqual(end({ mode: 'copy', ok: 1, warned: 1 }), { title: 'Copiado con avisos', text: '1 título copiado · 1 con avisos' });
 });
 
 test('R2-11: progress is announced three times at most, and never for a short list', () => {
@@ -372,7 +395,7 @@ test('a title of the list picked by hand waits for «Incluir»', () => {
     assert.deepEqual(B.filterRows([picked, row({ match: found('c') })], 'review', carries), [picked]);
   }
   assert.equal(B.reviewOf(row({ match: found('b', { covered: 1 }), inList: true }), true), 'También está en esta lista');
-  assert.equal(B.reviewOf(row({ match: found('c', { covered: 1 }) }), true), '1 de 3 capítulos leídos está aquí');
+  assert.equal(B.reviewOf(row({ match: found('c', { covered: 1 }) }), true), '1 de 3 capítulos con progreso está aquí');
   assert.equal(B.reviewOf(row({ match: null, inList: true }), true), null);
 });
 

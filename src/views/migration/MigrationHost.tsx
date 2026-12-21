@@ -6,7 +6,9 @@
  */
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useApp, type DetailTarget } from '@/context/AppContext';
+import { handleSystemBack } from '@/lib/backHandler';
 import { cn } from '@/lib/cn';
+import { isTypingTarget } from '@/lib/hooks';
 import { closeMigration, migrationPreviewStore, migrationRequestStore, useMigrationStore, type MigrationOutcome, type MigrationRequest } from '@/lib/migration';
 import { MigrationSearchScreen } from './SearchScreen';
 import { BatchMigrationScreen } from './BatchScreen';
@@ -71,6 +73,20 @@ export function MigrationHost() {
   useEffect(() => {
     if (!request) underneath.current = null;
   }, [request]);
+
+  // Escape is Back here: it closes the topmost thing only (a menu, «Fuentes y prioridad», the settings). On `document`,
+  // before the shortcut of `TopBar`, which would close the detail screen underneath. Dialogs take it before.
+  useEffect(() => {
+    if (!request || previewing) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || isTypingTarget(e.target) || document.querySelector('dialog[open]')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      handleSystemBack();
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [request, previewing]);
 
   /*
    * Enter: slides in from the right. Exit: the last request stays on screen, inert, while it

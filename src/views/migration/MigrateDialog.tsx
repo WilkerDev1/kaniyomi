@@ -9,18 +9,20 @@ import type { ChapterOrEpisode, ExtensionMeta, MediaItem, MediaType } from '@sha
 import { useApp } from '@/context/AppContext';
 import { api } from '@/lib/api';
 import { cn } from '@/lib/cn';
+import { endSummary } from '@/lib/migrationBatch';
 import {
   CONFIDENT_MATCH,
   SAME_TITLE,
   applyMigration,
   countChapters,
   describeOutcome,
-  errorMessage,
   hasWarnings,
+  isKept,
   migrationFlagsStore,
   missingOf,
   planMigration,
   previewFromMigration,
+  progressItems,
   titleSimilarity,
   useMigrationStore,
   type MigrationFlags,
@@ -29,11 +31,12 @@ import {
   type MigrationPlan,
   type MigrationSubject,
 } from '@/lib/migration';
+import { plainReason, plainSentence } from '@/lib/plainErrors';
 import { Cover } from '@/components/Cover';
 import { m3Ripple } from '@/components/m3';
 import { Skeleton } from '@/components/ui';
 import { CooldownCard, M3Button, M3Dialog, langName } from '../ExtensionsView';
-import { LinearProgress, Notice, doneWord, itemsNoun, progressGap, progressItems, recordMigrated } from './common';
+import { LinearProgress, Notice, doneWord, itemsNoun, progressGap, recordMigrated } from './common';
 
 function Check3({ checked, onChange, label, hint, disabled }: { checked: boolean; onChange: (v: boolean) => void; label: string; hint?: string; disabled?: boolean }) {
   return (
@@ -180,7 +183,7 @@ export function MigrateDialog({
     // «Reintentar» reads them again: what the screen had may be what failed.
     planMigration(subject, item, ctrl.signal, { chapters: attempt === 0 ? (known.current ?? undefined) : undefined })
       .then((p) => !ctrl.signal.aborted && setPlan(p))
-      .catch((err) => !ctrl.signal.aborted && setError(errorMessage(err)));
+      .catch((err) => !ctrl.signal.aborted && setError(plainSentence(err, 'vuelve a intentarlo en unos minutos')));
     return () => ctrl.abort();
   }, [subject, item, same, attempt]);
 
@@ -200,14 +203,16 @@ export function MigrateDialog({
     const { covered, total } = mapping.coverage;
     const lines: string[] = [];
     const count = countChapters(chapters);
-    lines.push(`${count} ${itemsNoun(kind, count)}${mapping.lastRead >= 0 ? ` · ${doneWord(kind)} hasta el ${mapping.lastRead}` : ''}`);
+    // What the new source has first, and apart what the user has read: one may be past the other.
+    lines.push(`${source.name} tiene ${count} ${itemsNoun(kind, count)}`);
     // What is missing goes in the notice below.
     if (total && covered === total) lines.push(total === 1 ? `Tiene tu ${itemsNoun(kind, 1)} con progreso` : `Tiene tus ${progressItems(kind, total)}`);
+    if (mapping.lastRead >= 0) lines.push(`Has ${doneWord(kind)} hasta el ${mapping.lastRead}`);
     // Several uploads of one chapter are one chapter.
     const n = countChapters(mapping.moves.filter((m) => !m.from).map((m) => m.to));
     if (n) lines.push(n === 1 ? `También se marca como ${doneWord(kind)} 1 ${itemsNoun(kind, 1)} anterior` : `También se marcan como ${doneWord(kind, n)} ${n} ${itemsNoun(kind, n)} anteriores`);
     return lines;
-  }, [plan, kind]);
+  }, [plan, kind, source.name]);
 
   /** Chapters with progress that the new title does not have. */
   const missing = plan ? missingOf(plan.mapping.coverage) : 0;
@@ -225,12 +230,9 @@ export function MigrateDialog({
         onDone(outcome);
       }
     } catch (err) {
-      toast(
-        mode === 'migrate'
-          ? `No se completó la migración; «${subject.title}» sigue en tu biblioteca. ${errorMessage(err)}`
-          : `No se completó la copia. ${errorMessage(err)}`,
-        'error',
-      );
+      const reason = plainReason(err);
+      const what = mode === 'migrate' ? `No se completó la migración; «${subject.title}» sigue en tu biblioteca` : 'No se completó la copia';
+      toast(reason ? `${what}. ${plainSentence(err, '')}` : what, 'error');
       setRunning(null);
     } finally {
       bumpData();
@@ -249,7 +251,7 @@ export function MigrateDialog({
     <M3Dialog
       open={!hidden}
       onClose={close}
-      title={finished ? `${finished.mode === 'copy' ? 'Copiado' : 'Migrado'} con avisos` : `${running?.mode === 'copy' ? 'Copiar' : 'Migrar'} a ${source.name}`}
+      title={finished ? endSummary({ mode: finished.mode, ok: 1, kept: isKept(finished) ? 1 : 0, warned: 0, failed: 0, review: 0, left: 0 }).title : `${running?.mode === 'copy' ? 'Copiar' : 'Migrar'} a ${source.name}`}
       actions={
         finished ? (
           <M3Button variant="filled" onClick={() => onDone(finished)} label={`Continuar y abrir «${finished.target.title}»`}>
@@ -260,7 +262,7 @@ export function MigrateDialog({
             <p role="status" aria-live="polite" className="flex items-center justify-between text-[14px] text-(--md-on-surface-variant) tabular-nums">
               <span>{verb}…</span>
               <span>
-                {Math.min(running.done, running.total)}/{running.total}
+                {Math.min(running.done, running.total)} de {running.total}
               </span>
             </p>
             <LinearProgress value={pct} label={`${verb} «${subject.title}»`} />
@@ -283,8 +285,7 @@ export function MigrateDialog({
       {finished ? (
         <div ref={progressRef} tabIndex={-1} className="flex flex-col gap-3 pb-2 outline-none">
           <p className="text-[15px] text-(--md-on-surface)">
-            «{finished.target.title}» ya está en {source.name}
-            {finished.mode === 'migrate' && !finished.oldRemoved ? ', pero el título anterior sigue en tu biblioteca.' : '.'}
+            «{finished.target.title}» ya está en tu biblioteca, desde {source.name}.
           </p>
           {finished.warnings.map((w) => (
             <Notice key={w} tone="warning">

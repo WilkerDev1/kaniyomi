@@ -375,7 +375,7 @@ export function MigrationSearchScreen({
               </M3Chip>
             )}
             <span aria-hidden className="ml-auto truncate text-[13px] text-(--md-on-surface-variant) tabular-nums">
-              {searching ? `Buscando… ${answered}/${sources.length}` : unanswered ? '' : `${withHits} de ${sources.length} con resultados`}
+              {searching ? `Buscando… ${answered} de ${sources.length}` : unanswered ? '' : `${withHits} de ${sources.length} con resultados`}
             </span>
           </div>
         )}

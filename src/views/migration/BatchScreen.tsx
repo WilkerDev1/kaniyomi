@@ -9,25 +9,28 @@
  * Rendered full-screen by `MigrationHost`, which hides it (keeping it mounted) while a title is
  * previewed with `previewFromMigration`; `active` is then false so Back goes to the preview.
  */
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
+import { Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { ArrowRight, ArrowRightLeft, Check, CheckCheck, ChevronDown, CircleAlert, ChevronRight, ChevronUp, Copy, EllipsisVertical, GripVertical, Gauge, Hourglass, Languages, ListOrdered, Pin, RotateCcw, Search, SearchX, Settings2, Trash2, TriangleAlert, WifiOff, X, type LucideIcon } from 'lucide-react';
 import type { ChapterOrEpisode, ExtensionMeta, MediaItem, MediaType } from '@shared/types';
 import { useApp } from '@/context/AppContext';
 import { api } from '@/lib/api';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { cn } from '@/lib/cn';
+import { placeMenu } from '@/lib/menuPlacement';
+import { plainSentence, withReason } from '@/lib/plainErrors';
 import { usePreference } from '@/lib/preferences';
 import {
   CONFIDENT_MATCH,
   SAME_TITLE,
   applyMigration,
   describeOutcome,
-  errorMessage,
   findMatch,
   freshChapters,
   gated,
   hasNewChapters,
   hasWarnings,
+  isKept,
   lastReadNumber,
   listed,
   losesMore,
@@ -55,6 +58,7 @@ import {
   betterMatch,
   canRetry,
   createBatchQueue,
+  endSummary,
   endsByItself,
   explained,
   failureOf,
@@ -63,6 +67,7 @@ import {
   groupOf,
   holdOf,
   isInList,
+  pendingNotice,
   reviewOf,
   searchAgain,
   tally,
@@ -310,7 +315,7 @@ function BatchConfig({ subjects, active, onClose, onStart }: { subjects: Migrati
                         </span>
                         <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                           <span className="text-[16px] leading-6">{types.length > 1 ? `Fuentes de ${typeNoun(type)}` : 'Fuentes y prioridad'}</span>
-                          <span className={cn('truncate text-[13px]', on ? 'text-(--md-on-surface-variant)' : 'text-(--md-error)')}>
+                          <span className={cn('line-clamp-2 text-[13px]', on ? 'text-(--md-on-surface-variant)' : 'text-(--md-error)')}>
                             {on ? `${on} de ${all.length} · ${prefs.order.length ? 'orden personalizado' : 'orden por defecto'}` : 'Ninguna seleccionada'}
                           </span>
                         </span>
@@ -333,7 +338,7 @@ function BatchConfig({ subjects, active, onClose, onStart }: { subjects: Migrati
               >
                 <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                   <span className="text-[16px] leading-6">Más opciones</span>
-                  <span className="truncate text-[13px] text-(--md-on-surface-variant)">{advanced.length ? advanced.join(' · ') : 'Búsqueda, filtros y descargas'}</span>
+                  <span className="line-clamp-2 text-[13px] text-(--md-on-surface-variant)">{advanced.length ? advanced.join(' · ') : 'Búsqueda, filtros y descargas'}</span>
                 </span>
                 <ChevronDown size={20} aria-hidden className={cn('m3-spring shrink-0 text-(--md-on-surface-variant) transition-[rotate]', moreOpen && 'rotate-180')} />
               </button>
@@ -624,8 +629,8 @@ interface Run {
   stopping: boolean;
   /** Done, and these need reading: the dialog stays until «Cerrar». */
   warned?: Warned[];
-  /** What the summary says, with `warned`. */
-  summary?: string;
+  /** What the end says, with `warned`. */
+  summary?: { title: string; text: string };
 }
 
 function BatchList({ subjects, settings, active, onClose }: { subjects: MigrationSubject[]; settings: RunSettings; active: boolean; onClose: () => void }) {
@@ -735,6 +740,7 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
         const failedNow = new Map<string, SourceFailure>();
         let match: MatchResult | null = null;
         let error: string | undefined;
+        let cause: unknown;
         try {
           match = await findMatch(subject, sources, {
             deep: settings.deep,
@@ -749,7 +755,10 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
           });
         } catch (err) {
           // With every source failed, `failures` already says it, and which.
-          if (failedNow.size < sources.length) error = errorMessage(err);
+          if (failedNow.size < sources.length) {
+            error = plainSentence(err, 'no se pudo terminar la búsqueda').slice(0, -1);
+            cause = err;
+          }
         }
         if (signal.aborted || !live) return 'cancelled';
         // The chapters that could be read are an answer, even if another result of that source failed.
@@ -760,7 +769,7 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
         const choosing = () => manualOpen.current === id || manualIds.current.has(id);
         const settle = () => {
           partial.current.delete(id);
-          if (!match && (failures.length || error)) logUnanswered(subject, failures, error);
+          if (!match && (failures.length || error)) logUnanswered(subject, failures, cause);
           patch(id, (r) => {
             const best = betterMatch(r.match, match, priority.get(subject.type) ?? [], settings.preferMoreChapters);
             return { status: 'done', match: best, accepted: best === r.match && r.accepted, failures, error, searchingIn: undefined };
@@ -849,15 +858,15 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
   }, []);
 
   /** Each source already logs why it failed; this says which title was left without an answer. */
-  const logUnanswered = (subject: MigrationSubject, failures: readonly SourceFailure[], error?: string) =>
+  const logUnanswered = (subject: MigrationSubject, failures: readonly SourceFailure[], err?: unknown) =>
     searchLog.current?.run.warn('migration.no_answer', 'Un título se quedó sin respuesta de las fuentes', {
       'media.id': subject.mediaId,
       'media.title': subject.title,
       step: 'search',
       count: failures.length,
-      reason: error ?? [...new Set(failures.map((f) => f.kind))].join(', '),
+      reason: [...new Set(failures.map((f) => f.kind))].join(', ') || undefined,
       stats: Object.fromEntries(failures.map((f) => [f.id, f.kind])),
-    });
+    }, err);
 
   /** Ends the search of these rows as they are: found, without an answer from the sources still missing, or never searched. */
   const closeOff = (ids: Iterable<string>) => {
@@ -951,11 +960,17 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
     return plan;
   };
 
+  /** For «Ya se ha migrado…» on leaving. One whose old title stayed is a copy. */
+  const countApplied = (o: MigrationOutcome) => {
+    const as: MigrationMode = isKept(o) ? 'copy' : o.mode;
+    setApplied((n) => ({ ...n, [as]: n[as] + 1 }));
+  };
+
   const migrateOne = async (row: Row, mode: MigrationMode) => {
     const match = row.match;
     if (!match) return;
     const id = row.subject.mediaId;
-    patch(id, { busy: true, error: undefined });
+    patch(id, { busy: mode, error: undefined });
     const controller = new AbortController();
     controllers.current.set(`apply:${id}`, controller);
     try {
@@ -968,19 +983,21 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
       }
       const outcome = await applyMigration(plan, migrationFlagsStore.get(), mode);
       reported.current = true;
-      setApplied((n) => ({ ...n, [mode]: n[mode] + 1 }));
+      countApplied(outcome);
       await recordMigrated([{ outcome, chapters: plan.chapters }]);
       if (hasWarnings(outcome) && mounted.current) {
         // Read in the dialog, which waits for «Cerrar».
-        setRun({ mode, index: 1, total: 1, title: row.subject.title, stopping: false, warned: [{ title: row.subject.title, lines: describeWarnings(outcome) }], summary: doneText(1, mode) });
+        const kept = isKept(outcome) ? 1 : 0;
+        const summary = endSummary({ mode, ok: 1, kept, warned: 0, failed: 0, review: 0, left: 0 });
+        setRun({ mode, index: 1, total: 1, title: row.subject.title, stopping: false, warned: [{ title: row.subject.title, lines: describeWarnings(outcome) }], summary });
       } else toast(describeOutcome(outcome, match.source.name), hasWarnings(outcome) ? 'info' : 'success');
       focusNext(id);
       drop(id);
     } catch (err) {
       if (controller.signal.aborted) return;
-      const message = errorMessage(err);
-      toast(`«${row.subject.title}» no se ${mode === 'migrate' ? 'migró' : 'copió'}: ${message}`, 'error');
-      if (mounted.current) patch(id, { busy: false, error: message });
+      const what = `no se ${mode === 'migrate' ? 'migró' : 'copió'}`;
+      toast(withReason(`«${row.subject.title}» ${what}`, err), 'error');
+      if (mounted.current) patch(id, { busy: false, error: withReason(capital(what), err) });
     } finally {
       if (controllers.current.get(`apply:${id}`) === controller) controllers.current.delete(`apply:${id}`);
       bumpData();
@@ -992,6 +1009,8 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
     if (!todo.length) return;
     stopRun.current = false;
     let ok = 0;
+    /** In the new source, but still in the old one too. */
+    let kept = 0;
     const failed: Array<{ title: string; message: string }> = [];
     /** Back to review: something changed since the row was accepted (see `planRow`). */
     let held = 0;
@@ -1013,36 +1032,31 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
         }
         const outcome = await applyMigration(plan, flags, mode);
         ok++;
-        setApplied((n) => ({ ...n, [mode]: n[mode] + 1 }));
+        if (isKept(outcome)) kept++;
+        countApplied(outcome);
         done.push({ outcome, chapters: plan.chapters });
         if (hasWarnings(outcome)) warned.push({ title: row.subject.title, lines: describeWarnings(outcome) });
         drop(id);
       } catch (err) {
-        const message = errorMessage(err);
-        failed.push({ title: row.subject.title, message });
+        const what = `no se ${mode === 'migrate' ? 'migró' : 'copió'}`;
+        failed.push({ title: row.subject.title, message: withReason(what, err) });
         diary.failed(mode, { mediaId: id, sourceId: row.match!.source.id, title: row.subject.title }, err);
-        if (mounted.current) patch(id, { error: message });
+        if (mounted.current) patch(id, { error: withReason(capital(what), err) });
       }
     }
     const left = todo.length - ok - failed.length - held;
-    diary.end({ total: todo.length, ok, failed: failed.length, held, left, warned: warned.length, stopped: stopRun.current });
+    diary.end({ total: todo.length, ok, kept, failed: failed.length, held, left, warned: warned.length, stopped: stopRun.current });
     await recordMigrated(done);
     bumpData();
     reported.current = true;
 
-    const parts = [doneText(ok, mode)];
-    if (warned.length) parts.push(`${warned.length} con avisos`);
-    if (failed.length) parts.push(`${failed.length} con error`);
-    if (review.length + held) parts.push(`${review.length + held} por revisar`);
-    if (left) parts.push(`${left} sin hacer`);
-    // Each part on one line: «1 por revisar» does not break after the 1.
-    const summary = parts.map((p) => p.replaceAll(' ', '\u00a0')).join(' · ');
+    const summary = endSummary({ mode, ok, kept, warned: warned.length - kept, failed: failed.length, review: review.length + held, left });
     if (warned.length && mounted.current) {
       // Stays until «Cerrar»: the warnings are read there. Errors are on their rows.
       setRun((r) => (r ? { ...r, index: r.total, warned, summary } : r));
       return;
     }
-    toast(failed.length ? `${summary}. «${failed[0].title}»: ${failed[0].message}` : summary, failed.length ? 'error' : warned.length || held ? 'info' : 'success');
+    toast(failed.length ? `${summary.text}. «${failed[0].title}» ${failed[0].message}` : summary.text, failed.length ? 'error' : warned.length || held ? 'info' : 'success');
     if (!mounted.current) return;
     setRun(null);
     focusRow(undefined);
@@ -1146,7 +1160,7 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
   const risky = shown.filter((r) => groupOf(r, flags.progress) === 'ready' && riskOf(r, flags.progress)).length;
   /** What the confirmation is about. */
   const asked = confirm?.id ? rows.filter((r) => r.subject.mediaId === confirm.id) : included;
-  const unanswered = shown.filter(canRetry);
+  const notice = pendingNotice(shown, flags.progress);
   const visible = useMemo(() => filterRows(rows.filter((r) => !r.skipped), filter, flags.progress), [rows, filter, flags.progress]);
   const busy = run !== null || rows.some((r) => r.busy);
   const canApply = allDone && included.length > 0 && !busy;
@@ -1160,7 +1174,12 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
   const carried = [flags.progress && 'progreso', flags.bookmarks && 'marcadores', flags.category && 'categoría', flags.trackers && 'seguimiento'].filter(Boolean) as string[];
 
   /** What is not ready. */
-  const rest = [count.review && `${count.review} por revisar`, count.noMatch && `${count.noMatch} sin alternativa`, count.noAnswer && `${count.noAnswer} sin respuesta`].filter(Boolean) as string[];
+  const rest = [
+    count.review && `${count.review} por revisar`,
+    count.noMatch && `${count.noMatch} sin alternativa`,
+    count.noAnswer && `${count.noAnswer} sin respuesta`,
+    count.notSearched && `${count.notSearched} sin buscar`,
+  ].filter(Boolean) as string[];
   const hiddenText = hiddenTotal > 0 ? plural(hiddenTotal, 'oculto', 'ocultos') : '';
   const safe = count.ready - risky;
   const readyText = count.ready ? [safe && plural(safe, 'listo', 'listos'), risky && `${plural(risky, 'incluido', 'incluidos')} con aviso`].filter(Boolean).join(' · ') : count.noMatch === shown.length ? 'Ningún título tiene alternativa' : 'Ninguno listo todavía';
@@ -1242,6 +1261,7 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
     ['all', 'Todos', shown.length],
     ['review', 'Por revisar', count.review],
     ['noAnswer', 'Sin respuesta', count.noAnswer],
+    ['notSearched', 'Sin buscar', count.notSearched],
     ['noMatch', 'Sin alternativa', count.noMatch],
   ];
   const offered = filters.filter(([value, , n]) => value === 'all' || value === filter || (n > 0 && n < shown.length));
@@ -1257,7 +1277,7 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
             {spoken}
           </p>
           <div className="flex min-h-10 items-center gap-2 pr-2 pl-4">
-            <span aria-hidden className="min-w-0 flex-1 truncate text-[13px] text-(--md-on-surface-variant) tabular-nums">
+            <span aria-hidden className="min-w-0 flex-1 py-1 text-[13px] text-(--md-on-surface-variant) tabular-nums">
               {shown.length === 0 ? '' : [allDone ? readyText : `${hold ? 'En espera ·' : 'Buscando…'} ${done} de ${shown.length}`, hiddenText].filter(Boolean).join(' · ')}
             </span>
             {!allDone && (
@@ -1273,12 +1293,12 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
             </div>
           )}
           {hold && !allDone && <HoldNotice hold={hold} />}
-          {allDone && unanswered.length > 0 && (
+          {allDone && notice && (
             <Notice tone="warning" className="mx-4 mt-1 items-center py-1 pr-1">
               <div className="flex items-center gap-1">
-                <span className="min-w-0 flex-1 py-1">{missingAnswers(unanswered.length)}</span>
-                <M3Button disabled={busy} onClick={retryAll} label={`Reintentar ${plural(unanswered.length, 'título', 'títulos')}`}>
-                  Reintentar
+                <span className="min-w-0 flex-1 py-1">{notice.text}</span>
+                <M3Button disabled={busy} onClick={retryAll} label={`${notice.action} ${plural(notice.count, 'título', 'títulos')}`}>
+                  {notice.action}
                 </M3Button>
               </div>
             </Notice>
@@ -1426,7 +1446,7 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
       <M3Dialog
         open={run !== null}
         onClose={run?.warned ? closeSummary : stopAll}
-        title={run?.warned ? `${run.mode === 'copy' ? 'Copiado' : 'Migrado'} con avisos` : run?.mode === 'copy' ? 'Copiando…' : 'Migrando…'}
+        title={run?.summary ? run.summary.title : run?.mode === 'copy' ? 'Copiando…' : 'Migrando…'}
         actions={
           run?.warned ? (
             <M3Button variant="filled" onClick={closeSummary}>
@@ -1441,7 +1461,7 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
       >
         {run &&
           (run.warned ? (
-            <WarnedSummary summary={run.summary ?? ''} warned={run.warned} />
+            <WarnedSummary summary={run.summary?.text ?? ''} warned={run.warned} />
           ) : (
             <div className="flex flex-col gap-3">
               {/* The bar says how far it is; a title every second would never let a screen reader finish. */}
@@ -1451,7 +1471,7 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
               <p aria-hidden className="flex items-baseline justify-between gap-3 text-(--md-on-surface) tabular-nums">
                 <span className="min-w-0 truncate">«{run.title}»</span>
                 <span className="shrink-0 text-[14px] text-(--md-on-surface-variant)">
-                  {run.index + 1}/{run.total}
+                  {run.index + 1} de {run.total}
                 </span>
               </p>
               <LinearProgress value={run.index / run.total} label={run.mode === 'copy' ? 'Copiando títulos' : 'Migrando títulos'} />
@@ -1496,6 +1516,8 @@ function RiskNotice({ rows, mode, carriesProgress }: { rows: readonly Row[]; mod
   );
 }
 
+const capital = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
+
 /** What leaving does, and what was already done. */
 function exitText(applied: Record<MigrationMode, number>, searched: boolean, left: boolean): string {
   const first = searched ? '' : 'Se cancela la búsqueda. ';
@@ -1510,12 +1532,9 @@ function exitText(applied: Record<MigrationMode, number>, searched: boolean, lef
 function describeWarnings(o: MigrationOutcome): string[] {
   const lines = o.warnings.map((w) => w.replace(/\.?$/, '.'));
   // `warnings` says why; this says what it means, unless a warning already does.
-  if (o.mode === 'migrate' && !o.oldRemoved && !lines.some((l) => l.includes('sigue en la biblioteca'))) lines.unshift('El título anterior sigue en tu biblioteca.');
+  if (isKept(o) && !lines.some((l) => l.includes('sigue en tu biblioteca'))) lines.unshift('El título anterior sigue en tu biblioteca.');
   return lines;
 }
-
-/** «2 títulos migrados». */
-const doneText = (ok: number, mode: MigrationMode) => `${plural(ok, 'título', 'títulos')} ${mode === 'migrate' ? (ok === 1 ? 'migrado' : 'migrados') : ok === 1 ? 'copiado' : 'copiados'}`;
 
 /** Titles whose warnings are all shown at once at the end. */
 const FEW_WARNED = 3;
@@ -1527,7 +1546,13 @@ function WarnedSummary({ summary, warned }: { summary: string; warned: Warned[] 
   return (
     <div className="flex flex-col gap-3">
       <p role="status" className="text-[16px] text-(--md-on-surface)">
-        {summary}
+        {/* Each part on one line: «1 por revisar» does not break after the 1. */}
+        {summary.split(' · ').map((part, i) => (
+          <Fragment key={part}>
+            {i > 0 && ' · '}
+            <span className="inline-block">{part}</span>
+          </Fragment>
+        ))}
       </p>
       <Notice
         tone="warning"
@@ -1594,8 +1619,6 @@ function HoldNotice({ hold }: { hold: Hold }) {
   );
 }
 
-const missingAnswers = (n: number) => `${n === 1 ? 'A 1 título le' : `A ${n} títulos les`} falta la respuesta de alguna fuente.`;
-
 /* ═════════════════════ Row ═════════════════════ */
 
 interface RowActions {
@@ -1641,7 +1664,7 @@ function RowBody({ row, sourceName, issue, locked, actions }: RowProps) {
   const again = canRetry(row);
 
   const items: RowMenuItem[] = [{ label: 'Buscar manualmente', icon: Search, onClick: () => actions.manual(id) }];
-  if (again) items.unshift({ label: 'Volver a buscar', icon: RotateCcw, onClick: () => actions.retry(id) });
+  if (again) items.unshift({ label: row.stopped ? 'Buscar' : 'Volver a buscar', icon: RotateCcw, onClick: () => actions.retry(id) });
   if (match && waiting) items.unshift({ label: 'Incluir de todos modos', icon: CheckCheck, onClick: () => actions.accept(id, true) });
   else if (match) {
     items.push({ label: 'Migrar ahora', icon: ArrowRightLeft, onClick: () => actions.apply(id, 'migrate') });
@@ -1692,12 +1715,12 @@ function RowBody({ row, sourceName, issue, locked, actions }: RowProps) {
           <span className="line-clamp-2 text-[12.5px] leading-snug text-(--md-on-surface-variant)">{resultText(row)}</span>
           {read && <span className="truncate text-[12.5px] text-(--md-on-surface-variant)">{read}</span>}
         </div>
-        <RowMenu title={subject.title} items={items} disabled={locked || row.busy} busy={row.busy} />
+        <RowMenu title={subject.title} items={items} disabled={locked || Boolean(row.busy)} busy={Boolean(row.busy)} />
       </div>
       {match && row.failures.length > 0 && row.status === 'done' && <RowNote icon={Hourglass}>{failureText(row.failures)}: falta comprobar{row.failures.length > 1 ? 'las' : 'la'}.</RowNote>}
       {row.error && match && !row.busy && (
         <RowNote icon={CircleAlert} error>
-          No se pudo: {row.error}
+          {row.error}.
         </RowNote>
       )}
       {issue && !row.busy && (
@@ -1712,7 +1735,7 @@ function RowBody({ row, sourceName, issue, locked, actions }: RowProps) {
 /** What is known of the new title, or why there is none. */
 function resultText(row: Row): string {
   const { match, subject } = row;
-  if (row.busy) return 'Migrando…';
+  if (row.busy) return row.busy === 'copy' ? 'Copiando…' : 'Migrando…';
   if (row.status === 'searching') return row.searchingIn ? `${row.manual ? 'Leyendo' : 'Buscando en'} ${row.searchingIn}…` : 'Buscando…';
   if (match) return [match.source.name, `${match.count} ${itemsNoun(subject.type, match.count)}`, row.manual ? 'elegido a mano' : ''].filter(Boolean).join(' · ');
   if (row.status === 'queued') return 'En cola';
@@ -1749,7 +1772,7 @@ function NoCover({ row, onRetry }: { row: Row; onRetry?: () => void }) {
   const box = cn(COVER_BOX, 'flex! items-center justify-center', row.status === 'searching' ? 'k-skeleton' : 'bg-(--md-surface-container-low)');
   if (onRetry) {
     return (
-      <button type="button" aria-label={`Volver a buscar «${row.subject.title}»`} onPointerDown={m3Ripple} onClick={onRetry} className={cn(box, 'm3-state-layer m3-press text-(--md-primary)')}>
+      <button type="button" aria-label={`${row.stopped ? 'Buscar' : 'Volver a buscar'} «${row.subject.title}»`} onPointerDown={m3Ripple} onClick={onRetry} className={cn(box, 'm3-state-layer m3-press text-(--md-primary)')}>
         <RotateCcw size={20} aria-hidden />
       </button>
     );
@@ -1846,6 +1869,34 @@ function RowMenu({ title, items, disabled, busy }: { title: string; items: RowMe
     if (open) menuRef.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus({ preventScroll: true });
   }, [open]);
 
+  // Outside the list, so neither the list nor the action bar cut it. It follows its button, which moves when the
+  // rows above change while others are searched, and closes if the button leaves the screen.
+  useLayoutEffect(() => {
+    const menu = menuRef.current;
+    if (!open || !menu) return;
+    let frame = 0;
+    let last = '';
+    const place = () => {
+      const button = ref.current?.getBoundingClientRect();
+      const list = ref.current?.closest('.k-scroll')?.getBoundingClientRect();
+      if (!button || (list && (button.bottom <= list.top || button.top >= list.bottom))) return setOpen(false);
+      const { offsetWidth: width, scrollHeight: height } = menu;
+      const now = [button.top, button.right, width, height, window.innerWidth, window.innerHeight].join();
+      if (now !== last) {
+        last = now;
+        // `--safe-bottom` may be an `env()`: only a property that takes it gives its pixels.
+        const safeBottom = parseFloat(getComputedStyle(menu).scrollMarginBottom) || 0;
+        const spot = placeMenu(button, height, { top: ref.current?.closest('section')?.getBoundingClientRect().top ?? 0, bottom: window.innerHeight - safeBottom });
+        menu.style.maxHeight = `${spot.maxHeight}px`;
+        menu.style.top = `${spot.top}px`;
+        menu.style.left = `${Math.max(8, button.right - 4 - width)}px`;
+      }
+      frame = window.requestAnimationFrame(place);
+    };
+    place();
+    return () => window.cancelAnimationFrame(frame);
+  }, [open]);
+
   const onMenuKey = (e: ReactKeyboardEvent<HTMLDivElement>) => {
     const entries = [...(menuRef.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? [])];
     const at = entries.indexOf(document.activeElement as HTMLElement);
@@ -1857,36 +1908,31 @@ function RowMenu({ title, items, disabled, busy }: { title: string; items: RowMe
     else if (e.key === 'ArrowUp') go(at - 1);
     else if (e.key === 'Home') go(0);
     else if (e.key === 'End') go(entries.length - 1);
-    else if (e.key === 'Tab') close(false);
+    else if (e.key === 'Tab') close(true);
   };
 
   useEffect(() => {
     if (!open) return;
     const onDown = (e: PointerEvent) => {
-      if (!ref.current?.contains(e.target as Node)) setOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') close(true);
+      const at = e.target as Node;
+      if (!ref.current?.contains(at) && !menuRef.current?.contains(at)) setOpen(false);
     };
     document.addEventListener('pointerdown', onDown, true);
-    document.addEventListener('keydown', onKey);
-    return () => {
-      document.removeEventListener('pointerdown', onDown, true);
-      document.removeEventListener('keydown', onKey);
-    };
+    return () => document.removeEventListener('pointerdown', onDown, true);
   }, [open]);
 
   useEffect(() => {
     if (disabled) setOpen(false);
   }, [disabled]);
 
+  // Also Escape (see `MigrationHost`).
   useBackHandler(open, BACK_PRIORITY.MODAL, () => {
     close(true);
     return true;
   });
 
   return (
-    <div ref={ref} className="relative shrink-0">
+    <div ref={ref} className="shrink-0">
       <M3IconButton
         icon={EllipsisVertical}
         label={`Opciones de «${title}»`}
@@ -1895,34 +1941,37 @@ function RowMenu({ title, items, disabled, busy }: { title: string; items: RowMe
         menu={{ open, id: menuId }}
         onClick={() => setOpen((o) => !o)}
       />
-      {open && (
-        <div
-          ref={menuRef}
-          id={menuId}
-          role="menu"
-          aria-label={`Opciones de «${title}»`}
-          onKeyDown={onMenuKey}
-          className="absolute top-12 right-1 z-30 min-w-56 overflow-hidden rounded-lg bg-(--md-surface-container) py-2 shadow-float"
-        >
-          {items.map((it) => (
-            <button
-              key={it.label}
-              type="button"
-              role="menuitem"
-              tabIndex={-1}
-              onClick={() => {
-                // Focus goes back to the button first, so what the option opens can return there.
-                close(true);
-                it.onClick();
-              }}
-              className="flex h-12 w-full items-center gap-3 px-4 text-left text-[14.5px] whitespace-nowrap text-(--md-on-surface) outline-none hover:bg-(--md-on-surface)/8 focus-visible:bg-(--md-on-surface)/12"
-            >
-              <it.icon size={19} className="text-(--md-on-surface-variant)" aria-hidden />
-              {it.label}
-            </button>
-          ))}
-        </div>
-      )}
+      {open &&
+        createPortal(
+          <div
+            ref={menuRef}
+            id={menuId}
+            role="menu"
+            aria-label={`Opciones de «${title}»`}
+            onKeyDown={onMenuKey}
+            style={{ scrollMarginBottom: 'var(--safe-bottom)' }}
+            className="k-scroll fixed z-40 w-max max-w-[calc(100vw-16px)] min-w-56 overflow-y-auto overscroll-contain rounded-lg bg-(--md-surface-container) py-2 shadow-float"
+          >
+            {items.map((it) => (
+              <button
+                key={it.label}
+                type="button"
+                role="menuitem"
+                tabIndex={-1}
+                onClick={() => {
+                  // Focus goes back to the button first, so what the option opens can return there.
+                  close(true);
+                  it.onClick();
+                }}
+                className="flex min-h-12 w-full items-center gap-3 px-4 py-1.5 text-left text-[14.5px] text-(--md-on-surface) outline-none hover:bg-(--md-on-surface)/8 focus-visible:bg-(--md-on-surface)/12"
+              >
+                <it.icon size={19} className="shrink-0 text-(--md-on-surface-variant)" aria-hidden />
+                <span className="min-w-0">{it.label}</span>
+              </button>
+            ))}
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

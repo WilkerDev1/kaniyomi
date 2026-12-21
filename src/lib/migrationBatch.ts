@@ -9,7 +9,7 @@ import type { MediaItem } from '@shared/types';
 import { classifyError, isDeviceOffline, sourceHealth, type ErrorKind, type SourceHealth } from './sourceHealth';
 import { CONFIDENT_MATCH } from './migrationMatch';
 import { pickMatch } from './migrationSearch';
-import { reviewReason, type MatchResult, type MigrationSubject } from './migration';
+import { reviewReason, type MatchResult, type MigrationMode, type MigrationSubject } from './migration';
 
 /* ═════════════════════ Sources that failed ═════════════════════ */
 
@@ -98,8 +98,8 @@ export interface BatchRow {
   noChapters?: boolean;
   /** Last chapter / episode read, -1 if none; undefined while loading. */
   lastRead?: number;
-  /** Being migrated alone («Migrar ahora»). */
-  busy?: boolean;
+  /** Being migrated or copied alone («Migrar ahora», «Copiar ahora»). */
+  busy?: MigrationMode | false;
   /** «Incluir»: the user wants it migrated despite what `reviewOf` says. */
   accepted?: boolean;
   /** «No migrar»: it waits in «Omitidos». */
@@ -118,13 +118,14 @@ export const IN_LIST = 'También está en esta lista';
 export const reviewOf = (row: Pick<BatchRow, 'subject' | 'match' | 'inList'>, carriesProgress: boolean): string | null =>
   row.match && row.inList ? IN_LIST : reviewReason(row, carriesProgress);
 
-/** `noAnswer`: nothing found, but not everything was asked. `noMatch`: every source said no. */
-export type RowGroup = 'pending' | 'ready' | 'review' | 'noAnswer' | 'noMatch';
+/** `noAnswer`: some source did not answer. `notSearched`: «Detener» came first. `noMatch`: every source said no. */
+export type RowGroup = 'pending' | 'ready' | 'review' | 'noAnswer' | 'notSearched' | 'noMatch';
 
 export function groupOf(row: State, carriesProgress: boolean): RowGroup {
   if (row.status !== 'done') return 'pending';
   if (row.match) return row.accepted || !reviewOf(row, carriesProgress) ? 'ready' : 'review';
-  return row.failures.length || row.error || row.stopped ? 'noAnswer' : 'noMatch';
+  if (row.failures.length || row.error) return 'noAnswer';
+  return row.stopped ? 'notSearched' : 'noMatch';
 }
 
 /** Whether asking again can change the row: it has no answer yet, or a source with more priority never gave one. */
@@ -132,18 +133,68 @@ export const canRetry = (row: State & Pick<BatchRow, 'manual'>): boolean =>
   row.status === 'done' && !row.manual && (row.match ? row.failures.length > 0 : Boolean(row.failures.length || row.error || row.stopped));
 
 export function tally(rows: readonly State[], carriesProgress: boolean): Record<RowGroup, number> {
-  const n: Record<RowGroup, number> = { pending: 0, ready: 0, review: 0, noAnswer: 0, noMatch: 0 };
+  const n: Record<RowGroup, number> = { pending: 0, ready: 0, review: 0, noAnswer: 0, notSearched: 0, noMatch: 0 };
   for (const row of rows) n[groupOf(row, carriesProgress)]++;
   return n;
 }
 
-export type RowFilter = 'all' | 'review' | 'noAnswer' | 'noMatch';
+export type RowFilter = 'all' | 'review' | 'noAnswer' | 'notSearched' | 'noMatch';
 
 /** Rows of a filter. One under review stays there once included, so ticking it does not make it jump away. */
 export function filterRows<R extends State>(rows: readonly R[], filter: RowFilter, carriesProgress: boolean): R[] {
   if (filter === 'all') return [...rows];
   if (filter === 'review') return rows.filter((r) => r.status === 'done' && reviewOf(r, carriesProgress) !== null);
   return rows.filter((r) => groupOf(r, carriesProgress) === filter);
+}
+
+const titles = (n: number) => `${n} ${n === 1 ? 'título' : 'títulos'}`;
+
+/** What can still be asked, once the search is over: the titles «Detener» left unsearched apart from those without an answer. */
+export function pendingNotice(rows: readonly (State & Pick<BatchRow, 'manual'>)[], carriesProgress: boolean): { text: string; action: 'Buscar' | 'Reintentar'; count: number } | null {
+  const again = rows.filter(canRetry);
+  const unsearched = again.filter((r) => groupOf(r, carriesProgress) === 'notSearched').length;
+  const unanswered = again.length - unsearched;
+  if (!again.length) return null;
+  const missing = unanswered ? `${unanswered === 1 ? 'A 1 título le' : `A ${unanswered} títulos les`} falta la respuesta de alguna fuente.` : '';
+  const left = unsearched ? `${unanswered ? (unsearched === 1 ? 'Otro' : `Otros ${unsearched}`) : titles(unsearched)} sin buscar.` : '';
+  return { text: [missing, left].filter(Boolean).join(' '), action: unanswered ? 'Reintentar' : 'Buscar', count: again.length };
+}
+
+/* ═════════════════════ End of a run ═════════════════════ */
+
+export interface RunTotals {
+  mode: MigrationMode;
+  /** Titles written in the new source. */
+  ok: number;
+  /** Of those, the ones whose old title could not leave the library: they are not migrated. */
+  kept: number;
+  /** With something to tell, not counting `kept`. */
+  warned: number;
+  failed: number;
+  /** Waiting for «Incluir». */
+  review: number;
+  /** Not reached: «Detener». */
+  left: number;
+}
+
+const DONE: Record<MigrationMode, [one: string, many: string]> = { migrate: ['migrado', 'migrados'], copy: ['copiado', 'copiados'] };
+
+/** «2 títulos migrados · 1 añadido sin quitar el anterior · 1 con error», each title counted as what happened to it. */
+export function endSummary({ mode, ok, kept, warned, failed, review, left }: RunTotals): { title: string; text: string } {
+  const moved = ok - kept;
+  const word = DONE[mode];
+  const parts = [
+    moved ? `${titles(moved)} ${word[moved === 1 ? 0 : 1]}` : kept ? '' : `Ningún título ${word[0]}`,
+    kept ? `${moved ? kept : titles(kept)} ${kept === 1 ? 'añadido' : 'añadidos'} sin quitar el anterior` : '',
+    warned ? `${warned} con avisos` : '',
+    failed ? `${failed} con error` : '',
+    review ? `${review} por revisar` : '',
+    left ? `${left} sin hacer` : '',
+  ];
+  return {
+    title: !moved && kept ? 'Migración incompleta' : `${mode === 'copy' ? 'Copiado' : 'Migrado'} con avisos`,
+    text: parts.filter(Boolean).join(' · '),
+  };
 }
 
 /** From how many titles on the progress is said too, at each quarter. */
