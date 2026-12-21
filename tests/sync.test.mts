@@ -62,7 +62,8 @@ test('wipe protection',()=>{
   let r=run(L([],[],{tombstones:rl.map(e=>({mediaId:e.mediaId,deletedAt:NOW-1}))}),{library:rl},{lastSyncAt:undefined,baseline});
   assert.equal(r.mergedLibrary.length,3); assert.equal(r.plan.push.deletedMediaIds.length,0); assert.equal(r.tombstones.length,0);
   for(const local of [[],[lib('new')]]){ r=run(L(local),{library:rl},{baseline}); assert.equal(r.plan.push.deletedMediaIds.length,0); assert.equal(r.plan.local.addToLibrary.length,3);}
-  r=run(L([lib('a'),lib('b')]),{library:rl},{baseline}); assert.deepEqual(r.plan.push.deletedMediaIds.map(d=>d.mediaId),['c']);
+  // only some are missing, and nothing says the user removed them: lost, never deleted
+  r=run(L([lib('a'),lib('b')]),{library:rl},{baseline}); assert.equal(r.plan.push.deletedMediaIds.length,0); assert.deepEqual(r.plan.local.addToLibrary.map(e=>e.mediaId),['c']);
   // explicit removal of all
   r=run(L([],[],{tombstones:rl.map(e=>({mediaId:e.mediaId,deletedAt:NOW-1}))}),{library:rl},{baseline}); assert.equal(r.plan.push.deletedMediaIds.length,3);
 });

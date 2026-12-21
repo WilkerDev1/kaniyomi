@@ -684,18 +684,44 @@ export type PendingOp = PendingBase &
     | { kind: 'progress-carried'; mediaId: string; except?: readonly string[] }
     /** Rows taken from here to another title: URL, date and position (-1: finished) of each. */
     | { kind: 'progress-moved'; mediaId: string; items: ReadonlyArray<readonly [itemUrl: string, updatedAt: number, point: number]> }
+    /**
+     * A backup was restored: its titles, and what was read in them, are back since `at` with their old dates.
+     * One entry for all of them, by the part of the id they share. `half`: the only one still to be synced.
+     */
+    | { kind: 'restored'; ids: ReadonlyArray<readonly [shared: string, rest: readonly string[]]>; half?: 'library' | 'history' }
   );
+
+/** Titles of a restore, each under what its id shares with others (its source): thousands fit in little space. */
+const groupIds = (mediaIds: Iterable<string>): Array<[string, string[]]> => {
+  const groups = new Map<string, string[]>();
+  for (const id of new Set(mediaIds)) {
+    const cut = id.lastIndexOf('::') + 2;
+    const shared = cut > 1 ? id.slice(0, cut) : '';
+    const rest = groups.get(shared);
+    if (rest) rest.push(id.slice(shared.length));
+    else groups.set(shared, [id.slice(shared.length)]);
+  }
+  return [...groups];
+};
+export const restoredIds = (op: Extract<PendingOp, { kind: 'restored' }>): string[] => op.ids.flatMap(([shared, rest]) => rest.map((r) => shared + r));
+
+/** When each title was last restored from a backup, among the queued changes. */
+function restoreDates(ops: readonly PendingOp[]): Map<string, number> {
+  const dates = new Map<string, number>();
+  for (const op of ops) if (op.kind === 'restored') for (const id of restoredIds(op)) dates.set(id, Math.max(op.at, dates.get(id) ?? 0));
+  return dates;
+}
 
 /** Whether it belongs to the reading history rather than to the library (each half can be left out of the sync). */
 export const isHistoryOp = (op: Pick<PendingOp, 'kind'>): boolean => op.kind.startsWith('progress');
 
-const opMedia = (op: PendingOp) => (op.kind === 'library-upsert' || op.kind === 'progress' ? op.entry.mediaId : op.mediaId);
 const opTarget = (op: PendingOp) => {
   if (op.kind === 'progress') return `progress|${progressKey(op.entry)}`;
   if (op.kind === 'progress-reset') return `progress|${progressKey(op)}`;
   // Each migration keeps its own: a later one of the same title says nothing about the rows of the first.
   if (op.kind === 'progress-carried' || op.kind === 'progress-moved') return `${op.kind}|${op.mediaId}|${op.at}`;
-  return `${op.kind === 'category-set' ? 'category' : 'library'}|${opMedia(op)}`;
+  if (op.kind === 'restored') return `restored|${op.at}`;
+  return `${op.kind === 'category-set' ? 'category' : 'library'}|${op.kind === 'library-upsert' ? op.entry.mediaId : op.mediaId}`;
 };
 
 function isPendingOp(v: unknown): v is PendingOp {
@@ -718,6 +744,8 @@ function isPendingOp(v: unknown): v is PendingOp {
       return text(op.mediaId) && (op.except === undefined || Array.isArray(op.except));
     case 'progress-moved':
       return text(op.mediaId) && Array.isArray(op.items) && op.items.every((i) => Array.isArray(i) && text(i[0]) && num(i[1]) > 0);
+    case 'restored':
+      return Array.isArray(op.ids) && op.ids.every((g) => Array.isArray(g) && typeof g[0] === 'string' && Array.isArray(g[1]) && g[1].every((r) => typeof r === 'string'));
     default:
       return false;
   }
@@ -734,6 +762,16 @@ export function enqueuePendingOps(queue: readonly PendingOp[], ops: readonly Pen
   for (const op of ops) {
     const key = opKey(op, opTarget(op));
     const q = next.get(key);
+    if (op.kind === 'restored') {
+      // Only the last restore of a title counts.
+      const again = new Set(restoredIds(op));
+      for (const [k, old] of next) {
+        if (old.kind !== 'restored' || old.account !== op.account || old.at >= op.at) continue;
+        const left = restoredIds(old).filter((id) => !again.has(id));
+        if (left.length) next.set(k, { ...old, ids: groupIds(left) });
+        else next.delete(k);
+      }
+    }
     let added = op;
     if (op.kind === 'progress' && q) {
       if (q.kind === 'progress') added = { ...op, entry: op.decided ? op.entry : mergeProgressEntries(op.entry, q.entry) };
@@ -753,11 +791,12 @@ export function acknowledgePendingOps(queue: readonly PendingOp[], sent: readonl
   return queue.filter((op) => !done.has(`${op.account ?? ''}|${opTarget(op)}|${op.kind}|${op.at}`));
 }
 
-/** Dates the rows that queued migrations brought to a title, or found there (`carriedAt`, `keptAt`). */
-function markCarried(progress: Map<string, SyncProgressEntry>, ops: readonly PendingOp[]): void {
-  const byMedia = new Map<string, Array<{ at: number; except: ReadonlySet<string> }>>();
+/** Dates the rows that a queued migration or restore brought to a title, or found there (`carriedAt`, `keptAt`). */
+function markCarried(progress: Map<string, SyncProgressEntry>, ops: readonly PendingOp[], restored: ReadonlyMap<string, number>): void {
+  const none: ReadonlySet<string> = new Set();
+  const byMedia = new Map([...restored].map(([id, at]) => [id, [{ at, except: none }]]));
   for (const op of ops) {
-    if (!isPendingOp(op) || op.kind !== 'progress-carried') continue;
+    if (op.kind !== 'progress-carried') continue;
     byMedia.set(op.mediaId, [...(byMedia.get(op.mediaId) ?? []), { at: op.at, except: new Set(op.except) }]);
   }
   if (!byMedia.size) return;
@@ -771,20 +810,27 @@ function markCarried(progress: Map<string, SyncProgressEntry>, ops: readonly Pen
 }
 
 /** Local state with the queued changes on top. Applying them again gives the same result. */
-export function applyPendingOps(state: LocalSyncState, ops: readonly PendingOp[]): LocalSyncState {
+export function applyPendingOps(state: LocalSyncState, queued: readonly PendingOp[]): LocalSyncState {
+  const ops = queued.filter(isPendingOp);
   const library = new Map(state.library.map((e) => [e.mediaId, e]));
   const progress = new Map(state.progress.map((p) => [progressKey(p), p]));
   const tombstones = new Map((state.tombstones ?? []).map((t) => [t.mediaId, t]));
-  // First of all: whether a reset came before or after the migration depends on it.
-  markCarried(progress, ops);
+  /** The title counts as added at `at`, whatever its date says. */
+  const addedSince = (mediaId: string, at: number) => {
+    // Not in the library: removed since, or the app closed before writing it. Nothing to say then.
+    const current = library.get(mediaId);
+    if (!current) return;
+    library.set(mediaId, { ...current, addedAt: Math.max(num(current.addedAt), at) });
+    if (num(tombstones.get(mediaId)?.deletedAt) < at) tombstones.delete(mediaId);
+  };
+  // First of all: whether a deletion or a reset came before or after them depends on it.
+  const restored = restoreDates(ops);
+  markCarried(progress, ops, restored);
+  for (const [mediaId, at] of restored) addedSince(mediaId, at);
   for (const op of ops) {
-    if (!isPendingOp(op) || op.kind === 'progress-carried' || op.kind === 'progress-moved') continue;
+    if (op.kind === 'progress-carried' || op.kind === 'progress-moved' || op.kind === 'restored') continue;
     if (op.kind === 'library-carried') {
-      // Not in the library: removed since, or the app closed before writing it. Nothing to say then.
-      const current = library.get(op.mediaId);
-      if (!current) continue;
-      library.set(op.mediaId, { ...current, addedAt: Math.max(num(current.addedAt), op.at) });
-      if (num(tombstones.get(op.mediaId)?.deletedAt) < op.at) tombstones.delete(op.mediaId);
+      addedSince(op.mediaId, op.at);
     } else if (op.kind === 'library-upsert') {
       const current = library.get(op.entry.mediaId);
       // Queued means added by the user just now, even if a restored backup carries an older date.
@@ -904,15 +950,9 @@ export function reconcileSyncState(local: LocalSyncState, remote: RemoteSyncStat
   const localDeleted = new Map<string, number>();
   const bury = (id: string, at: number) => localDeleted.set(id, Math.max(at, localDeleted.get(id) ?? 0));
   for (const t of opState.tombstones ?? []) bury(t.mediaId, clock.local(t.deletedAt));
-  // Gone since the last sync without a tombstone. The exact moment is unknown, so the earliest
-  // possible one is used: anything added elsewhere after that sync survives.
-  const gone = Object.keys(baseline ?? {}).filter((id) => !mine.has(id) && !localDeleted.has(id));
-  // Nothing left of what was synced, and nothing says the user removed it: a new or lost database,
-  // even if it held a single title. Titles the user did remove have a tombstone and are not in `gone`.
-  const lost = gone.length > 0 && !Object.keys(baseline ?? {}).some((id) => mine.has(id));
-  const protectedIds = new Set<string>();
-  if (lost) gone.forEach((id) => protectedIds.add(id));
-  else gone.forEach((id) => bury(id, since));
+  // Gone since the last sync without a tombstone: this device lost them (a damaged database, an old
+  // copy restored). Every way the user has to remove a title leaves one, so a loss never deletes.
+  const protectedIds = new Set(Object.keys(baseline ?? {}).filter((id) => !mine.has(id) && !localDeleted.has(id)));
   if (firstSync) {
     // The first sync with an account only adds: these deletions were never about its library.
     for (const id of localDeleted.keys()) if (theirs.has(id)) protectedIds.add(id);
@@ -920,8 +960,8 @@ export function reconcileSyncState(local: LocalSyncState, remote: RemoteSyncStat
   }
   const restoredCount = [...protectedIds].filter((id) => theirs.has(id)).length;
   if (restoredCount) {
-    log('wipe-protection', lost
-      ? `Este dispositivo había perdido su biblioteca: se ${restoredCount === 1 ? 'recuperó' : 'recuperaron'} ${plural(restoredCount, 'obra', 'obras')} de la nube en lugar de borrar${restoredCount === 1 ? 'la' : 'las'}.`
+    log('wipe-protection', !firstSync
+      ? `A este dispositivo le ${restoredCount === 1 ? 'faltaba una obra' : 'faltaban obras'} sin que la${restoredCount === 1 ? '' : 's'} quitaras: se ${restoredCount === 1 ? 'recuperó' : 'recuperaron'} ${plural(restoredCount, 'obra', 'obras')} de la nube en lugar de borrar${restoredCount === 1 ? 'la' : 'las'}.`
       : `Primera sincronización con esta cuenta: se ${restoredCount === 1 ? 'conservó' : 'conservaron'} ${plural(restoredCount, 'obra', 'obras')} de la nube que aquí se habían quitado.`);
   }
   const remoteDeleted = new Map<string, number>();
@@ -1318,6 +1358,35 @@ export function queuePendingOp(op: PendingOp): void {
 export function queuePendingOps(ops: readonly PendingOp[], replaced: readonly PendingOp[] = []): boolean {
   if (ops.length || replaced.length) writeSyncStorage(SYNC_STORAGE_KEYS.pendingOps, enqueuePendingOps(acknowledgePendingOps(readPendingOps(), replaced), ops));
   return !memory.has(SYNC_STORAGE_KEYS.pendingOps);
+}
+
+let currentAccount: () => string | undefined = () => undefined;
+/** Whose changes are written down from here. Set by `api.ts`, which knows the session. */
+export const setSyncAccountSource = (source: () => string | undefined): void => void (currentAccount = source);
+
+/** Same key as in `sync.tsx`, the only one that writes it. */
+export const BASELINE_KEY = 'kaniyomi:sync.baseline';
+
+/**
+ * Call after restoring a backup, with every title that got something back (in the library or in the history).
+ * The rows keep their old dates, so without this an older deletion or «no leído» would undo the restore in
+ * the next sync. What was read or removed after `at`, here or elsewhere, still wins. Works without a session.
+ */
+export function noteRestore({ at, mediaIds, libraryWasEmpty }: { at: number; mediaIds: readonly string[]; libraryWasEmpty: boolean }): void {
+  // What was agreed with the server says nothing about a database that started again from an old copy.
+  if (libraryWasEmpty) writeRaw(BASELINE_KEY, null);
+  const ids = groupIds(mediaIds.filter(text));
+  if (ids.length) queuePendingOp({ kind: 'restored', at: num(at) || Date.now(), account: currentAccount(), ids });
+}
+
+/** What remains of a restore after a sync that left out a half, or that could not read some titles. */
+export function restoreLeft(op: PendingOp, synced: { library: boolean; history: boolean; unread: ReadonlySet<string> }): PendingOp[] {
+  if (op.kind !== 'restored') return [];
+  const waits = (half: 'library' | 'history') => !synced[half] && (!op.half || op.half === half);
+  if (waits('history')) return [{ ...op, half: 'history' }];
+  if (waits('library')) return [{ ...op, half: 'library' }];
+  const ids = groupIds(restoredIds(op).filter((id) => synced.unread.has(id)));
+  return ids.length ? [{ ...op, ids, half: 'history' }] : [];
 }
 
 /** Call with the same list given to `reconcileSyncState`, once the push was accepted. */

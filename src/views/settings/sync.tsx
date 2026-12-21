@@ -42,10 +42,11 @@ import {
   useSocial,
 } from '@/lib/socialClient';
 import {
+  BASELINE_KEY,
   buildSyncBaseline,
-  confirmPendingOps,
   isHistoryOp,
   progressKey,
+  queuePendingOps,
   readAppliedLedger,
   readPendingOps,
   readSnoozedInterventions,
@@ -53,6 +54,8 @@ import {
   reconcileSyncState,
   recordAppliedLibrary,
   recordAppliedProgress,
+  restoreLeft,
+  restoredIds,
   saveAppliedLedger,
   saveTombstones,
   type AutoResolution,
@@ -70,7 +73,6 @@ import { group, type ScreenDef, type SettingsCtx } from './model';
 /* ───────────── store ───────────── */
 
 const PREFS_KEY = 'kaniyomi:sync.prefs';
-const BASELINE_KEY = 'kaniyomi:sync.baseline';
 const MARKS_KEY = 'kaniyomi:sync.lastSync';
 const LOG_KEY = 'kaniyomi:sync.log';
 const TOKEN_KEY = 'kaniyomi:sync.suwayomiToken';
@@ -280,14 +282,18 @@ async function applyPlan(plan: SyncPlan['local'], before: readonly ProgressEntry
 
 /** Changes waiting to be uploaded, without those of a half that is switched off. */
 const pendingOpsOf = (account: string): PendingOp[] =>
-  readPendingOps(account).filter((op) => (isHistoryOp(op) ? state.prefs.history : state.prefs.library));
+  readPendingOps(account).filter((op) => {
+    const half = op.kind === 'restored' ? op.half : isHistoryOp(op) ? 'history' : 'library';
+    return half ? state.prefs[half] : state.prefs.library || state.prefs.history;
+  });
 
 /**
- * Titles whose progress could not be read in the last round. What a migration carried to them waits in the
- * queue: confirming it would leave those rows without protection once they can be read again.
+ * Titles whose progress could not be read in the last round. What a migration or a restore brought to them waits in
+ * the queue: confirming it would leave those rows without protection once they can be read again.
  */
 let unread: ReadonlySet<string> = new Set();
-const waitsForRow = (op: PendingOp) => op.kind === 'progress-carried' && unread.has(op.mediaId);
+const waitsForRow = (op: PendingOp) =>
+  op.kind === 'progress-carried' ? unread.has(op.mediaId) : op.kind === 'restored' && op.half === 'history' && restoredIds(op).every((id) => unread.has(id));
 
 /** Library as it was after the last sync; null until the first one of this session. */
 let lastSeen: string | null = null;
@@ -364,7 +370,10 @@ async function syncRound(trigger: 'manual' | 'auto'): Promise<Received & { pendi
     if (historyCut) {
       // Only the titles of the library were read one by one.
       const here = new Set(data.library.map((l) => l.mediaId));
-      for (const op of ops) if (op.kind === 'progress-carried' && !here.has(op.mediaId)) damaged.add(op.mediaId);
+      for (const op of ops) {
+        const ids = op.kind === 'progress-carried' ? [op.mediaId] : op.kind === 'restored' ? restoredIds(op) : [];
+        for (const id of ids) if (!here.has(id)) damaged.add(id);
+      }
     }
     unread = damaged;
     sameAccount();
@@ -453,7 +462,8 @@ async function syncRound(trigger: 'manual' | 'auto'): Promise<Received & { pendi
     }
 
     step = 'confirm';
-    confirmPendingOps(ops.filter((op) => !waitsForRow(op)));
+    const left = ops.flatMap((op) => restoreLeft(op, { library: withLibrary, history: withHistory, unread: damaged }));
+    queuePendingOps(left, ops.filter((op) => !waitsForRow(op)));
     if (withLibrary) {
       const late = readTombstones(account).filter((t) => t.deletedAt >= startedAt);
       const lateIds = new Set(late.map((t) => t.mediaId));

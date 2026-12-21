@@ -15,7 +15,7 @@ Principio general: **nunca perder avance ni biblioteca en silencio, y preguntar 
 | # | Caso | Resolución automática | ¿Popup? |
 | --- | --- | --- | --- |
 | 1 | Reloj desajustado y retroceso de avance | Gana lo más reciente; lo terminado sigue terminado | Solo si otro dispositivo iba mucho más adelante |
-| 2 | Obras borradas que reaparecen | Tombstones; volver a añadir gana | No |
+| 2 | Obras borradas que reaparecen, bases perdidas y copias restauradas | Tombstones; volver a añadir o restaurar gana; una pérdida nunca borra | No |
 | 3 | Fuente de otro dispositivo | APK ↔ Suwayomi ↔ puente de Anime ↔ nativa | Si no hay equivalente instalado |
 | 4 | Categorías distintas | Cambio en un solo lado, o `Default` frente a una con nombre | Si hay dos categorías propias cambiadas a la vez |
 | 5 | Misma obra desde dos fuentes | Se conservan ambas hasta que el usuario elija | Sí, una vez |
@@ -40,12 +40,18 @@ Principio general: **nunca perder avance ni biblioteca en silencio, y preguntar 
 - Cada borrado se guarda en `kaniyomi:sync.tombstones` como `{ mediaId, deletedAt }`.
 - `addedAt > deletedAt`: se volvió a añadir y se conserva. En otro caso sigue borrada, aunque se haya leído después en otro dispositivo. El historial no se borra.
 - El servidor compara con `lastUpdatedAt`, que también cambia al leer. Por eso el tombstone se envía con una fecha que no sea anterior a esa.
-- Una obra que falta respecto al baseline y no tiene tombstone cuenta como borrada en la última sincronización.
 
 Protección contra vaciados:
 
 - La **primera sincronización** de una cuenta (sin `lastSyncAt`) solo añade: no envía ningún borrado.
-- Si faltan varias obras sin tombstone y no queda **ninguna** de las sincronizadas, se trata como una base de datos perdida y se recupera la nube.
+- Una obra que falta respecto al baseline **sin tombstone** se perdió aquí (una base dañada, una copia antigua restaurada) y se recupera de la nube, aunque queden otras. Todo lo que quita obras a petición del usuario deja un tombstone, así que el baseline nunca provoca borrados.
+
+Restaurar una copia de seguridad (`noteRestore`):
+
+- Las filas vuelven con sus fechas antiguas, así que un borrado o un «no leído» posterior las desharía. Se encola un aviso `restored` con todas las obras que recuperaron algo: para el servidor vuelven a añadirse en `at` y su avance lleva `carriedAt = at` (caso 9).
+- Lo que se leyó, se marcó o se quitó **después** de restaurar, aquí o en otro dispositivo, sigue ganando. Un avance más reciente o ya terminado también.
+- Es un solo aviso agrupado por fuente (6.000 obras ocupan unos 300 KB), sirve sin sesión y se confirma como el resto de la cola. Si una mitad está desactivada, espera a que se active.
+- Si la biblioteca estaba vacía, se descarta el baseline: lo acordado con el servidor no dice nada de una copia antigua.
 
 ## 3. Fuentes
 

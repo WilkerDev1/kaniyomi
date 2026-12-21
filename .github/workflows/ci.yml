@@ -47,6 +47,7 @@ jobs:
       - run: npx tsx tests/migration-sync.test.mts
       - run: npx tsx tests/menu-placement.test.mts
       - run: npx tsx tests/restore-result.test.mts
+      - run: npx tsx tests/sync-restore.test.mts
       - run: npx tsx tests/diagnostics.test.mts
       - run: npx tsx tests/logs-coverage.test.mts
       - run: npx tsx tests/restore.test.mts

@@ -14,7 +14,7 @@ import { bumpImageCacheGeneration, isOfflineFileUrl } from './proxy';
 import { getSession } from './socialClient';
 import { sourceHealth, stripCooldownPrefix } from './sourceHealth';
 import { writeStored } from './storage';
-import { parseSourceId, queuePendingOps, recordTombstone } from './syncResolver';
+import { parseSourceId, queuePendingOps, recordTombstone, setSyncAccountSource } from './syncResolver';
 
 let mockInstance: KaniyomiApi | null = null;
 let wrapped: { base: KaniyomiApi; api: KaniyomiApi } | null = null;
@@ -591,6 +591,7 @@ export function syncAccount(): string | undefined {
   const s = getSession();
   return s ? `${s.serverUrl}|${s.user.id}` : undefined;
 }
+setSyncAccountSource(syncAccount);
 
 /**
  * Deletions leave no trace in the local database, so the next sync needs them written down or the

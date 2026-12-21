@@ -105,7 +105,15 @@ Runs the real `applyMigration` and `findMatch` against fake sources: what is wri
 npx tsx tests/migration-sync.test.mts
 ```
 
-Two devices with their own database, a port of the sync server and the real `applyMigration` and `runFullSync`. No title or chapter may disappear, whatever the order: offline devices, opposite migrations, an app closed halfway, signing in later, full storage. It ends with random sequences.
+Two devices with their own database, a port of the sync server and the real `applyMigration` and `runFullSync` (`tests/sync-harness.mts`, shared with the suites below). Each case runs against a server with migration records and against the one before them. No title or chapter may disappear, whatever the order: offline devices, opposite migrations, an app closed halfway, signing in later, full storage. It ends with random sequences.
+
+## Losses, restores and clearing (offline, ~5 s)
+
+```bash
+npx tsx tests/sync-restore.test.mts
+```
+
+What the next sync does after a backup is restored, a database is lost or «Borrar historial» is used, and how much this device has to remember with a huge library.
 
 ## Passive source health & cooldowns (offline, ~1 s)
 
