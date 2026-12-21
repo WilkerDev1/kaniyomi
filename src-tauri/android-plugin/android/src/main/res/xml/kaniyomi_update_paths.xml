@@ -4,4 +4,6 @@
     <cache-path name="updates" path="updates/" />
     <!-- <filesDir>/updates/ — fallback when the APK must survive cache trimming. -->
     <files-path name="updates_files" path="updates/" />
+    <!-- <cacheDir>/exports/ — files handed to the share sheet (diagnostic logs). -->
+    <cache-path name="exports" path="exports/" />
 </paths>

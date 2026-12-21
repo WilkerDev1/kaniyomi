@@ -24,6 +24,9 @@ use jni::objects::{JClass, JObject, JValue};
 use jni::{JNIEnv, JavaVM};
 
 const ACTION_VIEW: &str = "android.intent.action.VIEW";
+const ACTION_SEND: &str = "android.intent.action.SEND";
+const EXTRA_STREAM: &str = "android.intent.extra.STREAM";
+const EXTRA_SUBJECT: &str = "android.intent.extra.SUBJECT";
 const APK_MIME: &str = "application/vnd.android.package-archive";
 const FLAG_GRANT_READ_URI_PERMISSION: i32 = 0x0000_0001;
 const FLAG_ACTIVITY_NEW_TASK: i32 = 0x1000_0000;
@@ -90,38 +93,96 @@ pub fn open_url(url: &str) -> Result<(), String> {
     .map_err(|e| format!("Cannot open URL: {e}"))
 }
 
+/// Authority of the FileProvider that the `kaniyomi-android-installer` plugin declares. Its paths
+/// include `<cacheDir>/exports/`.
+pub fn plugin_fileprovider_authority(identifier: &str) -> String {
+    format!("{identifier}.kaniyomi.fileprovider")
+}
+
+/// `content://` URI of `path`, served by the FileProvider `authority`.
+fn content_uri<'l>(env: &mut JNIEnv<'l>, activity: &JObject, path: &str, authority: &str) -> jni::errors::Result<JObject<'l>> {
+    let jpath = env.new_string(path)?;
+    let file = env.new_object("java/io/File", "(Ljava/lang/String;)V", &[JValue::Object(&jpath)])?;
+    // androidx classes live in the app's class loader, not the system one that `FindClass` uses
+    // on natively-attached threads.
+    let loader = env.call_method(activity, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?.l()?;
+    let class_name = env.new_string("androidx.core.content.FileProvider")?;
+    let provider = env
+        .call_method(&loader, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", &[JValue::Object(&class_name)])?
+        .l()?;
+    let provider = JClass::from(provider);
+    let jauthority = env.new_string(authority)?;
+    env.call_static_method(
+        &provider,
+        "getUriForFile",
+        "(Landroid/content/Context;Ljava/lang/String;Ljava/io/File;)Landroid/net/Uri;",
+        &[JValue::Object(activity), JValue::Object(&jauthority), JValue::Object(&file)],
+    )?
+    .l()
+}
+
+/// Opens the share sheet with `file`: the user saves it (Archivos, Drive…) or sends it.
+pub fn share_file(file: &Path, authority: &str, mime: &str, title: &str) -> Result<(), String> {
+    let path = file.to_string_lossy().into_owned();
+    with_activity(|env, activity| {
+        let uri = content_uri(env, activity, &path, authority)?;
+        let action = env.new_string(ACTION_SEND)?;
+        let intent = env.new_object("android/content/Intent", "(Ljava/lang/String;)V", &[JValue::Object(&action)])?;
+        let mime = env.new_string(mime)?;
+        env.call_method(&intent, "setType", "(Ljava/lang/String;)Landroid/content/Intent;", &[JValue::Object(&mime)])?;
+        let stream = env.new_string(EXTRA_STREAM)?;
+        env.call_method(
+            &intent,
+            "putExtra",
+            "(Ljava/lang/String;Landroid/os/Parcelable;)Landroid/content/Intent;",
+            &[JValue::Object(&stream), JValue::Object(&uri)],
+        )?;
+        let subject = env.new_string(EXTRA_SUBJECT)?;
+        let name = env.new_string(file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())?;
+        env.call_method(
+            &intent,
+            "putExtra",
+            "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;",
+            &[JValue::Object(&subject), JValue::Object(&name)],
+        )?;
+        // The chooser passes the read permission on through the ClipData.
+        let label = env.new_string("")?;
+        let clip = env
+            .call_static_method(
+                "android/content/ClipData",
+                "newRawUri",
+                "(Ljava/lang/CharSequence;Landroid/net/Uri;)Landroid/content/ClipData;",
+                &[JValue::Object(&label), JValue::Object(&uri)],
+            )?
+            .l()?;
+        env.call_method(&intent, "setClipData", "(Landroid/content/ClipData;)V", &[JValue::Object(&clip)])?;
+        env.call_method(&intent, "addFlags", "(I)Landroid/content/Intent;", &[JValue::Int(FLAG_GRANT_READ_URI_PERMISSION)])?;
+        let title = env.new_string(title)?;
+        let chooser = env
+            .call_static_method(
+                "android/content/Intent",
+                "createChooser",
+                "(Landroid/content/Intent;Ljava/lang/CharSequence;)Landroid/content/Intent;",
+                &[JValue::Object(&intent), JValue::Object(&title)],
+            )?
+            .l()?;
+        env.call_method(
+            &chooser,
+            "addFlags",
+            "(I)Landroid/content/Intent;",
+            &[JValue::Int(FLAG_ACTIVITY_NEW_TASK | FLAG_GRANT_READ_URI_PERMISSION)],
+        )?;
+        env.call_method(activity, "startActivity", "(Landroid/content/Intent;)V", &[JValue::Object(&chooser)])?;
+        Ok(())
+    })
+    .map_err(|e| format!("Cannot open the share sheet: {e}"))
+}
+
 /// Starts Android's package installer for `apk` (served through the app's FileProvider).
 pub fn launch_apk_installer(apk: &Path, authority: &str) -> Result<(), String> {
     let apk_path = apk.to_string_lossy().into_owned();
     with_activity(|env, activity| {
-        let jpath = env.new_string(&apk_path)?;
-        let file = env.new_object("java/io/File", "(Ljava/lang/String;)V", &[JValue::Object(&jpath)])?;
-
-        // androidx classes live in the app's class loader, not the system one that `FindClass`
-        // uses on natively-attached threads.
-        let loader = env
-            .call_method(activity, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
-            .l()?;
-        let class_name = env.new_string("androidx.core.content.FileProvider")?;
-        let provider_class = env
-            .call_method(
-                &loader,
-                "loadClass",
-                "(Ljava/lang/String;)Ljava/lang/Class;",
-                &[JValue::Object(&class_name)],
-            )?
-            .l()?;
-        let provider_class = JClass::from(provider_class);
-
-        let jauthority = env.new_string(authority)?;
-        let uri = env
-            .call_static_method(
-                &provider_class,
-                "getUriForFile",
-                "(Landroid/content/Context;Ljava/lang/String;Ljava/io/File;)Landroid/net/Uri;",
-                &[JValue::Object(activity), JValue::Object(&jauthority), JValue::Object(&file)],
-            )?
-            .l()?;
+        let uri = content_uri(env, activity, &apk_path, authority)?;
 
         let intent = view_intent(env, FLAG_GRANT_READ_URI_PERMISSION)?;
         let mime = env.new_string(APK_MIME)?;
@@ -147,5 +208,7 @@ mod tests {
         // Type-check the JNI entry points on desktop (they are only *called* on Android).
         let _open: fn(&str) -> Result<(), String> = open_url;
         let _install: fn(&Path, &str) -> Result<(), String> = launch_apk_installer;
+        let _share: fn(&Path, &str, &str, &str) -> Result<(), String> = share_file;
+        assert_eq!(plugin_fileprovider_authority("com.ishiroart.kaniyomi"), "com.ishiroart.kaniyomi.kaniyomi.fileprovider");
     }
 }

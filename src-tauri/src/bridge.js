@@ -49,15 +49,32 @@
     return out;
   }
 
+  /** Short id carried by every call (`traceId`) so its core and renderer log entries can be matched. */
+  var traceSeq = 0;
+  function newTraceId() {
+    traceSeq = (traceSeq + 1) % 1679616;
+    return Date.now().toString(36).slice(-5) + traceSeq.toString(36) + Math.random().toString(36).slice(2, 5);
+  }
+
   function invoke(cmd, args) {
     var i = internals();
     var ready = i && typeof i.invoke === 'function' ? Promise.resolve(i) : waitForInternals(5000);
+    var payload = clean(args || {});
+    // Commands that do not declare `trace_id` ignore it.
+    var traceId = (payload.traceId = newTraceId());
     return ready
       .then(function (tauri) {
-        return tauri.invoke(cmd, clean(args || {}));
+        return tauri.invoke(cmd, payload);
       })
       .catch(function (err) {
-        throw toError(err);
+        var error = toError(err);
+        try {
+          error.traceId = traceId;
+          error.command = cmd;
+        } catch (_) {
+          /* frozen error */
+        }
+        throw error;
       });
   }
 
@@ -158,6 +175,14 @@
     // Built-in Mihon/Aniyomi-style auto-updater (progress: 'kaniyomi:update-progress' DOM events)
     checkForUpdates: function () { return invoke('check_for_updates'); },
     downloadAndInstallUpdate: function (input) { return invoke('download_and_install_update', { input: input || {} }); },
+
+    // Diagnostic logs (Ajustes → Avanzado); the export comes back as an ArrayBuffer
+    logDiagnostics: function (entries, flush) { return invoke('log_diagnostics', { entries: entries || [], flush: !!flush }); },
+    getDiagnosticsStatus: function () { return invoke('get_diagnostics_status'); },
+    setDiagnosticsConfig: function (patch) { return invoke('set_diagnostics_config', { patch: patch || {} }); },
+    exportDiagnostics: function (input) { return invoke('export_diagnostics', { input: input || {} }); },
+    shareDiagnostics: function (input, fileName) { return invoke('share_diagnostics', { input: input || {}, fileName: fileName }); },
+    clearDiagnostics: function () { return invoke('clear_diagnostics'); },
   };
 
   Object.defineProperty(window, 'kaniyomi', {

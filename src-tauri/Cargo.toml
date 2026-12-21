@@ -39,6 +39,12 @@ tempfile = "3"
 base64 = "0.22"
 flate2 = "1"
 log = "0.4"
+# Diagnostic logs (Ajustes → Avanzado): structured events, `log::` macros bridged, NDJSON files
+# rotated hourly by a non-blocking writer.
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "registry", "tracing-log"] }
+tracing-appender = "0.2"
+tracing-log = "0.2"
 # `Retry-After` as an HTTP date — already pulled by axum.
 httpdate = "1"
 # Charset-aware decoding of `/fetch` text bodies (Shift_JIS, ISO-8859-1, …) — already pulled by reqwest.

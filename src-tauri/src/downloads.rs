@@ -641,6 +641,7 @@ impl Manager {
     }
 
     /// Runs a queued task until it ends, or until its site needs a pause.
+    #[tracing::instrument(name = "download", skip_all, fields(area = "download"))]
     async fn attempt(
         &self,
         id: &str,
@@ -729,6 +730,7 @@ impl Manager {
                 let waiting = entry.task.clone();
                 self.save_progress(&state);
                 self.emit(&waiting);
+                log_download(&waiting, "download.paused");
                 return Some(Pause { cooldown, elsewhere, progressed, asked });
             }
             result => result.map_err(Failure::into_message).and_then(|manifest| {
@@ -750,6 +752,7 @@ impl Manager {
         self.save_progress(&state);
         self.emit(&terminal);
         drop(state);
+        log_download(&terminal, if terminal.status == "failed" { "download.failed" } else { "download.completed" });
         if terminal.status == "failed" {
             if let Err(error) = remove_unfinished(&staging) {
                 log::warn!("Could not clean a partial download: {error}");
@@ -819,6 +822,39 @@ fn site_of(guard: &HostGuard, input: &EnqueueDownloadInput) -> String {
         Some(host) if host.ends_with(".mangadex.network") => "mangadex.org".into(),
         Some(host) => host,
         None => format!("source:{}", input.source_id),
+    }
+}
+
+/// How a download ended, with the title and the source it belongs to.
+fn log_download(task: &DownloadTask, event: &'static str) {
+    let (source, media, title) = (task.source_id.as_str(), task.media_id.as_str(), task.media_title.as_str());
+    let (url, name) = (task.item_url.as_str(), task.item_name.as_str());
+    match &task.error {
+        Some(error) if event == "download.failed" => tracing::error!(
+            area = "download",
+            event,
+            source.id = source,
+            media.id = media,
+            media.title = title,
+            item.url = url,
+            item.name = name,
+            count = task.progress,
+            total = task.total,
+            error = error.as_str(),
+            "Una descarga falló"
+        ),
+        error => tracing::debug!(
+            area = "download",
+            event,
+            source.id = source,
+            media.id = media,
+            item.name = name,
+            count = task.progress,
+            total = task.total,
+            reason = error.as_deref(),
+            "Descarga: {}",
+            task.status
+        ),
     }
 }
 

@@ -286,7 +286,14 @@ impl ExtHost {
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    log::info!("{line}");
+                    // The host writes everything to stderr: only what reads like a failure is a warning.
+                    let lower = line.to_ascii_lowercase();
+                    let failure = ["failed", "uncaught", "unhandled", "error", "unavailable", "malformed", "cannot"];
+                    if line.starts_with("[ext-host]") && failure.iter().any(|word| lower.contains(word)) {
+                        log::warn!("{line}");
+                    } else {
+                        log::info!("{line}");
+                    }
                 }
             });
         }

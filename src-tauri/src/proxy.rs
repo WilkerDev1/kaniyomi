@@ -629,6 +629,8 @@ fn upstream_headers(target: &Url, custom: &BTreeMap<String, String>, accept: &st
 }
 
 fn upstream_error(err: &reqwest::Error) -> Reply {
+    let host = err.url().and_then(Url::host_str).unwrap_or_default();
+    tracing::warn!(area = "network", event = "proxy.unreachable", url.host = host, url.full = err.url().map(Url::as_str), error = err as &dyn std::error::Error, "{host} no respondió");
     if err.is_timeout() {
         Reply::error(StatusCode::GATEWAY_TIMEOUT, "Upstream request timed out")
     } else {
@@ -664,6 +666,18 @@ fn status_error(s: StatusCode, upstream: &HeaderMap) -> Reply {
 async fn refused(permit: &host_guard::Permit, mut upstream: reqwest::Response) -> Reply {
     let body = host_guard::error_prefix(&mut upstream).await;
     let status = upstream.status();
+    // Covers, pages and video: the renderer only learns that an image did not load.
+    let host = upstream.url().host_str().unwrap_or_default();
+    tracing::warn!(
+        area = "network",
+        event = "proxy.refused",
+        url.host = host,
+        url.full = upstream.url().as_str(),
+        http.status_code = status.as_u16(),
+        error = format!("HTTP {}", status.as_u16()).as_str(),
+        "{host} respondió HTTP {}",
+        status.as_u16()
+    );
     match permit.observe(upstream.url(), status.as_u16(), upstream.headers(), &body) {
         Some(cooldown) => Reply::cooldown(&cooldown),
         None => status_error(status, upstream.headers()),

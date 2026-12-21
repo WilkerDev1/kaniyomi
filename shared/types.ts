@@ -475,6 +475,80 @@ export interface SourcePreferenceChange {
   preferences: SourcePreference[];
 }
 
+/* ───────────── Diagnostic logs (Ajustes → Avanzado) ───────────── */
+
+export type DiagnosticsLevel = 'error' | 'warn' | 'info' | 'debug';
+export type DiagnosticsArea =
+  | 'sync'
+  | 'backup'
+  | 'restore'
+  | 'source'
+  | 'extension'
+  | 'download'
+  | 'reader'
+  | 'player'
+  | 'tracker'
+  | 'migration'
+  | 'network'
+  | 'ui'
+  | 'app';
+
+/** Something that happened before an error: a screen, a tap, a request. */
+export interface DiagnosticsCrumb {
+  ts: number;
+  category: string;
+  message: string;
+  data?: Record<string, string | number | boolean>;
+}
+
+/** One entry as the renderer sends it. The core redacts and checks it again. */
+export interface DiagnosticsEntryInput {
+  ts: number;
+  level: DiagnosticsLevel;
+  area: DiagnosticsArea;
+  /** Short stable code: `sync.entry_failed`, `source.details_failed`… */
+  event: string;
+  message: string;
+  /** Allow-listed keys only (`source.id`, `media.id`, `http.status_code`…): the rest is dropped. */
+  context?: Record<string, unknown>;
+  error?: { kind?: string; message: string; chain?: string[]; stack?: string };
+  runId?: string;
+  traceId?: string;
+  breadcrumbs?: DiagnosticsCrumb[];
+  /** Occurrences grouped in the renderer, and the last one. */
+  count?: number;
+  lastTs?: number;
+  /** Kept at the Normal level although it is `info`. */
+  key?: boolean;
+  /** Kept even with «Guardar registros» off. */
+  crash?: boolean;
+}
+
+export interface DiagnosticsStatus {
+  /** Off: only crashes are kept. */
+  enabled: boolean;
+  level: 'normal' | 'detailed';
+  retentionDays: 1 | 2;
+  bytes: number;
+  entries: number;
+  files: number;
+  oldestTs: number | null;
+  newestTs: number | null;
+  sessionId: string;
+}
+
+export type DiagnosticsConfigPatch = Partial<Pick<DiagnosticsStatus, 'enabled' | 'level' | 'retentionDays'>>;
+
+export interface DiagnosticsExportInput {
+  /** `json` (default): the `kaniyomi-diagnostics` document. `ndjson`: the raw lines. */
+  format?: 'json' | 'ndjson';
+  webview?: string;
+  /** Non-secret settings only. The core drops secret-looking keys again. */
+  settingsSummary: Record<string, unknown>;
+  extensions: Array<{ id: string; name: string; pkg?: string; version?: string; lang?: string; type?: MediaType; enabled?: boolean; sources?: number; origin?: string }>;
+  library: { manga: number; anime: number; categories: number; unknownSources: Record<string, number> };
+}
+
 export interface KaniyomiApi {
   // App & environment
   getAppInfo(): Promise<{
@@ -624,6 +698,17 @@ export interface KaniyomiApi {
     expectedSha256?: string;
     signature?: string;
   }): Promise<UpdateInstallResult>;
+
+  // Diagnostic logs: entries from the renderer, settings and the export (Ajustes → Avanzado)
+  /** `flush`: written to disk before it resolves (the app goes to the background). */
+  logDiagnostics(entries: DiagnosticsEntryInput[], flush?: boolean): Promise<void>;
+  getDiagnosticsStatus(): Promise<DiagnosticsStatus>;
+  setDiagnosticsConfig(patch: DiagnosticsConfigPatch): Promise<DiagnosticsStatus>;
+  /** The file's bytes (UTF-8 JSON or NDJSON). */
+  exportDiagnostics(input: DiagnosticsExportInput): Promise<ArrayBuffer>;
+  /** Android: writes the export and opens the share sheet (its webview cannot save files). */
+  shareDiagnostics(input: DiagnosticsExportInput, fileName: string): Promise<void>;
+  clearDiagnostics(): Promise<DiagnosticsStatus>;
 }
 
 declare global {
