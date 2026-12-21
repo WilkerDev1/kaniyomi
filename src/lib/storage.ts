@@ -102,6 +102,8 @@ export function writeLargest(key: string, total: number, build: (n: number) => s
     return 0;
   } finally {
     try {
+      const stored = localStorage.getItem(key);
+      if (stored !== null) journal?.note(key, stored);
       localStorage.removeItem(ROOM_KEY);
     } catch {
       /* storage blocked */
