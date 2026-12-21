@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import type { MediaType } from '@shared/types';
 import { AppProvider, isSubScreen, useApp, type ModeFilter, type ViewKey } from '@/context/AppContext';
 import { NavRail } from '@/components/NavRail';
@@ -35,6 +35,36 @@ const AnimePlayer = lazy(() => import('@/player/AnimePlayer'));
 
 /** Every other view draws its own heading (Comunidad included), so the shared bar would repeat it. */
 const USES_APP_BAR: ReadonlySet<ViewKey> = new Set(['studio']);
+
+/**
+ * While something covers the screen the browser drops the focus. Once it closes, focus goes back to where it was or,
+ * if that is gone or still covered, to the first button of what is on screen: «Volver» in a detail.
+ */
+function useFocusReturn(covered: boolean, screen: () => HTMLElement | null | undefined) {
+  const now = useRef({ covered, screen });
+  // Before painting: afterwards what is covered is `inert`, and has already lost it.
+  useLayoutEffect(() => {
+    now.current = { covered, screen };
+  });
+  useLayoutEffect(() => {
+    if (!covered) return;
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const lost = () => !document.activeElement || document.activeElement === document.body || Boolean(document.activeElement.closest('[inert]'));
+    const giveBack = () => {
+      if (now.current.covered || !lost()) return;
+      if (opener !== document.body && opener?.isConnected && !opener.closest('[inert]')) opener.focus({ preventScroll: true });
+      if (!lost()) return;
+      const buttons = [...(now.current.screen()?.querySelectorAll<HTMLElement>('button:not(:disabled)') ?? [])];
+      // A screen has its own layers, some of them covered.
+      buttons.find((b) => !b.closest('[inert]') && b.getClientRects().length > 0)?.focus({ preventScroll: true });
+    };
+    return () => {
+      window.requestAnimationFrame(giveBack);
+      // The screen reads its data again when something was migrated or read, and may replace what has just taken the focus.
+      for (const later of [200, 700]) window.setTimeout(giveBack, later);
+    };
+  }, [covered]);
+}
 
 const openNativeDialogs = () => [...document.querySelectorAll<HTMLDialogElement>('dialog[open]')];
 
@@ -100,6 +130,11 @@ function Shell() {
   useEffect(() => {
     if (previewShown) detailRef.current?.querySelector('button')?.focus({ preventScroll: true });
   }, [previewShown, detail]);
+  const viewRef = useRef<HTMLElement>(null);
+  const onScreen = () => (detail ? detailRef.current : viewRef.current);
+  const playing = Boolean(reader || player);
+  useFocusReturn(migrating, onScreen);
+  useFocusReturn(playing, onScreen);
   const { session } = useSocial(); // `syncAccount()` follows the session too
   const canUseAnimeBridge = Boolean(settings?.animeBridgeEnabled) && animeBridgeAccess(settings?.animeBridgeUrl, session) === 'ok';
   useScheduledLibraryRefresh();
@@ -189,10 +224,10 @@ function Shell() {
 
   return (
     <div className={cn('flex h-full overflow-hidden bg-canvas text-bone', isMobile && 'flex-col')}>
-      {!isMobile && <NavRail />}
+      {!isMobile && <NavRail inert={playing} />}
       <div
         // Covered by the reader or the player: out of reach for screen readers too.
-        inert={Boolean(reader || player)}
+        inert={playing}
         className={cn(
           'relative flex min-w-0 flex-1 flex-col',
           isMobile && 'min-h-0 pt-(--safe-top) pr-(--safe-right) pl-(--safe-left)',
@@ -207,6 +242,7 @@ function Shell() {
             return (
               <section
                 key={key}
+                ref={key === view ? viewRef : undefined}
                 className={cn('absolute inset-0 bg-canvas', key === view ? 'block' : 'hidden')}
                 // `inert`, not `aria-hidden`: a covered screen must also let go of focus (the
                 // browser refuses to hide a focused element and warns).
@@ -233,7 +269,7 @@ function Shell() {
           <MigrationHost />
         </main>
       </div>
-      {isMobile && <MobileNavBar hidden={Boolean(detail || migrating || reader || player)} />}
+      {isMobile && <MobileNavBar hidden={Boolean(detail) || migrating || playing} />}
 
       <Suspense
         fallback={

@@ -30,6 +30,7 @@ import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { isTypingTarget, useStoredState } from '@/lib/hooks';
 import { looksLikeHls } from '@/lib/proxy';
 import { cn } from '@/lib/cn';
+import { LEAVE_BUTTON, usePlayerFocus } from './playerFocus';
 import { formatNumber, formatTime } from '@/lib/format';
 import { useSystemBars } from '@/lib/systemBars';
 import { getPreferences, nativePlayerOptions, pickSubtitleTrack, PLAYER_SPEEDS, usePreferences, type Preferences } from '@/lib/preferences';
@@ -475,6 +476,8 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
     close();
     return true;
   });
+  const rootRef = useRef<HTMLDivElement>(null);
+  const focusProps = usePlayerFocus(rootRef, sheet !== null);
   // On desktop the list sits beside the video instead of over it.
   useBackHandler(drawer && isMobile, BACK_PRIORITY.MODAL, () => {
     setDrawer(false);
@@ -670,6 +673,9 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
         case 'S':
           skipIntro();
           break;
+        case 'Tab':
+          // Shows the controls, which are out of reach while hidden.
+          break;
         case 'Escape':
           if (drawer) setDrawer(false);
           else if (document.fullscreenElement) exitFullscreen();
@@ -765,13 +771,16 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
 
   return (
     <div
+      ref={rootRef}
+      tabIndex={-1}
+      {...focusProps}
       onMouseMove={isMobile ? undefined : poke}
       onPointerUp={() => {
         const a = document.activeElement;
         if (a instanceof HTMLButtonElement) a.blur();
       }}
       className={cn(
-        'k-media k-over-video fixed inset-0 z-50 flex animate-fade-in overflow-hidden bg-black select-none',
+        'k-media k-over-video fixed inset-0 z-50 flex animate-fade-in overflow-hidden bg-black outline-none select-none',
         `k-subs-${prefs.playerSubtitleSize}`,
         prefs.subtitleBold && 'k-subs-bold',
       )}
@@ -978,7 +987,7 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
             !showControls && '-translate-y-4 opacity-0',
           )}
         >
-          <M3IconButton icon={IconArrowBack} label="Volver (Esc)" onClick={close} className="text-md-on-surface!" />
+          <M3IconButton icon={IconArrowBack} label="Cerrar reproductor (Esc)" {...LEAVE_BUTTON} onClick={close} className="text-md-on-surface!" />
           <div className="flex min-w-0 flex-1 flex-col px-1">
             <span className="truncate text-title-medium">{media.title}</span>
             <span className="flex min-w-0 items-center gap-1.5 text-body-small text-md-on-surface-variant">

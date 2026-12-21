@@ -22,6 +22,7 @@ import { toggleChapterBookmark, useBookmarks } from '@/lib/bookmarks';
 import { isTypingTarget, useStoredState } from '@/lib/hooks';
 import { loadPageImage, pagesAhead, PageQueue, ReadingPace } from '@/lib/pageQueue';
 import { cn } from '@/lib/cn';
+import { LEAVE_BUTTON, usePlayerFocus } from './playerFocus';
 import { hostOf, log } from '@/lib/diagnostics';
 import { formatNumber } from '@/lib/format';
 import { useSystemBars } from '@/lib/systemBars';
@@ -480,6 +481,9 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
     return true;
   });
 
+  const rootRef = useRef<HTMLDivElement>(null);
+  const focusProps = usePlayerFocus(rootRef, sheet !== null);
+
   /* ───── Keyboard ───── */
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -553,6 +557,9 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
           break;
         case '-':
           setZoom(zoom - 10);
+          break;
+        case 'Tab':
+          setHud(true);
           break;
         case 'Escape':
           if (document.fullscreenElement) exitFullscreen();
@@ -629,11 +636,14 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
 
   return (
     <div
+      ref={rootRef}
+      tabIndex={-1}
+      {...focusProps}
       onPointerUp={() => {
         const a = document.activeElement;
         if (a instanceof HTMLButtonElement) a.blur();
       }}
-      className="k-media fixed inset-0 z-50 flex animate-fade-in flex-col select-none"
+      className="k-media fixed inset-0 z-50 flex animate-fade-in flex-col outline-none select-none"
       style={{ background }}
     >
       {/* Stage */}
@@ -759,7 +769,7 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
 
       {prefs.showPageNumber && !hud && total > 0 && (
         <span className="pointer-events-none absolute inset-x-0 bottom-[calc(var(--safe-bottom)+6px)] text-center text-label-medium text-white tabular-nums [text-shadow:0_0_3px_#000,0_0_3px_#000,0_1px_2px_#000]">
-          {lastVisible + 1} / {total}
+          {lastVisible + 1} de {total}
         </span>
       )}
 
@@ -772,7 +782,7 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
         )}
       >
         <div className="flex h-16 items-center px-1">
-          <M3IconButton icon={IconArrowBack} label="Cerrar lector (Esc)" onClick={close} className="text-md-on-surface!" />
+          <M3IconButton icon={IconArrowBack} label="Cerrar lector (Esc)" {...LEAVE_BUTTON} onClick={close} className="text-md-on-surface!" />
           <button type="button" onClick={() => setSheet('chapters')} title="Elegir capítulo" className="flex min-w-0 flex-1 flex-col rounded-lg px-2 py-1 text-left">
             <span className="flex min-w-0 text-title-medium">
               <span className="truncate">{media.title}</span>
@@ -811,7 +821,7 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
           {chapterButton(-1)}
           <div className={cn('k-media-bar flex h-14 min-w-0 flex-1 items-center gap-3 rounded-full px-5', rtl && 'flex-row-reverse')}>
             <span className="min-w-14 shrink-0 text-center text-label-large whitespace-nowrap tabular-nums">
-              {total ? lastVisible + 1 : 0} / {total}
+              {total ? lastVisible + 1 : 0} de {total}
             </span>
             <input
               type="range"

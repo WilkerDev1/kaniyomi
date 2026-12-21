@@ -14,6 +14,8 @@ import {
 import { CrabMark } from './ui';
 
 export interface NavRailProps extends NavControl {
+  /** Something covers the whole app: out of reach, also for screen readers. */
+  inert?: boolean;
   /** Dot on «Más»; defaults to "an app update is available". */
   moreBadge?: boolean;
   /** Taller Dev shortcut at the bottom (desktop only). */
@@ -26,7 +28,7 @@ export interface NavRailProps extends NavControl {
 }
 
 /** Mangayomi-style 80px navigation rail. */
-export function NavRail({ moreBadge, showStudio = true, onToggleColorMode, ...control }: NavRailProps) {
+export function NavRail({ moreBadge, showStudio = true, onToggleColorMode, inert, ...control }: NavRailProps) {
   const { updateInfo, navigate } = useApp();
   const { items, active, select } = useNavDestinations(NAV_RAIL_IDS, control);
   const { themeId, amoledBlack, isDark } = useM3Theme();
@@ -34,7 +36,7 @@ export function NavRail({ moreBadge, showStudio = true, onToggleColorMode, ...co
   const next = isDark ? 'light' : 'dark';
 
   return (
-    <aside className="flex w-20 shrink-0 flex-col items-center bg-md-surface-container-low">
+    <aside inert={inert} className="flex w-20 shrink-0 flex-col items-center bg-md-surface-container-low">
       <button
         type="button"
         onClick={() => select('manga')}
