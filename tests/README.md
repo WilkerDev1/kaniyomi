@@ -107,6 +107,19 @@ npx tsx tests/migration-sync.test.mts
 
 Two devices with their own database, a port of the sync server and the real `applyMigration` and `runFullSync` (`tests/sync-harness.mts`, shared with the suites below). Each case runs against a server with migration records and against the one before them. No title or chapter may disappear, whatever the order: offline devices, opposite migrations, an app closed halfway, signing in later, full storage. It ends with random sequences.
 
+### While a sync runs
+
+```bash
+npx tsx tests/sync-races.test.mts      # another account signs in, a title is migrated, a chapter is read
+npx tsx tests/sync-broken.test.mts     # rows the server does not take
+npx tsx tests/session.test.mts         # answers that are not from a Kaniyomi server
+npx tsx tests/sync-stories.test.mts    # all of it at random, with two and three devices
+RUNS=100 SEED=500 npx tsx tests/sync-stories.test.mts    # other stories
+ONLY=35 npx tsx tests/sync-stories.test.mts              # repeats one
+```
+
+In the stories each device has its own clock, right or up to 12 hours off. Every device must end the same, with everything read, nothing left to send, and nothing of one account in another. A failure prints its number and what each device did.
+
 ## Losses, restores and clearing (offline, ~5 s)
 
 ```bash

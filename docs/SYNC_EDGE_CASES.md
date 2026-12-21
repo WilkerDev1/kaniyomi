@@ -8,6 +8,7 @@ Cómo decide Kaniyomi qué versión conservar cuando dos dispositivos no coincid
 | Popup de intervención (M3) y su store | `src/components/SyncInterventionModal.tsx` |
 | HTTP y snapshot | `src/lib/socialClient.ts` |
 | Subida por partes | `src/lib/syncUpload.ts` |
+| Filas dañadas | `src/lib/syncRows.ts` |
 | Registros de migración: reglas y mudanza | `src/lib/migrationRecords.ts`, `src/lib/migrationFollow.ts` |
 
 Principio general: **nunca perder avance ni biblioteca en silencio, y preguntar solo si ninguna regla puede decidir.**
@@ -26,6 +27,8 @@ Principio general: **nunca perder avance ni biblioteca en silencio, y preguntar 
 | 8 | La base local cambia las fechas al guardar | Registro de fechas originales | No |
 | 9 | Migrar una obra a otra fuente | Registros de migración, iguales en todos los dispositivos | No |
 | 10 | App demasiado antigua para el servidor | Pausa sin perder nada | Un aviso con «Actualizar» |
+| 11 | Cambiar de cuenta, migrar o leer durante una sincronización | Se detiene o empieza de nuevo; nada se mezcla ni se pierde | No |
+| 12 | Una fila dañada | Se repara o se deja fuera, y el resto se sincroniza | No |
 
 ## 1. Reloj y avance
 
@@ -126,7 +129,7 @@ const result = reconcileSyncState(
     installedExtensions, context, snoozed: readSnoozedInterventions(), migrations: unsentMigrations(account) },
 );
 // 2. escribir result.plan.local con rawApi() y anotar las fechas originales (caso 8)
-await uploadPlan(result.plan.push, externalRepos, getDeviceId());       // 3. enviar, por partes
+await uploadPlan(peer, result.plan.push, externalRepos, getDeviceId()); // 3. enviar, por partes
 confirmPendingOps(ops);                             // 4. confirmar
 saveTombstones(result.tombstones, account);
 // baseline: buildSyncBaseline(await rawApi().getLibrary(), result.unsettledMediaIds, baseline)
@@ -215,6 +218,32 @@ Si el servidor exige una más alta (`KANIYOMI_MIN_SYNC_PROTOCOL`), responde `426
 - La sincronización queda en pausa: lo intenta cada hora, al volver a la app (como mucho una vez por minuto) y con «Sincronizar ahora».
 - Todo lo demás funciona igual y los cambios se quedan en la cola. No se cierra la sesión.
 - La 0.4.2 recibe el mismo texto como error, no pierde nada y al actualizar sube todo lo pendiente, también sus migraciones (`tests/sync-server.test.mts`).
+
+## 11. Lo que pasa durante una sincronización
+
+**Otra cuenta.** Una ronda es de la cuenta con la que empezó (`SyncPeer`: cuenta, servidor y token, leídos una sola vez). Se comprueba antes de cada parte de la subida y de cada escritura, también al migrar, al mudar capítulos y al responder al popup. Si cambió:
+
+- La ronda se detiene (`AccountChangedError`). La cuenta nueva no recibe ni guarda nada de la anterior, y tiene su propia sincronización.
+- La cola, los tombstones y los registros de migración esperan a que vuelva su dueña.
+- Una respuesta que llega tarde (`/me`, un `401`) no cambia la sesión nueva ni la cierra.
+
+**Una migración o una restauración.** Las que escriben en la base se turnan (`databaseTurn`, `changeTurn`):
+
+- Si algo cambió desde que la ronda leyó la base, no escribe: empieza de nuevo. La segunda vez lee y escribe dentro de su turno y sin usar la red, así que una migración masiva no la hace repetirse sin fin.
+- Una migración que tiene que esperar muestra «Esperando a que se guarden otros cambios…».
+
+**Leer un capítulo.** No espera a nadie. Las filas que hay que borrar se borran solo si siguen como se leyeron (`deleteProgressRows`, de 1.000 en 1.000), de modo que lo leído mientras tanto se queda.
+
+**Quitar una obra.** Si la ronda ya lo tuvo en cuenta, el tombstone queda con la fecha acordada con el servidor. Con la de un reloj adelantado ganaría a lo que otro dispositivo hiciera después.
+
+## 12. Filas dañadas
+
+El servidor rechaza la parte entera (`400` o `422`) si una sola fila tiene un tipo que no espera. Para que una no detenga a las demás:
+
+1. Al leer la base se arregla lo que tiene arreglo (`syncRows.ts`): una fecha o un número que no lo son, un estado desconocido, medio emoji al final de un título. Sin identificador o sin tipo no hay nada que sincronizar, y se deja fuera.
+2. Si aun así el servidor rechaza una parte, se divide hasta dar con la fila, que se deja fuera hasta que cambie o se reinicie la app. Con 25 rechazos seguidos y nada aceptado, el problema no son las filas y la sincronización falla.
+
+Lo que se deja fuera sigue en el dispositivo. El registro lo dice una vez (`sync.row_left_out`) y Ajustes muestra «N elementos dañados sin sincronizar».
 
 ## Popup de intervención
 

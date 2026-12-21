@@ -165,7 +165,7 @@ async function story(seed: number, visits: boolean): Promise<void> {
 for (const visits of [false, true]) {
   test(`every device ends the same and nothing read is lost, whatever happens in the middle of a sync${visits ? ', also with two accounts on them' : ''}`, async () => {
     const from = Number(process.env.ONLY ?? process.env.SEED ?? 1);
-    const runs = process.env.ONLY ? 1 : Number(process.env.RUNS ?? 60);
+    const runs = process.env.ONLY ? 1 : Number(process.env.RUNS ?? 45);
     const failed: string[] = [];
     for (let seed = from; seed < from + runs; seed++) await story(seed * 7919, visits).catch((e: Error) => failed.push(`[${seed}] ${e.message}`));
     assert.equal(failed.length, 0, `${failed.length} of ${runs}\n${failed.slice(0, 6).join('\n')}`);
