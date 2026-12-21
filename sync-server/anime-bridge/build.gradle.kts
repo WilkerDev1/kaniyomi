@@ -6,7 +6,7 @@ plugins {
     kotlin("plugin.serialization") version "2.4.21"
 }
 
-version = "0.1.0" // Keep in sync with VERSION in Models.kt.
+version = "0.2.0" // Keep in sync with VERSION in Models.kt.
 
 /** Source of an extension that the tests pack into an APK. It must not be in their classpath. */
 val fixture: SourceSet = sourceSets.create("fixture") {
