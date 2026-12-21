@@ -363,7 +363,7 @@ export function MigrateDialog({
                     hint={subject.entry ? (/^(default|por defecto)$/i.test(subject.entry.category) ? 'Por defecto' : subject.entry.category) : undefined}
                   />
                 )}
-                {plan.has.trackers > 0 && <Check3 checked={flags.trackers} onChange={(v) => set({ trackers: v })} label="Trackers" hint="AniList y MyAnimeList" />}
+                {plan.has.trackers > 0 && <Check3 checked={flags.trackers} onChange={(v) => set({ trackers: v })} label="Seguimiento" hint="AniList y MyAnimeList" />}
                 {plan.has.downloads > 0 && (
                   <Check3
                     checked={flags.deleteDownloads}

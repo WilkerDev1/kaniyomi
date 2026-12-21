@@ -951,7 +951,7 @@ function ReaderSettings({
         <M3ListItem title="Mantener la pantalla encendida" checked={prefs.keepScreenOn} onCheckedChange={(keepScreenOn) => setPrefs({ keepScreenOn })} />
         <M3ListItem
           title="Modo incógnito"
-          subtitle="No guarda el progreso ni avisa a los trackers"
+          subtitle="No guarda el progreso ni avisa al seguimiento"
           checked={prefs.incognitoMode}
           onCheckedChange={(incognitoMode) => setPrefs({ incognitoMode })}
         />

@@ -832,13 +832,13 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
           {duplicate.entries.length === 1 ? (
             <p>
               «{duplicate.entries[0].title}» ya está guardado desde {sourceLabel(duplicate.entries[0].sourceId).name}. Puedes migrarlo a {ext.name} con su progreso, marcadores,
-              categoría y trackers, o tener los dos.
+              categoría y seguimiento, o tener los dos.
             </p>
           ) : (
             <>
               <p>
                 Está guardado desde {joinNames(duplicate.entries.map((e) => sourceLabel(e.sourceId).name))}. Elige cuál migrar a {ext.name} con su progreso, marcadores, categoría y
-                trackers.
+                seguimiento.
               </p>
               <div role="radiogroup" aria-label="Copia que migrar" className="-mx-2 mt-3 flex flex-col">
                 {duplicate.entries.map((e) => (

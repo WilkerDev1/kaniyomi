@@ -114,7 +114,7 @@ export function TrackerSettings() {
       <div className="flex items-center justify-between gap-4">
         <div className="flex min-w-0 flex-1 flex-col">
           <span className="text-[13.5px] font-medium text-bone">Sincronización automática</span>
-          <span className="text-xs text-faint">Al completar un capítulo o episodio se actualiza el progreso en los trackers vinculados.</span>
+          <span className="text-xs text-faint">Al completar un capítulo o episodio se actualiza el progreso en los servicios de seguimiento vinculados.</span>
         </div>
         <Switch checked={t.autoSync} onChange={(v) => updateTrackerConfig({ autoSync: v })} label="Sincronización automática" />
       </div>
