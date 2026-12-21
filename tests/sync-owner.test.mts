@@ -6,6 +6,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
 import { HOUR, M, S, Social, add, api, both, chaptersOf, cloud, done, g, later, migrate, read, runFullSync, settle, signIn, site, sync, tablesOf, titles, type Any, type Device } from './sync-harness.mts';
 
 cloud.records = true;
@@ -386,6 +387,12 @@ test('the categories of each account come back as they were: in their order, hid
 
 const T = await import('../src/lib/trackerStore.ts');
 const B = await import('../src/lib/bookmarks.ts');
+/** The store as it starts with what the storage has now. By `require`: Node 22 gives nothing for an address with `?`. */
+function trackersAgain(): typeof T {
+  const load = createRequire(import.meta.url);
+  delete load.cache[load.resolve('../src/lib/trackerStore.ts')];
+  return load('../src/lib/trackerStore.ts') as typeof T;
+}
 const TRACKERS = 'kaniyomi:trackers.v1';
 const BOOKMARKS = 'kaniyomi:bookmarks.v1';
 
@@ -517,7 +524,7 @@ test('the app closes at any point of the change: no login is ever in use for the
       for (const back of ['u1', 'u2']) {
         // As it finds the storage when it opens again, with `back` signed in.
         one.storage.items = new Map(items);
-        const again = await import(`../src/lib/trackerStore.ts?${how}-${i}-${back}`);
+        const again = trackersAgain();
         const owner = JSON.parse(items.get('kaniyomi:sync.owner') as string).account.split('|')[1] as string;
         for (const k of [again.trackerKeeper, B.bookmarkKeeper]) assert.equal(k.handOver(owner, back), true);
         const found = [again.getTrackerState().credentials.anilist?.accessToken, Object.keys(B.getBookmarks()).join()];
