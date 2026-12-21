@@ -210,7 +210,7 @@ export function M3IconButton({
       disabled={disabled}
       onClick={onClick}
       className={cn(
-        'inline-flex size-11 shrink-0 items-center justify-center rounded-full transition-colors hover:bg-(--md-on-surface)/8 active:bg-(--md-on-surface)/12 disabled:opacity-40',
+        'inline-flex size-12 shrink-0 items-center justify-center rounded-full transition-colors hover:bg-(--md-on-surface)/8 active:bg-(--md-on-surface)/12 disabled:opacity-40',
         active ? 'text-(--md-primary)' : 'text-(--md-on-surface-variant)',
         className,
       )}
@@ -284,7 +284,8 @@ export function M3Chip({
       aria-pressed={checkbox ? undefined : selected}
       onClick={onClick}
       className={cn(
-        'inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-3 text-[13px] font-medium whitespace-nowrap transition-colors',
+        // `after` stretches the 32px chip to a 48px touch target.
+        'relative inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-3 text-[13px] font-medium whitespace-nowrap transition-colors after:absolute after:-inset-x-px after:-inset-y-[9px]',
         selected
           ? 'border-transparent bg-(--md-primary)/18 text-(--md-primary)'
           : 'border-(--md-outline-variant) text-(--md-on-surface-variant) hover:bg-(--md-on-surface)/8',

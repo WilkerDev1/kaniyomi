@@ -370,7 +370,7 @@ function TitlesScreen({ group, onBack }: { group: SourceGroup; onBack: () => voi
                   key={e.mediaId}
                   onClick={() => toggle(e.mediaId)}
                   className={cn(
-                    'flex cursor-pointer items-center gap-3 py-2 pr-1.5 pl-2 transition-colors duration-150 [contain-intrinsic-size:auto_80px] [content-visibility:auto] hover:bg-(--md-on-surface)/4',
+                    'flex cursor-pointer items-center gap-3 py-2 pr-1.5 pl-2 transition-colors duration-150 [contain-intrinsic-size:auto_84px] [content-visibility:auto] hover:bg-(--md-on-surface)/4',
                     on && 'bg-(--md-secondary-container)/60 hover:bg-(--md-secondary-container)/75',
                   )}
                 >
@@ -383,7 +383,7 @@ function TitlesScreen({ group, onBack }: { group: SourceGroup; onBack: () => voi
                       stop(ev);
                       toggle(e.mediaId);
                     }}
-                    className="flex size-11 shrink-0 items-center justify-center rounded-full hover:bg-(--md-on-surface)/8"
+                    className="flex size-12 shrink-0 items-center justify-center rounded-full hover:bg-(--md-on-surface)/8"
                   >
                     <span
                       className={cn(
@@ -401,7 +401,7 @@ function TitlesScreen({ group, onBack }: { group: SourceGroup; onBack: () => voi
                       stop(ev);
                       openDetail({ sourceId: e.sourceId, url: e.url, seed: seedOf(e) });
                     }}
-                    className="relative h-16 w-11 shrink-0 overflow-hidden rounded"
+                    className="relative h-[68px] w-12 shrink-0 overflow-hidden rounded"
                   >
                     <Cover url={e.thumbnailUrl} headers={e.headers} sourceId={e.sourceId} title={e.title} className="absolute inset-0 h-full w-full" />
                   </button>
