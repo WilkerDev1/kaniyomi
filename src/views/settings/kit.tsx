@@ -432,7 +432,7 @@ export function Dialog({
           {title}
         </h2>
       </div>
-      <div className="k-scroll min-h-0 flex-1 overflow-y-auto px-6 text-[14px] leading-5 text-[var(--md-on-surface-variant)]">{children}</div>
+      <div className="k-scroll min-h-0 flex-1 overflow-y-auto px-6 focus-visible:-outline-offset-2 text-[14px] leading-5 text-[var(--md-on-surface-variant)]">{children}</div>
       {actions && <div className="flex shrink-0 flex-wrap items-center justify-end gap-x-1 gap-y-2 px-4 pt-4 pb-4">{actions}</div>}
     </dialog>
   );

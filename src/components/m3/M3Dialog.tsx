@@ -58,7 +58,7 @@ export function M3Dialog({ open, onClose, title, icon: Icon, children, actions, 
           {title}
         </h2>
         {children && (
-          <div className={cn('k-scroll min-h-0 overflow-y-auto text-body-medium text-md-on-surface-variant', !flush && 'px-6')}>{children}</div>
+          <div className={cn('k-scroll min-h-0 overflow-y-auto text-body-medium focus-visible:-outline-offset-2 text-md-on-surface-variant', !flush && 'px-6')}>{children}</div>
         )}
         {actions && actions.length > 0 ? (
           <div className="flex shrink-0 flex-wrap justify-end gap-2 px-6 pt-6 pb-6">
