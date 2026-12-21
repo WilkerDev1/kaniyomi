@@ -224,7 +224,9 @@ function Shell() {
   };
 
   return (
-    <div className={cn('flex h-full overflow-hidden bg-canvas text-bone', isMobile && 'flex-col')}>
+    // `role="group"`: Android's accessibility tree never hears of what comes and goes right inside an element
+    // that means nothing to it, as a plain layout `div`; the navigation bar stayed missing after closing a title.
+    <div role="group" className={cn('flex h-full overflow-hidden bg-canvas text-bone', isMobile && 'flex-col')}>
       {!isMobile && <NavRail inert={playing} />}
       <div
         // Covered by the reader or the player: out of reach for screen readers too.
