@@ -3,30 +3,13 @@ import { M3Dialog } from '@/components/m3/M3Dialog';
 import { api, errorMessage } from '@/lib/api';
 import { resetPreferences } from '@/lib/preferences';
 import { sourceHealth } from '@/lib/sourceHealth';
-import { dateStamp, downloadText } from './backups';
 import { openExtensionsFolder } from './browse';
 import { CORE_SUPPORT } from './coreSupport';
-import { buildDiagnosticsReport } from './diagnostics';
 import { ConfirmDialog, Row } from './kit';
+import { logsGroup } from './logs';
 import { choice, group, type ScreenDef, type SettingsCtx } from './model';
 
 const PENDING = 'Se guarda, pero esta versión todavía no lo aplica a las conexiones.';
-
-async function exportLogs(ctx: SettingsCtx): Promise<void> {
-  const { app } = ctx;
-  const player = await Promise.resolve()
-    .then(() => api().getPlayerCapabilities())
-    .catch((e) => errorMessage(e));
-  const text = buildDiagnosticsReport(app.appInfo, {
-    player,
-    extensions: app.extensions.length,
-    sourcesDown: Object.entries(app.extensionHealth).filter(([, h]) => h.status === 'offline').map(([id]) => id),
-    suwayomiEnabled: ctx.settings?.suwayomiEnabled,
-  });
-  const name = `kaniyomi_logs_${dateStamp()}.txt`;
-  downloadText(text, name);
-  app.toast(`Registros exportados · ${name}`, 'success');
-}
 
 /** Only what can be rebuilt: the session, trackers, preferences and flags are never touched. */
 async function clearUiCache(): Promise<void> {
@@ -118,13 +101,7 @@ export const advancedScreen: ScreenDef = {
   build: (ctx) => {
     const { app, settings, prefs, set } = ctx;
     return [
-      {
-        kind: 'action',
-        title: 'Exportar registros de diagnóstico',
-        subtitle: 'Guarda los errores de esta sesión en un archivo para compartirlo con los desarrolladores',
-        keywords: 'logs fallos crash',
-        onClick: () => void exportLogs(ctx),
-      },
+      logsGroup(ctx),
       group('Red', [
         {
           kind: 'text',
