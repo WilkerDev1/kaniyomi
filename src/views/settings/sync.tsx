@@ -6,7 +6,7 @@
  */
 import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from 'react';
 import { CircleCheck, RefreshCw } from 'lucide-react';
-import type { AnimeBridgeStatus, ExtensionMeta, ExternalRepoExtension, LibraryEntry, ProgressEntry, SourceOrigin } from '@shared/types';
+import type { AnimeBridgeStatus, ExtensionMeta, ExternalRepoExtension, LibraryEntry, ProgressEntry, RowResult, SourceOrigin } from '@shared/types';
 import { clearSyncInterventions, openSyncInterventions, publishSyncInterventions, useSyncInterventions } from '@/components/SyncInterventionModal';
 import { M3Button, M3Dialog } from '@/components/m3';
 import { OutlinedField } from '@/components/social/SocialBits';
@@ -85,6 +85,7 @@ import {
   type SyncBaseline,
   type SyncInterventionItem,
   type SyncPlan,
+  type SyncProgressEntry,
   type SyncReconcileResult,
 } from '@/lib/syncResolver';
 import { loadRepoEntries } from '@/views/ExtensionsView';
@@ -285,6 +286,10 @@ const LEAST_ROWS = 200;
 /** «Borrar historial» on another device may delete tens of thousands. */
 const DELETED_AT_ONCE = 1_000;
 
+/** Rows per call to the core: one call per row takes minutes with a large library, as each one waits for the screen. */
+const WRITTEN_AT_ONCE = 200;
+const inBatches = <T,>(rows: readonly T[]): T[][] => Array.from({ length: Math.ceil(rows.length / WRITTEN_AT_ONCE) }, (_, i) => rows.slice(i * WRITTEN_AT_ONCE, (i + 1) * WRITTEN_AT_ONCE));
+
 /** A row the local database refuses does not stop the rest. */
 async function attempt<T>(diary: RunLog, step: string, item: Parameters<RunLog['failed']>[1], job: () => Promise<T>): Promise<{ value: T } | null> {
   try {
@@ -309,20 +314,39 @@ async function applyPlan(still: () => void, plan: SyncPlan['local'], before: rea
     still();
     return attempt(diary, step, item, job);
   };
+  /** Writes many rows; those refused are noted and come back without `saved`. */
+  const writeRows = async <I, T>(step: string, batch: readonly I[], describe: (row: I) => Parameters<RunLog['failed']>[1], job: (batch: readonly I[]) => Promise<Array<RowResult<T>>>): Promise<Array<{ row: I; saved?: T }>> => {
+    if (!batch.length) return [];
+    batch.forEach(still);
+    const answers = await job(batch).catch((err: unknown) => batch.map((): RowResult<T> => ({ error: errorMessage(err) })));
+    return batch.map((row, i) => {
+      const { saved, error } = answers[i] ?? { error: 'Sin respuesta' };
+      if (saved === undefined) diary.failed(step, describe(row), new Error(error));
+      return { row, saved };
+    });
+  };
   try {
     for (const category of plan.createCategories) await write('category', { category: category.name }, () => bridge.createCategory(category));
     // Before adding titles: saving progress also moves the date of the ones already in the library.
-    for (const original of plan.saveProgress) {
-      const { resetAt: _reset, deviceId: _device, ...entry } = original;
+    for (const batch of inBatches(plan.saveProgress)) {
       // The core keeps `updatedAt`, unless the stored row is newer. When that row is the one this
       // plan was made from (a clock that ran ahead), the merged version still has to win.
-      const save = (reset: boolean) => write('progress', { ...entry, title: entry.mediaTitle }, () => bridge.saveProgress({ ...entry, reset } as Parameters<typeof bridge.saveProgress>[0]));
-      let saved = (await save(false))?.value;
-      const refused = saved && saved.updatedAt > entry.updatedAt && saved.updatedAt === stampBefore.get(progressKey(entry));
-      if (refused) saved = (await save(true))?.value;
-      if (!saved || saved.position !== entry.position || saved.completed !== entry.completed) continue; // read again meanwhile
-      rows.push({ saved, original });
-      got.progress++;
+      const save = (originals: readonly SyncProgressEntry[], reset: boolean) =>
+        writeRows('progress', originals, (p) => ({ ...p, title: p.mediaTitle }), (all) =>
+          bridge.saveProgressRows(all.map(({ resetAt: _reset, deviceId: _device, ...entry }) => ({ ...entry, reset }))),
+        );
+      const refused = ({ row, saved }: { row: ProgressEntry; saved?: ProgressEntry }) => Boolean(saved && saved.updatedAt > row.updatedAt && saved.updatedAt === stampBefore.get(progressKey(row)));
+      const note = (written: ReadonlyArray<{ row: ProgressEntry; saved?: ProgressEntry }>) => {
+        for (const { row, saved } of written) {
+          if (!saved || saved.position !== row.position || saved.completed !== row.completed) continue; // read again meanwhile
+          rows.push({ saved, original: row });
+          got.progress++;
+        }
+      };
+      const first = await save(batch, false);
+      // Before trying again, which may stop here.
+      note(first.filter((r) => !refused(r)));
+      note(await save(first.filter(refused).map((r) => r.row), true));
     }
     // Only the rows that were read: a chapter opened meanwhile stays, and goes up with the next round.
     const gone = plan.deleteProgress.flatMap((p) => {
@@ -332,14 +356,23 @@ async function applyPlan(still: () => void, plan: SyncPlan['local'], before: rea
     for (let i = 0; i < gone.length; i += DELETED_AT_ONCE) {
       await write('progress-delete', { mediaId: gone[i][0], itemUrl: gone[i][1] }, () => bridge.deleteProgressRows(gone.slice(i, i + DELETED_AT_ONCE)));
     }
-    for (const original of plan.addToLibrary) {
-      const { mediaId: id, sourceId, type, url, title, thumbnailUrl, author, status, headers, category } = original;
-      const saved = await write('library-add', original, () =>
-        bridge.addToLibrary({ id, sourceId, type, url, title, thumbnailUrl, author, status, headers }, category || undefined),
+    for (const batch of inBatches(plan.addToLibrary)) {
+      // With the dates of the account: a title is not new because this device just got it.
+      const written = await writeRows('library-add', batch, (e) => e, (all) =>
+        bridge.addLibraryRows(
+          all.map(({ mediaId: id, sourceId, type, url, title, thumbnailUrl, author, status, headers, category, addedAt, lastUpdatedAt }) => ({
+            item: { id, sourceId, type, url, title, thumbnailUrl, author, status, headers },
+            category: category || undefined,
+            addedAt,
+            lastUpdatedAt,
+          })),
+        ),
       );
-      if (!saved) continue;
-      added.push({ saved: saved.value, original });
-      got.library++;
+      for (const { row, saved } of written) {
+        if (!saved) continue;
+        added.push({ saved, original: row });
+        got.library++;
+      }
     }
     for (const { mediaId, category } of plan.setCategory) {
       if (await write('library-category', { mediaId, category }, () => bridge.setLibraryCategory(mediaId, category))) got.moved++;

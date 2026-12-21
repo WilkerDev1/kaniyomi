@@ -11,7 +11,8 @@ import { plainSentence, plainSentences, withReason } from '@/lib/plainErrors';
 import { formatCount, formatRelative } from '@/lib/format';
 import { formatBytes } from '@/views/DownloadsView';
 import { readBackup, setPicked } from './backupFile';
-import { BACKUPS_EVENT, dateStamp, deleteStoredBackup, downloadBlob, downloadText, listStoredBackups, restoreTachibk, type BackupKind, type StoredBackup } from './backups';
+import { saveFile, saveText } from '@/lib/saveFile';
+import { BACKUPS_EVENT, dateStamp, deleteStoredBackup, listStoredBackups, restoreTachibk, type BackupKind, type StoredBackup } from './backups';
 import { BarButton, ConfirmDialog, Dialog, Disclosure, FileName, Row, Segmented, Spinner, TextButton } from './kit';
 import { EXPORT_CONTENTS, exportLogs } from './logExport';
 import { EXPORT_COLUMNS, EXPORT_MIME, exportLibrary, type ExportColumn, type ExportFormat } from './libraryExport';
@@ -324,6 +325,11 @@ const COPY_KIND: Record<BackupKind, string> = { auto: 'Automática', manual: 'Ma
 function StoredCopies({ onRestore, onClose, ctx }: { onRestore: (b: StoredBackup) => void; onClose: () => void; ctx: SettingsCtx }) {
   const [copies, setCopies] = useState<StoredBackup[] | null>(null);
   const [removing, setRemoving] = useState<StoredBackup | null>(null);
+  const onDownload = (b: StoredBackup) =>
+    void saveFile(b.blob, b.fileName).then(
+      (saved) => saved && ctx.app.toast(`Copia guardada · ${b.fileName}`, 'success'),
+      (e) => ctx.app.toast(withReason('No se pudo guardar el archivo', e), 'error'),
+    );
   useEffect(() => {
     const load = () =>
       listStoredBackups().then(setCopies, (e) => {
@@ -354,7 +360,7 @@ function StoredCopies({ onRestore, onClose, ctx }: { onRestore: (b: StoredBackup
                 </span>
               </div>
               <BarButton icon={History} size={20} label="Restaurar esta copia" onClick={() => onRestore(b)} />
-              <BarButton icon={Download} size={20} label="Descargar esta copia" onClick={() => downloadBlob(b.blob, b.fileName)} />
+              <BarButton icon={Download} size={20} label="Descargar esta copia" onClick={() => onDownload(b)} />
               <BarButton icon={Trash2} size={20} label="Eliminar esta copia" onClick={() => setRemoving(b)} />
             </li>
           ))}
@@ -460,8 +466,8 @@ function ExportRows({ ctx }: { ctx: SettingsCtx }): ReactNode {
       try {
         if (what === 'full') {
           const copy = await exportBackup({ appVersion: app.appInfo?.version, platform: app.appInfo?.platform });
-          if (copy.missing.length) setIncomplete(copy);
-          else app.toast(`Datos exportados · ${copy.name}`, 'success');
+          if (copy.saved && copy.missing.length) setIncomplete(copy);
+          else if (copy.saved) app.toast(`Datos exportados · ${copy.name}`, 'success');
           return;
         }
         const library = await api().getLibrary();
@@ -470,7 +476,7 @@ function ExportRows({ ctx }: { ctx: SettingsCtx }): ReactNode {
           return;
         }
         const names = new Map(app.extensions.map((e) => [e.id, e.name]));
-        downloadText(exportLibrary(library, format, columns, (id) => names.get(id) ?? id), `kaniyomi_biblioteca_${dateStamp()}.${format}`, EXPORT_MIME[format]);
+        if (!(await saveText(exportLibrary(library, format, columns, (id) => names.get(id) ?? id), `kaniyomi_biblioteca_${dateStamp()}.${format}`, EXPORT_MIME[format]))) return;
         app.toast(`La biblioteca se ha exportado · ${library.length === 1 ? '1 obra' : `${library.length} obras`}`, 'success');
         setOpen(false);
       } catch (e) {

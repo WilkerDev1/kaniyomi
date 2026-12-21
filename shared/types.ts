@@ -392,6 +392,19 @@ export interface InstalledSource {
   sourceId: string;
 }
 
+/** One row of `addLibraryRows` or `saveProgressRows`: what was saved, or why it was not. */
+export interface RowResult<T> {
+  saved?: T;
+  error?: string;
+}
+/** The arguments of `addToLibrary`. */
+export interface LibraryRowInput {
+  item: MediaItem;
+  category?: string;
+  addedAt?: number;
+  lastUpdatedAt?: number;
+}
+
 /** How `saveProgress` treats the row that is already there. */
 export interface SaveProgressOptions {
   /** When it was read; now if it is missing. A row of an older date than the stored one is ignored. */
@@ -734,6 +747,10 @@ export interface KaniyomiApi {
   /** Names that restored backups gave the sources without an extension here: `backup:<id>` → name. */
   getBackupSourceNames(): Promise<Record<string, string>>;
   removeFromLibrary(mediaId: string): Promise<void>;
+  /** Removes the whole library, the history and the categories, all or nothing. */
+  clearLibrary(): Promise<void>;
+  /** `addToLibrary` for many titles in one call, in the same order. One that fails does not stop the others. */
+  addLibraryRows(rows: LibraryRowInput[]): Promise<Array<RowResult<LibraryEntry>>>;
   isInLibrary(mediaId: string): Promise<boolean>;
   setLibraryCategory(mediaId: string, category: string): Promise<LibraryEntry>;
   /**
@@ -746,6 +763,8 @@ export interface KaniyomiApi {
   getProgressForMedia(mediaId: string): Promise<ProgressEntry[]>;
   /** An item already `completed` stays so, even when saved as not completed. To undo it: `deleteHistoryEntry`. */
   saveProgress(entry: Omit<ProgressEntry, 'updatedAt'> & SaveProgressOptions): Promise<ProgressEntry>;
+  /** The same for many rows in one call, in the same order. One that fails does not stop the others. */
+  saveProgressRows(entries: Array<Omit<ProgressEntry, 'updatedAt'> & SaveProgressOptions>): Promise<Array<RowResult<ProgressEntry>>>;
   deleteHistoryEntry(mediaId: string, itemUrl?: string): Promise<void>;
   /**
    * Migration: carries one progress row to the new title, deciding and writing atomically. It is
@@ -863,6 +882,8 @@ export interface KaniyomiApi {
   exportDiagnostics(input: DiagnosticsExportInput): Promise<ArrayBuffer>;
   /** Android: writes the export and opens the share sheet (its webview cannot save files). */
   shareDiagnostics(input: DiagnosticsExportInput, fileName: string): Promise<void>;
+  /** Android: asks with the system picker where to save a file. False when the user closed it. Elsewhere it fails: use `saveFile` of `@/lib/saveFile`. */
+  saveFile(fileName: string, mime: string, dataBase64: string): Promise<boolean>;
   clearDiagnostics(): Promise<DiagnosticsStatus>;
 }
 

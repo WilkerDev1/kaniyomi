@@ -13,6 +13,7 @@ import { getBookmarks } from '@/lib/bookmarks';
 import { log } from '@/lib/diagnostics';
 import { setPreferences } from '@/lib/preferences';
 import { restoreLocal } from '@/lib/restoreLocal';
+import { blobToBase64, saveFile } from '@/lib/saveFile';
 import { noteRestore, restoreTurn } from '@/lib/syncResolver';
 import { getTrackerState } from '@/lib/trackerStore';
 
@@ -44,38 +45,11 @@ export function dateStamp(d = new Date()): string {
 /** As Aniyomi names its own: two copies of the same day are told apart. */
 const timeStamp = (d = new Date()) => `${dateStamp(d)}_${pad(d.getHours())}-${pad(d.getMinutes())}`;
 
-export function downloadBlob(blob: Blob, fileName: string): void {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = fileName;
-  a.rel = 'noopener';
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
-}
-
-export const downloadText = (text: string, fileName: string, type = 'text/plain') =>
-  downloadBlob(new Blob([text], { type: `${type};charset=utf-8` }), fileName);
-
 function base64ToBlob(data: string): Blob {
   const bin = atob(data);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
   return new Blob([bytes], { type: 'application/octet-stream' });
-}
-
-export function blobToBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const r = new FileReader();
-    r.onload = () => {
-      const url = String(r.result);
-      resolve(url.slice(url.indexOf(',') + 1));
-    };
-    r.onerror = () => reject(new Error('No se pudo leer el archivo.'));
-    r.readAsDataURL(blob);
-  });
 }
 
 /* ───────────── stored copies ───────────── */
@@ -135,6 +109,8 @@ export interface CreatedBackup {
   mangaCount: number;
   animeCount: number;
   categoriesCount: number;
+  /** False when the user closed the picker of Android: the copy is only inside the app. */
+  saved: boolean;
   /** What could not be read, in the words of the user. */
   missing: string[];
 }
@@ -162,10 +138,12 @@ export async function createBackup(kind: BackupKind, picked: Readonly<BackupPart
   const copy = { kind, fileName, createdAt: Date.now(), size: blob.size, entries, blob, ...(partial && { partial }) };
   const notKept = (level: 'warn' | 'error', err: unknown) =>
     log[level]('backup', 'backup.copy_not_kept', 'La copia no se pudo guardar dentro de la app', { op: kind, step: 'keep', stats: { bytes: blob.size, entries } }, err);
+  let saved = false;
   if (kind === 'manual') {
-    downloadBlob(blob, fileName);
-    // The download is the copy the user asked for; failing to also keep it here is not an error.
-    await keep(copy).catch((err: unknown) => notKept('warn', err));
+    // The file is the copy the user asked for; failing to also keep it here is not an error, unless there is no file.
+    const lost = await keep(copy).then(() => null, (err: unknown) => (notKept('warn', err), { err }));
+    saved = await saveFile(blob, fileName);
+    if (!saved && lost) throw lost.err;
   } else {
     await keep(copy).catch((err: unknown) => {
       notKept('error', err);
@@ -175,7 +153,7 @@ export async function createBackup(kind: BackupKind, picked: Readonly<BackupPart
   // One of a part that was chosen does not put off the next automatic copy. One where something could not be read does:
   // with an extension that always fails there would be a new copy at each check.
   if (!chosen) setPreferences({ lastBackupAt: copy.createdAt });
-  return { fileName, size: blob.size, mangaCount: r.mangaCount, animeCount: r.animeCount, categoriesCount: r.categoriesCount, missing };
+  return { fileName, size: blob.size, mangaCount: r.mangaCount, animeCount: r.animeCount, categoriesCount: r.categoriesCount, saved, missing };
 }
 
 /** What the user reads of a restored `.tachibk`: bookmarks and links to trackers, already in place, as numbers. */

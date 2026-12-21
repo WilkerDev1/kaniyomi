@@ -385,6 +385,12 @@
     animation: var(--animate-shimmer);
   }
 
+  /* Moves without painting again: it is on screen while the core is busy, and each frame painted delays its answers. */
+  .k-indeterminate {
+    animation: k-indeterminate 1.6s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    will-change: transform;
+  }
+
   /* Seigaiha wave texture (legacy screens) */
   .k-seigaiha {
     --k-wave: color-mix(in srgb, var(--md-primary) 5%, transparent);
@@ -547,21 +553,30 @@ video::cue {
 }
 
 /* What is loading must still show it: a slow fade, with nothing moving. */
+@keyframes k-indeterminate {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(250%); }
+}
 @keyframes k-still-loading {
   50% { opacity: 0.45; }
 }
 @media (prefers-reduced-motion: reduce) {
   .animate-spin,
   .animate-pulse,
+  .k-indeterminate,
   .k-skeleton {
     animation: k-still-loading 2.4s ease-in-out infinite !important;
   }
+  .k-indeterminate { width: 100%; }
 }
 .k-reduced-motion .animate-spin,
 .k-reduced-motion .animate-pulse,
+.k-reduced-motion .k-indeterminate,
 .k-reduced-motion .k-skeleton {
   animation: k-still-loading 2.4s ease-in-out infinite !important;
 }
+
+.k-reduced-motion .k-indeterminate { width: 100%; }
 
 /* Ajustes → Reproductor → Tamaño de subtítulos */
 .k-subs-small video::cue { font-size: 1.05rem; }

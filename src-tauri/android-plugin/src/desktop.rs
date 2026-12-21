@@ -43,6 +43,11 @@ impl<R: Runtime> AndroidInstaller<R> {
         Err(crate::Error::UnsupportedPlatform)
     }
 
+    /// Always fails with [`crate::Error::UnsupportedPlatform`]: the webview of the computer saves files by itself.
+    pub async fn save_file(&self, _req: SaveFileRequest) -> crate::Result<SaveFileResponse> {
+        Err(crate::Error::UnsupportedPlatform)
+    }
+
     /// Graceful fallback: reports the `webview` backend.
     pub fn player_capabilities(&self) -> crate::Result<PlayerCapabilitiesResponse> {
         Ok(PlayerCapabilitiesResponse { available: false, backend: "webview".into(), version: None })

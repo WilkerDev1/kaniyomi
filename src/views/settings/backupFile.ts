@@ -4,7 +4,8 @@ import { api } from '@/lib/api';
 import { jsonContents, parseBackup } from '@/lib/backup';
 import { resolveSavedSource } from '@/lib/backupSource';
 import { loadBackupSourceNames } from '@/lib/migration';
-import { blobToBase64, installedSources } from './backups';
+import { blobToBase64 } from '@/lib/saveFile';
+import { installedSources } from './backups';
 
 export interface PickedBackup {
   /** Its bytes, already in memory: the file may be gone when the user decides. */

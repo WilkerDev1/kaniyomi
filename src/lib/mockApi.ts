@@ -22,6 +22,7 @@ import type {
   MediaPage,
   MediaType,
   ProgressEntry,
+  RowResult,
   UpdateInfo,
   UpdateProgressEvent,
 } from '@shared/types';
@@ -265,6 +266,13 @@ function keepOfPreview(copy: PreviewCopy, parts: BackupParts): PreviewCopy {
     sourceSettings: parts.sourceSettings ? copy.sourceSettings : undefined,
     logins: parts.logins ? copy.logins : undefined,
   };
+}
+
+/** Like Rust: one that fails does not stop the others. */
+async function byRow<I, T>(rows: readonly I[], write: (row: I) => Promise<T>): Promise<Array<RowResult<T>>> {
+  const out: Array<RowResult<T>> = [];
+  for (const row of rows) out.push(await write(row).then((saved) => ({ saved }), (e: unknown) => ({ error: e instanceof Error ? e.message : String(e) })));
+  return out;
 }
 
 export function createMockApi(): KaniyomiApi {
@@ -528,6 +536,12 @@ export function createMockApi(): KaniyomiApi {
       return entry;
     },
     async removeFromLibrary(mediaId) { library.delete(mediaId); },
+    async clearLibrary() {
+      library.clear();
+      progress.clear();
+      categories.length = 0;
+    },
+    async addLibraryRows(rows) { return byRow(rows, (r) => api.addToLibrary(r.item, r.category, r.addedAt, r.lastUpdatedAt)); },
     async isInLibrary(mediaId) { return library.has(mediaId); },
     async setLibraryCategory(mediaId, category) {
       const entry = library.get(mediaId);
@@ -560,6 +574,7 @@ export function createMockApi(): KaniyomiApi {
       if (lib) lib.lastUpdatedAt = Math.max(lib.lastUpdatedAt, full.updatedAt);
       return { ...full };
     },
+    async saveProgressRows(entries) { return byRow(entries, (e) => api.saveProgress(e)); },
     async deleteHistoryEntry(mediaId, itemUrl) {
       for (const [key, p] of progress) if (p.mediaId === mediaId && (!itemUrl || p.itemUrl === itemUrl)) progress.delete(key);
     },
@@ -950,6 +965,7 @@ export function createMockApi(): KaniyomiApi {
     setDiagnosticsConfig: diagnostics.setDiagnosticsConfig,
     exportDiagnostics: diagnostics.exportDiagnostics,
     shareDiagnostics: diagnostics.shareDiagnostics,
+    async saveFile() { throw new Error('Vista previa web: el archivo se descarga.'); },
     clearDiagnostics: diagnostics.clearDiagnostics,
   };
   return api;

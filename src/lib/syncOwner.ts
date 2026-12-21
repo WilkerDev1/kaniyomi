@@ -191,10 +191,7 @@ export function clearLibraryFor(peer: SyncPeer): Promise<void> {
     writeStored(OWNER_KEY, owner);
     await journal?.flush(); // the database is on disk at once, and the storage is not
     if (owner) await putCategoriesAside(userOf(owner.account));
-    const bridge = rawApi();
-    for (const { mediaId } of await bridge.getLibrary()) await bridge.removeFromLibrary(mediaId);
-    await bridge.clearHistory();
-    for (const { id } of await bridge.listCategories()) await bridge.deleteCategory(id);
+    await rawApi().clearLibrary();
     forgetDates();
     ownLibrary(peer);
   });

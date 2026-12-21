@@ -103,7 +103,7 @@ export function BackupCreateScreen({ ctx, onBack }: { ctx: SettingsCtx; onBack: 
     try {
       const made = await createBackup('manual', picked);
       if (made?.missing.length) return setIncomplete(made);
-      if (made) app.toast(`Copia creada · ${made.fileName}`, 'success');
+      if (made) app.toast(made.saved ? `Copia creada · ${made.fileName}` : 'No elegiste dónde guardar el archivo. La copia está en «Copias guardadas»', made.saved ? 'success' : 'info');
       onBack();
     } catch (e) {
       app.toast(withReason('No se pudo crear la copia', e), 'error');

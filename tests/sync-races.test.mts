@@ -72,7 +72,7 @@ test('H1: another account signs in during any piece of an upload: it gets nothin
 test('H1: another account signs in while the download is on its way, or while it is written: nothing more of the first is written', async () => {
   openSources();
   const [one, two] = await both();
-  await read(one, 'a', 21, 30);
+  await read(one, 'a', 21, 500);
   await sync(one);
   assert.equal(((await during(/\/snapshot/, 1, () => signIn('u2'), () => rawSync(two))) as { ok: boolean }).ok, false);
   assert.equal(done(two, 'a'), 20, 'nothing received is written');
@@ -91,12 +91,12 @@ test('H1: another account signs in while the download is on its way, or while it
   } finally {
     two.db.api.saveProgress = saveProgress;
   }
-  assert.equal(writes, 4);
+  assert.equal(writes, 200, 'only the batch that was already on its way');
   assert.deepEqual(sizes('u2'), [0, 0, 0]);
   Social.logout();
   await signIn();
   await settle(one, two);
-  assert.equal(done(two, 'a'), 30);
+  assert.equal(done(two, 'a'), 500);
 });
 
 test('H1: another account signs in between the two rounds of a sync: what the first one migrated does not go to it', async () => {
@@ -263,7 +263,7 @@ test('M1: a migration asked in the middle of a long download does not wait for t
   const { ok, text } = (await runFullSync()) as { ok: boolean; text: string };
   await migrating;
   assert.deepEqual([ok, waited.length], [true, 2], text);
-  assert.ok(waited[0] <= 20, `the first one waited for ${waited[0]} rows`);
+  assert.ok(waited[0] <= 200, `the first one waited for ${waited[0]} rows`);
   assert.ok(waited[1] < MANY / 2, `the second one waited for ${waited[1]} rows`);
   assert.match(text.replace(/\D/g, ' '), new RegExp(`\\b${MANY - 20}\\b`), `it counts what every attempt received: ${text}`);
   await settle(two, one);

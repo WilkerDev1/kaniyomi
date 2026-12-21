@@ -17,6 +17,7 @@ import { restoreLocal } from './restoreLocal';
 import { startRunLog, type RunLog } from './runLog';
 import { collectLocalSyncData } from './socialClient';
 import { noteRestore, restoreTurn } from './syncResolver';
+import { saveFile } from './saveFile';
 import { getTrackerState } from './trackerStore';
 import { pickBackendSettings, type Preferences } from './preferences';
 
@@ -125,7 +126,7 @@ function latestPerTitle(progress: readonly ProgressEntry[]): ProgressEntry[] {
  * Creates the `.json` and hands it to the browser as a download. What could not be read does not
  * stop it, but comes back in `missing`: the user must know that the copy is not whole.
  */
-export async function exportBackup(meta: { appVersion?: string; platform?: string } = {}): Promise<{ name: string; missing: string[] }> {
+export async function exportBackup(meta: { appVersion?: string; platform?: string } = {}): Promise<{ name: string; saved: boolean; missing: string[] }> {
   const run = log.startRun('backup', 'Creación de un respaldo .json iniciada');
   const unread: Partial<Record<Unread, number>> = {};
   const failed = (what: Unread, err: unknown, mediaId?: string) => {
@@ -160,7 +161,8 @@ export async function exportBackup(meta: { appVersion?: string; platform?: strin
       bookmarks: getBookmarks(),
       tracking: getTrackerState().bindings,
     };
-    const name = downloadBackup(backup);
+    const name = backupFileName();
+    const saved = await saveFile(new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' }), name);
     const missing = describeMissing(unread);
     run.end(missing.length ? 'partial' : 'ok', {
       library: library.length,
@@ -169,7 +171,7 @@ export async function exportBackup(meta: { appVersion?: string; platform?: strin
       repositories: externalRepos.length,
       unread,
     });
-    return { name, missing };
+    return { name, saved, missing };
   } catch (err) {
     run.error('backup.failed', `El respaldo se detuvo en «${step}»`, { step }, err);
     run.end('failed', { step, unread });
@@ -180,21 +182,6 @@ export async function exportBackup(meta: { appVersion?: string; platform?: strin
 export function backupFileName(d = new Date()): string {
   const pad = (n: number) => String(n).padStart(2, '0');
   return `kaniyomi-backup-${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}.json`;
-}
-
-function downloadBackup(backup: KaniyomiBackup): string {
-  const name = backupFileName();
-  const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = name;
-  a.rel = 'noopener';
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 4000);
-  return name;
 }
 
 /* ───────────────────────── read ───────────────────────── */

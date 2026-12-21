@@ -5,11 +5,14 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
 import android.os.SystemClock
+import android.provider.DocumentsContract
 import android.provider.Settings
 import android.webkit.WebView
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.ActivityResult
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
 import app.tauri.annotation.ActivityCallback
@@ -24,6 +27,7 @@ import com.ishiroart.kaniyomi.installer.extensions.ApkExtensionHost
 import org.json.JSONObject
 import org.json.JSONTokener
 import java.io.File
+import java.io.IOException
 import java.lang.ref.WeakReference
 import kotlin.concurrent.thread
 
@@ -132,6 +136,7 @@ class ApkInstallerPlugin(private val activity: Activity) : Plugin(activity) {
         interceptBack(activity)
         systemBars.restore(activity)
         PageProcess.resumed(activity)
+        if (pendingSave != null) awaitSavePlace(activity)
     }
 
     /** The back callback needs nothing here: it is removed with the lifecycle it was added to. */
@@ -431,6 +436,76 @@ class ApkInstallerPlugin(private val activity: Activity) : Plugin(activity) {
         if (error != null) ret.put("error", error)
         invoke.resolve(ret)
     }
+
+    private var pendingSave: Invoke? = null
+    private var saveLauncher: ActivityResultLauncher<Intent>? = null
+    private var saveActivity = WeakReference<Activity>(null)
+
+    /** The WebView does not save files. The user picks the place and the name, as in Mihon and Aniyomi. */
+    @Command
+    fun saveFile(invoke: Invoke) {
+        val args = invoke.getArgs()
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT)
+            .addCategory(Intent.CATEGORY_OPENABLE)
+            .setType(args.optString("mime").ifBlank { "application/octet-stream" })
+            .putExtra(Intent.EXTRA_TITLE, args.optString("name"))
+        activity.runOnUiThread {
+            // The picker covers the app: if it can ask again, the answer to the first one was lost.
+            pendingSave?.resolve(saved(false))
+            pendingSave = invoke
+            try {
+                awaitSavePlace(currentActivity)
+                saveLauncher!!.launch(intent)
+            } catch (e: ActivityNotFoundException) {
+                pendingSave = null
+                invoke.reject("Este dispositivo no tiene ninguna aplicación para guardar archivos")
+            } catch (e: Exception) {
+                pendingSave = null
+                invoke.reject("No se pudo abrir el selector de archivos: ${e.message}")
+            }
+        }
+    }
+
+    /**
+     * Tauri only listens with the first activity. The same key in the one that replaces it, with the
+     * picker open or before, receives the answer.
+     */
+    private fun awaitSavePlace(activity: Activity) {
+        if (saveActivity.get() === activity) return
+        saveLauncher?.unregister()
+        saveLauncher = (activity as ComponentActivity).activityResultRegistry
+            .register("kaniyomi-save-file", ActivityResultContracts.StartActivityForResult(), ::onSavePlace)
+        saveActivity = WeakReference(activity)
+    }
+
+    private fun onSavePlace(result: ActivityResult) {
+        val invoke = pendingSave ?: return
+        pendingSave = null
+        val target = result.data?.data?.takeIf { result.resultCode == Activity.RESULT_OK }
+        if (target == null) {
+            invoke.resolve(saved(false))
+            return
+        }
+        val resolver = activity.applicationContext.contentResolver
+        val source = File(invoke.getArgs().optString("path"))
+        // The place may be a slow one, such as a cloud drive.
+        thread(name = "kaniyomi-save-file") {
+            try {
+                source.inputStream().use { from ->
+                    // "wt": a shorter file must not keep the end of the one it replaces.
+                    val out = resolver.openOutputStream(target, "wt") ?: throw IOException("sin acceso a la carpeta")
+                    out.use { from.copyTo(it) }
+                }
+                invoke.resolve(saved(true))
+            } catch (e: Exception) {
+                // Half a copy looks like a good one.
+                runCatching { DocumentsContract.deleteDocument(resolver, target) }
+                invoke.reject("No se pudo escribir el archivo: ${e.message}")
+            }
+        }
+    }
+
+    private fun saved(done: Boolean) = JSObject().apply { put("saved", done) }
 
     private fun openUnknownSourcesSettings() {
         val perApp = Intent(

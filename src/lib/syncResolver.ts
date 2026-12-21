@@ -84,7 +84,8 @@ export type SyncBaseline = Readonly<Record<string, readonly [updatedAt: number, 
  * saves them; without this, merely receiving a title would look like adding or reading it.
  */
 export interface AppliedLedger {
-  library: Record<string, [localStamp: number, addedAt: number, lastUpdatedAt: number]>;
+  /** `localUpdated` is written only when it is not `localAdded`. */
+  library: Record<string, [localAdded: number, addedAt: number, lastUpdatedAt: number, localUpdated?: number]>;
   progress: Record<string, [localStamp: number, updatedAt: number]>;
 }
 
@@ -1001,8 +1002,8 @@ export function reconcileSyncState(local: LocalSyncState, remote: RemoteSyncStat
   const mine = new Map(
     validEntries(opState.library).map((e) => {
       const seen = meta.applied?.library?.[e.mediaId];
-      const restored = (ts: number, original: number) => (seen && ts === seen[0] ? clock.remote(original) : clock.local(ts));
-      return [e.mediaId, { ...e, addedAt: restored(e.addedAt, seen?.[1] ?? 0), lastUpdatedAt: restored(e.lastUpdatedAt, seen?.[2] ?? 0) }];
+      const restored = (ts: number, stamp: number | undefined, original: number) => (ts === stamp ? clock.remote(original) : clock.local(ts));
+      return [e.mediaId, { ...e, addedAt: restored(e.addedAt, seen?.[0], seen?.[1] ?? 0), lastUpdatedAt: restored(e.lastUpdatedAt, seen?.[3] ?? seen?.[0], seen?.[2] ?? 0) }];
     }),
   );
   const remoteStamp = new Map(validProgress(remote.progress).map((p) => [progressKey(p), p.updatedAt]));
@@ -1380,7 +1381,10 @@ export const emptyAppliedLedger = (): AppliedLedger => ({ library: {}, progress:
 /** Remembers the original dates of the rows that were just written with `addToLibrary`. */
 export function recordAppliedLibrary(ledger: AppliedLedger, rows: ReadonlyArray<{ saved: LibraryEntry; original: LibraryEntry }>): AppliedLedger {
   const library = { ...ledger.library };
-  for (const { saved, original } of rows) library[saved.mediaId] = [saved.addedAt, original.addedAt, original.lastUpdatedAt];
+  for (const { saved, original } of rows) {
+    const dates = [saved.addedAt, original.addedAt, original.lastUpdatedAt] as const;
+    library[saved.mediaId] = saved.lastUpdatedAt === saved.addedAt ? [...dates] : [...dates, saved.lastUpdatedAt];
+  }
   return { ...ledger, library };
 }
 
@@ -1410,7 +1414,7 @@ export function pruneAppliedLedger(ledger: AppliedLedger, stored: Pick<LocalSync
   const out = emptyAppliedLedger();
   for (const e of stored.library) {
     const seen = ledger.library[e.mediaId];
-    if (seen && (seen[0] === e.addedAt || seen[0] === e.lastUpdatedAt)) out.library[e.mediaId] = seen;
+    if (seen && (seen[0] === e.addedAt || (seen[3] ?? seen[0]) === e.lastUpdatedAt)) out.library[e.mediaId] = seen;
   }
   for (const p of stored.progress) {
     const seen = ledger.progress[progressKey(p)];

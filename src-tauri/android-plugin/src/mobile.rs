@@ -53,6 +53,15 @@ impl<R: Runtime> AndroidInstaller<R> {
             .map_err(Into::into)
     }
 
+    /// Asks where to save a file with the system picker and copies it there. Async because the user
+    /// may take as long as they want.
+    pub async fn save_file(&self, req: SaveFileRequest) -> crate::Result<SaveFileResponse> {
+        self.0
+            .run_mobile_plugin_async("saveFile", req)
+            .await
+            .map_err(Into::into)
+    }
+
     /// Reports the bundled Media3 ExoPlayer version.
     pub fn player_capabilities(&self) -> crate::Result<PlayerCapabilitiesResponse> {
         self.0

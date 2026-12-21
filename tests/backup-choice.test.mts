@@ -408,6 +408,39 @@ test('copies where something could not be read do not push out the whole ones, a
   assert.ok(Prefs.getPreferences().lastBackupAt);
 });
 
+/* ───────────── saving the file in Android ───────────── */
+
+test('in Android the picker of the system saves the file, and closing it is said without losing the copy', async () => {
+  const { navigator } = globalThis;
+  const asked: Array<[name: string, mime: string, text: string]> = [];
+  let answer: () => boolean = () => true;
+  Object.defineProperty(globalThis, 'navigator', { value: { userAgent: 'Mozilla/5.0 (Linux; Android 16)' }, configurable: true });
+  try {
+    await full();
+    core.saveFile = async (fileName, mime, data) => (asked.push([fileName, mime, Buffer.from(data, 'base64').toString()]), answer());
+    const made = await createBackup('manual');
+    assert.equal(made?.saved, true);
+    assert.deepEqual([asked[0][0], asked[0][1]], [made?.fileName, 'application/octet-stream']);
+    assert.equal((await exportBackup()).saved, true);
+    assert.equal(asked[1][1], 'application/json');
+    assert.equal(JSON.parse(asked[1][2]).format, 'kaniyomi-backup');
+    assert.equal(downloads.length, 0, 'its webview would ignore them');
+
+    answer = () => false;
+    const before = kept.size;
+    assert.equal((await createBackup('manual'))?.saved, false);
+    assert.equal(kept.size, Math.min(before + 1, 2), 'it stays inside the app');
+    assert.equal((await exportBackup()).saved, false);
+
+    answer = () => {
+      throw new Error('sin espacio');
+    };
+    await assert.rejects(createBackup('manual'), /sin espacio/);
+  } finally {
+    Object.defineProperty(globalThis, 'navigator', { value: navigator, configurable: true });
+  }
+});
+
 /* ───────────── the sync after it ───────────── */
 
 test('only a restore with titles is noted for the sync, and it says when the progress did not come', async () => {

@@ -7,7 +7,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { HOUR, M, S, Social, add, api, both, chaptersOf, cloud, done, g, later, migrate, read, runFullSync, settle, signIn, site, sync, tablesOf, titles, type Any, type Device } from './sync-harness.mts';
+import { HOUR, M, OLD, S, Social, add, api, both, chaptersOf, cloud, done, g, later, migrate, read, runFullSync, item, settle, signIn, site, sync, tablesOf, titles, world, type Any, type Device } from './sync-harness.mts';
 
 cloud.records = true;
 const { getSyncState, settleLibrary } = await import('../src/views/settings/sync.tsx');
@@ -508,6 +508,25 @@ test('«Unir» when both have a login: the one who joins goes on with their own,
   await other('u1');
   await replace(one);
   assert.equal(inUse()[0], 'ana');
+});
+
+test('a title keeps the date it was added in the account, here and after going to another one and back', async () => {
+  const [one, two] = await world();
+  [one, two].forEach(prepare);
+  await add(one, 'a', OLD);
+  await sync(one);
+  await sync(two);
+  const date = (d: Device) => d.db.library.get(item('a').id)?.addedAt;
+  assert.deepEqual([date(one), date(two)], [OLD, OLD]);
+  const uploads = cloud.pushes;
+  await settle(two, one);
+  assert.equal(cloud.pushes, uploads, 'receiving it is no news');
+  await signIn('u2');
+  await replace(two);
+  assert.equal(two.db.library.size, 0);
+  await other('u1');
+  await sync(two);
+  assert.equal(date(two), OLD);
 });
 
 test('while the library is of another account no login can be added, and it is said why', async () => {

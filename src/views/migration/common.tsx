@@ -364,7 +364,7 @@ export function LinearProgress({ value, label, flat, className }: { value?: numb
       className={cn('relative h-1 overflow-hidden bg-(--md-surface-container-highest)', !flat && 'rounded-full', className)}
     >
       {pct === undefined ? (
-        <div className="k-skeleton absolute inset-0 rounded-full opacity-80 [background-image:linear-gradient(90deg,transparent,var(--md-primary),transparent)]" />
+        <div className="k-indeterminate absolute inset-y-0 left-0 w-2/5 rounded-full bg-(--md-primary)" />
       ) : (
         <div className={cn('h-full bg-(--md-primary) transition-[width] duration-300 ease-m3-standard', !flat && 'rounded-full')} style={{ width: `${pct}%` }} />
       )}

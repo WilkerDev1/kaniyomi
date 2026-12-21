@@ -60,6 +60,8 @@ const read = (n: number, o: Partial<ProgressEntry> = {}): ProgressEntry => ({
 });
 
 const core: Record<string, (...args: never[]) => unknown> = {};
+const byRow = <I,>(rows: readonly I[], write: (row: I) => unknown) =>
+  Promise.all(rows.map(async (row) => ({ saved: await write(row) }))).catch((e: Error) => rows.map(() => ({ error: e.message })));
 const resetCore = () => {
   for (const k of Object.keys(core)) delete core[k];
   Object.assign(core, {
@@ -70,6 +72,9 @@ const resetCore = () => {
     getHistory: async () => [],
     getProgressPage: async () => ({ entries: [], next: null, unreadable: [] }),
     getProgressForMedia: async () => [],
+    // One by one through the calls that the tests replace.
+    addLibraryRows: (rows: Array<{ item: never }>) => byRow(rows, (r) => core.addToLibrary(r.item)),
+    saveProgressRows: (rows: never[]) => byRow(rows, (e) => core.saveProgress(e)),
     listExternalRepos: async () => [],
     listCategories: async () => [],
     listExtensions: async () => [{ id: 'mangapill-en', name: 'MangaPill', type: 'manga', lang: 'en', version: '1.2.0', baseUrl: 'https://mangapill.com' }],

@@ -43,6 +43,23 @@ pub struct PlayVideoSubtitle {
     pub label: String,
 }
 
+/// Payload of the Kotlin `saveFile` command: the file at `path` is copied to where the user picks.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveFileRequest {
+    pub path: String,
+    /// Suggested name; the user may change it.
+    pub name: String,
+    pub mime: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveFileResponse {
+    /// `false` when the user closed the picker without choosing.
+    pub saved: bool,
+}
+
 /// Payload sent to the Kotlin `playVideo` command. Mirrors `NativePlayRequest` in
 /// `shared/types.ts`, minus the mpv-only fields.
 #[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]

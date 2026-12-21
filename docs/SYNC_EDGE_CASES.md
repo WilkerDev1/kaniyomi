@@ -236,6 +236,9 @@ Si el servidor exige una más alta (`KANIYOMI_MIN_SYNC_PROTOCOL`), responde `426
 - **Usar solo lo de esta cuenta**: comprueba que la nube responde, guarda una copia «Al cambiar de cuenta» (aparte de las automáticas, que no la desplazan) y vacía biblioteca, historial y categorías. Antes de quitar la primera obra olvida baseline, fechas, tombstones, cola y migraciones de todas las cuentas: el dispositivo queda como recién instalado, y si la app se cierra a medias nada de lo que falta parece quitado por el usuario.
 - **Unir las dos bibliotecas**: como una primera sincronización. Lo que se quitó sin sesión iniciada, o el historial borrado mientras esperaba la pregunta, no se quita de la cuenta. Un aviso `joined` en la cola hace que lo que ya estaba aquí suba sin ser novedad para los amigos (`quietMediaIds` y `carriedAt`, como en una migración); no cambia quién gana y dura hasta que han subido las dos mitades.
 - Sin biblioteca ni historial no hay nada que mezclar, y no pregunta.
+- La biblioteca, el historial y las categorías se quitan en una sola transacción (`clear_library`): o todo o nada.
+
+**Lo que llega se escribe por lotes** de 200 filas (`save_progress_rows`, `add_library_rows`): en Android, una llamada por fila tardaba minutos con miles de títulos. Una fila rechazada no detiene las demás. Si cambia la cuenta o alguien espera su turno, termina el lote que ya iba y no empieza otro. Los títulos guardan la fecha en que se añadieron a la cuenta, no la de llegada.
 
 **Categorías.** El servidor solo conoce la de cada obra, no su orden, ni las ocultas, ni las vacías. Antes de quitarlas se anotan para su cuenta (`kaniyomi:sync.categories`) y, cuando vuelve, se crean en el mismo orden antes de recibir sus obras. Entre dispositivos distintos el orden sigue sin viajar.
 

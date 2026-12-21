@@ -494,6 +494,17 @@ impl Database {
             .map(|_| ())
     }
 
+    /// Library, history and categories, all or nothing. For the library of another account.
+    pub fn clear_library(&self) -> DbResult<()> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            for table in ["library", "progress", "categories"] {
+                tx.execute(&format!("DELETE FROM {table}"), [])?;
+            }
+            tx.commit()
+        })
+    }
+
     pub fn is_in_library(&self, media_id: &str) -> DbResult<bool> {
         self.with(|c| {
             c.query_row(
@@ -2335,6 +2346,19 @@ mod tests {
         assert_eq!(db.add_to_library_at(&item, None, Some(5), None).unwrap().added_at, 1_000);
         let other = json!({ "id": "s::/b", "sourceId": "s", "type": "manga", "url": "/b", "title": "B" });
         assert!(db.add_to_library_at(&other, None, Some(i64::MAX), Some(i64::MAX)).unwrap().added_at < i64::MAX);
+    }
+
+    #[test]
+    fn clearing_the_library_leaves_nothing_of_the_other_account() {
+        let db = db();
+        db.create_category("Leyendo", "manga").unwrap();
+        let item = json!({ "id": "s::/1", "sourceId": "s", "type": "manga", "url": "/1", "title": "Uno" });
+        db.add_to_library(&item, Some("Leyendo")).unwrap();
+        db.with(|c| c.execute("INSERT INTO progress (media_id, source_id, type, media_title, media_url, item_url, item_name, item_number, position, total, completed, updated_at) VALUES ('s::/1','s','manga','Uno','/1','/c/1','1',1,1,2,0,5)", [])).unwrap();
+        db.clear_library().unwrap();
+        assert!(db.get_library().unwrap().is_empty());
+        assert!(db.get_history(None, None).unwrap().is_empty());
+        assert!(db.list_categories(None).unwrap().is_empty());
     }
 
     #[test]
