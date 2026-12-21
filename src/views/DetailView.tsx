@@ -2,6 +2,7 @@
 import { memo, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import {
   ArrowLeft,
+  ArrowLeftRight,
   Ban,
   Bookmark,
   Brush,
@@ -41,6 +42,7 @@ import { formatNumber, itemNoun, itemShort, normalizeTs, sortItemsAsc, statusLab
 import { HIDDEN_NSFW_HINT, formatPreferredDate, getPreferences, usePreferences, type ChapterSwipeAction } from '@/lib/preferences';
 import { useSocial } from '@/lib/socialClient';
 import { fold, matchesFolded } from '@/lib/text';
+import { problemText, titleProblem, type ProblemText } from '@/lib/titleProblem';
 import { normalizeTitle, type MissingExtensionIntervention } from '@/lib/syncResolver';
 import { useTrackers } from '@/lib/trackerStore';
 import { Cover } from '@/components/Cover';
@@ -305,8 +307,12 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
     return [...out.values()];
   }, [progress.data, tasks, mediaId, target.sourceId, target.url]);
 
-  const offline = !chapters.data && (missing || Boolean(chapters.error));
-  const ascending = useMemo(() => sortItemsAsc(chapters.data ?? (offline ? savedItems : [])), [chapters.data, offline, savedItems]);
+  /** One reason for both failures; a pause and a missing source have their own notices. */
+  const problem = missing || paused ? null : titleProblem([details.error, chapters.error]);
+  const failed = missing || Boolean(chapters.error);
+  /** Also when the source answers with an empty list, as some do for a title they no longer have. */
+  const fromDevice = savedItems.length > 0 && !chapters.data?.length && (failed || Boolean(chapters.data));
+  const ascending = useMemo(() => sortItemsAsc(fromDevice ? savedItems : (chapters.data ?? [])), [chapters.data, fromDevice, savedItems]);
   /** Without the repeated uploads of a chapter: the number the migration screens show. */
   const distinct = useMemo(() => countChapters(ascending), [ascending]);
 
@@ -538,6 +544,15 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
     chapters.reload();
   };
 
+  // What failed for lack of connection loads by itself when it is back.
+  const waitsForNetwork = problem === 'offline' || problem === 'silent';
+  const reloadOnline = useStable(reload);
+  useEffect(() => {
+    if (!waitsForNetwork) return;
+    window.addEventListener('online', reloadOnline);
+    return () => window.removeEventListener('online', reloadOnline);
+  }, [waitsForNetwork, reloadOnline]);
+
   const overflowItems: MenuItem[] = [
     ...(canFetch ? [{ label: 'Actualizar', onClick: reload }] : []),
     ...(entry ? [{ label: 'Cambiar categoría', onClick: () => setOverlay('category') }] : []),
@@ -548,7 +563,7 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
 
   const trackingCount = trackers.bindings[mediaId]?.length ?? 0;
   const noun = itemNoun(type, true).toLowerCase();
-  const loadingItems = !offline && !chapters.data;
+  const loadingItems = !failed && !chapters.data;
   const status = media.status ?? 'UNKNOWN';
   const StatusIcon = STATUS_ICON[status];
   const showFab = Boolean(next) && !loadingItems;
@@ -627,7 +642,8 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
                 </p>
                 {health && (
                   <p className="flex">
-                    <HealthPill health={health} />
+                    {/* Without a connection, what was known of the source is not what is happening now. */}
+                    <HealthPill health={problem === 'offline' ? { ...health, status: 'offline' } : health} />
                   </p>
                 )}
               </div>
@@ -656,6 +672,15 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
 
             {missing && <SourceBanner lookup={lookup.data} error={lookup.error} type={type} busy={lookup.loading} signIn={signIn} onSolve={solveMissing} onMigrate={migrate} onRetry={retrySource} />}
 
+            {problem && (
+              <ProblemBanner
+                {...problemText(problem, { source: servingExt?.name ?? 'La fuente', noun, saved: fromDevice })}
+                busy={details.loading || chapters.loading}
+                onRetry={reload}
+                onMigrate={migrate}
+              />
+            )}
+
             {servingExt && <CooldownCard source={servingExt} onRetry={retryPaused} className="mx-4 mt-4 md:mx-6" />}
 
             <Synopsis
@@ -666,10 +691,6 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
               onToggle={() => setExpanded((v) => !v)}
               onGenre={searchInBrowse}
             />
-
-            {details.error && !paused && (
-              <p className="px-4 pt-2 text-[13px] text-(--m-error) md:px-6">No se pudieron cargar los datos: {details.error}</p>
-            )}
 
             {/* Chapters / episodes */}
             <div className="flex h-12 items-center pr-1 pl-4 md:pl-6">
@@ -699,17 +720,6 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
               )}
             </div>
 
-            {chapters.error && !paused && (
-              <div className="flex flex-wrap items-center gap-2 px-4 pb-2 md:px-6">
-                <p className="min-w-0 flex-1 text-[13px] leading-5 text-(--m-error)">
-                  No se pudieron cargar los {noun}: {chapters.error}
-                </p>
-                <M3Button icon={RotateCw} tone="text" onClick={chapters.reload}>
-                  Reintentar
-                </M3Button>
-              </div>
-            )}
-
             {loadingItems ? (
               <ul aria-label={`Cargando ${noun}`}>
                 {Array.from({ length: 6 }, (_, i) => (
@@ -727,6 +737,8 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
                     ? `Aquí verás los ${noun} cuando haya una fuente para esta obra.`
                     : paused
                       ? `Los ${noun} se podrán cargar cuando termine la pausa.`
+                      : problem
+                        ? `Aquí verás los ${noun} cuando se puedan cargar.`
                       : `Sin ${noun}`}
               </div>
             ) : (
@@ -1185,6 +1197,29 @@ const ChapterRow = memo(function ChapterRow({
     </li>
   );
 });
+
+/** Its source could not be read right now. What this device knows stays below. */
+function ProblemBanner({ title, text, migrate, busy, onRetry, onMigrate }: ProblemText & { busy: boolean; onRetry: () => void; onMigrate: () => void }) {
+  return (
+    <section role="status" className="mx-4 mt-4 flex gap-4 rounded-2xl bg-(--m-container-high) p-4 md:mx-6">
+      <TriangleAlert size={24} aria-hidden className="mt-0.5 shrink-0 text-(--m-error)" />
+      <div className="min-w-0 flex-1">
+        <p className="text-[16px] leading-6 font-medium break-words">{title}</p>
+        <p className="mt-0.5 text-[14px] leading-5 break-words text-(--m-on-variant)">{text}</p>
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          {migrate && (
+            <M3Button icon={ArrowLeftRight} onClick={onMigrate}>
+              Migrar
+            </M3Button>
+          )}
+          <M3Button icon={RotateCw} tone={migrate ? 'text' : undefined} disabled={busy} onClick={onRetry}>
+            Reintentar
+          </M3Button>
+        </div>
+      </div>
+    </section>
+  );
+}
 
 /** Why a title cannot be opened here, with the way out one tap away. */
 function SourceBanner({
