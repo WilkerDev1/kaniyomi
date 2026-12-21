@@ -438,13 +438,14 @@ function FieldFrame({
 }) {
   return (
     <div className={cn('flex flex-col', className)}>
-      <div className={cn('relative flex', tall ? 'items-start' : 'h-13 items-center')}>
+      <div className={cn('relative flex min-h-13', tall ? 'items-start' : 'items-center')}>
         {children}
         <label
           htmlFor={id}
           className={cn(
             'pointer-events-none absolute left-4 max-w-[calc(100%-32px)] origin-left truncate transition-all duration-150 ease-m3-standard',
-            floating ? '-top-2 text-body-small' : 'top-3.5 text-body-large',
+            // Centred on the line, or on the field, by its own height: large text makes it taller.
+            floating ? 'top-0 -translate-y-1/2 text-body-small' : tall ? 'top-3.5 text-body-large' : 'top-1/2 -translate-y-1/2 text-body-large',
             error ? 'text-md-error' : focused ? 'text-md-primary' : 'text-md-on-surface-variant',
           )}
         >
@@ -501,7 +502,7 @@ export function OutlinedField({
         aria-invalid={Boolean(error)}
         aria-describedby={error || support ? `${id}-support` : undefined}
         placeholder={floating ? placeholder : undefined}
-        className={cn(inputCls, 'h-full rounded-xl pl-4', secret ? 'pr-1' : 'pr-4')}
+        className={cn(inputCls, 'rounded-xl py-3.5 pl-4', secret ? 'pr-1' : 'pr-4')}
         {...rest}
       />
       {secret && (
