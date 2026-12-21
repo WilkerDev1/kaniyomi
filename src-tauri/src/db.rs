@@ -529,21 +529,25 @@ impl Database {
         })
     }
 
-    /// Most recent progress entry per media, newest first.
-    pub fn get_history(&self, limit: Option<i64>) -> DbResult<Vec<ProgressEntry>> {
+    /// Most recent progress entry per media, newest first. `limit` counts only those of `media_type`:
+    /// a screen that shows one type asks for it, or the other one may take every place.
+    pub fn get_history(&self, limit: Option<i64>, media_type: Option<&str>) -> DbResult<Vec<ProgressEntry>> {
+        if let Some(media_type) = media_type {
+            validate_media_type(media_type)?;
+        }
         let limit = limit.unwrap_or(50).clamp(1, 1000);
         self.with(|c| {
             let mut stmt = c.prepare(
                 &format!(
                     "SELECT p.*, {LIBRARY_DATA_OF_P} FROM (
                        SELECT q.*, ROW_NUMBER() OVER (PARTITION BY q.media_id ORDER BY q.updated_at DESC, q.rowid DESC) AS rn
-                         FROM progress q
+                         FROM progress q WHERE (?2 IS NULL OR q.type = ?2)
                      ) p WHERE p.rn = 1
                      ORDER BY p.updated_at DESC
                      LIMIT ?1"
                 ),
             )?;
-            let rows = stmt.query_map(params![limit], Self::row_to_progress)?;
+            let rows = stmt.query_map(params![limit, media_type], Self::row_to_progress)?;
             rows.collect()
         })
     }
@@ -2420,7 +2424,7 @@ mod tests {
         assert_eq!(lib[0].unread_count, Some(1));
         let prog = db.get_progress_for_media("src::/m/1").unwrap();
         assert_eq!(prog.len(), 2);
-        let hist = db.get_history(Some(10)).unwrap();
+        let hist = db.get_history(Some(10), None).unwrap();
         assert_eq!(hist.len(), 1, "history is one row per media");
         assert_eq!(hist[0].item_url, "/c/2");
         let v = serde_json::to_value(&hist[0]).unwrap();
@@ -2596,7 +2600,7 @@ mod tests {
         let r = carry(&db, "/c/1", 4.0, false, guard(Some(read_at), Some(read_at)));
         assert!(r.written);
         assert_eq!(r.entry.updated_at, read_at);
-        assert_eq!(db.get_history(None).unwrap()[0].updated_at, read_at);
+        assert_eq!(db.get_history(None, None).unwrap()[0].updated_at, read_at);
 
         // Carried again (a retry): its old date is not «changed after the plan», and it stays as is.
         let again = carry(&db, "/c/1", 4.0, false, guard(Some(read_at), Some(read_at)));
@@ -2683,14 +2687,14 @@ mod tests {
         // Progress: a row saved without headers inherits them from the library item…
         let saved = db.save_progress(progress_input("src::/m/1", "/c/1", None)).unwrap();
         assert!(saved.headers.is_none());
-        assert_eq!(db.get_history(None).unwrap()[0].headers.as_ref(), Some(&expected));
+        assert_eq!(db.get_history(None, None).unwrap()[0].headers.as_ref(), Some(&expected));
         assert_eq!(db.get_progress_for_media("src::/m/1").unwrap()[0].headers.as_ref(), Some(&expected));
 
         // …a title that is not in the library keeps the headers it was saved with…
         let own = json!({ "Referer": "https://other.example/" });
         let saved = db.save_progress(progress_input("src::/m/9", "/c/1", Some(own.clone()))).unwrap();
         assert_eq!(serde_json::to_value(&saved).unwrap()["headers"], own);
-        let hist = db.get_history(None).unwrap();
+        let hist = db.get_history(None, None).unwrap();
         let nine = hist.iter().find(|h| h.media_id == "src::/m/9").unwrap();
         assert_eq!(serde_json::to_value(nine).unwrap()["headers"], own);
 
@@ -2728,7 +2732,7 @@ mod tests {
         for _ in 0..2 {
             // Twice: the upgrade must be idempotent across restarts.
             let db = Database::open(&path, defaults.clone()).unwrap();
-            let hist = db.get_history(None).unwrap();
+            let hist = db.get_history(None, None).unwrap();
             assert_eq!(hist.len(), 1);
             assert_eq!(hist[0].thumbnail_url.as_deref(), Some("https://cdn.example/1.jpg"));
             assert_eq!(hist[0].position, 4.0);
@@ -2741,7 +2745,7 @@ mod tests {
         db.save_progress(progress_input("src::/m/1", "/c/1", Some(json!({ "Referer": "https://site.example/" }))))
             .unwrap();
         assert_eq!(
-            db.get_history(None).unwrap()[0].headers.as_ref().and_then(|h| h.get("Referer")).map(String::as_str),
+            db.get_history(None, None).unwrap()[0].headers.as_ref().and_then(|h| h.get("Referer")).map(String::as_str),
             Some("https://site.example/")
         );
     }
@@ -3164,6 +3168,35 @@ mod tests {
     }
 
     #[test]
+    fn a_long_history_of_one_type_never_hides_the_other() {
+        let db = db();
+        // The last anime is older than 600 manga; both have a title with several entries.
+        db.with(|c| {
+            c.execute_batch(
+                "INSERT INTO progress (media_id, item_url, source_id, type, media_title, media_url, item_name, updated_at)
+                 VALUES ('s::/old', '/e/1', 's', 'anime', 'T', '/m', 'x', 1), ('s::/last', '/e/2', 's', 'anime', 'T', '/m', 'x', 2),
+                        ('s::/last', '/e/3', 's', 'anime', 'T', '/m', 'x', 3), ('s::/603', '/e/604', 's', 'manga', 'T', '/m', 'x', 604);
+                 WITH RECURSIVE n(i) AS (SELECT 4 UNION ALL SELECT i + 1 FROM n WHERE i < 603)
+                 INSERT INTO progress (media_id, item_url, source_id, type, media_title, media_url, item_name, updated_at)
+                 SELECT 's::/' || i, '/e/' || i, 's', 'manga', 'T', '/m', 'x', i FROM n;",
+            )
+        })
+        .unwrap();
+        let read = |limit, media_type| {
+            let entries = db.get_history(Some(limit), media_type).unwrap();
+            entries.into_iter().map(|h| (h.media_type, h.item_url)).collect::<Vec<_>>()
+        };
+        assert!(read(500, None).iter().all(|(kind, _)| kind == "manga"), "together, the recent ones take every place");
+        let anime = |url: &str| ("anime".to_string(), url.to_string());
+        assert_eq!(read(500, Some("anime")), [anime("/e/3"), anime("/e/1")], "one per title, newest first");
+        assert_eq!(read(1, Some("anime")), [anime("/e/3")]);
+        let manga = read(500, Some("manga"));
+        assert!(manga.len() == 500 && manga.iter().all(|(kind, _)| kind == "manga"));
+        assert_eq!(manga[0].1, "/e/604");
+        assert!(db.get_history(None, Some("film")).is_err());
+    }
+
+    #[test]
     fn every_progress_row_can_be_read_in_pages() {
         let db = db();
         // More titles than `get_history` gives, none in the library, and one with many chapters.
@@ -3176,7 +3209,7 @@ mod tests {
             )
         })
         .unwrap();
-        assert!(db.get_history(Some(5_000)).map_or(true, |h| h.len() == 1000), "the history screen keeps its own limit");
+        assert!(db.get_history(Some(5_000), None).map_or(true, |h| h.len() == 1000), "the history screen keeps its own limit");
         let (mut after, mut urls, mut pages, mut unreadable) = (0, std::collections::BTreeSet::new(), 0, Vec::new());
         loop {
             let page = db.get_progress_page(after, None).unwrap();

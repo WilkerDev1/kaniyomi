@@ -484,9 +484,9 @@ export function createMockApi(): KaniyomiApi {
       entry.category = category.trim() || 'Default';
       return { ...entry };
     },
-    async getHistory(limit = 50) {
+    async getHistory(limit = 50, type) {
       await wait(120);
-      return [...progress.values()].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, limit);
+      return [...progress.values()].filter((p) => !type || p.type === type).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, limit);
     },
     async getProgressPage(after = 0, limit = 1000) {
       const all = [...progress.values()];

@@ -5,6 +5,7 @@ import type { MediaType, ProgressEntry } from '@shared/types';
 import { useApp } from '@/context/AppContext';
 import { api, errorMessage, syncAccount } from '@/lib/api';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
+import { recentHistory } from '@/lib/history';
 import { useAsync } from '@/lib/hooks';
 import { HIDDEN_NSFW_HINT, formatPreferredDate, usePreferences } from '@/lib/preferences';
 import { cn } from '@/lib/cn';
@@ -281,8 +282,6 @@ export function M3Dialog({
 
 /* ───────────── Historial ───────────── */
 
-const HISTORY_LIMIT = 500;
-
 function entrySubtitle(entry: ProgressEntry): string {
   const time = formatClock(entry.updatedAt);
   const hasNumber = Number.isFinite(entry.itemNumber) && entry.itemNumber >= 0;
@@ -296,10 +295,10 @@ export function HistoryView({ active = true, onBack }: SubScreenProps) {
   const [query, setQuery] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const [adding, setAdding] = useState<ReadonlySet<string>>(() => new Set());
-  const history = useAsync(async () => api().getHistory(HISTORY_LIMIT), [dataVersion], active);
+  const history = useAsync(recentHistory, [dataVersion], active);
   const library = useAsync(async () => new Set((await api().getLibrary()).map((e) => e.mediaId)), [dataVersion], active);
 
-  const inTab = useMemo(() => (history.data ?? []).filter((h) => h.type === tab), [history.data, tab]);
+  const inTab = useMemo(() => history.data?.[tab] ?? [], [history.data, tab]);
   const q = useMemo(() => fold((query ?? '').trim()), [query]);
   // «Hoy» and «Ayer» change with the date, in a view that remains mounted.
   const today = new Date().toDateString();
@@ -319,7 +318,8 @@ export function HistoryView({ active = true, onBack }: SubScreenProps) {
   const kindOf = useCallback((i: number) => (typeof rows[i] === 'string' ? 'day' : 'entry'), [rows]);
 
   const remove = async (entry: ProgressEntry) => {
-    history.setData((prev) => (prev ?? []).filter((h) => h.mediaId !== entry.mediaId || h.itemUrl !== entry.itemUrl));
+    const others = (list: ProgressEntry[] = []) => list.filter((h) => h.mediaId !== entry.mediaId || h.itemUrl !== entry.itemUrl);
+    history.setData((prev) => ({ anime: others(prev?.anime), manga: others(prev?.manga) }));
     try {
       await api().deleteHistoryEntry(entry.mediaId, entry.itemUrl);
     } catch (err) {

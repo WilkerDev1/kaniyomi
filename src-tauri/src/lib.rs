@@ -1162,8 +1162,8 @@ async fn is_in_library(state: tauri::State<'_, AppState>, media_id: String) -> C
 }
 
 #[tauri::command]
-async fn get_history(state: tauri::State<'_, AppState>, limit: Option<f64>) -> CmdResult<Vec<ProgressEntry>> {
-    state.db.get_history(limit.filter(|l| l.is_finite()).map(|l| l as i64))
+async fn get_history(state: tauri::State<'_, AppState>, limit: Option<f64>, r#type: Option<String>) -> CmdResult<Vec<ProgressEntry>> {
+    state.db.get_history(limit.filter(|l| l.is_finite()).map(|l| l as i64), r#type.as_deref())
 }
 
 #[tauri::command]

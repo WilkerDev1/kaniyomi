@@ -259,7 +259,7 @@ export function useWatchParty(me: { id: string; displayName: string }, onChange:
           positionSecs: progress?.position ?? 0,
         };
       } else {
-        const last = (await api().getHistory(50)).find((h) => h.type === 'anime');
+        const last = (await api().getHistory(1, 'anime')).at(0);
         if (!last) {
           toast('Empieza a ver un episodio y vuelve aquí para compartirlo con el club.', 'info');
           return;

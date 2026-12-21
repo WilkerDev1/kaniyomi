@@ -3,12 +3,12 @@ import { BookOpen, CheckCheck, Clock, Download, LibraryBig, Play, type LucideIco
 import type { DownloadTask, LibraryEntry, MediaType, ProgressEntry } from '@shared/types';
 import { useApp } from '@/context/AppContext';
 import { api } from '@/lib/api';
+import { HISTORY_LIMIT, recentHistory } from '@/lib/history';
 import { useAsync } from '@/lib/hooks';
 import { formatCount } from '@/lib/format';
 import { formatBytes } from './DownloadsView';
 import { M3Error, M3Loading, M3MediaTabs, M3Screen, M3TopAppBar, useMediaTab, type SubScreenProps } from './HistoryView';
 
-const HISTORY_LIMIT = 500;
 /** Rough average used to turn pages read into reading time. */
 const SECONDS_PER_PAGE = 12;
 const TOP_SOURCES = 5;
@@ -31,9 +31,8 @@ function secondsSpent(h: ProgressEntry): number {
   return Math.max(0, pages) * SECONDS_PER_PAGE;
 }
 
-function computeStats(type: MediaType, library: LibraryEntry[], history: ProgressEntry[], downloads: DownloadTask[] | null) {
+function computeStats(type: MediaType, library: LibraryEntry[], progress: ProgressEntry[], downloads: DownloadTask[] | null) {
   const entries = library.filter((e) => e.type === type);
-  const progress = history.filter((h) => h.type === type);
   const completed = entries.filter((e) => e.status === 'COMPLETED').length;
   const ongoing = entries.filter((e) => e.status === 'ONGOING').length;
   const bySource = new Map<string, number>();
@@ -61,7 +60,7 @@ export function StatisticsView({ active = true, onBack }: SubScreenProps) {
     async () => {
       const [library, history, downloads] = await Promise.all([
         api().getLibrary(),
-        api().getHistory(HISTORY_LIMIT),
+        recentHistory(),
         // Downloads are a secondary figure: shown as «—» when they can't be read.
         (async () => api().listDownloads())().catch(() => null),
       ]);
@@ -70,7 +69,7 @@ export function StatisticsView({ active = true, onBack }: SubScreenProps) {
     [dataVersion],
     active,
   );
-  const stats = useMemo(() => data.data && computeStats(tab, data.data.library, data.data.history, data.data.downloads), [data.data, tab]);
+  const stats = useMemo(() => data.data && computeStats(tab, data.data.library, data.data.history[tab], data.data.downloads), [data.data, tab]);
   const manga = tab === 'manga';
 
   return (
@@ -140,9 +139,9 @@ export function StatisticsView({ active = true, onBack }: SubScreenProps) {
             )}
           </Section>
 
-          {data.data && data.data.history.length >= HISTORY_LIMIT && (
+          {data.data && data.data.history[tab].length >= HISTORY_LIMIT && (
             <p className="px-2 text-[12px] leading-4 text-[var(--md-on-surface-variant)]">
-              El tiempo y los {manga ? 'capítulos' : 'episodios'} se calculan con las últimas {HISTORY_LIMIT} entradas del historial.
+              El tiempo y los {manga ? 'capítulos' : 'episodios'} se calculan con las últimas {HISTORY_LIMIT} entradas del historial de {tab}.
             </p>
           )}
         </div>

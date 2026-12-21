@@ -119,9 +119,9 @@ class Database {
     setLibraryCategory: async (id: string, category: string) => Object.assign(this.library.get(id) as LibraryEntry, { category }),
     removeFromLibrary: async (id: string) => void this.library.delete(id),
     /** What Kaniyomi 0.4.2 used instead of the pages: the last row of each title, newest first. */
-    getHistory: async (limit = 100) => {
+    getHistory: async (limit = 100, type?: string) => {
       const last = new Map<string, ProgressEntry>();
-      for (const p of this.progress.values()) if (p.updatedAt >= (last.get(p.mediaId)?.updatedAt ?? 0)) last.set(p.mediaId, p);
+      for (const p of this.progress.values()) if ((!type || p.type === type) && p.updatedAt >= (last.get(p.mediaId)?.updatedAt ?? 0)) last.set(p.mediaId, p);
       return [...last.values()].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, limit).map((p) => ({ ...p }));
     },
     // Few rows per page, so every test crosses several.
