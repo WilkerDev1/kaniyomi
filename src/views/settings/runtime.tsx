@@ -6,14 +6,14 @@
  * view eagerly. If the view ever becomes lazy, call `startSettingsRuntime()` from `main.tsx`.
  */
 import { createRoot } from 'react-dom/client';
-import { api, errorMessage, hasDesktopBridge } from '@/lib/api';
+import { api, errorMessage, hasDesktopBridge, rawApi } from '@/lib/api';
+import { log, startDiagnostics } from '@/lib/diagnostics';
 import { FREQUENCY_MS, getPreferences, mirrorBackendSettings, setPreferences, subscribePreferences, type Preferences } from '@/lib/preferences';
 import { startSystemBars } from '@/lib/systemBars';
 import { startVisibleArea } from '@/lib/visibleArea';
 import { applyM3Theme, getActiveM3Theme, subscribeM3Theme } from '@/theme/m3Themes';
 import { AppLock, isAppLockSuspended, lockApp } from './AppLock';
 import { createBackup } from './backups';
-import { startDiagnostics } from './diagnostics';
 
 /** Runs `fn` now and whenever one of `keys` changes. */
 function watch(keys: ReadonlyArray<keyof Preferences>, fn: (p: Preferences) => void): void {
@@ -97,6 +97,7 @@ async function runLaunchTasks(): Promise<void> {
     mirrorBackendSettings(await api().getSettings());
   } catch (e) {
     console.warn('[settings] backend settings unavailable:', errorMessage(e));
+    log.error('app', 'app.settings_unavailable', 'No se pudieron leer los ajustes del núcleo', undefined, e);
   }
   if (!getPreferences().clearCacheOnLaunch) return;
   try {
@@ -112,6 +113,10 @@ export function startSettingsRuntime(): void {
   if (started || typeof window === 'undefined') return;
   started = true;
   startDiagnostics();
+  // Level and on/off of the logs; until it answers, the defaults (on, normal) apply.
+  void rawApi()
+    .getDiagnosticsStatus()
+    .then(log.configure, () => undefined);
   startTheme();
   startSystemBars();
   startVisibleArea();

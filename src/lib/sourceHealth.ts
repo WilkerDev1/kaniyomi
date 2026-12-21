@@ -11,6 +11,7 @@
  * The core enforces cooldowns. Nothing here sends requests or blocks the ones the user asks for.
  */
 import type { CooldownReason, ExtensionHealth, ExtensionMeta, HostCooldown, HostHealthEvent } from '@shared/types';
+import { log } from './diagnostics';
 
 const MINUTE = 60_000;
 /** Older observations say nothing about the source now. */
@@ -305,6 +306,9 @@ export function createSourceHealth({ now = Date.now, isOffline = isDeviceOffline
     const current = cooldownForHost(c.host);
     const same = current?.until === c.until && current.reason === c.reason;
     const message = c.message ? stripCooldownPrefix(c.message) : current?.message;
+    if (!current) {
+      log.warn('network', 'host.cooldown', `${c.host} en pausa: ${c.reason}`, { 'url.host': c.host, reason: c.reason, 'http.status_code': c.httpStatus, duration_ms: c.until - now(), count: sourcesUnder(c.host).length });
+    }
     cooldowns.set(c.host, { ...current, ...c, message, since: same ? current.since : now() });
     // What was known before the pause is no longer true when it ends.
     for (const id of sourcesUnder(c.host)) observations.delete(id);
@@ -574,6 +578,7 @@ export function createHostGate({ gap = jitter, stuckMs = 120_000 }: { gap?: () =
           const soft = timeoutMs ? setTimeout(() => reject(new Error('La fuente tardó demasiado en responder')), timeoutMs) : undefined;
           const hard = setTimeout(() => {
             l.stuck = true;
+            log.error('network', 'host.stuck', `${host} no responde y bloquea su cola`, { 'url.host': host, duration_ms: stuckMs, count: l.queue.length });
             l.queue.splice(0).forEach((q) => q.reject(busy()));
             settle(l);
           }, stuckMs);

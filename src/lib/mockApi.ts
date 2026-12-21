@@ -22,6 +22,7 @@ import type {
   UpdateInfo,
   UpdateProgressEvent,
 } from '@shared/types';
+import { createMockDiagnostics } from './mockDiagnostics';
 import { assertMockConfigured, getMockPreferences, mockConfigurableSource, setMockPreference } from './mockSourcePreferences';
 import { DEFAULT_ANIME_BRIDGE_URL, DEFAULT_SUWAYOMI_URL } from './socialClient';
 
@@ -215,6 +216,7 @@ export default class TintaRoja extends KaniyomiMangaSource {
 `;
 
 export function createMockApi(): KaniyomiApi {
+  const diagnostics = createMockDiagnostics('0.4.2');
   let settings: AppSettings = {
     preferredLangs: ['es', 'en'],
     readerMode: 'vertical',
@@ -805,6 +807,12 @@ export function createMockApi(): KaniyomiApi {
         message: 'Vista previa web: la descarga es simulada, no se instaló nada.',
       };
     },
+    logDiagnostics: diagnostics.logDiagnostics,
+    getDiagnosticsStatus: diagnostics.getDiagnosticsStatus,
+    setDiagnosticsConfig: diagnostics.setDiagnosticsConfig,
+    exportDiagnostics: diagnostics.exportDiagnostics,
+    shareDiagnostics: diagnostics.shareDiagnostics,
+    clearDiagnostics: diagnostics.clearDiagnostics,
   };
   return api;
 }

@@ -7,6 +7,7 @@ import type {
   ProgressEntry,
 } from '@shared/types';
 import type { MobileExtensionRuntime } from '../../packages/mobile-runtime';
+import { hostOf, log, traceIdOf, type LogContext } from './diagnostics';
 import { createMockApi } from './mockApi';
 import { getPreferences } from './preferences';
 import { bumpImageCacheGeneration, isOfflineFileUrl } from './proxy';
@@ -33,6 +34,131 @@ export function onProgressSaved(listener: ProgressListener): () => void {
 /** True when running inside the Tauri app (desktop or Android) with the bridge exposed. */
 export function hasDesktopBridge(): boolean {
   return typeof window !== 'undefined' && Boolean((window as { kaniyomi?: KaniyomiApi }).kaniyomi);
+}
+
+/* ───────────────────────── Diagnostic logs ───────────────────────── */
+
+/** What is known of each source, for the entries of its failures. */
+const knownExtensions = new Map<string, Pick<ExtensionMeta, 'name' | 'version' | 'apkPkg' | 'sourceOrigin' | 'type'>>();
+const rememberExtensions = (list: readonly ExtensionMeta[]): void => {
+  for (const { id, name, version, apkPkg, sourceOrigin, type } of list) knownExtensions.set(id, { name, version, apkPkg, sourceOrigin, type });
+};
+
+/** Context of a source for `log.*`: its extension, version and site. */
+export function sourceContext(sourceId: string): LogContext {
+  const ext = knownExtensions.get(sourceId);
+  const host = sourceHealth.hostOfSource(sourceId);
+  return {
+    'source.id': sourceId,
+    ...(ext && { 'source.name': ext.name, 'extension.version': ext.version, 'extension.type': ext.sourceOrigin ?? ext.type }),
+    ...(ext?.apkPkg && { 'extension.pkg': ext.apkPkg }),
+    ...(!host.startsWith('source:') && { 'url.host': host }),
+  };
+}
+
+const SOURCE_EVENTS: Record<string, string> = {
+  getPopular: 'popular',
+  getLatest: 'latest',
+  search: 'search',
+  getDetails: 'details',
+  getChaptersOrEpisodes: 'chapters',
+  getMangaPages: 'pages',
+  getAnimeVideos: 'videos',
+};
+
+/** Where a core command belongs in the logs. Commands not here are about the local database. */
+const COMMAND_AREAS: Record<string, Parameters<typeof log.error>[0]> = {
+  restoreBackup: 'restore',
+  createBackup: 'backup',
+  getBackupSourceNames: 'backup',
+  listDownloads: 'download',
+  enqueueDownload: 'download',
+  cancelDownload: 'download',
+  clearDownloads: 'download',
+  clearChapterCache: 'download',
+  getStorageStats: 'download',
+  getPlayerCapabilities: 'player',
+  playNativeVideo: 'player',
+  listExtensions: 'extension',
+  reloadExtensions: 'extension',
+  toggleExtension: 'extension',
+  uninstallExtension: 'extension',
+  installSharedExtension: 'extension',
+  getInstalledCustomExtensions: 'extension',
+  installApkExtension: 'extension',
+  uninstallApkExtension: 'extension',
+  listApkExtensions: 'extension',
+  getSourcePreferences: 'extension',
+  setSourcePreference: 'extension',
+  installSuwayomiExtension: 'extension',
+  installAnimeBridgeExtension: 'extension',
+  uninstallAnimeBridgeExtension: 'extension',
+  runExtensionTest: 'extension',
+  scaffoldExtension: 'extension',
+  fetchExternalRepoCatalog: 'network',
+  addExternalRepo: 'network',
+  testSuwayomiConnection: 'network',
+  testAnimeBridge: 'network',
+  pingExtensions: 'network',
+  getHostCooldowns: 'network',
+  clearHostCooldown: 'network',
+  checkForUpdates: 'network',
+  downloadAndInstallUpdate: 'app',
+  openExternalUrl: 'app',
+};
+/** Commands whose first argument is a source or title id, safe to log. */
+const SOURCE_ID_FIRST = new Set(['toggleExtension', 'uninstallExtension', 'getSourcePreferences', 'setSourcePreference', 'getExtensionSourceCode']);
+const MEDIA_ID_FIRST = new Set(['removeFromLibrary', 'isInLibrary', 'getProgressForMedia', 'setLibraryCategory', 'deleteHistoryEntry']);
+/** These answer `{ ok: false, error }` instead of failing. */
+const RESULT_ERRORS = new Set(['installApkExtension', 'installSuwayomiExtension', 'installAnimeBridgeExtension']);
+const LOG_METHODS = new Set(['logDiagnostics', 'getDiagnosticsStatus', 'setDiagnosticsConfig', 'exportDiagnostics', 'shareDiagnostics', 'clearDiagnostics']);
+
+type AnyCall = (...args: unknown[]) => unknown;
+
+/** Every core command that fails leaves an entry with its name, trace and duration, never its arguments. */
+function loggedCommand(method: string, call: AnyCall): AnyCall {
+  if (LOG_METHODS.has(method)) return call;
+  return (...args) => {
+    const startedAt = Date.now();
+    const context = (): LogContext => {
+      const id = typeof args[0] === 'string' ? args[0] : undefined;
+      const input = args[0] as { pkg?: unknown; name?: unknown; version?: unknown; mediaId?: unknown; sourceId?: unknown } | undefined;
+      return {
+        'code.function': method,
+        duration_ms: Date.now() - startedAt,
+        ...(id && SOURCE_ID_FIRST.has(method) && sourceContext(id)),
+        ...(id && MEDIA_ID_FIRST.has(method) && { 'media.id': id }),
+        ...(input && typeof input === 'object' && {
+          'extension.pkg': input.pkg,
+          'extension.name': input.name,
+          'extension.version': input.version,
+          'media.id': input.mediaId,
+          'source.id': input.sourceId,
+        }),
+      };
+    };
+    const area = COMMAND_AREAS[method] ?? 'app';
+    const failed = (err: unknown) => log.error(area, 'command.failed', `${method}: ${errorMessage(err)}`, context(), err, { traceId: traceIdOf(err) });
+    let result: unknown;
+    try {
+      result = call(...args);
+    } catch (err) {
+      failed(err);
+      throw err;
+    }
+    if (!result || typeof (result as Promise<unknown>).then !== 'function') return result;
+    return (result as Promise<unknown>).then(
+      (value) => {
+        const answer = value as { ok?: unknown; error?: unknown } | null | undefined;
+        if (RESULT_ERRORS.has(method) && answer?.ok === false) log.error(area, 'extension.install_failed', String(answer.error ?? 'No se instaló'), context(), answer.error);
+        return value;
+      },
+      (err: unknown) => {
+        failed(err);
+        throw err;
+      },
+    );
+  };
 }
 
 /** Underlying bridge (desktop or mock) without the progress-listener wrapper. */
@@ -76,14 +202,34 @@ const isOfflineCopy = (result: unknown): boolean =>
   Array.isArray(result) && result.some((r: { url?: string; imageUrl?: string } | null) => isOfflineFileUrl(r?.imageUrl ?? r?.url ?? ''));
 
 /** Runs a call to a source and records how it went. This is where passive health comes from. */
-async function observed<T>(method: string, sourceId: string, call: () => Promise<T>): Promise<T> {
+async function observed<T>(method: string, sourceId: string, itemUrl: unknown, call: () => Promise<T>): Promise<T> {
   const token = sourceHealth.begin(sourceId, THIRD_PARTY_METHODS.has(method));
+  const startedAt = Date.now();
+  const step = SOURCE_EVENTS[method] ?? method;
   try {
     const result = await call();
     if (!isOfflineCopy(result)) sourceHealth.succeeded(token);
+    log.breadcrumb('source', `${step} · ${sourceId}`, { duration_ms: Date.now() - startedAt });
     return result;
   } catch (err) {
-    sourceHealth.failed(token, err);
+    const found = sourceHealth.failed(token, err);
+    const url = typeof itemUrl === 'string' && itemUrl ? itemUrl : undefined;
+    log[found.kind === 'cooldown' ? 'warn' : 'error'](
+      'source',
+      `source.${step}_failed`,
+      errorMessage(err),
+      {
+        ...sourceContext(sourceId),
+        'http.status_code': found.httpStatus,
+        'item.url': step === 'search' ? undefined : url,
+        ...(url && hostOf(url) && { 'url.host': hostOf(url) }),
+        step,
+        reason: found.kind,
+        duration_ms: Date.now() - startedAt,
+      },
+      err,
+      { traceId: traceIdOf(err) },
+    );
     throw err;
   }
 }
@@ -155,6 +301,7 @@ async function syncCustomExtensions(base: KaniyomiApi, runtime: MobileExtensionR
     records = await base.getInstalledCustomExtensions();
   } catch (err) {
     console.warn('[kaniyomi] custom extensions could not be read:', err);
+    log.error('extension', 'extension.custom_unreadable', 'No se pudieron leer las extensiones personalizadas', undefined, err);
     return;
   }
   const installed = new Set<string>();
@@ -167,6 +314,7 @@ async function syncCustomExtensions(base: KaniyomiApi, runtime: MobileExtensionR
       removedCustom.delete(id);
     } catch (err) {
       console.warn(`[kaniyomi] custom extension "${id}" does not load:`, err);
+      log.error('extension', 'extension.load_failed', 'Una extensión personalizada no se puede cargar', { 'source.id': id, 'extension.type': 'custom' }, err);
     }
   }
   for (const id of customCode.keys()) {
@@ -189,6 +337,7 @@ function loadRuntime(base: KaniyomiApi): Promise<MobileExtensionRuntime | null> 
         return runtime;
       } catch (err) {
         console.warn('[kaniyomi] extension runtime unavailable:', err);
+        log.error('extension', 'extension.runtime_unavailable', 'El entorno de extensiones del renderer no arrancó', undefined, err);
         runtimePromise = null;
         return null;
       }
@@ -259,6 +408,11 @@ export async function findCompletedDownload(sourceId: string, itemUrl: string): 
 
 function runtimeAware(base: KaniyomiApi): Partial<KaniyomiApi> {
   const list = async (reload: boolean): Promise<ExtensionMeta[]> => {
+    const all = await listAll(reload);
+    rememberExtensions(all);
+    return all;
+  };
+  const listAll = async (reload: boolean): Promise<ExtensionMeta[]> => {
     let native: ExtensionMeta[] = [];
     let nativeError: unknown = null;
     try {
@@ -278,6 +432,8 @@ function runtimeAware(base: KaniyomiApi): Partial<KaniyomiApi> {
       if (nativeError) throw nativeError;
       return native;
     }
+    // Its sources still work through the runtime, but the core's own ones are missing.
+    if (nativeError) log.warn('extension', 'extension.list_failed', 'El núcleo no pudo listar las extensiones', undefined, nativeError);
     if (reload) await syncCustomExtensions(base, runtime);
     return mergeRuntime(native, runtime);
   };
@@ -374,7 +530,7 @@ function runtimeAware(base: KaniyomiApi): Partial<KaniyomiApi> {
       }
       return (runtime[method] as unknown as AnyFn)(...args);
     };
-    routed[method] = (...args) => observed(method, args[0] as string, () => call(...args));
+    routed[method] = (...args) => observed(method, args[0] as string, args[1], () => call(...args));
   }
   return out;
 }
@@ -420,15 +576,23 @@ function wrap(base: KaniyomiApi): KaniyomiApi {
     });
     return saved;
   };
-  const routed = { ...runtimeAware(base), ...syncAware(base) };
+  const routed = { ...runtimeAware(base), ...syncAware(base), saveProgress } as Partial<KaniyomiApi>;
+  const observedCalls = new Set<string>(SOURCE_METHODS); // these log their own failures, with the source
+  const calls = new Map<string, { value: unknown; call: AnyCall }>();
   // Empty proxy target: the bridge may be frozen (contextBridge), and Proxy
   // invariants forbid overriding non-configurable properties of the target.
   return new Proxy({} as KaniyomiApi, {
     get(_target, prop) {
-      if (prop === 'saveProgress') return saveProgress;
-      if (typeof prop === 'string' && prop in routed) return routed[prop as keyof KaniyomiApi];
-      const value = Reflect.get(base, prop);
-      return typeof value === 'function' ? value.bind(base) : value;
+      if (typeof prop !== 'string') return Reflect.get(base, prop);
+      const own = routed[prop as keyof KaniyomiApi];
+      const value = own ?? Reflect.get(base, prop);
+      const cached = calls.get(prop);
+      if (cached && cached.value === value) return cached.call;
+      if (typeof value !== 'function') return value;
+      const bound = (own ? value : (value as AnyCall).bind(base)) as AnyCall;
+      const call = observedCalls.has(prop) ? bound : loggedCommand(prop, bound);
+      calls.set(prop, { value, call });
+      return call;
     },
     has(_target, prop) {
       return prop in base;
@@ -453,3 +617,6 @@ export function errorMessage(err: unknown): string {
     .replace(/^(Type)?Error:\s*/i, '')
     .trim() || 'Error desconocido';
 }
+
+// The renderer's entries go through the raw bridge: a failure to log must not log another one.
+log.setSender((entries, flush) => rawApi().logDiagnostics(entries, flush));
