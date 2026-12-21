@@ -63,6 +63,12 @@ function Check3({ checked, onChange, label, hint, disabled }: { checked: boolean
   );
 }
 
+/** How many bookmarks there are and, when some cannot go to the new title, why. */
+function bookmarksHint({ has, bookmarkMap, oldSourceFailed }: MigrationPlan): string {
+  if (bookmarkMap.size >= has.bookmarks) return String(has.bookmarks);
+  return `Se pasan ${bookmarkMap.size} de ${has.bookmarks}: ${oldSourceFailed ? 'la fuente anterior no responde' : 'los demás no están en la nueva fuente'}`;
+}
+
 /** Same footprint as the loaded body, so the dialog does not jump when the plan arrives. */
 function PlanSkeleton() {
   return (
@@ -354,7 +360,7 @@ export function MigrateDialog({
                   hint={plan.progress.length ? (kind === 'anime' ? 'Con el minuto donde lo dejaste' : 'Con la página donde lo dejaste') : 'No hay progreso guardado'}
                   disabled={!plan.progress.length}
                 />
-                {plan.has.bookmarks > 0 && <Check3 checked={flags.bookmarks} onChange={(v) => set({ bookmarks: v })} label="Marcadores" hint={String(plan.has.bookmarks)} />}
+                {plan.has.bookmarks > 0 && <Check3 checked={flags.bookmarks} onChange={(v) => set({ bookmarks: v })} label="Marcadores" hint={bookmarksHint(plan)} />}
                 {plan.has.library && (
                   <Check3
                     checked={flags.category}

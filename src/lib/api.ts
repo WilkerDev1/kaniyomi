@@ -14,7 +14,7 @@ import { bumpImageCacheGeneration, isOfflineFileUrl } from './proxy';
 import { getSession } from './socialClient';
 import { sourceHealth, stripCooldownPrefix } from './sourceHealth';
 import { writeStored } from './storage';
-import { parseSourceId, queuePendingOp, recordTombstone } from './syncResolver';
+import { parseSourceId, queuePendingOps, recordTombstone } from './syncResolver';
 
 let mockInstance: KaniyomiApi | null = null;
 let wrapped: { base: KaniyomiApi; api: KaniyomiApi } | null = null;
@@ -607,7 +607,7 @@ function syncAware(base: KaniyomiApi): Partial<KaniyomiApi> {
       const items = !account ? [] : itemUrl ? [itemUrl] : (await base.getProgressForMedia(mediaId).catch(() => [])).map((p) => p.itemUrl);
       await base.deleteHistoryEntry(mediaId, itemUrl);
       const at = Date.now();
-      for (const item of items) queuePendingOp({ kind: 'progress-reset', mediaId, itemUrl: item, at, account });
+      queuePendingOps(items.map((item) => ({ kind: 'progress-reset', mediaId, itemUrl: item, at, account })));
     },
   };
 }

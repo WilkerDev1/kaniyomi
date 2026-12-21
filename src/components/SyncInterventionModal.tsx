@@ -19,7 +19,7 @@ import {
   categoryName,
   parseSourceId,
   planInterventionChoice,
-  queuePendingOp,
+  queuePendingOps,
   readAppliedLedger,
   readSyncStorage,
   recordAppliedProgress,
@@ -245,7 +245,7 @@ async function applyChoice(item: Exclude<SyncInterventionItem, MissingExtensionI
     await bridge.removeFromLibrary(mediaId);
     recordTombstone(mediaId, account, now);
   }
-  plan.ops.forEach((op) => queuePendingOp({ ...op, account }));
+  queuePendingOps(plan.ops.map((op) => ({ ...op, account })));
 
   if (item.kind === 'category-conflict') return `Queda en «${categoryLabel(plan.setCategory?.category ?? '')}»`;
   if (item.kind === 'progress-conflict') return 'Avance guardado';

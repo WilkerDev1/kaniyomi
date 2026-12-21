@@ -600,3 +600,70 @@ test('apply: several uploads of one chapter are one in the toast', async () => {
   assert.equal(outcome.writtenChapters, 2);
   assert.match(M.describeOutcome(outcome, 'Nueva'), /con el progreso de 2 capítulos$/);
 });
+
+/* ───────────── R2-2: bookmarks that cannot follow ───────────── */
+
+const setBookmarks = (urls: string[]) => storage.set('kaniyomi:bookmarks.v1', JSON.stringify({ 'old::/m': urls }));
+
+/** Plans a migration of «old::/m» with chapter 1 read; `oldChapters`: what the old source lists, or null when it is down. */
+async function planWithBookmarks(urls: string[], oldChapters: number[] | null, id: string) {
+  const { api } = await setup([row({ itemUrl: '/c/1', completed: true })], { id, sourceId: 'new', type: 'manga', url: id, title: 'Título' });
+  setBookmarks(urls);
+  const real = { chapters: api.getChaptersOrEpisodes, details: api.getDetails };
+  api.getDetails = async () => ({}) as MediaItem;
+  api.getChaptersOrEpisodes = async (source) => {
+    if (source !== 'old') throw new Error('unexpected');
+    if (!oldChapters) throw new Error('HTTP 502');
+    return oldChapters.map((n) => ({ ...chapter(n), sourceId: 'old', url: `/c/${n}` }));
+  };
+  try {
+    const subject = M.subjectFromMedia({ id: 'old::/m', sourceId: 'old', type: 'manga', url: '/m', title: 'Título' });
+    return await M.planMigration(subject, { id, sourceId: 'new', type: 'manga', url: id, title: 'Título' }, undefined, { chapters: [1, 2, 3].map(chapter) });
+  } finally {
+    api.getChaptersOrEpisodes = real.chapters;
+    api.getDetails = real.details;
+  }
+}
+
+test('R2-2: the old source does not answer: the bookmarks that cannot move are said and kept', async () => {
+  const plan = await planWithBookmarks(['/c/1', '/c/2', '/c/3'], null, 'new::/bm1');
+  assert.equal(plan.oldSourceFailed, true);
+  const outcome = await M.applyMigration(plan, M.DEFAULT_FLAGS, 'migrate');
+  assert.equal(outcome.bookmarks, 1);
+  assert.deepEqual(outcome.warnings, ['2 marcadores no se pasaron: la fuente anterior no respondió. Siguen en el título anterior']);
+  assert.equal(M.hasWarnings(outcome), true);
+  assert.deepEqual(B.getBookmarks()['old::/m'], ['/c/2', '/c/3']);
+  assert.deepEqual(B.getBookmarks()['new::/bm1'], ['/new/c/1']);
+});
+
+test('R2-2: a bookmarked chapter the new source does not have', async () => {
+  const plan = await planWithBookmarks(['/c/1', '/c/9'], [1, 2, 9], 'new::/bm2');
+  assert.equal(plan.oldSourceFailed, undefined);
+  const outcome = await M.applyMigration(plan, M.DEFAULT_FLAGS, 'migrate');
+  assert.deepEqual(outcome.warnings, ['1 marcador no se pasó: su capítulo no está en la nueva fuente. Sigue en el título anterior']);
+  assert.deepEqual(B.getBookmarks()['old::/m'], ['/c/9']);
+  // All of them moved, or bookmarks switched off: nothing to say.
+  const all = await M.applyMigration(await planWithBookmarks(['/c/1', '/c/2'], [1, 2], 'new::/bm3'), M.DEFAULT_FLAGS, 'migrate');
+  assert.deepEqual([all.bookmarks, all.warnings], [2, []]);
+  const off = await M.applyMigration(await planWithBookmarks(['/c/9'], [9], 'new::/bm4'), { ...M.DEFAULT_FLAGS, bookmarks: false }, 'migrate');
+  assert.deepEqual(off.warnings, []);
+  assert.deepEqual(B.getBookmarks()['old::/m'], ['/c/9']);
+});
+
+test('R2-2: storage full: none is saved, all stay and it is said', async () => {
+  const plan = await planWithBookmarks(['/c/1', '/c/2'], [1, 2], 'new::/bm5');
+  const local = (globalThis as unknown as { localStorage: { setItem: (k: string, v: string) => void } }).localStorage;
+  const { setItem } = local;
+  local.setItem = (k, v) => {
+    if (k === 'kaniyomi:bookmarks.v1') throw new Error('QuotaExceededError');
+    setItem(k, v);
+  };
+  try {
+    const outcome = await M.applyMigration(plan, M.DEFAULT_FLAGS, 'migrate');
+    assert.equal(outcome.bookmarks, 0);
+    assert.deepEqual(outcome.warnings, ['2 marcadores no se pasaron: no queda espacio en el almacenamiento. Siguen en el título anterior']);
+  } finally {
+    local.setItem = setItem;
+  }
+  assert.deepEqual(B.getBookmarks()['old::/m'], ['/c/1', '/c/2']);
+});

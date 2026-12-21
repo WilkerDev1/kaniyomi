@@ -30,12 +30,22 @@ export interface SyncTombstone {
   account?: string;
 }
 
-/** The server stores and returns unknown fields, so these two travel without changing it. */
+/** The server stores and returns unknown fields, so these travel without changing it. */
 export interface SyncProgressEntry extends ProgressEntry {
   /** When the user explicitly marked the item as unread. Older progress cannot bring it back. */
   resetAt?: number;
   /** Device that pushed this version. */
   deviceId?: string;
+  /** When a migration brought it to this title: marked as unread before that, it still counts as read. */
+  carriedAt?: number;
+  /** When a migration chose this title to stay: what another one had taken out of it before is back. */
+  keptAt?: number;
+  /**
+   * On a reset made by a migration, which moved the row to another title: when it ran and what it took
+   * (position, or -1 when finished). There `resetAt` is only the date of the row taken, so anything
+   * newer read on another device stays.
+   */
+  moved?: readonly [at: number, point: number];
 }
 
 export interface LocalSyncState {
@@ -324,10 +334,25 @@ export function createSyncClock(now: number, serverTime?: number): SyncClock {
 /* ───────────────────────── 1 · progress ───────────────────────── */
 
 const samePoint = (a: SyncProgressEntry, b: SyncProgressEntry) => a.completed === b.completed && a.position === b.position && a.total === b.total;
-const sameProgress = (a: SyncProgressEntry, b: SyncProgressEntry) => samePoint(a, b) && num(a.resetAt) === num(b.resetAt);
+const sameProgress = (a: SyncProgressEntry, b: SyncProgressEntry) =>
+  samePoint(a, b) && num(a.resetAt) === num(b.resetAt) && num(a.carriedAt) === num(b.carriedAt) && num(a.keptAt) === num(b.keptAt);
 
 /** Marked as unread: it must reach other devices, but it is not something the user has read. */
 const isCleared = (p: SyncProgressEntry) => num(p.resetAt) > 0 && !p.completed && p.position === 0;
+
+/** What erases a row: «Marcar como no leído», or a migration that took it to another title (`moved`). */
+interface Reset {
+  at: number;
+  moved?: SyncProgressEntry['moved'];
+}
+
+/** Whether `reset` came after a migration had put the row here, or chosen its title to stay. */
+const resetIsLater = (p: SyncProgressEntry, { at, moved }: Reset) => (moved ? Math.max(num(p.carriedAt), num(p.keptAt)) <= num(moved[0]) : num(p.carriedAt) <= at);
+
+/** Whether `reset` erases `p`. A migration that took a half read row never erases a finished one. */
+const erases = (reset: Reset, p: SyncProgressEntry) => p.updatedAt <= reset.at && resetIsLater(p, reset) && !(reset.moved && reset.moved[1] >= 0 && p.completed);
+
+const latestOf = (a: number | undefined, b: number | undefined) => Math.max(num(a), num(b)) || undefined;
 
 /**
  * Merges two versions of one chapter or episode, with dates already on the same clock:
@@ -335,11 +360,14 @@ const isCleared = (p: SyncProgressEntry) => num(p.resetAt) > 0 && !p.completed &
  * point, and otherwise the newest wins (the furthest one on a tie).
  */
 export function mergeProgressEntries(a: SyncProgressEntry, b: SyncProgressEntry): SyncProgressEntry {
-  const resetAt = Math.max(num(a.resetAt), num(b.resetAt));
-  const withReset = (p: SyncProgressEntry): SyncProgressEntry => (resetAt ? { ...p, resetAt } : p);
+  const last = num(a.resetAt) !== num(b.resetAt) ? num(a.resetAt) > num(b.resetAt) : isCleared(a) || !isCleared(b);
+  const [reset, other] = last ? [a, b] : [b, a];
+  const resetAt = num(reset.resetAt);
+  const withReset = (p: SyncProgressEntry): SyncProgressEntry => (resetAt ? { ...p, resetAt, moved: reset.moved } : p);
   if (resetAt) {
-    const stale = (p: SyncProgressEntry) => num(p.resetAt) < resetAt && p.updatedAt <= resetAt;
-    if (stale(a) !== stale(b)) return withReset(stale(a) ? b : a);
+    if (num(other.resetAt) < resetAt && erases({ at: resetAt, moved: reset.moved }, other)) return withReset(reset);
+    // Read again since, or brought here by a migration: an empty row has nothing to add.
+    if (isCleared(reset) && !isCleared(other)) return withReset(other);
   }
   const aFirst = a.updatedAt !== b.updatedAt ? a.updatedAt > b.updatedAt : a.position >= b.position;
   const [newer, older] = aFirst ? [a, b] : [b, a];
@@ -348,6 +376,8 @@ export function mergeProgressEntries(a: SyncProgressEntry, b: SyncProgressEntry)
     thumbnailUrl: newer.thumbnailUrl ?? older.thumbnailUrl,
     headers: newer.headers ?? older.headers,
     total: newer.total || older.total,
+    carriedAt: latestOf(a.carriedAt, b.carriedAt),
+    keptAt: latestOf(a.keptAt, b.keptAt),
   };
   if (a.completed || b.completed) {
     merged.completed = true;
@@ -647,12 +677,24 @@ export type PendingOp = PendingBase &
     | { kind: 'category-set'; mediaId: string; category: string }
     | { kind: 'progress'; entry: SyncProgressEntry }
     | { kind: 'progress-reset'; mediaId: string; itemUrl: string }
+    /* Migrations: one entry per title, however many chapters it has. */
+    /** The title was added by a migration, which keeps its old date: for deletions it counts as added at `at`. */
+    | { kind: 'library-carried'; mediaId: string }
+    /** Its progress was carried here at `at`, with its old dates. `except`: what this title already had of its own. */
+    | { kind: 'progress-carried'; mediaId: string; except?: readonly string[] }
+    /** Rows taken from here to another title: URL, date and position (-1: finished) of each. */
+    | { kind: 'progress-moved'; mediaId: string; items: ReadonlyArray<readonly [itemUrl: string, updatedAt: number, point: number]> }
   );
+
+/** Whether it belongs to the reading history rather than to the library (each half can be left out of the sync). */
+export const isHistoryOp = (op: Pick<PendingOp, 'kind'>): boolean => op.kind.startsWith('progress');
 
 const opMedia = (op: PendingOp) => (op.kind === 'library-upsert' || op.kind === 'progress' ? op.entry.mediaId : op.mediaId);
 const opTarget = (op: PendingOp) => {
   if (op.kind === 'progress') return `progress|${progressKey(op.entry)}`;
   if (op.kind === 'progress-reset') return `progress|${progressKey(op)}`;
+  // Each migration keeps its own: a later one of the same title says nothing about the rows of the first.
+  if (op.kind === 'progress-carried' || op.kind === 'progress-moved') return `${op.kind}|${op.mediaId}|${op.at}`;
   return `${op.kind === 'category-set' ? 'category' : 'library'}|${opMedia(op)}`;
 };
 
@@ -670,28 +712,39 @@ function isPendingOp(v: unknown): v is PendingOp {
     case 'category-set':
       return text(op.mediaId) && typeof op.category === 'string';
     case 'library-delete':
+    case 'library-carried':
       return text(op.mediaId);
+    case 'progress-carried':
+      return text(op.mediaId) && (op.except === undefined || Array.isArray(op.except));
+    case 'progress-moved':
+      return text(op.mediaId) && Array.isArray(op.items) && op.items.every((i) => Array.isArray(i) && text(i[0]) && num(i[1]) > 0);
     default:
       return false;
   }
 }
 
+const opKey = (op: Pick<PendingOp, 'account'>, target: string) => `${op.account ?? ''}\n${target}`;
+
 /** Adds `op`, dropping what it replaces. Adding the same one twice changes nothing. */
-export function enqueuePendingOp(queue: readonly PendingOp[], op: PendingOp): PendingOp[] {
-  const target = opTarget(op);
-  let next = op;
-  const rest = queue.filter((q) => {
-    if (q.account !== op.account) return true;
-    // Removing a title also cancels its queued category.
-    if (op.kind === 'library-delete' && q.kind === 'category-set' && q.mediaId === op.mediaId) return false;
-    if (opTarget(q) !== target) return true;
-    if (next.kind === 'progress') {
-      if (q.kind === 'progress') next = { ...next, entry: next.decided ? next.entry : mergeProgressEntries(next.entry, q.entry) };
-      else if (q.kind === 'progress-reset') next = { ...next, entry: { ...next.entry, resetAt: Math.max(num(next.entry.resetAt), q.at) } };
+export const enqueuePendingOp = (queue: readonly PendingOp[], op: PendingOp): PendingOp[] => enqueuePendingOps(queue, [op]);
+
+/** The same for many at once, going through the queue only one time. */
+export function enqueuePendingOps(queue: readonly PendingOp[], ops: readonly PendingOp[]): PendingOp[] {
+  const next = new Map(queue.map((q) => [opKey(q, opTarget(q)), q]));
+  for (const op of ops) {
+    const key = opKey(op, opTarget(op));
+    const q = next.get(key);
+    let added = op;
+    if (op.kind === 'progress' && q) {
+      if (q.kind === 'progress') added = { ...op, entry: op.decided ? op.entry : mergeProgressEntries(op.entry, q.entry) };
+      else if (q.kind === 'progress-reset') added = { ...op, entry: { ...op.entry, resetAt: Math.max(num(op.entry.resetAt), q.at) } };
     }
-    return false;
-  });
-  return [...rest, next];
+    // Removing a title also cancels its queued category.
+    if (op.kind === 'library-delete') next.delete(opKey(op, `category|${op.mediaId}`));
+    next.delete(key);
+    next.set(key, added);
+  }
+  return [...next.values()];
 }
 
 /** Removes what the server confirmed. An item changed again while it was being sent stays queued. */
@@ -700,14 +753,39 @@ export function acknowledgePendingOps(queue: readonly PendingOp[], sent: readonl
   return queue.filter((op) => !done.has(`${op.account ?? ''}|${opTarget(op)}|${op.kind}|${op.at}`));
 }
 
+/** Dates the rows that queued migrations brought to a title, or found there (`carriedAt`, `keptAt`). */
+function markCarried(progress: Map<string, SyncProgressEntry>, ops: readonly PendingOp[]): void {
+  const byMedia = new Map<string, Array<{ at: number; except: ReadonlySet<string> }>>();
+  for (const op of ops) {
+    if (!isPendingOp(op) || op.kind !== 'progress-carried') continue;
+    byMedia.set(op.mediaId, [...(byMedia.get(op.mediaId) ?? []), { at: op.at, except: new Set(op.except) }]);
+  }
+  if (!byMedia.size) return;
+  for (const [key, p] of progress) {
+    // What was read after the migration needs no help.
+    const mine = (byMedia.get(p.mediaId) ?? []).filter((m) => p.updatedAt <= m.at);
+    if (!mine.length) continue;
+    const latestAt = (list: typeof mine) => Math.max(0, ...list.map((m) => m.at)) || undefined;
+    progress.set(key, { ...p, keptAt: latestAt(mine), carriedAt: latestAt(mine.filter((m) => !m.except.has(p.itemUrl))) });
+  }
+}
+
 /** Local state with the queued changes on top. Applying them again gives the same result. */
 export function applyPendingOps(state: LocalSyncState, ops: readonly PendingOp[]): LocalSyncState {
   const library = new Map(state.library.map((e) => [e.mediaId, e]));
   const progress = new Map(state.progress.map((p) => [progressKey(p), p]));
   const tombstones = new Map((state.tombstones ?? []).map((t) => [t.mediaId, t]));
+  // First of all: whether a reset came before or after the migration depends on it.
+  markCarried(progress, ops);
   for (const op of ops) {
-    if (!isPendingOp(op)) continue;
-    if (op.kind === 'library-upsert') {
+    if (!isPendingOp(op) || op.kind === 'progress-carried' || op.kind === 'progress-moved') continue;
+    if (op.kind === 'library-carried') {
+      // Not in the library: removed since, or the app closed before writing it. Nothing to say then.
+      const current = library.get(op.mediaId);
+      if (!current) continue;
+      library.set(op.mediaId, { ...current, addedAt: Math.max(num(current.addedAt), op.at) });
+      if (num(tombstones.get(op.mediaId)?.deletedAt) < op.at) tombstones.delete(op.mediaId);
+    } else if (op.kind === 'library-upsert') {
       const current = library.get(op.entry.mediaId);
       // Queued means added by the user just now, even if a restored backup carries an older date.
       library.set(op.entry.mediaId, { ...op.entry, ...current, addedAt: Math.max(num(op.entry.addedAt), num(current?.addedAt), op.at) });
@@ -725,7 +803,7 @@ export function applyPendingOps(state: LocalSyncState, ops: readonly PendingOp[]
       progress.set(progressKey(op.entry), current && !op.decided ? mergeProgressEntries(current, op.entry) : op.entry);
     } else {
       const current = progress.get(progressKey(op));
-      if (current && current.updatedAt <= op.at) {
+      if (current && erases(op, current)) {
         progress.set(progressKey(op), { ...current, position: 0, completed: false, updatedAt: op.at, resetAt: op.at });
       }
     }
@@ -795,12 +873,19 @@ export function reconcileSyncState(local: LocalSyncState, remote: RemoteSyncStat
       return [e.mediaId, { ...e, addedAt: restored(e.addedAt, seen?.[1] ?? 0), lastUpdatedAt: restored(e.lastUpdatedAt, seen?.[2] ?? 0) }];
     }),
   );
+  /** A date of this device's database in server time. */
+  const stampOf = (key: string, ts: number) => {
+    const seen = meta.applied?.progress?.[key];
+    return seen && ts === seen[0] ? clock.remote(seen[1]) : clock.local(ts);
+  };
+  const onClock = (p: SyncProgressEntry, at: (ts: number) => number) => ({
+    ...(p.resetAt ? { resetAt: at(p.resetAt) } : null),
+    ...(p.carriedAt ? { carriedAt: at(p.carriedAt) } : null),
+    ...(p.keptAt ? { keptAt: at(p.keptAt) } : null),
+    ...(Array.isArray(p.moved) ? { moved: [at(num(p.moved[0])), num(p.moved[1])] as const } : null),
+  });
   const myProgress = new Map(
-    validProgress(opState.progress).map((p) => {
-      const seen = meta.applied?.progress?.[progressKey(p)];
-      const updatedAt = seen && p.updatedAt === seen[0] ? clock.remote(seen[1]) : clock.local(p.updatedAt);
-      return [progressKey(p), { ...p, updatedAt, ...(p.resetAt ? { resetAt: clock.local(p.resetAt) } : null) }];
-    }),
+    validProgress(opState.progress).map((p) => [progressKey(p), { ...p, updatedAt: stampOf(progressKey(p), p.updatedAt), ...onClock(p, clock.local) }]),
   );
   const theirs = latest(
     validEntries(remote.library).map((e) => ({ ...e, addedAt: clock.remote(e.addedAt), lastUpdatedAt: clock.remote(e.lastUpdatedAt) })),
@@ -808,7 +893,7 @@ export function reconcileSyncState(local: LocalSyncState, remote: RemoteSyncStat
     pickNewer,
   );
   const theirProgress = latest(
-    validProgress(remote.progress).map((p) => ({ ...p, updatedAt: clock.remote(p.updatedAt), ...(p.resetAt ? { resetAt: clock.remote(p.resetAt) } : null) })),
+    validProgress(remote.progress).map((p) => ({ ...p, updatedAt: clock.remote(p.updatedAt), ...onClock(p, clock.remote) })),
     progressKey,
     mergeProgressEntries,
   );
@@ -925,16 +1010,39 @@ export function reconcileSyncState(local: LocalSyncState, remote: RemoteSyncStat
   /* ── 1 · progress ── */
   const mergedProgress: SyncProgressEntry[] = [];
   const decidedProgress = new Set(ops.flatMap((op) => (op.kind === 'progress' && op.decided ? [progressKey(op.entry)] : [])));
-  // Marking as unread deletes the local row, so the reset may have nothing local to sit on.
-  const resets = new Map(ops.flatMap((op) => (op.kind === 'progress-reset' ? [[progressKey(op), clock.local(op.at)] as const] : [])));
+  // Marking as unread, or migrating, deletes the local row, so the reset may have nothing local to sit on.
+  const resets = new Map<string, Reset[]>();
+  const addReset = (key: string, reset: Reset) => void resets.set(key, [...(resets.get(key) ?? []), reset]);
+  for (const op of ops) {
+    if (op.kind === 'progress-reset') addReset(progressKey(op), { at: clock.local(op.at) });
+    if (op.kind !== 'progress-moved') continue;
+    for (const [itemUrl, updatedAt, point] of op.items) {
+      const key = progressKey({ mediaId: op.mediaId, itemUrl });
+      addReset(key, { at: stampOf(key, updatedAt), moved: [clock.local(op.at), num(point)] });
+    }
+  }
+  /** The reset of `r` that applies, if any. One made by a migration also covers a later row that says nothing new. */
+  const resetOf = (key: string, r: SyncProgressEntry): Reset | undefined =>
+    (resets.get(key) ?? [])
+      .map((reset): Reset => {
+        const [at, point] = reset.moved ?? [0, 0];
+        const known = reset.moved && r.updatedAt <= at && (point < 0 || (!r.completed && r.position <= point));
+        return known ? { ...reset, at: Math.max(reset.at, r.updatedAt) } : reset;
+      })
+      .filter((reset) => erases(reset, r))
+      .sort((a, b) => b.at - a.at)[0];
   const kept = new Map<string, { title: string; items: number }>();
 
   for (const key of new Set([...myProgress.keys(), ...theirProgress.keys()])) {
     let l = myProgress.get(key);
     const r = theirProgress.get(key);
-    const resetAt = resets.get(key) ?? 0;
-    if (!l && r && resetAt && r.updatedAt <= resetAt) l = { ...r, position: 0, completed: false, updatedAt: resetAt, resetAt };
-    else if (l && resetAt && !l.resetAt) l = { ...l, resetAt }; // started again after marking it as unread
+    const reset = !l && r ? resetOf(key, r) : undefined;
+    if (r && reset) l = { ...r, position: 0, completed: false, updatedAt: reset.at, resetAt: reset.at, moved: reset.moved, carriedAt: undefined, keptAt: undefined };
+    else if (l && !l.resetAt && resets.has(key)) {
+      // Started again after marking it as unread, or brought back by another migration.
+      const last = (resets.get(key) as Reset[]).reduce((a, b) => (b.at > a.at ? b : a));
+      l = { ...l, resetAt: last.at, moved: last.moved };
+    }
     const decided = decidedProgress.has(key);
     const entry = l && r ? (decided ? { ...l, updatedAt: Math.max(l.updatedAt, r.updatedAt) } : mergeProgressEntries(l, r)) : ((l ?? r) as SyncProgressEntry);
 
@@ -1200,7 +1308,16 @@ export function saveTombstones(tombstones: readonly SyncTombstone[], account?: s
 export const readPendingOps = (account?: string): PendingOp[] => readList(SYNC_STORAGE_KEYS.pendingOps).filter(isPendingOp).filter(ofAccount(account));
 
 export function queuePendingOp(op: PendingOp): void {
-  writeSyncStorage(SYNC_STORAGE_KEYS.pendingOps, enqueuePendingOp(readPendingOps(), op));
+  queuePendingOps([op]);
+}
+
+/**
+ * Queues many changes with one write; `replaced` leave the queue in the same step. Returns whether it
+ * was stored: if not (no room), it only lasts until the app closes.
+ */
+export function queuePendingOps(ops: readonly PendingOp[], replaced: readonly PendingOp[] = []): boolean {
+  if (ops.length || replaced.length) writeSyncStorage(SYNC_STORAGE_KEYS.pendingOps, enqueuePendingOps(acknowledgePendingOps(readPendingOps(), replaced), ops));
+  return !memory.has(SYNC_STORAGE_KEYS.pendingOps);
 }
 
 /** Call with the same list given to `reconcileSyncState`, once the push was accepted. */

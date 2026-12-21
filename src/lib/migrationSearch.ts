@@ -4,7 +4,7 @@
  * runs it in Node.
  */
 import type { ExtensionMeta } from '../../shared/types';
-import { GOOD_COVERAGE, coverageRatio, type Coverage } from './migrationMatch';
+import { GOOD_COVERAGE, SAME_TITLE, coverageRatio, type Coverage } from './migrationMatch';
 
 /* ═════════════════════ Order of the sources ═════════════════════ */
 
@@ -64,11 +64,13 @@ export const hasGoodCoverage = (m: Pick<Rankable, 'coverage'>): boolean => cover
 export const byCoverage = (a: Rankable, b: Rankable): number => coverageRatio(b.coverage) - coverageRatio(a.coverage) || b.score - a.score || a.rank - b.rank;
 
 /**
- * The one to suggest, for one title and for mass migration alike: the first source by priority that
- * has (almost) all that was read; when none does, the one with most of it.
+ * The one to suggest, for one title and for mass migration alike: among those with (almost) all that was
+ * read, the exact title before one written another way, then the first source by priority; when none
+ * has it, the one with most of it.
  */
 export function pickMatch<M extends Rankable>(matches: readonly M[]): M | null {
-  const good = matches.filter(hasGoodCoverage).sort((a, b) => a.rank - b.rank || byCoverage(a, b));
+  const exact = (m: M) => Number(m.score >= SAME_TITLE);
+  const good = matches.filter(hasGoodCoverage).sort((a, b) => exact(b) - exact(a) || a.rank - b.rank || byCoverage(a, b));
   return good[0] ?? [...matches].sort(byCoverage)[0] ?? null;
 }
 

@@ -44,6 +44,7 @@ import {
 import {
   buildSyncBaseline,
   confirmPendingOps,
+  isHistoryOp,
   progressKey,
   readAppliedLedger,
   readPendingOps,
@@ -279,7 +280,7 @@ async function applyPlan(plan: SyncPlan['local'], before: readonly ProgressEntry
 
 /** Changes waiting to be uploaded, without those of a half that is switched off. */
 const pendingOpsOf = (account: string): PendingOp[] =>
-  readPendingOps(account).filter((op) => (op.kind === 'progress' || op.kind === 'progress-reset' ? state.prefs.history : state.prefs.library));
+  readPendingOps(account).filter((op) => (isHistoryOp(op) ? state.prefs.history : state.prefs.library));
 
 /** Library as it was after the last sync; null until the first one of this session. */
 let lastSeen: string | null = null;
@@ -333,7 +334,6 @@ async function syncRound(trigger: 'manual' | 'auto'): Promise<Received & { pendi
     diary.failed(`storage-${key.slice('kaniyomi:sync.'.length)}`, {}, err);
   });
   try {
-    const ops = pendingOpsOf(account);
     const [data, categories, extensions] = await Promise.all([
       collectLocalSyncData((what, err, mediaId) => diary.failed(`read-${what}`, { mediaId }, err)),
       rawApi()
@@ -346,6 +346,8 @@ async function syncRound(trigger: 'manual' | 'auto'): Promise<Received & { pendi
           return [];
         }),
     ]);
+    // After the database: a migration queues what it is about to write before writing it.
+    const ops = pendingOpsOf(account);
     sameAccount();
 
     // A half that is switched off is left out on both sides, so nothing in it looks missing.

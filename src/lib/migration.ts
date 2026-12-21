@@ -18,11 +18,12 @@ import { api, errorMessage, rawApi, sourceContext, syncAccount } from '@/lib/api
 import { copyChapterBookmarks, getBookmarks, removeChapterBookmarks } from '@/lib/bookmarks';
 import { log } from '@/lib/diagnostics';
 import { hostGate, sourceHealth } from '@/lib/sourceHealth';
-import { queuePendingOp } from '@/lib/syncResolver';
+import { queuePendingOps, readTombstones, type PendingOp } from '@/lib/syncResolver';
 import { bindingsFor, copyTrackerBindings, removeTrackerBindings } from '@/lib/trackerStore';
 import {
   CONFIDENT_MATCH,
   MIN_MATCH,
+  SAME_TITLE,
   chaptersLeftBehind,
   countChapters,
   latestNumber,
@@ -288,6 +289,8 @@ export interface MigrationPlan {
   mapping: ChapterMapping;
   /** Bookmarked chapter of the old title → its chapter in the new one (those without one stay). */
   bookmarkMap: Map<string, string>;
+  /** The old source did not list its chapters, so nothing says which one a bookmark without progress is. */
+  oldSourceFailed?: boolean;
   /** What the old title has, so the dialog only offers what applies. */
   has: { bookmarks: number; trackers: number; downloads: number; library: boolean };
   /** When the plan started reading: progress of the new title saved after it is never overwritten. */
@@ -334,6 +337,7 @@ export async function planMigration(subject: MigrationSubject, result: MediaItem
   const bookmarked = getBookmarks()[subject.mediaId] ?? [];
   const limit = <T,>(p: Promise<T>) => withDeadline(p, opts.timeoutMs ?? PLAN_READ_TIMEOUT, signal);
   const known = opts.chapters?.length ? [...opts.chapters] : null;
+  let oldSourceFailed = false;
   const [details, chapters, progress, downloadIds, oldChapters] = await Promise.all([
     limit(gated(result.sourceId, () => api().getDetails(result.sourceId, result.url), signal)).catch(() => null),
     known ? Promise.resolve(known) : limit(gated(result.sourceId, () => api().getChaptersOrEpisodes(result.sourceId, result.url), signal)),
@@ -344,7 +348,10 @@ export async function planMigration(subject: MigrationSubject, result: MediaItem
       .catch(() => [] as string[]),
     // Bookmarks are bare URLs: the old source's list says which chapter each one is, if it still answers.
     bookmarked.length
-      ? limit(gated(subject.sourceId, () => api().getChaptersOrEpisodes(subject.sourceId, subject.url), signal)).catch(() => [] as ChapterOrEpisode[])
+      ? limit(gated(subject.sourceId, () => api().getChaptersOrEpisodes(subject.sourceId, subject.url), signal)).catch(() => {
+          oldSourceFailed = true;
+          return [] as ChapterOrEpisode[];
+        })
       : Promise.resolve([] as ChapterOrEpisode[]),
   ]).catch((err: unknown) => {
     log.error('migration', 'migration.plan_failed', 'No se pudo preparar la migración', { ...sourceContext(result.sourceId), 'media.id': subject.mediaId, 'media.title': subject.title }, err);
@@ -382,6 +389,7 @@ export async function planMigration(subject: MigrationSubject, result: MediaItem
     },
     plannedAt,
     downloadIds,
+    ...(oldSourceFailed ? { oldSourceFailed } : null),
   };
 }
 
@@ -461,6 +469,7 @@ const applyingPairs = new Map<string, Promise<MigrationOutcome>>();
  *   title lose what was carried: the progress rows the new title now stands for (if unchanged since
  *   the plan), the bookmarks that moved and its tracker links. Whatever had no counterpart stays.
  * - Tracker links the new title already has with another entry are kept.
+ * - The sync is told apart (see `carriedOps` and `clearCarriedHistory`), since the dates stay the old ones.
  * - The same `old → new` asked again while queued or running returns the same promise.
  */
 export function applyMigration(plan: MigrationPlan, flags: MigrationFlags, mode: MigrationMode, onStep?: (done: number, total: number) => void): Promise<MigrationOutcome> {
@@ -494,18 +503,65 @@ async function logged({ subject, target }: MigrationPlan, mode: MigrationMode, j
   }
 }
 
+/**
+ * The progress of the old title and where it goes, with what was saved after the plan was read: rows it did
+ * not have, or further than it had. Another migration may have brought them (two copies of one title in the
+ * same batch), and removing the old title without them would leave them behind.
+ */
+async function withLaterProgress(plan: MigrationPlan): Promise<Pick<MigrationPlan, 'progress' | 'mapping'>> {
+  const planned = new Map(plan.progress.map((p) => [p.itemUrl, p]));
+  const later = (await api().getProgressForMedia(plan.subject.mediaId)).filter((now) => {
+    const before = planned.get(now.itemUrl);
+    return !before || (!before.completed && (now.completed || now.position > before.position));
+  });
+  if (!later.length) return plan;
+  for (const row of later) planned.set(row.itemUrl, row);
+  const progress = [...planned.values()];
+  return { progress, mapping: mapChapters(progress, plan.chapters) };
+}
+
+let lastQueued = 0;
+
+/**
+ * What the sync must know of the new title. Its dates are the old ones, so without this a removal, or a
+ * «Marcar como no leído», older than the migration would erase it. `already`: chapters it had of its own.
+ */
+function carriedOps(targetId: string, inLibrary: boolean, moves: readonly { to: { url: string } }[], already: readonly ProgressEntry[]): PendingOp[] {
+  const account = syncAccount();
+  const removed = readTombstones().reduce((at, t) => (t.mediaId === targetId ? Math.max(at, t.deletedAt) : at), 0);
+  // Always after what came before it, even within the same millisecond.
+  lastQueued = Math.max(Date.now(), lastQueued + 1, removed + 1);
+  const op = { mediaId: targetId, at: lastQueued, ...(account ? { account } : null) };
+  const carried = new Set(moves.map((m) => m.to.url));
+  const except = already.map((p) => p.itemUrl).filter((url) => !carried.has(url));
+  return [
+    ...(inLibrary ? [{ kind: 'library-carried' as const, ...op }] : []),
+    ...(moves.length || already.length ? [{ kind: 'progress-carried' as const, ...op, ...(except.length ? { except } : null) }] : []),
+  ];
+}
+
+const QUEUE_FULL = 'No queda espacio para guardar los cambios pendientes de sincronizar: sincroniza antes de cerrar la app';
+
 async function writeMigration(plan: MigrationPlan, flags: MigrationFlags, mode: MigrationMode, onStep?: (done: number, total: number) => void): Promise<MigrationOutcome> {
-  const { subject, target, mapping } = plan;
+  const { subject, target } = plan;
   if (subject.mediaId === target.id) throw new Error('Es el mismo título de la misma fuente');
 
   const library = await api().getLibrary();
   const old = library.find((e) => e.mediaId === subject.mediaId) ?? subject.entry;
   const existing = library.find((e) => e.mediaId === target.id);
+  const { progress, mapping } = flags.progress ? await withLaterProgress(plan) : plan;
   const moves = flags.progress ? mapping.moves : [];
   const total = moves.length + 2;
   let done = 0;
   const step = () => onStep?.(++done, total);
   const warnings: string[] = [];
+
+  // Queued before writing, so the app closing halfway cannot leave the new title without it. It says
+  // nothing of what is not there yet.
+  const already = await api().getProgressForMedia(target.id);
+  const announce = () => carriedOps(target.id, Boolean(old || existing), moves, already);
+  const announced = announce();
+  let queued = queuePendingOps(announced);
 
   if (old || existing) {
     const category = flags.category && old ? old.category : existing?.category;
@@ -520,7 +576,7 @@ async function writeMigration(plan: MigrationPlan, flags: MigrationFlags, mode: 
   const writtenTo = new Set<string>();
   // Carried rows keep the date they were read, so History does not show them as read today. Inferred
   // ones go just before the oldest real row: never the latest of the title.
-  const dates = plan.progress.map((p) => p.updatedAt).filter((t) => Number.isFinite(t) && t > 0);
+  const dates = progress.map((p) => p.updatedAt).filter((t) => Number.isFinite(t) && t > 0);
   const inferredAt = dates.length ? Math.min(...dates) - 1 : undefined;
   for (const move of moves) {
     // rawApi: moving old progress is not new activity, so it must not be pushed to AniList / MAL.
@@ -547,6 +603,8 @@ async function writeMigration(plan: MigrationPlan, flags: MigrationFlags, mode: 
     if (move.from && carriesProgress(move.from, result.entry)) carried.add(move.from.itemUrl);
     step();
   }
+  // Again, now that it is written: a sync running meanwhile may have taken the first ones as done.
+  queued = queuePendingOps(announce(), announced);
 
   // Storage helpers swallow their own errors; these guards are for the unexpected.
   const attempt = <T,>(what: string, fallback: T, job: () => T): T => {
@@ -557,6 +615,7 @@ async function writeMigration(plan: MigrationPlan, flags: MigrationFlags, mode: 
       return fallback;
     }
   };
+  const bookmarked = flags.bookmarks ? (getBookmarks()[subject.mediaId] ?? []) : [];
   const movedBookmarks = flags.bookmarks ? attempt('Los marcadores no se copiaron', [] as string[], () => copyChapterBookmarks(subject.mediaId, target.id, plan.bookmarkMap)) : [];
   const movedTrackers = flags.trackers ? attempt('Los trackers no se copiaron', [] as ReturnType<typeof copyTrackerBindings>, () => copyTrackerBindings(subject.mediaId, target.id)) : [];
   copyReaderSettings(subject.mediaId, target.id);
@@ -579,7 +638,8 @@ async function writeMigration(plan: MigrationPlan, flags: MigrationFlags, mode: 
       if (movedTrackers.length) attempt('Los trackers del título anterior no se quitaron', undefined, () => removeTrackerBindings(subject.mediaId, movedTrackers));
       if (movedBookmarks.length) attempt('Los marcadores del título anterior no se quitaron', undefined, () => removeChapterBookmarks(subject.mediaId, movedBookmarks));
       if (carried.size) {
-        const failure = await clearCarriedHistory(subject.mediaId, plan.progress, carried);
+        const { failure, stored } = await clearCarriedHistory(subject.mediaId, progress, carried);
+        queued = stored;
         if (failure) warnings.push(`El historial del título anterior no se pudo limpiar: ${failure}`);
       }
       if (flags.deleteDownloads && plan.downloadIds.length) {
@@ -593,11 +653,16 @@ async function writeMigration(plan: MigrationPlan, flags: MigrationFlags, mode: 
   }
   step();
 
+  // They stay with the old title: opening it again, or migrating it again, finds them.
+  const leftBookmarks = bookmarked.filter((url) => !movedBookmarks.includes(url));
+  if (leftBookmarks.length) warnings.push(...bookmarkWarnings(plan, leftBookmarks, progress));
+  if (!queued && syncAccount()) warnings.push(QUEUE_FULL);
+
   // Two uploads of one chapter share a row in the new title: both are represented by it.
   const represented = new Set(
-    plan.progress.filter((p) => carriesProgress(p, now.get(mapping.urlMap.get(p.itemUrl) ?? ''))).map((p) => p.itemUrl),
+    progress.filter((p) => carriesProgress(p, now.get(mapping.urlMap.get(p.itemUrl) ?? ''))).map((p) => p.itemUrl),
   );
-  const left = chaptersLeftBehind(plan.progress, represented);
+  const left = chaptersLeftBehind(progress, represented);
   // Copying keeps the old title with its progress, and turning «Progreso» off is asking for this.
   if (mode === 'migrate' && flags.progress && left.length) {
     const missing = left.filter((p) => !mapping.urlMap.has(p.itemUrl)).length;
@@ -615,7 +680,7 @@ async function writeMigration(plan: MigrationPlan, flags: MigrationFlags, mode: 
     carried: carried.size,
     matched: flags.progress ? mapping.matched : 0,
     inferred: flags.progress ? mapping.inferred : 0,
-    unmatched: flags.progress ? mapping.unmatched.length : plan.progress.length,
+    unmatched: flags.progress ? mapping.unmatched.length : progress.length,
     leftBehind: left.length,
     bookmarks: movedBookmarks.length,
     trackers: movedTrackers.length,
@@ -624,24 +689,42 @@ async function writeMigration(plan: MigrationPlan, flags: MigrationFlags, mode: 
   };
 }
 
+/** Why some bookmarks were not moved, one line per reason. */
+function bookmarkWarnings(plan: MigrationPlan, left: readonly string[], progress: readonly ProgressEntry[]): string[] {
+  const read = new Set(progress.map((p) => p.itemUrl));
+  const unsaved = left.filter((url) => plan.bookmarkMap.has(url)).length;
+  const unknown = left.filter((url) => !plan.bookmarkMap.has(url) && plan.oldSourceFailed && !read.has(url)).length;
+  const line = (n: number, why: string) => `${n === 1 ? '1 marcador no se pasó' : `${n} marcadores no se pasaron`}: ${why}. ${n === 1 ? 'Sigue' : 'Siguen'} en el título anterior`;
+  const missing = left.length - unsaved - unknown;
+  const chapter = plan.target.type === 'anime' ? ['su episodio no está', 'sus episodios no están'] : ['su capítulo no está', 'sus capítulos no están'];
+  return [
+    ...(unsaved ? [line(unsaved, 'no queda espacio en el almacenamiento')] : []),
+    ...(unknown ? [line(unknown, 'la fuente anterior no respondió')] : []),
+    ...(missing ? [line(missing, `${chapter[missing === 1 ? 0 : 1]} en la nueva fuente`)] : []),
+  ];
+}
+
 /**
  * Deletes the old progress rows that were carried, each only if it is still the row the plan read
- * (progress synced or read in meanwhile stays). The sync hears of each one deleted, like
- * «Marcar como no leído». Returns the first error, if any.
+ * (progress synced or read in meanwhile stays). The sync hears of them in one entry, with the date and point
+ * of each: other devices keep whatever they read past it. Returns the first error, if any, and whether
+ * that entry was stored.
  */
-async function clearCarriedHistory(mediaId: string, planned: readonly ProgressEntry[], carried: ReadonlySet<string>): Promise<string | null> {
+async function clearCarriedHistory(mediaId: string, planned: readonly ProgressEntry[], carried: ReadonlySet<string>): Promise<{ failure: string | null; stored: boolean }> {
   const account = syncAccount();
   let failure: string | null = null;
+  const items: Array<[string, number, number]> = [];
   for (const row of planned) {
     if (!carried.has(row.itemUrl)) continue;
     try {
-      const deleted = await api().deleteProgressIfUnchanged(mediaId, row.itemUrl, row.updatedAt);
-      if (deleted && account) queuePendingOp({ kind: 'progress-reset', mediaId, itemUrl: row.itemUrl, at: Date.now(), account });
+      if (await api().deleteProgressIfUnchanged(mediaId, row.itemUrl, row.updatedAt)) items.push([row.itemUrl, row.updatedAt, row.completed ? -1 : row.position]);
     } catch (err) {
       failure ??= errorMessage(err);
     }
   }
-  return failure;
+  lastQueued = Math.max(Date.now(), lastQueued + 1);
+  const stored = queuePendingOps(account && items.length ? [{ kind: 'progress-moved', mediaId, items, at: lastQueued, account }] : []);
+  return { failure, stored };
 }
 
 /** «1 capítulo», «3 episodios». */
@@ -742,6 +825,8 @@ export interface MatchOptions {
   /** Words added to every query. */
   extra?: string;
   preferMoreChapters: boolean;
+  /** Library ids that are never a destination: the other titles of the same batch, which may leave the library in it. */
+  exclude?: ReadonlySet<string>;
   signal?: AbortSignal;
   /** Called when a source starts being searched (for the «Buscando en …» line). */
   onSource?: (source: ExtensionMeta) => void;
@@ -772,7 +857,7 @@ async function bestInSource(subject: MigrationSubject, source: ExtensionMeta, op
       break;
     }
     for (const item of items) {
-      if (item.id === subject.mediaId || (item.sourceId === subject.sourceId && item.url === subject.url)) continue;
+      if (opts.exclude?.has(item.id) || item.id === subject.mediaId || (item.sourceId === subject.sourceId && item.url === subject.url)) continue;
       const score = titleSimilarity(subject.title, item.title);
       const key = item.id || `${item.sourceId}::${item.url}`;
       if (score >= MIN_MATCH && score > (found.get(key)?.score ?? -1)) found.set(key, { item, score });
@@ -839,10 +924,10 @@ async function bestDoubtful(candidates: readonly Candidate[], progress: readonly
 /**
  * Finds `subject` in `sources` (already in priority order).
  *
- * - Default: the first source by priority with a confident title that has most of what was read
- *   (`GOOD_COVERAGE`) wins, and the search stops there. If none has, every source was asked: the
- *   confident title with the best coverage wins. A title that is not confident is only
- *   returned when no source has a confident one.
+ * - Default: the first source by priority with the exact title and most of what was read
+ *   (`GOOD_COVERAGE`) wins, and the search stops there. If none has, every source was asked and
+ *   `pickMatch` chooses among the confident ones (the title written another way). A title that is not
+ *   confident is only returned when no source has a confident one.
  * - `preferMoreChapters`: every source is searched (three at a time, one request per host at a
  *   time) and the confident match with most chapters wins; ties go to the coverage, then to the better title,
  *   then to priority.
@@ -872,7 +957,8 @@ export async function findMatch(subject: MigrationSubject, sources: readonly Ext
       const result = await searchSource(subject, next.source, next.rank, progress, searchOpts);
       confident.push(...result.confident);
       doubtful.push(...result.doubtful);
-      if (!opts.preferMoreChapters) found = result.confident.find(hasGoodCoverage);
+      // Only the exact title ends the search: a later source may have it when this one spells it another way.
+      if (!opts.preferMoreChapters) found = result.confident.find((m) => m.score >= SAME_TITLE && hasGoodCoverage(m));
     }
   };
   // By priority they go one by one, or a slower first source could lose to the second.
