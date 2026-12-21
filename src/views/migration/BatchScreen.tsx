@@ -387,7 +387,7 @@ function BatchConfig({ subjects, active, onClose, onStart }: { subjects: Migrati
             <span role="status" className={cn('min-w-0 flex-1 text-[13px]', missingType ? 'text-(--md-error)' : 'text-(--md-on-surface-variant)')}>
               {missingType ? `Elige al menos una fuente de ${typeNoun(missingType)}` : plural(selectedCount, 'fuente', 'fuentes')}
             </span>
-            <M3Button variant="filled" icon={Search} disabled={Boolean(missingType) || loading} onClick={start} label="Iniciar la búsqueda">
+            <M3Button variant="filled" icon={Search} disabled={Boolean(missingType) || loading} onClick={start}>
               Buscar
             </M3Button>
           </div>

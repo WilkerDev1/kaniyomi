@@ -554,7 +554,7 @@ function BestMatch({ best, pick, onChoose, onShow }: { best: Best; pick: boolean
         <M3Button icon={Eye} onClick={onShow} label={`Ver ${best.item.title}`}>
           Ver
         </M3Button>
-        <M3Button variant="filled" label={`${pick ? 'Elegir' : 'Migrar a'} ${best.item.title} en ${best.source.name}`} onClick={onChoose}>
+        <M3Button variant="filled" label={`${pick ? 'Elegir' : 'Migrar aquí:'} ${best.item.title}, en ${best.source.name}`} onClick={onChoose}>
           {pick ? 'Elegir' : 'Migrar aquí'}
         </M3Button>
       </div>
