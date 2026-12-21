@@ -151,6 +151,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn signing_out_ends_only_that_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path());
+        let (phone, _) = token_for(&app, "alice").await;
+        let (bob, _) = token_for(&app, "bob").await;
+        let (_, v, _) = call_as(&app, "POST", "/api/auth/login", None, Some(json!({ "username": "alice", "password": "hunter22" }))).await;
+        let laptop = v["token"].as_str().unwrap().to_string();
+
+        let logout = |token: Option<String>| {
+            let app = app.clone();
+            async move { call_as(&app, "POST", "/api/auth/logout", token.as_deref(), None).await }
+        };
+        let (st, v, _) = logout(Some(phone.clone())).await;
+        assert_eq!((st, v["ok"].as_bool()), (StatusCode::OK, Some(true)));
+        for (token, expected) in [(&phone, StatusCode::UNAUTHORIZED), (&laptop, StatusCode::OK), (&bob, StatusCode::OK)] {
+            for url in ["/api/auth/me", "/api/sync/snapshot"] {
+                assert_eq!(call_as(&app, "GET", url, Some(token), None).await.0, expected, "{url}");
+            }
+        }
+        assert_eq!(logout(Some(phone)).await.0, StatusCode::UNAUTHORIZED, "again: nothing left to end");
+        assert_eq!(logout(None).await.0, StatusCode::UNAUTHORIZED);
+        // The token of the server is not a session: it goes on working.
+        assert_eq!(logout(Some("test-token-123".into())).await.0, StatusCode::OK);
+        assert_eq!(call_as(&app, "GET", "/api/sync/snapshot", Some("test-token-123"), None).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn profile_endpoint_respects_relationships_and_privacy_toggles() {
         let dir = tempfile::tempdir().unwrap();
         let app = app(dir.path());

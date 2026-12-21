@@ -64,6 +64,22 @@ for (const kind of KINDS) {
     assert.equal(rowOf(one, 'a', 5)?.updatedAt, copy.progress[4].updatedAt, 'with the dates of the copy');
   });
 
+  test(`${kind}: into another account, with what was read these days: no news for its friends, until something is read`, async () => {
+    const [one] = await world();
+    await add(one, 'a');
+    await read(one, 'a', 1, 3);
+    await read(one, 'a', 4, 4, Date.now(), 7);
+    const copy = backup(one);
+    lose(one);
+    later(HOUR);
+    await restore(one, kind, copy);
+    await sync(one);
+    assert.deepEqual([cloud.library.size, cloud.progress.size, cloud.news], [1, 4, []]);
+    await read(one, 'a', 4, 4);
+    await sync(one);
+    assert.deepEqual(cloud.news, ['✓ /a/4']);
+  });
+
   test(`${kind}: signed out, and signing in later`, async () => {
     const { one, two, copy } = await removedEverywhere();
     Social.logout();

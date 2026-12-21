@@ -762,6 +762,8 @@ export type PendingOp = PendingBase &
      * One entry for all of them, by the part of the id they share. `half`: the only one still to be synced.
      */
     | { kind: 'restored'; ids: ReadonlyArray<readonly [shared: string, rest: readonly string[]]>; half?: 'library' | 'history' }
+    /** «Unir las dos bibliotecas»: what is here until `at` goes to the account, but it is no news for its friends. */
+    | { kind: 'joined'; half?: 'library' | 'history' }
   );
 
 /** Titles of a restore, each under what its id shares with others (its source): thousands fit in little space. */
@@ -795,6 +797,7 @@ const opTarget = (op: PendingOp) => {
   if (op.kind === 'progress-carried' || op.kind === 'progress-moved') return `${op.kind}|${op.mediaId}|${op.at}`;
   if (op.kind === 'restored') return `restored|${op.at}`;
   if (op.kind === 'progress-cleared') return `${op.kind}|${op.type}`;
+  if (op.kind === 'joined') return op.kind;
   return `${op.kind === 'category-set' ? 'category' : 'library'}|${op.kind === 'library-upsert' ? op.entry.mediaId : op.mediaId}`;
 };
 
@@ -820,6 +823,8 @@ function isPendingOp(v: unknown): v is PendingOp {
       return text(op.mediaId) && Array.isArray(op.items) && op.items.every((i) => Array.isArray(i) && text(i[0]) && num(i[1]) > 0);
     case 'progress-cleared':
       return isMediaType(op.type);
+    case 'joined':
+      return true;
     case 'restored':
       return Array.isArray(op.ids) && op.ids.every((g) => Array.isArray(g) && typeof g[0] === 'string' && Array.isArray(g[1]) && g[1].every((r) => typeof r === 'string'));
     default:
@@ -908,7 +913,7 @@ export function applyPendingOps(state: LocalSyncState, queued: readonly PendingO
   markCarried(progress, ops, restored);
   for (const [mediaId, at] of restored) addedSince(mediaId, at);
   for (const op of ops) {
-    if (op.kind === 'progress-carried' || op.kind === 'progress-moved' || op.kind === 'restored') continue;
+    if (op.kind === 'progress-carried' || op.kind === 'progress-moved' || op.kind === 'restored' || op.kind === 'joined') continue;
     if (op.kind === 'library-carried') {
       addedSince(op.mediaId, op.at);
     } else if (op.kind === 'library-upsert') {
@@ -979,7 +984,10 @@ export function reconcileSyncState(local: LocalSyncState, remote: RemoteSyncStat
     const minutes = Math.round(Math.abs(clock.offset) / 60_000);
     log('clock-skew', `El reloj de este dispositivo va ${plural(minutes, 'minuto', 'minutos')} ${clock.offset > 0 ? 'atrasado' : 'adelantado'}; las fechas se ajustaron a la hora del servidor.`);
   }
-  if (ops.length) log('pending-ops', `Se ${ops.length === 1 ? 'recuperó' : 'recuperaron'} ${plural(ops.length, 'cambio hecho', 'cambios hechos')} sin conexión.`);
+  const queued = ops.filter((op) => op.kind !== 'joined').length;
+  if (queued) log('pending-ops', `Se ${queued === 1 ? 'recuperó' : 'recuperaron'} ${plural(queued, 'cambio hecho', 'cambios hechos')} sin conexión.`);
+  /** What was here when two libraries were joined goes up without becoming news. It changes nothing of what wins. */
+  const joinedAt = clock.local(Math.max(0, ...ops.flatMap((op) => (op.kind === 'joined' ? [op.at] : []))));
 
   /* Everything on the server's clock. `rawLibrary` / `rawProgress` say what the database holds. */
   const rawLibrary = new Map(validEntries(local.library).map((e) => [e.mediaId, e]));
@@ -1192,7 +1200,7 @@ export function reconcileSyncState(local: LocalSyncState, remote: RemoteSyncStat
     }
   }
 
-  plan.push.quietMediaIds = plan.push.library.filter((e) => e.addedAt <= (cameBack.get(e.mediaId) ?? 0)).map((e) => e.mediaId);
+  plan.push.quietMediaIds = plan.push.library.filter((e) => e.addedAt <= Math.max(joinedAt, cameBack.get(e.mediaId) ?? 0)).map((e) => e.mediaId);
 
   const categories = mergeCategories(local.categories, remote.categories, [...merged.values()]);
   // Without the local list there is no telling which ones are missing.
@@ -1250,7 +1258,9 @@ export function reconcileSyncState(local: LocalSyncState, remote: RemoteSyncStat
     const entry = l && r ? (decided ? { ...l, updatedAt: Math.max(l.updatedAt, r.updatedAt) } : mergeProgressEntries(l, r)) : ((l ?? r) as SyncProgressEntry);
 
     if (l && (!r || !sameProgress(entry, r))) {
-      plan.push.progress.push({ ...entry, updatedAt: Math.max(entry.updatedAt, remoteStamp.get(key) ?? 0), ...(meta.deviceId ? { deviceId: meta.deviceId } : null) });
+      const updatedAt = Math.max(entry.updatedAt, remoteStamp.get(key) ?? 0);
+      const joined = updatedAt <= joinedAt && !isCleared(entry);
+      plan.push.progress.push({ ...entry, updatedAt, ...(joined ? { carriedAt: Math.max(joinedAt, num(entry.carriedAt)) } : null), ...(meta.deviceId ? { deviceId: meta.deviceId } : null) });
     }
     const here = rawProgress.get(key);
     if (isCleared(entry)) {
@@ -1586,6 +1596,7 @@ export function noteRestore({ at, mediaIds, libraryWasEmpty }: { at: number; med
 
 let turn: Promise<unknown> = Promise.resolve();
 let changes = 0;
+let waiting = 0;
 /** One at a time: a restore, a migration, or a sync that is writing. Never one inside another: it would wait for itself. */
 export function databaseTurn<T>(job: () => Promise<T>): Promise<T> {
   const run = turn.then(job);
@@ -1598,18 +1609,25 @@ export function databaseTurn<T>(job: () => Promise<T>): Promise<T> {
  */
 export function changeTurn<T>(job: () => Promise<T>): Promise<T> {
   changes++;
-  return databaseTurn(job);
+  waiting++;
+  return databaseTurn(() => {
+    waiting--;
+    return job();
+  });
 }
 export const restoreTurn = changeTurn;
 /** Restores and migrations asked for since the app started: what a sync read before the last one is old. */
 export const changesSoFar = (): number => changes;
+/** Whether one of them is waiting for its turn right now. The user is looking at it: a long download gives way. */
+export const isChangeWaiting = (): boolean => waiting > 0;
 
-/** What remains of a restore after a sync that left out a half, or that could not read some titles. */
+/** What remains of a restore, or of joining two libraries, after a sync that left out a half, or that could not read some titles. */
 export function restoreLeft(op: PendingOp, synced: { library: boolean; history: boolean; unread: ReadonlySet<string> }): PendingOp[] {
-  if (op.kind !== 'restored') return [];
+  if (op.kind !== 'restored' && op.kind !== 'joined') return [];
   const waits = (half: 'library' | 'history') => !synced[half] && (!op.half || op.half === half);
   if (waits('history')) return [{ ...op, half: 'history' }];
   if (waits('library')) return [{ ...op, half: 'library' }];
+  if (op.kind === 'joined') return [];
   const ids = groupIds(restoredIds(op).filter((id) => synced.unread.has(id)));
   return ids.length ? [{ ...op, ids, half: 'history' }] : [];
 }

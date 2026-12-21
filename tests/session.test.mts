@@ -81,3 +81,35 @@ test('M4: signing in and creating an account need a token and a user', async () 
   assert.equal(Social.getSession()?.user.id, 'u1');
   await wait();
 });
+
+test('signing out ends the session in the server too, only this one, and never waits for it', async () => {
+  const sent: string[] = [];
+  const answering: Array<(url: string) => Promise<Response>> = [
+    async () => new Response('{"ok":true}'),
+    async () => new Response('{"ok":false,"error":"not found"}', { status: 404 }), // a server that cannot
+    async () => Promise.reject(new Error('offline')),
+    () => new Promise<Response>(() => undefined), // nobody ever answers
+  ];
+  for (const answer of answering) {
+    for (const leave of [() => Social.logout(), () => Social.setServerUrl('https://otro.example')]) {
+      g.fetch = harness;
+      await Social.login('u1', 'x', SERVER);
+      sent.length = 0;
+      g.fetch = (url: string, init: Any) => (sent.push(`${init.method} ${url} ${init.headers.Authorization}`), answer(url));
+      leave();
+      assert.equal(Social.getSession(), null);
+      assert.equal(g.localStorage.getItem('kaniyomi:social.session'), null);
+      await wait();
+      assert.deepEqual(sent, [`POST ${SERVER}/api/auth/logout Bearer u1`]);
+    }
+  }
+  // A token that the server no longer takes has nothing to end.
+  g.fetch = harness;
+  await Social.login('u1', 'x', SERVER);
+  sent.length = 0;
+  g.fetch = async (url: string) => (sent.push(url), new Response('{}', { status: 401 }));
+  await assert.rejects(Social.fetchMe());
+  await wait();
+  assert.deepEqual([Social.getSession(), sent], [null, [`${SERVER}/api/auth/me`]]);
+  g.fetch = harness;
+});

@@ -660,6 +660,12 @@ pub fn create_session(conn: &Connection, user_id: &str, token_digest: &str, labe
     Ok(())
 }
 
+/// Only this session: the other devices of the account stay signed in.
+pub fn delete_session(conn: &Connection, token_digest: &str) -> Result<()> {
+    conn.execute("DELETE FROM sessions WHERE token = ?1", [token_digest])?;
+    Ok(())
+}
+
 pub fn session_user(conn: &Connection, token_digest: &str) -> Result<Option<AuthUser>> {
     Ok(conn
         .query_row(

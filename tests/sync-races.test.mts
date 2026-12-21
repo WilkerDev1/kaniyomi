@@ -6,7 +6,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { OLD, S, Social, add, api, both, chaptersOf, clock, cloud, done, g, item, later, migrate, range, read, runFullSync, settle, signIn, site, sync, tablesOf, titles, world, type Any, type Device } from './sync-harness.mts';
+import { OLD, S, Social, add, api, both, chaptersOf, clock, cloud, done, g, item, later, migrate, pageOf, range, read, runFullSync, settle, signIn, site, sync, tablesOf, titles, world, type Any, type Device } from './sync-harness.mts';
 
 cloud.records = true;
 const { UPLOAD_LIMITS } = await import('../src/lib/syncUpload.ts');
@@ -235,6 +235,85 @@ test('M1: mass migration, a restore and syncs at the same time: nobody waits for
   for (const d of [one, two]) assert.deepEqual(chaptersRead(d), range(1, 20), d.name);
 });
 const rawSleep = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+
+const MANY = 3_000;
+/** `two` has not received a long history of A yet, and has B, that the user is going to migrate. */
+async function longDownload() {
+  openSources();
+  const [one, two] = await both();
+  await read(one, 'a', 21, MANY, OLD);
+  await sync(one);
+  await add(two, 'b', OLD);
+  return [one, two] as const;
+}
+
+test('M1: a migration asked in the middle of a long download does not wait for the rest of it', async () => {
+  const [one, two] = await longDownload();
+  const waited: number[] = [];
+  let migrating: Promise<unknown> = Promise.resolve();
+  const move = (from: string, to: string) => {
+    const asked = seen.calls;
+    migrating = migrate(two, from, to).then(() => void waited.push(seen.calls - asked));
+    return migrating;
+  };
+  // The second one arrives when the round keeps the turn from the reading on.
+  const seen = atCall(two, ['saveProgress'], 100, () => void move('b', 'c').then(() => atCall(two, ['saveProgress'], 100, () => void move('c', 'b'))));
+  later(1_000);
+  two.use();
+  const { ok, text } = (await runFullSync()) as { ok: boolean; text: string };
+  await migrating;
+  assert.deepEqual([ok, waited.length], [true, 2], text);
+  assert.ok(waited[0] <= 20, `the first one waited for ${waited[0]} rows`);
+  assert.ok(waited[1] < MANY / 2, `the second one waited for ${waited[1]} rows`);
+  assert.match(text.replace(/\D/g, ' '), new RegExp(`\\b${MANY - 20}\\b`), `it counts what every attempt received: ${text}`);
+  await settle(two, one);
+  for (const d of [one, two]) assert.deepEqual([titles(d), done(d, 'a')], ['ab', MANY], d.name);
+});
+
+test('M1: a mass migration during a long download: both end, and it is downloaded at most twice', async () => {
+  const [one, two] = await longDownload();
+  let downloads = 0;
+  const { fetch } = g;
+  g.fetch = (url: string, init: Any) => ((downloads += Number(url.includes('/snapshot'))), fetch(url, init));
+  let going = true;
+  let migrations = 0;
+  two.use();
+  const batch = (async () => {
+    for (; going; migrations++) await migrate(two, migrations % 2 ? 'c' : 'b', migrations % 2 ? 'b' : 'c');
+  })();
+  const result = await Promise.race([rawSync(two), new Promise((r) => setTimeout(() => r('hangs'), 30_000).unref())]);
+  going = false;
+  await batch;
+  g.fetch = fetch;
+  assert.equal((result as { ok: boolean }).ok, true, JSON.stringify(result));
+  assert.ok(migrations > 2, `${migrations} migrations`);
+  assert.ok(downloads <= 4, `${downloads} downloads`);
+  await settle(two, one);
+  for (const d of [one, two]) assert.deepEqual([titles(d), done(d, 'a')], [titles(one), MANY], d.name);
+});
+
+test('M1: what the sync had to ask is still asked when it gives way after writing that row', async () => {
+  openSources();
+  const [one, two] = await both();
+  await read(one, 'a', 25, 25, Date.now(), 15);
+  await settle(one, two);
+  // Further on this device, and later but further back on the other one: the later one is written here.
+  await read(two, 'a', 25, 25, Date.now(), 19);
+  later(60_000);
+  await read(one, 'a', 25, 25, Date.now(), 2);
+  await read(one, 'a', 26, 400);
+  await sync(one);
+  await add(two, 'b', OLD);
+  let there: unknown[] = [];
+  let migrating: Promise<unknown> | undefined;
+  const seen = atCall(two, ['saveProgress'], 100, () => void (migrating = migrate(two, 'b', 'c').then(() => (there = [pageOf(two, 'a', 25), done(two, 'a') < 300]))));
+  await sync(two);
+  seen.restore();
+  await migrating;
+  assert.deepEqual(there, [2, true], 'migrated after that row was written, and before the rest');
+  const asked = S.readSyncStorage(S.SYNC_STORAGE_KEYS.interventions) as Any[];
+  assert.deepEqual(asked.filter((i) => i.kind === 'progress-conflict').map((i) => [i.local.position, i.remote.position]), [[19, 2]]);
+});
 
 test('M1: a migration that has to wait for the sync says so, and goes on', async () => {
   openSources();

@@ -33,6 +33,7 @@ import {
 } from '../../packages/trackers';
 import { getProxyBaseUrl, hasDesktopBridge } from './api';
 import { log } from './diagnostics';
+import { asideOf, createKeeper, parseAside, type Kept } from './keeper';
 import { stripCooldownPrefix } from './sourceHealth';
 import { plainSentence } from './plainErrors';
 import { writeLargest, writeStored } from './storage';
@@ -124,12 +125,18 @@ function parseByProvider<T>(v: unknown, valid: (x: Record<string, unknown>) => b
  * or corrupted store) falls back to its default instead of breaking the app.
  */
 export function parseTrackerState(raw: string | null): TrackerState {
-  let stored: unknown;
+  return stateFrom(parseJson(raw));
+}
+
+function parseJson(raw: string | null): unknown {
   try {
-    stored = raw ? JSON.parse(raw) : null;
+    return raw ? JSON.parse(raw) : null;
   } catch {
-    return DEFAULT_STATE;
+    return null;
   }
+}
+
+function stateFrom(stored: unknown): TrackerState {
   if (!isRecord(stored)) return DEFAULT_STATE;
   const bindings: Record<string, TrackerBinding[]> = {};
   if (isRecord(stored.bindings)) {
@@ -153,22 +160,71 @@ export function parseTrackerState(raw: string | null): TrackerState {
   };
 }
 
-function load(): TrackerState {
+function load(): Kept<TrackerState> {
   try {
-    return parseTrackerState(localStorage.getItem(STORE_KEY));
+    const stored = parseJson(localStorage.getItem(STORE_KEY));
+    return { mine: stateFrom(stored), ...parseAside(stored, stateFrom) };
   } catch {
     /* storage blocked */
-    return DEFAULT_STATE;
+    return { mine: DEFAULT_STATE, others: {} };
   }
 }
 
-let state: TrackerState = load();
+/** `aside`: whose `state` is, and what other accounts left here. Out of `state`, so no screen and no backup ever sees it. */
+let { mine: state, ...aside } = load();
 const listeners = new Set<() => void>();
+const stored = (mine: TrackerState, rest = aside) => ({ ...mine, ...asideOf(rest) });
 
 function setState(patch: Partial<TrackerState>): void {
   state = { ...state, ...patch };
-  writeStored(STORE_KEY, state); // logged when it does not fit: links and sessions would be lost
+  writeStored(STORE_KEY, stored(state)); // logged when it does not fit: links and sessions would be lost
   listeners.forEach((l) => l());
+}
+
+/** Grows each time another account starts using this device. */
+let turnOf = 0;
+/** Throws once the logins are of another account: what was being done with the earlier ones stops where it is. */
+function whileMine(): () => void {
+  const mine = turnOf;
+  return () => {
+    if (mine !== turnOf) throw new Error('La cuenta de este dispositivo ha cambiado.');
+  };
+}
+
+export const trackerKeeper = createKeeper<TrackerState>({
+  read: () => ({ mine: state, ...aside }),
+  write: ({ mine, ...rest }) => {
+    if (!writeStored(STORE_KEY, stored(mine, rest))) return false;
+    if (rest.holder !== aside.holder) turnOf++;
+    state = mine;
+    aside = rest;
+    listeners.forEach((l) => l());
+    return true;
+  },
+  empty: DEFAULT_STATE,
+  join: joinStates,
+});
+
+function joinStates(mine: TrackerState, theirs: TrackerState): TrackerState {
+  const out: TrackerState = { ...theirs, ...mine, credentials: { ...theirs.credentials, ...mine.credentials }, viewers: {}, bindings: { ...theirs.bindings } };
+  for (const p of PROVIDERS) {
+    const viewer = (mine.credentials[p] ? mine : theirs).viewers[p];
+    if (viewer) Object.assign(out.viewers, { [p]: viewer });
+  }
+  for (const key of ['anilistClientId', 'malClientId', 'malRedirectUri', 'malProxyPrefix'] as const) out[key] = mine[key] || theirs[key];
+  for (const [mediaId, list] of Object.entries(mine.bindings)) {
+    const others = (theirs.bindings[mediaId] ?? []).filter((t) => !list.some((b) => b.provider === t.provider));
+    out.bindings[mediaId] = [...list, ...others];
+  }
+  return out;
+}
+
+/** The service replaced a login: the new one goes wherever the old one is now, also if that account has left meanwhile. */
+function saveRefreshed(old: TrackerCredentials | undefined, fresh: TrackerCredentials): void {
+  const renew = (s: TrackerState): TrackerState =>
+    old && s.credentials[old.provider]?.accessToken === old.accessToken ? { ...s, credentials: { ...s.credentials, [old.provider]: fresh } } : s;
+  aside = { ...aside, others: Object.fromEntries(Object.entries(aside.others).map(([user, s]) => [user, renew(s)])) };
+  setState(renew(state));
 }
 
 export function getTrackerState(): TrackerState {
@@ -231,8 +287,9 @@ async function fetchThroughCore(proxyBaseUrl: string, url: string, init?: Reques
 }
 
 /** Local core when there is one; else the configured prefix; else direct (MAL refuses it from browsers). */
-const malFetch: FetchLike = async (input, init) => {
+const malFetch = (still: () => void): FetchLike => async (input, init) => {
   const core = await getProxyBaseUrl();
+  still();
   if (core) return fetchThroughCore(core, input, init);
   const prefix = state.malProxyPrefix.trim();
   return fetch(prefix ? `${prefix}${encodeURIComponent(input)}` : input, init);
@@ -241,12 +298,15 @@ const malFetch: FetchLike = async (input, init) => {
 let clientCache: { key: string; anilist: AniListTracker; mal: MalTracker } | null = null;
 
 function clients() {
-  const key = `${state.malClientId}|${state.anilistClientId}`;
+  const key = `${turnOf}|${state.malClientId}|${state.anilistClientId}`;
   if (!clientCache || clientCache.key !== key) {
+    // Checked before every request: an update is several, and none may go out after the account changed.
+    const still = whileMine();
+    const anilistFetch: FetchLike = async (input, init) => (still(), fetch(input, init));
     clientCache = {
       key,
-      anilist: new AniListTracker({ clientId: state.anilistClientId || undefined }),
-      mal: new MalTracker({ fetch: malFetch, clientId: state.malClientId || undefined }),
+      anilist: new AniListTracker({ fetch: anilistFetch, clientId: state.anilistClientId || undefined }),
+      mal: new MalTracker({ fetch: malFetch(still), clientId: state.malClientId || undefined }),
     };
   }
   return clientCache;
@@ -307,7 +367,9 @@ export async function connectAniList(tokenOrUrl: string): Promise<TrackerUser> {
   const input = tokenOrUrl.trim();
   if (!input) throw new Error('Pega la clave que te dio AniList.');
   const creds = input.includes('access_token=') ? AniListTracker.parseImplicitRedirect(input) : AniListTracker.fromToken(input);
+  const still = whileMine();
   const viewer = await logged('connect', 'anilist', clients().anilist.getViewer(creds));
+  still();
   setState({
     credentials: { ...state.credentials, anilist: { ...creds, userId: viewer.id, username: viewer.name } },
     viewers: { ...state.viewers, anilist: viewer },
@@ -338,6 +400,7 @@ export async function finishMalAuth(codeOrUrl: string): Promise<TrackerUser> {
   const m = /[?&]code=([^&#]+)/.exec(input);
   if (m) code = decodeURIComponent(m[1]);
   const mal = clients().mal;
+  const still = whileMine();
   const exchange = mal.exchangeCode({
     code,
     codeVerifier: state.malPkceVerifier,
@@ -346,6 +409,7 @@ export async function finishMalAuth(codeOrUrl: string): Promise<TrackerUser> {
   });
   const creds = await logged('connect', 'mal', exchange);
   const viewer = await logged('connect', 'mal', mal.getViewer(creds));
+  still();
   setState({
     credentials: { ...state.credentials, mal: { ...creds, userId: viewer.id, username: viewer.name } },
     viewers: { ...state.viewers, mal: viewer },
@@ -357,7 +421,9 @@ export async function finishMalAuth(codeOrUrl: string): Promise<TrackerUser> {
 export async function refreshViewer(provider: TrackerProviderId): Promise<TrackerUser> {
   const creds = state.credentials[provider];
   if (!creds) throw new Error(`${PROVIDER_LABEL[provider]} no está conectado.`);
+  const still = whileMine();
   const viewer = await logged('viewer', provider, trackerClient(provider).getViewer(creds));
+  still();
   setState({ viewers: { ...state.viewers, [provider]: viewer } });
   return viewer;
 }
@@ -499,12 +565,12 @@ export function importTrackerBindings(copy: readonly unknown[]): { kept: number;
     for (const [id, link] of changes.slice(0, n)) bindings[id] = [...(bindings[id] ?? []).filter((b) => b.provider !== link.provider), link];
     return { ...state, bindings };
   };
-  const stored = writeLargest(STORE_KEY, changes.length, (n) => JSON.stringify(withFirst(n)));
-  if (stored) {
-    state = withFirst(stored);
+  const fitted = writeLargest(STORE_KEY, changes.length, (n) => JSON.stringify(stored(withFirst(n))));
+  if (fitted) {
+    state = withFirst(fitted);
     listeners.forEach((l) => l());
   }
-  return { kept: already + stored, leftOut: changes.length - stored };
+  return { kept: already + fitted, leftOut: changes.length - fitted };
 }
 
 /** Binds a local title to a remote entry and pulls the remote list state if logged in. */
@@ -518,6 +584,7 @@ export async function bindTracker(mediaId: string, result: TrackerSearchResult):
     totalCount: result.totalCount,
   };
   const creds = state.credentials[result.provider];
+  const still = whileMine();
   if (creds) {
     try {
       const entry = await trackerClient(result.provider).getEntry(creds, result.type, result.remoteId);
@@ -526,6 +593,7 @@ export async function bindTracker(mediaId: string, result: TrackerSearchResult):
       logFailure('entry', result.provider, err, mediaId, result.title); // the local binding stays
     }
   }
+  still();
   saveBinding(mediaId, binding);
   return binding;
 }
@@ -546,7 +614,9 @@ export async function refreshBinding(mediaId: string, provider: TrackerProviderI
   const binding = bindingsFor(mediaId).find((b) => b.provider === provider);
   const creds = state.credentials[provider];
   if (!binding || !creds) return binding;
+  const still = whileMine();
   const entry = await logged('entry', provider, trackerClient(provider).getEntry(creds, binding.type, binding.remoteId), mediaId, binding.title);
+  still();
   const next = entry ? mergeItem(binding, entry) : binding;
   // Unlinked or moved to another entry while it was asking: the answer is stale.
   if (!saveBindingIfStill(mediaId, binding, next)) return bindingsFor(mediaId).find((b) => b.provider === provider);
@@ -562,6 +632,7 @@ export async function updateBindingEntry(
   const binding = bindingsFor(mediaId).find((b) => b.provider === provider);
   if (!binding) throw new Error('Esta obra no está vinculada.');
   const creds = state.credentials[provider];
+  const still = whileMine();
   let next: TrackerBinding = { ...binding, ...patch };
   if (creds) {
     const update = trackerClient(provider).updateProgress(creds, {
@@ -572,6 +643,7 @@ export async function updateBindingEntry(
       progress: patch.status === 'COMPLETED' && binding.totalCount ? binding.totalCount : undefined,
     });
     const item = await logged('update', provider, update, mediaId, binding.title);
+    still();
     next = mergeItem(next, item);
     // The remote list has it; the local link is only saved if nothing unlinked it meanwhile.
     saveBindingIfStill(mediaId, binding, next);
@@ -599,11 +671,13 @@ export async function syncMediaProgress(mediaId: string, progress: number, force
   const key = `${mediaId}#${n}`;
   if (inFlight.has(key)) return [];
   inFlight.add(key);
+  const [mine, { credentials }] = [turnOf, state];
   try {
-    const results = await syncProgressToTrackers(bindings, state.credentials, n, {
+    const results = await syncProgressToTrackers(bindings, credentials, n, {
       clients: { anilist: clients().anilist, mal: clients().mal },
-      onCredentialsRefreshed: (creds) => setState({ credentials: { ...state.credentials, [creds.provider]: creds } }),
+      onCredentialsRefreshed: (fresh) => saveRefreshed(credentials[fresh.provider], fresh),
     });
+    if (mine !== turnOf) return []; // of the account that has left: nothing to save, nor to say to this one
     const sent = new Map(bindings.map((b) => [b.provider, b]));
     // Only links still as they were sent: a migration or «Desvincular» meanwhile must not be undone.
     results.forEach((r) => {

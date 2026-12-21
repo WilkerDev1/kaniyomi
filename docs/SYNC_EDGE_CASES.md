@@ -9,6 +9,7 @@ Cómo decide Kaniyomi qué versión conservar cuando dos dispositivos no coincid
 | HTTP y snapshot | `src/lib/socialClient.ts` |
 | Subida por partes | `src/lib/syncUpload.ts` |
 | Filas dañadas | `src/lib/syncRows.ts` |
+| Lo personal de cada cuenta en un mismo dispositivo | `src/lib/keeper.ts`, `src/lib/syncOwner.ts` |
 | Registros de migración: reglas y mudanza | `src/lib/migrationRecords.ts`, `src/lib/migrationFollow.ts` |
 
 Principio general: **nunca perder avance ni biblioteca en silencio, y preguntar solo si ninguna regla puede decidir.**
@@ -108,7 +109,7 @@ Mientras el conflicto sigue abierto, la obra conserva su categoría local, no se
 
 ## 6. Sin conexión
 
-- `kaniyomi:sync.pendingOps` guarda `library-upsert`, `library-delete`, `category-set`, `progress`, `progress-reset`, `progress-cleared`, `restored` y los tres avisos de una migración (caso 9).
+- `kaniyomi:sync.pendingOps` guarda `library-upsert`, `library-delete`, `category-set`, `progress`, `progress-reset`, `progress-cleared`, `restored`, `joined` (caso 11) y los tres avisos de una migración (caso 9).
 - Solo queda el último cambio de cada elemento, y aplicar la cola dos veces da el mismo resultado. Los avisos de una migración son la excepción: cada uno se conserva, porque cada migración mueve capítulos distintos.
 - Para varios cambios a la vez, `queuePendingOps` escribe la cola una sola vez. Devuelve `false` si no cupo en `localStorage`.
 - Se confirma **después** de que el servidor acepte el envío (`confirmPendingOps`). Lo que cambió mientras se enviaba sigue en la cola.
@@ -199,7 +200,7 @@ Lo migrado conserva sus fechas originales (`addedAt`, `updatedAt`), que son las 
 - Los avisos se encolan **antes** de escribir y otra vez al terminar: si la app se cierra a medias no falta ninguno, y una sincronización en curso no los confirma antes de tiempo.
 - Una fila que no se pudo leer (`unreadable` en `getProgressPage`) no cuenta como borrada, y el `progress-carried` de su obra no se confirma hasta que se lea.
 - Si la cola no cabe en `localStorage`, la migración avisa de que hay que sincronizar antes de cerrar la app.
-- `quietMediaIds` dice al servidor qué obras de la subida no son novedad (migradas o restauradas), para que los amigos no las vean como recién añadidas. Los capítulos traídos se reconocen por `carriedAt`.
+- `quietMediaIds` dice al servidor qué obras de la subida no son novedad (migradas, restauradas o unidas), para que los amigos no las vean como recién añadidas. Los capítulos traídos se reconocen por `carriedAt`.
 
 ### Límites conocidos
 
@@ -227,16 +228,29 @@ Si el servidor exige una más alta (`KANIYOMI_MIN_SYNC_PROTOCOL`), responde `426
 - La ronda se detiene (`AccountChangedError`). La cuenta nueva no recibe ni guarda nada de la anterior, y tiene su propia sincronización.
 - La cola, los tombstones y los registros de migración esperan a que vuelva su dueña.
 - Una respuesta que llega tarde (`/me`, un `401`) no cambia la sesión nueva ni la cierra.
+- Al cerrar sesión, el servidor olvida la clave de este dispositivo y solo esa (`POST /api/auth/logout`). Nadie espera por ello: sin conexión, o con un servidor anterior, la sesión se cierra igual aquí y la clave sigue siendo válida allí.
 
 **La biblioteca del dispositivo es de otra cuenta** (`syncOwner.ts`, `mustOwnLibrary`). La primera ronda de una cuenta se queda con la biblioteca que encuentra y lo anota en `kaniyomi:sync.owner`; con una versión anterior, la dueña es la última cuenta que sincronizó. Si entra otra, ninguna ronda llega a preguntar al servidor: la automática abre la pregunta una vez y «Sincronizar ahora» siempre. La misma persona desde otra dirección del servidor no cuenta como otra.
 
 - **Usar solo lo de esta cuenta**: comprueba que la nube responde, guarda una copia «Al cambiar de cuenta» (aparte de las automáticas, que no la desplazan) y vacía biblioteca, historial y categorías. Antes de quitar la primera obra olvida baseline, fechas, tombstones, cola y migraciones de todas las cuentas: el dispositivo queda como recién instalado, y si la app se cierra a medias nada de lo que falta parece quitado por el usuario.
-- **Unir las dos bibliotecas**: como una primera sincronización. Lo que se quitó sin sesión iniciada, o el historial borrado mientras esperaba la pregunta, no se quita de la cuenta.
+- **Unir las dos bibliotecas**: como una primera sincronización. Lo que se quitó sin sesión iniciada, o el historial borrado mientras esperaba la pregunta, no se quita de la cuenta. Un aviso `joined` en la cola hace que lo que ya estaba aquí suba sin ser novedad para los amigos (`quietMediaIds` y `carriedAt`, como en una migración); no cambia quién gana y dura hasta que han subido las dos mitades.
 - Sin biblioteca ni historial no hay nada que mezclar, y no pregunta.
+
+**Categorías.** El servidor solo conoce la de cada obra, no su orden, ni las ocultas, ni las vacías. Antes de quitarlas se anotan para su cuenta (`kaniyomi:sync.categories`) y, cuando vuelve, se crean en el mismo orden antes de recibir sus obras. Entre dispositivos distintos el orden sigue sin viajar.
+
+**Seguimientos y marcadores** (`keeper.ts`). Solo están en este dispositivo y son de una persona, así que van con la biblioteca:
+
+- Con «Usar solo lo de esta cuenta», o si la anterior no dejó nada, sus sesiones de AniList y MyAnimeList, los vínculos de las obras y los marcadores se apartan a su nombre y los de la cuenta que entra se ponen en uso. Al volver, cada una encuentra los suyos. Con «Unir» se quedan, y se les suma lo que esa cuenta tuviera apartado.
+- Lo que está en uso, de quién es y lo apartado comparten la misma clave de `localStorage`: el cambio es **una sola escritura**, antes de quitar la primera obra. Cerrar la app en cualquier punto nunca deja las sesiones de una cuenta en manos de otra, ni las pierde. Si no cabe, no se quita nada.
+- Una actualización que estaba en camino no envía ninguna petición más. Si MyAnimeList renovó la sesión mientras tanto, la nueva se guarda con la cuenta a la que pertenece.
+- La copia de seguridad y las pantallas solo ven lo que está en uso.
+- Mientras la pregunta sigue sin contestar, la biblioteca es de la primera cuenta y sus seguimientos siguen en uso.
 
 **Una migración o una restauración.** Las que escriben en la base se turnan (`databaseTurn`, `changeTurn`):
 
-- Si algo cambió desde que la ronda leyó la base, no escribe: empieza de nuevo. La segunda vez lee y escribe dentro de su turno y sin usar la red, así que una migración masiva no la hace repetirse sin fin.
+- Si algo cambió desde que la ronda leyó la base, no escribe: empieza de nuevo. La segunda vez lee y escribe dentro de su turno y sin usar la red.
+- Mientras la ronda escribe cede el paso, entre una fila y otra, a la migración o restauración que espere: una primera descarga de 27.000 capítulos tarda medio minuto. Lo escrito vale, como en un corte (§7), y la ronda vuelve a leer la base antes de seguir. La segunda vez cede solo cuando ha escrito al menos 200 filas y tanto tiempo como tardó en leer, y sigue con la misma respuesta del servidor: así una migración masiva no la hace repetirse ni descargar sin fin.
+- Lo que un intento decidió o tuvo que preguntar se muestra al terminar, aunque el siguiente ya no lo encuentre porque la fila está escrita.
 - Una migración que tiene que esperar muestra «Esperando a que se guarden otros cambios…».
 
 **Leer un capítulo.** No espera a nadie. Las filas que hay que borrar se borran solo si siguen como se leyeron (`deleteProgressRows`, de 1.000 en 1.000), de modo que lo leído mientras tanto se queda.
