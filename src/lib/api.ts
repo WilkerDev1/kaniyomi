@@ -13,6 +13,7 @@ import { getPreferences } from './preferences';
 import { bumpImageCacheGeneration, isOfflineFileUrl } from './proxy';
 import { getSession } from './socialClient';
 import { sourceHealth, stripCooldownPrefix } from './sourceHealth';
+import { writeStored } from './storage';
 import { parseSourceId, queuePendingOp, recordTombstone } from './syncResolver';
 
 let mockInstance: KaniyomiApi | null = null;
@@ -106,11 +107,68 @@ const COMMAND_AREAS: Record<string, Parameters<typeof log.error>[0]> = {
   downloadAndInstallUpdate: 'app',
   openExternalUrl: 'app',
 };
-/** Commands whose first argument is a source or title id, safe to log. */
-const SOURCE_ID_FIRST = new Set(['toggleExtension', 'uninstallExtension', 'getSourcePreferences', 'setSourcePreference', 'getExtensionSourceCode']);
-const MEDIA_ID_FIRST = new Set(['removeFromLibrary', 'isInLibrary', 'getProgressForMedia', 'setLibraryCategory', 'deleteHistoryEntry']);
-/** These answer `{ ok: false, error }` instead of failing. */
-const RESULT_ERRORS = new Set(['installApkExtension', 'installSuwayomiExtension', 'installAnimeBridgeExtension']);
+/** What the first argument is, for commands that start with a string that is safe to log. */
+const FIRST_ARGUMENT: Record<string, (value: string) => LogContext> = {
+  ...Object.fromEntries(['toggleExtension', 'uninstallExtension', 'getSourcePreferences', 'setSourcePreference', 'getExtensionSourceCode'].map((m) => [m, sourceContext])),
+  ...Object.fromEntries(
+    ['removeFromLibrary', 'isInLibrary', 'getProgressForMedia', 'setLibraryCategory', 'deleteHistoryEntry', 'deleteProgressIfUnchanged'].map((m) => [m, (id: string): LogContext => ({ 'media.id': id })]),
+  ),
+  ...Object.fromEntries(['uninstallApkExtension', 'installSuwayomiExtension', 'uninstallAnimeBridgeExtension'].map((m) => [m, (pkg: string): LogContext => ({ 'extension.pkg': pkg })])),
+  ...Object.fromEntries(['testSuwayomiConnection', 'testAnimeBridge', 'openExternalUrl'].map((m) => [m, (url: string): LogContext => ({ 'url.host': hostOf(url) })])),
+  ...Object.fromEntries(['fetchExternalRepoCatalog', 'removeExternalRepo'].map((m) => [m, (repo: string): LogContext => ({ 'item.name': repo })])),
+  clearHostCooldown: (host) => ({ 'url.host': host }),
+};
+
+/** What a command was about, from the object it takes. Each one names its fields its own way. */
+function describeInput(method: string, input: Record<string, unknown>): LogContext {
+  const text = (key: string) => (typeof input[key] === 'string' ? (input[key] as string) : undefined);
+  const source = text('sourceId');
+  const context: LogContext = source ? sourceContext(source) : {};
+  switch (method) {
+    case 'addToLibrary': // a `MediaItem`
+      return { ...context, 'media.id': text('id'), 'media.title': text('title'), 'media.type': text('type'), 'item.url': text('url') };
+    case 'createCategory':
+      return { category: text('name'), 'media.type': text('type') };
+    case 'updateCategory':
+      return { category: text('name') };
+    case 'addExternalRepo':
+      return { 'item.name': text('name'), 'item.url': text('url'), 'media.type': text('type') };
+    case 'restoreBackup':
+    case 'installSharedExtension':
+      return { 'file.name': text('fileName') };
+    case 'downloadAndInstallUpdate':
+      return { 'file.name': text('assetName'), 'url.host': hostOf(text('assetUrl')) };
+    case 'playNativeVideo':
+      return { 'media.title': text('title'), 'url.host': hostOf(text('url')) };
+    case 'runExtensionTest':
+      return { ...context, step: text('step'), 'item.url': text('targetUrl') };
+    case 'scaffoldExtension':
+      return { 'source.id': text('id'), 'extension.name': text('name') };
+    case 'installApkExtension':
+    case 'installAnimeBridgeExtension':
+      return { 'extension.pkg': text('pkg'), 'extension.name': text('name'), 'extension.version': text('version'), 'url.host': hostOf(text('apkUrl')) };
+    default: // progress and downloads
+      return {
+        ...context,
+        'media.id': text('mediaId'),
+        'media.title': text('mediaTitle'),
+        'media.type': text('type'),
+        'item.name': text('itemName'),
+        'item.url': text('itemUrl'),
+      };
+  }
+}
+
+/** These answer with an `error` instead of failing: the event each one leaves. */
+const RESULT_ERRORS: Record<string, string> = {
+  installApkExtension: 'extension.install_failed',
+  installSuwayomiExtension: 'extension.install_failed',
+  installAnimeBridgeExtension: 'extension.install_failed',
+  runExtensionTest: 'extension.test_failed',
+  testSuwayomiConnection: 'bridge.unreachable',
+  testAnimeBridge: 'bridge.unreachable',
+  checkForUpdates: 'app.update_check_failed',
+};
 const LOG_METHODS = new Set(['logDiagnostics', 'getDiagnosticsStatus', 'setDiagnosticsConfig', 'exportDiagnostics', 'shareDiagnostics', 'clearDiagnostics']);
 
 type AnyCall = (...args: unknown[]) => unknown;
@@ -121,20 +179,12 @@ function loggedCommand(method: string, call: AnyCall): AnyCall {
   return (...args) => {
     const startedAt = Date.now();
     const context = (): LogContext => {
-      const id = typeof args[0] === 'string' ? args[0] : undefined;
-      const input = args[0] as { pkg?: unknown; name?: unknown; version?: unknown; mediaId?: unknown; sourceId?: unknown } | undefined;
+      const [first] = args;
       return {
         'code.function': method,
         duration_ms: Date.now() - startedAt,
-        ...(id && SOURCE_ID_FIRST.has(method) && sourceContext(id)),
-        ...(id && MEDIA_ID_FIRST.has(method) && { 'media.id': id }),
-        ...(input && typeof input === 'object' && {
-          'extension.pkg': input.pkg,
-          'extension.name': input.name,
-          'extension.version': input.version,
-          'media.id': input.mediaId,
-          'source.id': input.sourceId,
-        }),
+        ...(typeof first === 'string' && first && FIRST_ARGUMENT[method]?.(first)),
+        ...(first && typeof first === 'object' && !Array.isArray(first) ? describeInput(method, first as Record<string, unknown>) : undefined),
       };
     };
     const area = COMMAND_AREAS[method] ?? 'app';
@@ -149,8 +199,13 @@ function loggedCommand(method: string, call: AnyCall): AnyCall {
     if (!result || typeof (result as Promise<unknown>).then !== 'function') return result;
     return (result as Promise<unknown>).then(
       (value) => {
-        const answer = value as { ok?: unknown; error?: unknown } | null | undefined;
-        if (RESULT_ERRORS.has(method) && answer?.ok === false) log.error(area, 'extension.install_failed', String(answer.error ?? 'No se instaló'), context(), answer.error);
+        const event = RESULT_ERRORS[method];
+        const answer = event ? (value as { ok?: unknown; available?: unknown; error?: unknown } | null | undefined) : undefined;
+        // `checkForUpdates` has no `ok`: its `error` only counts when it found nothing.
+        if (answer && (answer.ok === false || (answer.ok === undefined && answer.error && !answer.available))) {
+          const reason = String(answer.error || 'No dio ningún motivo');
+          log.error(area, event, `${method}: ${errorMessage(reason)}`, context(), reason);
+        }
         return value;
       },
       (err: unknown) => {
@@ -287,11 +342,7 @@ function setRuntimeEnabled(runtime: MobileExtensionRuntime, id: string, enabled:
   const set = runtimeDisabled();
   if (enabled) set.delete(id);
   else set.add(id);
-  try {
-    localStorage.setItem(RUNTIME_DISABLED_KEY, JSON.stringify([...set]));
-  } catch {
-    /* storage blocked */
-  }
+  writeStored(RUNTIME_DISABLED_KEY, [...set]);
 }
 
 /** Brings the runtime in line with the custom extensions stored by the core. */

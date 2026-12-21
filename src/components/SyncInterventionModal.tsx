@@ -8,9 +8,10 @@
 import { useEffect, useId, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { CircleAlert, CircleCheck, Copy, FolderSync, History, LoaderCircle, Puzzle } from 'lucide-react';
 import type { ApkExtensionInstallInput, ExtensionMeta } from '@shared/types';
-import { api, errorMessage, rawApi } from '@/lib/api';
+import { api, errorMessage, rawApi, sourceContext } from '@/lib/api';
 import { useApkInstallStage } from '@/lib/apkInstall';
 import { cn } from '@/lib/cn';
+import { log, type LogContext } from '@/lib/diagnostics';
 import { formatCount, formatRelative, formatTime } from '@/lib/format';
 import {
   SYNC_STORAGE_KEYS,
@@ -197,8 +198,15 @@ async function install(item: MissingExtensionIntervention, action: SyncIntervent
   return `${item.extensionName} instalada. Su fuente aparecerá en unos segundos.`;
 }
 
+/** How far a choice got, for the log: one that stops halfway leaves this device between both answers. */
+interface ChoiceTrace {
+  step: string;
+  done?: number;
+  total?: number;
+}
+
 /** Writes a conflict or duplicate choice here and queues it for the server. */
-async function applyChoice(item: Exclude<SyncInterventionItem, MissingExtensionIntervention>, choice: SyncActionKind, account?: string): Promise<string> {
+async function applyChoice(item: Exclude<SyncInterventionItem, MissingExtensionIntervention>, choice: SyncActionKind, account: string | undefined, trace: ChoiceTrace): Promise<string> {
   if (choice === 'keep-both') return 'Se conservan las dos';
   // rawApi: none of this is new reading, so trackers must not hear about it.
   const bridge = rawApi();
@@ -206,14 +214,18 @@ async function applyChoice(item: Exclude<SyncInterventionItem, MissingExtensionI
   let progress: SyncProgressEntry[] = [];
   let targetItems: Awaited<ReturnType<typeof bridge.getChaptersOrEpisodes>> = [];
   if (item.kind === 'duplicate-title') {
+    trace.step = 'read-progress';
     const [kept, dropped] = await Promise.all([bridge.getProgressForMedia(item.local.mediaId), bridge.getProgressForMedia(item.remote.mediaId)]);
     progress = [...kept, ...dropped];
     // Without the chapter list progress could not follow, so a source that fails stops the merge.
+    trace.step = 'chapters';
     if (dropped.length) targetItems = await api().getChaptersOrEpisodes(item.local.sourceId, item.local.url);
   }
+  trace.step = 'plan';
   const plan = planInterventionChoice(item, choice, now, { progress, targetItems });
 
   if (plan.setCategory) {
+    trace.step = 'category';
     const { mediaId, category } = plan.setCategory;
     const name = categoryName(category);
     const known = await bridge.listCategories(item.type);
@@ -221,11 +233,14 @@ async function applyChoice(item: Exclude<SyncInterventionItem, MissingExtensionI
     await bridge.setLibraryCategory(mediaId, category);
   }
   const rows: Array<{ saved: SyncProgressEntry; original: SyncProgressEntry }> = [];
+  if (plan.saveProgress.length) Object.assign(trace, { step: 'progress', total: plan.saveProgress.length });
   for (const original of plan.saveProgress) {
+    trace.done = rows.length;
     const { updatedAt: _stamped, resetAt: _reset, deviceId: _device, ...entry } = original;
     rows.push({ saved: await bridge.saveProgress(entry), original });
   }
   if (rows.length) saveAppliedLedger(recordAppliedProgress(readAppliedLedger(), rows));
+  if (plan.removeFromLibrary.length) trace.step = 'library-remove';
   for (const mediaId of plan.removeFromLibrary) {
     await bridge.removeFromLibrary(mediaId);
     recordTombstone(mediaId, account, now);
@@ -238,6 +253,19 @@ async function applyChoice(item: Exclude<SyncInterventionItem, MissingExtensionI
   return `Obras combinadas. ${plan.unmatched.length === 1 ? '1 avance sin equivalente sigue' : `${formatCount(plan.unmatched.length)} avances sin equivalente siguen`} en el historial.`;
 }
 
+/** The title and source an answer was about, never both versions of the data. */
+function choiceContext(item: SyncInterventionItem, action: SyncInterventionAction, { step, done, total }: ChoiceTrace): LogContext {
+  const about: LogContext =
+    item.kind === 'missing-extension'
+      ? { ...sourceContext(item.sourceId), 'source.name': item.extensionName, 'extension.pkg': action.pkg ?? item.pkg, count: item.mediaIds.length }
+      : item.kind === 'duplicate-title'
+        ? { ...sourceContext(item.local.sourceId), 'media.id': item.local.mediaId, reason: `se combinaba con ${item.remote.mediaId}` }
+        : item.kind === 'progress-conflict'
+          ? { 'media.id': item.mediaId, 'item.name': item.itemName, 'item.url': item.local.itemUrl }
+          : { 'media.id': item.mediaId };
+  return { 'intervention.kind': item.kind, op: action.kind, step, 'media.title': item.title, count: done, total, ...about };
+}
+
 async function run(item: SyncInterventionItem, action: SyncInterventionAction, props: SyncInterventionModalProps): Promise<void> {
   if (state.jobs[item.id]?.status === 'working') return;
   if (item.kind === 'missing-extension' && action.kind === 'migrate-search') {
@@ -246,12 +274,15 @@ async function run(item: SyncInterventionItem, action: SyncInterventionAction, p
     return;
   }
   setJob(item.id, { status: 'working', action: action.kind });
+  log.breadcrumb('user', `Conflicto de sincronización · ${item.kind} → ${action.kind}`);
+  const trace: ChoiceTrace = { step: item.kind === 'missing-extension' ? 'install' : 'start' };
   try {
-    const message = item.kind === 'missing-extension' ? await install(item, action, props) : await applyChoice(item, action.kind, props.account);
+    const message = item.kind === 'missing-extension' ? await install(item, action, props) : await applyChoice(item, action.kind, props.account, trace);
     setJob(item.id, { status: 'done', message });
     // Finished in the background: there is no checkmark left to show.
     if (!state.open) closeSyncInterventions();
   } catch (err) {
+    log.error('sync', 'sync.choice_failed', `No se pudo aplicar la elección (${item.kind}, ${trace.step})`, choiceContext(item, action, trace), err);
     setJob(item.id, { status: 'error', action: action.kind, message: errorMessage(err) });
     return;
   }

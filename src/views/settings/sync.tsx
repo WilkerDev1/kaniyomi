@@ -15,6 +15,7 @@ import { cn } from '@/lib/cn';
 import { log } from '@/lib/diagnostics';
 import { formatCount, formatRelative, hostOf } from '@/lib/format';
 import { logReconciled, startRunLog, statusOf, type RunLog } from '@/lib/runLog';
+import { onStorageFailure, writeStored } from '@/lib/storage';
 import {
   DEFAULT_ANIME_BRIDGE_URL,
   DEFAULT_SUWAYOMI_URL,
@@ -100,15 +101,6 @@ function read<T>(key: string): T | null {
     return null;
   }
 }
-function write(key: string, value: unknown): void {
-  try {
-    if (value === null) localStorage.removeItem(key);
-    else localStorage.setItem(key, JSON.stringify(value));
-  } catch {
-    /* storage blocked: kept in memory only */
-  }
-}
-
 let state: SyncState = {
   prefs: { auto: false, library: true, history: true, ...read<Partial<SyncPrefs>>(PREFS_KEY) },
   syncing: false,
@@ -132,7 +124,7 @@ export const useSyncState = () => useSyncExternalStore(subscribe, getState, getS
 
 function setSyncPrefs(patch: Partial<SyncPrefs>): void {
   const prefs = { ...state.prefs, ...patch };
-  write(PREFS_KEY, prefs);
+  writeStored(PREFS_KEY, prefs);
   lastSeen = null; // the half just switched on has to be compared again
   update({ prefs, syncError: null });
   if (prefs.auto) void autoSync();
@@ -169,7 +161,7 @@ function addToLog(entries: readonly AutoResolution[]): void {
   const fresh = entries.filter((e) => !known.has(e.message));
   if (!fresh.length) return;
   const log = [...fresh, ...state.log].slice(0, LOG_SIZE);
-  write(LOG_KEY, log);
+  writeStored(LOG_KEY, log);
   update({ log });
 }
 
@@ -306,7 +298,7 @@ function enqueue<T>(job: () => Promise<T>): Promise<T> {
  * One round with the server, in the order of `docs/SYNC_EDGE_CASES.md` §7: read, reconcile, write
  * here, upload, confirm, ask. Any step may fail: the next round starts over with the same result.
  */
-async function syncRound(trigger: 'manual' | 'auto'): Promise<Received & { pending: number }> {
+async function syncRound(trigger: 'manual' | 'auto'): Promise<Received & { pending: number; remembered: boolean }> {
   const account = currentAccount();
   const { library: withLibrary, history: withHistory } = state.prefs;
   if (!account) throw new Error('Inicia sesión para sincronizar.');
@@ -332,6 +324,14 @@ async function syncRound(trigger: 'manual' | 'auto'): Promise<Received & { pendi
   let step = 'read';
   const startedAt = Date.now();
   progressDirty = false;
+  // What this device remembers of the sync may not fit in the storage of a huge library: then the
+  // next one starts from old data, so this one did not end well.
+  const forgotten = new Set<string>();
+  const stopListening = onStorageFailure((key, err) => {
+    if (!key.startsWith('kaniyomi:sync.') || forgotten.has(key)) return;
+    forgotten.add(key);
+    diary.failed(`storage-${key.slice('kaniyomi:sync.'.length)}`, {}, err);
+  });
   try {
     const ops = pendingOpsOf(account);
     const [data, categories, extensions] = await Promise.all([
@@ -409,7 +409,26 @@ async function syncRound(trigger: 'manual' | 'auto'): Promise<Received & { pendi
     const { push } = result.plan;
     step = 'upload';
     if (push.library.length || push.progress.length || push.deletedMediaIds.length || externalRepos.length) {
-      await pushSnapshot({ ...push, externalRepos, deviceId: getDeviceId() });
+      await pushSnapshot({ ...push, externalRepos, deviceId: getDeviceId() }).catch((err: unknown) => {
+        // Too many rows for the server or the connection: how much was sent tells.
+        diary.run.warn(
+          'sync.upload_failed',
+          'La subida no terminó',
+          {
+            step,
+            'http.status_code': statusOf(err),
+            stats: {
+              library: push.library.length,
+              progress: push.progress.length,
+              deleted: push.deletedMediaIds.length,
+              repositories: externalRepos.length,
+              chars: err instanceof SocialApiError ? err.sentChars : undefined,
+            },
+          },
+          err,
+        );
+        throw err;
+      });
     }
 
     step = 'confirm';
@@ -424,9 +443,9 @@ async function syncRound(trigger: 'manual' | 'auto'): Promise<Received & { pendi
         result.unsettledMediaIds,
         baseline,
       );
-      write(BASELINE_KEY, { account, entries } satisfies Baseline);
+      writeStored(BASELINE_KEY, { account, entries } satisfies Baseline);
     }
-    write(MARKS_KEY, {
+    writeStored(MARKS_KEY, {
       ...read<Record<string, SyncMarks>>(MARKS_KEY),
       [account]: { ...marks, ...(withLibrary && { library: startedAt }), ...(withHistory && { history: startedAt }) },
     });
@@ -447,11 +466,13 @@ async function syncRound(trigger: 'manual' | 'auto'): Promise<Received & { pendi
       waiting: result.interventions.length,
       autoResolved: result.autoResolved.length,
     });
-    return { ...got, pending: result.interventions.length };
+    return { ...got, pending: result.interventions.length, remembered: !forgotten.size };
   } catch (err) {
     diary.abort(step, err);
     progressDirty = true;
     throw err;
+  } finally {
+    stopListening();
   }
 }
 
@@ -477,6 +498,7 @@ export async function runFullSync(): Promise<{ ok: boolean; text: string }> {
       got.progress ? count(got.progress, 'avance recibido', 'avances recibidos') : '',
       got.removed ? count(got.removed, 'obra quitada', 'obras quitadas') : '',
       got.pending ? `${formatCount(got.pending)} por revisar` : '',
+      got.remembered ? '' : 'Sin espacio para recordar lo sincronizado: algunos cambios pueden repetirse',
     ].filter(Boolean);
     outcome = { ok: true, text: parts.length ? parts.join(' · ') : 'Todo al día' };
     update({ outcome, lastSyncAt: Date.now(), syncError: null });
@@ -553,7 +575,7 @@ export function startAutoSync(): void {
     lastSeen = null;
     heldBack = null;
     clearSyncInterventions();
-    write(LOG_KEY, null);
+    writeStored(LOG_KEY, null);
     update({ log: [], lastSyncAt: 0, outcome: null, syncError: null });
     void autoSync();
   });
@@ -877,7 +899,7 @@ function TokenDialog({ ctx, url, onClose }: { ctx: SettingsCtx; url: string; onC
   const [draft, setDraft] = useState(saved);
   const token = draft.trim().replace(/^Bearer\s+/i, '');
   const store = (next: string) => {
-    write(TOKEN_KEY, next ? { url: suwayomiBase(url), token: next } : null);
+    writeStored(TOKEN_KEY, next ? { url: suwayomiBase(url), token: next } : null);
     void ctx.save({ suwayomiToken: next }).then(() => {
       if (ctx.settings?.suwayomiEnabled) return ctx.app.refreshExtensions(true);
     });

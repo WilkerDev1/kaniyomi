@@ -29,6 +29,8 @@ import type {
   WatchPartyState,
 } from '@shared/social-types';
 import { rawApi } from './api';
+import { hostOf, log, type LogContext } from './diagnostics';
+import { writeStored } from './storage';
 
 /** Production Kaniyomi Sync server (HTTPS, public). */
 export const DEFAULT_SYNC_SERVER_URL = 'https://kaniyomi.ishiroart.com';
@@ -57,15 +59,6 @@ function readJson<T>(key: string): T | null {
     return raw ? (JSON.parse(raw) as T) : null;
   } catch {
     return null;
-  }
-}
-
-function writeJson(key: string, value: unknown): void {
-  try {
-    if (value === null || value === undefined) localStorage.removeItem(key);
-    else localStorage.setItem(key, JSON.stringify(value));
-  } catch {
-    /* storage blocked — keep in memory only */
   }
 }
 
@@ -160,9 +153,9 @@ const listeners = new Set<() => void>();
 
 function setState(patch: Partial<SocialState>): void {
   state = { ...state, ...patch };
-  if ('session' in patch) writeJson(SESSION_KEY, state.session);
-  if ('serverUrl' in patch) writeJson(SERVER_KEY, state.serverUrl);
-  if ('syncMeta' in patch) writeJson(SYNC_META_KEY, state.syncMeta);
+  if ('session' in patch) writeStored(SESSION_KEY, state.session);
+  if ('serverUrl' in patch) writeStored(SERVER_KEY, state.serverUrl);
+  if ('syncMeta' in patch) writeStored(SYNC_META_KEY, state.syncMeta);
   listeners.forEach((l) => l());
 }
 
@@ -213,12 +206,15 @@ export class SocialApiError extends Error {
   readonly status?: number;
   readonly offline: boolean;
   readonly body?: unknown;
-  constructor(message: string, opts: { status?: number; offline?: boolean; body?: unknown } = {}) {
-    super(message);
+  /** Size of the request's body, in characters: an upload may be too large for the server or the connection. */
+  readonly sentChars?: number;
+  constructor(message: string, opts: { status?: number; offline?: boolean; body?: unknown; sentChars?: number; cause?: unknown } = {}) {
+    super(message, opts.cause === undefined ? undefined : { cause: opts.cause });
     this.name = 'SocialApiError';
     this.status = opts.status;
     this.offline = Boolean(opts.offline);
     this.body = opts.body;
+    this.sentChars = opts.sentChars;
   }
   get unauthorized(): boolean {
     return this.status === 401;
@@ -243,11 +239,66 @@ interface RequestOptions {
 
 function extractError(body: unknown): string | undefined {
   if (!body) return undefined;
-  if (typeof body === 'string') return body.slice(0, 240);
+  // The error page of a proxy says nothing to the user: its status does.
+  if (typeof body === 'string') return /^\s*</.test(body) ? undefined : body.slice(0, 240);
   const b = body as Record<string, unknown>;
   if (typeof b.error === 'string') return b.error;
   if (typeof b.message === 'string') return b.message;
   return undefined;
+}
+
+/* What a failed request leaves in the log: route, host, status, time and size. Never the body of the
+ * request or of the answer, nor who it is about: ids and user names in the path are replaced. */
+
+const ROUTE_WORDS = new Set(
+  'api auth login register me change-password health profile users friends request accept activity groups join recommendations watch-party shared extensions media sync snapshot push'.split(' '),
+);
+const routeOf = (path: string) =>
+  path
+    .split(/[?#]/)[0]
+    .split('/')
+    .map((part) => (!part || ROUTE_WORDS.has(part) ? part : ':id'))
+    .join('/');
+
+/** While nobody answers, the same request fails again and again: one entry until something works. */
+const unreachable = new Set<string>();
+
+function requestLogger(base: string, path: string, method: string, sentChars: number | undefined) {
+  const startedAt = Date.now();
+  const route = routeOf(path);
+  const area = route.startsWith('/api/sync/') ? 'sync' : 'network';
+  const context = (extra?: LogContext): LogContext => ({
+    op: `${method} ${route}`,
+    'http.method': method,
+    'url.host': hostOf(base),
+    duration_ms: Date.now() - startedAt,
+    ...(sentChars !== undefined && { stats: { sentChars } }),
+    ...extra,
+  });
+  return {
+    offline(error: SocialApiError, timedOut: boolean): void {
+      const known = `${base}|${route}`;
+      const level = unreachable.has(known) ? 'info' : 'error';
+      unreachable.add(known);
+      log[level](area, 'server.unreachable', `${method} ${route}: ${timedOut ? 'sin respuesta a tiempo' : 'sin conexión con el servidor'}`, context({ reason: timedOut ? 'timeout' : 'connection' }), error);
+    },
+    refused(status: number, statusText: string): void {
+      unreachable.clear();
+      const what = `${method} ${route}: HTTP ${status}${statusText ? ` ${statusText}` : ''}`;
+      // An expired session or a wrong password are answers, not faults.
+      log[status === 401 ? 'warn' : 'error'](area, 'server.request_failed', what, context({ 'http.status_code': status }), what);
+    },
+    unreadable(reason: 'body' | 'json', receivedChars: number, error: unknown): void {
+      log.warn(
+        area,
+        'server.bad_answer',
+        `${method} ${route}: ${reason === 'body' ? 'la respuesta se cortó' : 'la respuesta no es JSON'}`,
+        context({ reason, stats: { ...(sentChars !== undefined && { sentChars }), receivedChars } }),
+        error,
+      );
+    },
+    answered: () => unreachable.clear(),
+  };
 }
 
 async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
@@ -260,38 +311,49 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
     headers.Authorization = `Bearer ${token}`;
   }
 
+  const method = opts.method ?? 'GET';
+  const payload = opts.body !== undefined ? JSON.stringify(opts.body) : undefined;
+  const diary = requestLogger(base, path, method, payload?.length);
   const ctrl = new AbortController();
-  const timer = window.setTimeout(() => ctrl.abort(), opts.timeoutMs ?? REQUEST_TIMEOUT_MS);
+  const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs ?? REQUEST_TIMEOUT_MS);
   let res: Response;
   try {
     res = await fetch(`${base}${path}`, {
-      method: opts.method ?? 'GET',
+      method,
       headers,
-      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      body: payload,
       signal: ctrl.signal,
     });
   } catch (err) {
     const aborted = (err as { name?: string })?.name === 'AbortError';
-    throw new SocialApiError(
+    const error = new SocialApiError(
       aborted
         ? `${base} no respondió a tiempo. Comprueba tu conexión (o que naski esté encendido si usas el servidor LAN).`
         : `No se pudo conectar con ${base}. Comprueba que kaniyomi-sync está en marcha y que la URL es correcta.`,
-      { offline: true },
+      { offline: true, sentChars: payload?.length, cause: err },
     );
+    diary.offline(error, aborted);
+    throw error;
   } finally {
-    window.clearTimeout(timer);
+    clearTimeout(timer);
   }
 
-  const text = await res.text().catch(() => '');
+  const text = await res.text().catch((err: unknown) => {
+    diary.unreadable('body', 0, err);
+    return '';
+  });
   let body: unknown;
   if (text) {
     try {
       body = JSON.parse(text);
     } catch {
       body = text;
+      // A captive portal or a proxy answered instead of the server. The parser's message quotes the body.
+      if (res.ok) diary.unreadable('json', text.length, 'La respuesta no es JSON');
     }
   }
   if (!res.ok) {
+    diary.refused(res.status, res.statusText);
     const msg =
       extractError(body) ??
       (res.status === 401
@@ -299,8 +361,9 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
         : res.status === 404
           ? `Endpoint ${path} no disponible en este servidor (¿versión antigua de kaniyomi-sync?).`
           : res.statusText || `HTTP ${res.status}`);
-    throw new SocialApiError(msg, { status: res.status, body });
+    throw new SocialApiError(msg, { status: res.status, body, sentChars: payload?.length });
   }
+  diary.answered();
   return body as T;
 }
 
@@ -329,7 +392,10 @@ export async function checkServerHealth(
 }
 
 function startSession(serverUrl: string, res: { token: string; user: UserProfile }): AuthSession {
-  if (!res?.token || !res.user) throw new SocialApiError('Respuesta de autenticación inesperada del servidor.');
+  if (!res?.token || !res.user) {
+    log.error('network', 'server.bad_session', 'El servidor aceptó la cuenta, pero su respuesta no trae una sesión', { 'url.host': hostOf(serverUrl), reason: res?.token ? 'user' : 'session' });
+    throw new SocialApiError('Respuesta de autenticación inesperada del servidor.');
+  }
   const session: AuthSession = { serverUrl: normalizeServerUrl(serverUrl), token: res.token, user: res.user };
   setState({ session, serverUrl: session.serverUrl });
   return session;
@@ -507,7 +573,7 @@ export function getDeviceId(): string {
   let id = readJson<string>(DEVICE_KEY);
   if (!id) {
     id = `desktop-${Math.random().toString(36).slice(2, 10)}`;
-    writeJson(DEVICE_KEY, id);
+    writeStored(DEVICE_KEY, id);
   }
   return id;
 }
