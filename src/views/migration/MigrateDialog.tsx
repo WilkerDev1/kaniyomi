@@ -36,7 +36,7 @@ import { Cover } from '@/components/Cover';
 import { m3Ripple } from '@/components/m3';
 import { Skeleton } from '@/components/ui';
 import { CooldownCard, M3Button, M3Dialog, langName } from '../ExtensionsView';
-import { LinearProgress, Notice, doneWord, itemsNoun, progressGap, recordMigrated } from './common';
+import { LinearProgress, Notice, WAITING, doneWord, itemsNoun, progressGap, recordMigrated } from './common';
 
 function Check3({ checked, onChange, label, hint, disabled }: { checked: boolean; onChange: (v: boolean) => void; label: string; hint?: string; disabled?: boolean }) {
   return (
@@ -162,7 +162,7 @@ export function MigrateDialog({
   const [plan, setPlan] = useState<MigrationPlan | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
-  const [running, setRunning] = useState<{ mode: MigrationMode; done: number; total: number } | null>(null);
+  const [running, setRunning] = useState<{ mode: MigrationMode; done: number; total: number; waiting?: boolean } | null>(null);
   /** Done with warnings: it stays open until they are read. */
   const [finished, setFinished] = useState<MigrationOutcome | null>(null);
   const abort = useRef<AbortController | null>(null);
@@ -221,7 +221,7 @@ export function MigrateDialog({
     if (!plan) return;
     setRunning({ mode, done: 0, total: 1 });
     try {
-      const outcome = await applyMigration(plan, flags, mode, (done, total) => setRunning({ mode, done, total }));
+      const outcome = await applyMigration(plan, flags, mode, (done, total) => setRunning({ mode, done, total }), () => setRunning({ mode, done: 0, total: 1, waiting: true }));
       await recordMigrated([{ outcome, chapters: plan.chapters }]);
       // With warnings it stays open (no toast: they are read here) and «Continuar» opens the new title.
       if (hasWarnings(outcome)) setFinished(outcome);
@@ -260,10 +260,12 @@ export function MigrateDialog({
         ) : running ? (
           <div ref={progressRef} tabIndex={-1} className="flex w-full flex-col gap-2 px-2 pb-1 outline-none">
             <p role="status" aria-live="polite" className="flex items-center justify-between text-[14px] text-(--md-on-surface-variant) tabular-nums">
-              <span>{verb}…</span>
-              <span>
-                {Math.min(running.done, running.total)} de {running.total}
-              </span>
+              <span>{running.waiting ? WAITING : `${verb}…`}</span>
+              {!running.waiting && (
+                <span>
+                  {Math.min(running.done, running.total)} de {running.total}
+                </span>
+              )}
             </p>
             <LinearProgress value={pct} label={`${verb} «${subject.title}»`} />
           </div>

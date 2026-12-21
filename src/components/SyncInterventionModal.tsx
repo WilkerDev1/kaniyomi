@@ -18,6 +18,7 @@ import {
   SYNC_STORAGE_KEYS,
   apkInstallInput,
   categoryName,
+  changeTurn,
   forgetMigration,
   parseSourceId,
   planInterventionChoice,
@@ -29,6 +30,7 @@ import {
   saveAppliedLedger,
   snoozeIntervention,
   writeSyncStorage,
+  type InterventionChoicePlan,
   type MissingExtensionIntervention,
   type SyncActionKind,
   type SyncInterventionAction,
@@ -223,10 +225,22 @@ export async function applyChoice(item: Exclude<SyncInterventionItem, MissingExt
     trace.step = 'chapters';
     if (dropped.length) targetItems = await api().getChaptersOrEpisodes(item.local.sourceId, item.local.url);
   }
-  if (syncAccount() !== account) throw new Error('La sesión cambió mientras se aplicaba. No se cambió nada.');
   trace.step = 'plan';
   const plan = planInterventionChoice(item, choice, now, { progress, targetItems });
+  // Not in the middle of what a sync or a migration is writing.
+  await changeTurn(async () => {
+    if (syncAccount() !== account) throw new Error('La sesión cambió mientras se aplicaba. No se cambió nada.');
+    await writeChoice(item, plan, account, now, trace);
+  });
 
+  if (item.kind === 'category-conflict') return `Queda en «${categoryLabel(plan.setCategory?.category ?? '')}»`;
+  if (item.kind === 'progress-conflict') return 'Avance guardado';
+  if (!plan.unmatched.length) return 'Obras combinadas';
+  return `Obras combinadas. ${plan.unmatched.length === 1 ? '1 avance sin equivalente sigue' : `${formatCount(plan.unmatched.length)} avances sin equivalente siguen`} en el historial.`;
+}
+
+async function writeChoice(item: Exclude<SyncInterventionItem, MissingExtensionIntervention>, plan: InterventionChoicePlan, account: string | undefined, now: number, trace: ChoiceTrace): Promise<void> {
+  const bridge = rawApi();
   if (plan.setCategory) {
     trace.step = 'category';
     const { mediaId, category } = plan.setCategory;
@@ -257,11 +271,6 @@ export async function applyChoice(item: Exclude<SyncInterventionItem, MissingExt
     recordTombstone(mediaId, account, now);
   }
   queuePendingOps(plan.ops.map((op) => ({ ...op, account })));
-
-  if (item.kind === 'category-conflict') return `Queda en «${categoryLabel(plan.setCategory?.category ?? '')}»`;
-  if (item.kind === 'progress-conflict') return 'Avance guardado';
-  if (!plan.unmatched.length) return 'Obras combinadas';
-  return `Obras combinadas. ${plan.unmatched.length === 1 ? '1 avance sin equivalente sigue' : `${formatCount(plan.unmatched.length)} avances sin equivalente siguen`} en el historial.`;
 }
 
 /** The title and source an answer was about, never both versions of the data. */

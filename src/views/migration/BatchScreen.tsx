@@ -101,7 +101,7 @@ import {
   pinnedStore,
   useStore,
 } from '../ExtensionsView';
-import { LinearProgress, Notice, NearView, itemsNoun, itemsNounOf, namedTitles, progressGap, recordMigrated, reducedMotionNow, useAppear, useLayerFocus, useNear, useSourceLabel } from './common';
+import { LinearProgress, Notice, NearView, WAITING, itemsNoun, itemsNounOf, namedTitles, progressGap, recordMigrated, reducedMotionNow, useAppear, useLayerFocus, useNear, useSourceLabel } from './common';
 import { MigrationSearchScreen } from './SearchScreen';
 import { MigrationSettingsPanel } from './SettingsPanel';
 
@@ -627,6 +627,8 @@ interface Run {
   total: number;
   title: string;
   stopping: boolean;
+  /** This title cannot start being written yet. */
+  waiting?: boolean;
   /** Done, and these need reading: the dialog stays until «Cerrar». */
   warned?: Warned[];
   /** What the end says, with `warned`. */
@@ -680,7 +682,11 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
   });
 
   const patch = useCallback((id: string, p: Partial<Row> | ((r: Row) => Partial<Row>)) => {
-    setRows((rs) => rs.map((r) => (r.subject.mediaId === id ? { ...r, ...(typeof p === 'function' ? p(r) : p) } : r)));
+    setRows((rs) => {
+      const row = rs.find((r) => r.subject.mediaId === id);
+      const change = row && typeof p === 'function' ? p(row) : p;
+      return row && change !== row ? rs.map((r) => (r === row ? { ...r, ...change } : r)) : rs;
+    });
   }, []);
 
   /** Stops the search of a row, or takes it out of the queue. */
@@ -970,7 +976,7 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
     const match = row.match;
     if (!match) return;
     const id = row.subject.mediaId;
-    patch(id, { busy: mode, error: undefined });
+    patch(id, { busy: mode, waiting: false, error: undefined });
     const controller = new AbortController();
     controllers.current.set(`apply:${id}`, controller);
     try {
@@ -981,7 +987,13 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
         toast(`«${row.subject.title}» ha cambiado en ${match.source.name}. Revísalo antes de ${mode === 'migrate' ? 'migrarlo' : 'copiarlo'}`);
         return;
       }
-      const outcome = await applyMigration(plan, migrationFlagsStore.get(), mode);
+      const outcome = await applyMigration(
+        plan,
+        migrationFlagsStore.get(),
+        mode,
+        () => patch(id, (r) => (r.waiting ? { waiting: false } : r)),
+        () => patch(id, { waiting: true }),
+      );
       reported.current = true;
       countApplied(outcome);
       await recordMigrated([{ outcome, chapters: plan.chapters }]);
@@ -1030,7 +1042,8 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
           diary.run.warn('migration.held_back', 'Un título vuelve a revisión: la fuente ya no tiene lo mismo', { 'media.id': id, 'media.title': row.subject.title, 'source.id': row.match!.source.id });
           continue;
         }
-        const outcome = await applyMigration(plan, flags, mode);
+        const waits = (waiting: boolean) => () => setRun((r) => (r && r.waiting !== waiting ? { ...r, waiting } : r));
+        const outcome = await applyMigration(plan, flags, mode, waits(false), waits(true));
         ok++;
         if (isKept(outcome)) kept++;
         countApplied(outcome);
@@ -1475,6 +1488,11 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
                 </span>
               </p>
               <LinearProgress value={run.index / run.total} label={run.mode === 'copy' ? 'Copiando títulos' : 'Migrando títulos'} />
+              {run.waiting && (
+                <p role="status" className="text-[13px]">
+                  {WAITING}
+                </p>
+              )}
               {run.stopping && <p className="text-[13px]">Se detiene al terminar este título.</p>}
             </div>
           ))}
@@ -1735,6 +1753,7 @@ function RowBody({ row, sourceName, issue, locked, actions }: RowProps) {
 /** What is known of the new title, or why there is none. */
 function resultText(row: Row): string {
   const { match, subject } = row;
+  if (row.busy && row.waiting) return WAITING;
   if (row.busy) return row.busy === 'copy' ? 'Copiando…' : 'Migrando…';
   if (row.status === 'searching') return row.searchingIn ? `${row.manual ? 'Leyendo' : 'Buscando en'} ${row.searchingIn}…` : 'Buscando…';
   if (match) return [match.source.name, `${match.count} ${itemsNoun(subject.type, match.count)}`, row.manual ? 'elegido a mano' : ''].filter(Boolean).join(' · ');

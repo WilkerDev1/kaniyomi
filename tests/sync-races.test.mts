@@ -140,3 +140,119 @@ test('H1: a late answer about the first account does not replace the second one,
     assert.deepEqual([Social.getSession()?.token, Social.getSession()?.user.id], ['u2', 'u2']);
   }
 });
+
+/* ───────────── M1 · a migration while the sync runs ───────────── */
+
+const chaptersRead = (d: Device) => [...new Set([...d.db.progress.values()].filter((p) => p.completed).map((p) => p.itemNumber))].sort((a, b) => a - b);
+const WRITES = ['saveProgress', 'deleteHistoryEntry', 'deleteProgressIfUnchanged', 'addToLibrary', 'removeFromLibrary'];
+const READS = ['getLibrary', 'getProgressPage', 'listExtensions'];
+/** Runs `job` once, before the call number `at` that this device's sync makes to its database. */
+function atCall(d: Device, methods: string[], at: number, job: () => void): { calls: number; restore: () => void } {
+  const real = Object.fromEntries(methods.map((m) => [m, d.db.api[m]]));
+  const seen = { calls: 0, restore: () => void Object.assign(d.db.api, real) };
+  for (const m of methods)
+    d.db.api[m] = async (...args: Any[]) => {
+      if (++seen.calls === at) job();
+      return real[m](...args);
+    };
+  return seen;
+}
+
+for (const [what, methods] of [['written', WRITES], ['read', READS]] as const) {
+  test(`M1: A→C pressed at any moment while C→A of the other device is being ${what}: nothing read is lost`, async () => {
+    openSources();
+    for (let at = 1, step = 1; ; at += step) {
+      const [one, two] = await both();
+      await migrate(one, 'a', 'c');
+      await settle(one, two);
+      await migrate(one, 'c', 'a');
+      await sync(one);
+      let migrating: Promise<unknown> | undefined;
+      const seen = atCall(two, [...methods], at, () => void (migrating = migrate(two, 'a', 'c')));
+      await sync(two);
+      seen.restore();
+      const started = migrating !== undefined;
+      await migrating;
+      await settle(two, one, two);
+      for (const d of [one, two]) {
+        assert.equal(titles(d).length, 1, `${d.name}, call ${at}: ${titles(d)}`);
+        assert.deepEqual(chaptersRead(d), range(1, 20), `${d.name}, call ${at}`);
+      }
+      assert.equal(titles(one), titles(two));
+      if (!started) break;
+      if (at > 12) step = 7;
+    }
+  });
+}
+
+test('M1: opposite migrations, one of them pressed while the other is being applied', async () => {
+  openSources();
+  for (let at = 1; ; at += at > 12 ? 7 : 1) {
+    const [one, two] = await both();
+    await migrate(one, 'a', 'c');
+    await sync(one);
+    let migrating: Promise<unknown> | undefined;
+    const seen = atCall(two, WRITES, at, () => void (migrating = migrate(two, 'a', 'b')));
+    await sync(two);
+    seen.restore();
+    const started = migrating !== undefined;
+    await migrating;
+    await settle(two, one, two);
+    for (const d of [one, two]) assert.deepEqual([titles(d), chaptersRead(d)], [titles(one), range(1, 20)], `${d.name}, call ${at}`);
+    if (!started) break;
+  }
+});
+
+test('M1: mass migration, a restore and syncs at the same time: nobody waits for ever, and the sync does not download again and again', async () => {
+  openSources();
+  const { restoreTurn } = S;
+  const [one, two] = await both();
+  await migrate(two, 'a', 'b');
+  await sync(two);
+  let downloads = 0;
+  const { fetch } = g;
+  g.fetch = (url: string, init: Any) => ((downloads += Number(url.includes('/snapshot'))), fetch(url, init));
+  let going = true;
+  let migrations = 0;
+  one.use();
+  const batch = (async () => {
+    while (going) {
+      const here = titles(one)[0];
+      await migrate(one, here, here === 'a' ? 'c' : 'a');
+      migrations++;
+      await new Promise((r) => setTimeout(r, 0));
+    }
+  })();
+  const restore = restoreTurn(async () => void (await rawSleep()));
+  const result = await Promise.race([rawSync(one), new Promise((r) => setTimeout(() => r('hangs'), 10_000).unref())]);
+  going = false;
+  await Promise.all([batch, restore]);
+  g.fetch = fetch;
+  assert.equal((result as { ok: boolean }).ok, true, JSON.stringify(result));
+  assert.ok(migrations > 0);
+  assert.ok(downloads <= 4, `${downloads} downloads`);
+  await settle(one, two, one);
+  for (const d of [one, two]) assert.deepEqual(chaptersRead(d), range(1, 20), d.name);
+});
+const rawSleep = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+
+test('M1: a migration that has to wait for the sync says so, and goes on', async () => {
+  openSources();
+  const { M, HISTORY_FLAGS, plan } = await import('./sync-harness.mts');
+  const [one] = await both();
+  one.use();
+  const p = await plan(one, 'a', 'b');
+  let free: () => void = () => undefined;
+  const busy = S.databaseTurn(() => new Promise<void>((r) => (free = r)));
+  const said: string[] = [];
+  const outcome = M.applyMigration(p, HISTORY_FLAGS, 'migrate', (done, total) => said.push(`${done}/${total}`), () => said.push('waits'));
+  await rawSleep(500);
+  assert.deepEqual(said, ['waits']);
+  free();
+  await busy;
+  assert.equal((await outcome).oldRemoved, true);
+  assert.ok(said.length > 2);
+  const quiet: string[] = [];
+  await M.applyMigration(await plan(one, 'b', 'a'), HISTORY_FLAGS, 'migrate', undefined, () => quiet.push('waits'));
+  assert.deepEqual(quiet, [], 'not when nobody is writing');
+});

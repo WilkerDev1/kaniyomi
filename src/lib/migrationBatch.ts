@@ -100,6 +100,8 @@ export interface BatchRow {
   lastRead?: number;
   /** Being migrated or copied alone («Migrar ahora», «Copiar ahora»). */
   busy?: MigrationMode | false;
+  /** While `busy`: it cannot start writing yet. */
+  waiting?: boolean;
   /** «Incluir»: the user wants it migrated despite what `reviewOf` says. */
   accepted?: boolean;
   /** «No migrar»: it waits in «Omitidos». */

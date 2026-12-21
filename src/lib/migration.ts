@@ -21,7 +21,7 @@ import { log } from '@/lib/diagnostics';
 import { hostGate, sourceHealth } from '@/lib/sourceHealth';
 import { getDeviceId } from '@/lib/socialClient';
 import { writeRaw, writeStored } from '@/lib/storage';
-import { forgetMigration, noteMigration, queuePendingOps, readAppliedLedger, readPendingOps, readTombstones, type LeftOut, type PendingOp } from '@/lib/syncResolver';
+import { changeTurn, forgetMigration, noteMigration, queuePendingOps, readAppliedLedger, readPendingOps, readTombstones, type LeftOut, type PendingOp } from '@/lib/syncResolver';
 import { bindingsFor, copyTrackerBindings, removeTrackerBindings } from '@/lib/trackerStore';
 import {
   CONFIDENT_MATCH,
@@ -477,12 +477,13 @@ export function carriesProgress(from: Pick<ProgressEntry, 'completed' | 'positio
 
 /** One migration at a time, app-wide: two that share a title must not read each other's half-writes. */
 let applying: Promise<unknown> = Promise.resolve();
-/** Runs `job` when no migration is writing, and makes the next ones wait for it. */
+/** Runs `job` when nothing else is writing the library (a migration, a sync, a restore), and makes the next ones wait for it. */
 export function betweenMigrations<T>(job: () => Promise<T>): Promise<T> {
-  const run = applying.then(job);
+  const run = applying.then(() => changeTurn(job));
   applying = run.catch(() => undefined);
   return run;
 }
+const A_MOMENT_MS = 400;
 /** Migrations queued or running, by `old → new`: a second tap gets the same one. */
 const applyingPairs = new Map<string, Promise<MigrationOutcome>>();
 
@@ -499,12 +500,17 @@ const applyingPairs = new Map<string, Promise<MigrationOutcome>>();
  * - Tracker links the new title already has with another entry are kept.
  * - The sync is told apart (see `carriedOps` and `clearCarriedHistory`), since the dates stay the old ones.
  * - The same `old → new` asked again while queued or running returns the same promise.
+ * - While a sync or a restore writes, it waits: `onWait` hears of it, unless it is only a moment.
  */
-export function applyMigration(plan: MigrationPlan, flags: MigrationFlags, mode: MigrationMode, onStep?: (done: number, total: number) => void): Promise<MigrationOutcome> {
+export function applyMigration(plan: MigrationPlan, flags: MigrationFlags, mode: MigrationMode, onStep?: (done: number, total: number) => void, onWait?: () => void): Promise<MigrationOutcome> {
   const key = `${plan.subject.mediaId} → ${plan.target.id}`;
   const pending = applyingPairs.get(key);
   if (pending) return pending;
-  const run = betweenMigrations(() => logged(plan, mode, () => writeMigration(plan, flags, mode, onStep)));
+  const waiting = onWait && setTimeout(onWait, A_MOMENT_MS);
+  const run = betweenMigrations(() => {
+    clearTimeout(waiting);
+    return logged(plan, mode, () => writeMigration(plan, flags, mode, onStep));
+  });
   applyingPairs.set(key, run);
   const done = () => {
     if (applyingPairs.get(key) === run) applyingPairs.delete(key);

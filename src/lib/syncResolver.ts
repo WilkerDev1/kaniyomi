@@ -1574,23 +1574,24 @@ export function noteRestore({ at, mediaIds, libraryWasEmpty }: { at: number; med
 }
 
 let turn: Promise<unknown> = Promise.resolve();
-let restores = 0;
-/** One at a time: a restore, or a sync that is writing. */
+let changes = 0;
+/** One at a time: a restore, a migration, or a sync that is writing. Never one inside another: it would wait for itself. */
 export function databaseTurn<T>(job: () => Promise<T>): Promise<T> {
   const run = turn.then(job);
   turn = run.catch(() => undefined);
   return run;
 }
 /**
- * Every restore runs in here. A sync in the middle would take its note as done with half of the titles still
- * to be written, and an older deletion would then undo those.
+ * Every restore, and every migration, runs in here. A sync in the middle would take the note of a restore as done with
+ * half of the titles still to be written, and would write over a migration the plan it made without it.
  */
-export function restoreTurn<T>(job: () => Promise<T>): Promise<T> {
-  restores++;
+export function changeTurn<T>(job: () => Promise<T>): Promise<T> {
+  changes++;
   return databaseTurn(job);
 }
-/** Restores asked for since the app started: what was read before the last one is old. */
-export const restoresSoFar = (): number => restores;
+export const restoreTurn = changeTurn;
+/** Restores and migrations asked for since the app started: what a sync read before the last one is old. */
+export const changesSoFar = (): number => changes;
 
 /** What remains of a restore after a sync that left out a half, or that could not read some titles. */
 export function restoreLeft(op: PendingOp, synced: { library: boolean; history: boolean; unread: ReadonlySet<string> }): PendingOp[] {

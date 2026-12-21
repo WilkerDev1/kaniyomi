@@ -54,6 +54,7 @@ import {
   BASELINE_KEY,
   appliedLedgerSize,
   buildSyncBaseline,
+  changesSoFar,
   claimMigrations,
   createSyncClock,
   databaseTurn,
@@ -70,7 +71,6 @@ import {
   recordAppliedProgress,
   restoreLeft,
   restoredIds,
-  restoresSoFar,
   saveAppliedLedger,
   saveSentMigrations,
   saveTombstones,
@@ -350,10 +350,22 @@ function enqueue<T>(job: () => Promise<T>): Promise<T> {
 type Trigger = 'manual' | 'auto';
 const isOutdated = (err: unknown) => err instanceof SocialApiError && err.outdated;
 
-/** A backup restored while the round was reading makes it start again. */
+/** What a round asks the sources and the repositories, which may take a while. */
+interface Surroundings {
+  extensions: ExtensionMeta[];
+  context?: SourceContext;
+  catalog?: ExternalRepoExtension[];
+}
+
+/**
+ * A backup restored, or a title migrated, while the round was reading makes it start again. The second time it keeps
+ * the database to itself from the reading on, or a mass migration would never let it end. By then it only has local
+ * things to do: it already knows its surroundings.
+ */
 async function wholeRound(peer: SyncPeer, trigger: Trigger) {
+  const known: { surroundings?: Surroundings } = {};
   for (;;) {
-    const done = await syncRound(peer, trigger);
+    const done = await syncRound(peer, trigger, known);
     if (done) return done;
   }
 }
@@ -372,10 +384,10 @@ async function syncAll(trigger: Trigger): ReturnType<typeof wholeRound> {
 /**
  * One round with the server, in the order of `docs/SYNC_EDGE_CASES.md` §7: read, reconcile, write
  * here, upload, confirm, ask. Any step may fail: the next round starts over with the same result.
- * Null when a backup was restored before it wrote anything: what it had read is old. It is all for `peer`: if another
+ * Null when a backup was restored, or a title migrated, before it wrote anything: what it had read is old. It is all for `peer`: if another
  * account signs in, it stops where it is, with the queue as it was.
  */
-async function syncRound(peer: SyncPeer, trigger: Trigger): Promise<Received & { pending: number; damaged: number; remembered: boolean; follow: Omit<FollowInput, 'manual' | 'peer'> } | null> {
+async function syncRound(peer: SyncPeer, trigger: Trigger, known: { surroundings?: Surroundings }): Promise<Received & { pending: number; damaged: number; remembered: boolean; follow: Omit<FollowInput, 'manual' | 'peer'> } | null> {
   const { account } = peer;
   const { library: withLibrary, history: withHistory } = state.prefs;
   const sameAccount = () => mustBeSignedInAs(peer);
@@ -412,107 +424,117 @@ async function syncRound(peer: SyncPeer, trigger: Trigger): Promise<Received & {
   });
   try {
     const damaged = new Set<string>();
-    let historyCut = false;
-    // One that is being restored right now is read whole.
-    await databaseTurn(async () => undefined);
-    const restoresBefore = restoresSoFar();
-    sameAccount();
-    // Before the database: a migration writes its record after the new title, so one read here is complete.
-    if (withLibrary) claimMigrations(account);
-    const migrations = withLibrary ? unsentMigrations(account) : undefined;
-    const [found, categories, extensions] = await Promise.all([
-      collectLocalSyncData((what, err, mediaId) => {
-        if (mediaId) damaged.add(mediaId);
-        historyCut ||= what === 'history';
-        diary.failed(`read-${what}`, { mediaId }, err);
-      }),
-      rawApi()
-        .listCategories()
-        .catch((err: unknown) => void diary.failed('read-categories', {}, err)),
-      api()
-        .listExtensions()
-        .catch((err: unknown): ExtensionMeta[] => {
-          diary.failed('read-extensions', {}, err);
-          return [];
-        }),
-    ]);
     const leftOut: LeftOutRow[] = [];
-    const data = {
-      ...found,
-      library: cleanRows('biblioteca', found.library, cleanLibraryEntry, leftOut),
-      progress: cleanRows('progreso', found.progress, cleanProgressEntry, leftOut),
-    };
-    // After the database: a migration queues what it is about to write before writing it.
-    const ops = pendingOpsOf(account);
-    if (historyCut) {
-      // Only the titles of the library were read one by one.
-      const here = new Set(data.library.map((l) => l.mediaId));
-      for (const op of ops) {
-        const ids = op.kind === 'progress-carried' ? [op.mediaId] : op.kind === 'restored' ? restoredIds(op) : [];
-        for (const id of ids) if (!here.has(id)) damaged.add(id);
-      }
-    }
-    unread = damaged;
-    sameAccount();
-
-    // A half that is switched off is left out on both sides, so nothing in it looks missing.
-    const local = {
-      library: withLibrary ? data.library : [],
-      progress: withHistory ? data.progress : [],
-      categories: withLibrary ? categories : undefined,
-      tombstones: withLibrary ? readTombstones(account) : [],
-    };
-    const remote: RemoteSyncState = {
-      library: withLibrary ? snapshot.library : [],
-      progress: withHistory ? snapshot.progress : [],
-      deletedMediaIds: withLibrary ? snapshot.deletedMediaIds : [],
-      migrations: snapshot.migrations,
-      serverTime: snapshot.serverTime,
-    };
-    const { skewed, offset } = createSyncClock(Date.now(), snapshot.serverTime);
-    const clockIsSlow = skewed && offset > 0;
-    const known = readAppliedLedger();
-    // A row that could not be read still needs its note.
-    const ledger = damaged.size || historyCut ? known : pruneAppliedLedger(known, data, clockIsSlow);
-    const marks = readMarks(account);
-    const baseline = withLibrary ? readBaseline(account) : null;
-    const context = withLibrary ? await sourceContextFor(extensions).catch((err: unknown) => void diary.failed('source-context', {}, err)) : undefined;
-    const backupNames = [...local.library, ...(remote.library ?? [])].some((e) => e.sourceId.startsWith('backup:')) ? await loadBackupSourceNames() : undefined;
-    step = 'reconcile';
-    const reconcile = (catalog?: ExternalRepoExtension[]) =>
-      reconcileSyncState(local, remote, {
-        // Deletions depend on this date, so the library's one rules.
-        lastSyncAt: withLibrary ? marks.library : marks.history,
-        baseline,
-        applied: ledger,
-        pendingOps: ops,
-        migrations,
-        deviceId: getDeviceId(),
-        installedExtensions: extensions,
-        context: context && { ...context, catalog, backupNames },
-        snoozed: readSnoozedInterventions(),
-      });
-    let result = reconcile();
-    // The repositories are large: they are only read when a source has no obvious equivalent.
-    if (result.interventions.some((i) => i.kind === 'missing-extension')) {
-      const catalog = await loadRepoEntries().catch((err: unknown): ExternalRepoExtension[] => {
-        diary.failed('repositories', {}, err);
-        return [];
-      });
-      if (catalog.length) result = reconcile(catalog);
+    const alone = known.surroundings;
+    /** Reads, reconciles and writes here. Null when what it read is old. */
+    const inDatabase = async () => {
+      let historyCut = false;
+      const changesBefore = changesSoFar();
+      // One that is writing right now is read whole.
+      if (!alone) await databaseTurn(async () => undefined);
       sameAccount();
-    }
+      // Before the database: a migration writes its record after the new title, so one read here is complete.
+      if (withLibrary) claimMigrations(account);
+      const migrations = withLibrary ? unsentMigrations(account) : undefined;
+      const [found, categories, extensions] = await Promise.all([
+        collectLocalSyncData((what, err, mediaId) => {
+          if (mediaId) damaged.add(mediaId);
+          historyCut ||= what === 'history';
+          diary.failed(`read-${what}`, { mediaId }, err);
+        }),
+        rawApi()
+          .listCategories()
+          .catch((err: unknown) => void diary.failed('read-categories', {}, err)),
+        alone?.extensions ??
+          api()
+            .listExtensions()
+            .catch((err: unknown): ExtensionMeta[] => {
+              diary.failed('read-extensions', {}, err);
+              return [];
+            }),
+      ]);
+      const data = {
+        ...found,
+        library: cleanRows('biblioteca', found.library, cleanLibraryEntry, leftOut),
+        progress: cleanRows('progreso', found.progress, cleanProgressEntry, leftOut),
+      };
+      // After the database: a migration queues what it is about to write before writing it.
+      const ops = pendingOpsOf(account);
+      if (historyCut) {
+        // Only the titles of the library were read one by one.
+        const here = new Set(data.library.map((l) => l.mediaId));
+        for (const op of ops) {
+          const ids = op.kind === 'progress-carried' ? [op.mediaId] : op.kind === 'restored' ? restoredIds(op) : [];
+          for (const id of ids) if (!here.has(id)) damaged.add(id);
+        }
+      }
+      unread = damaged;
+      sameAccount();
 
-    logReconciled(diary, result);
+      // A half that is switched off is left out on both sides, so nothing in it looks missing.
+      const local = {
+        library: withLibrary ? data.library : [],
+        progress: withHistory ? data.progress : [],
+        categories: withLibrary ? categories : undefined,
+        tombstones: withLibrary ? readTombstones(account) : [],
+      };
+      const remote: RemoteSyncState = {
+        library: withLibrary ? snapshot.library : [],
+        progress: withHistory ? snapshot.progress : [],
+        deletedMediaIds: withLibrary ? snapshot.deletedMediaIds : [],
+        migrations: snapshot.migrations,
+        serverTime: snapshot.serverTime,
+      };
+      const { skewed, offset } = createSyncClock(Date.now(), snapshot.serverTime);
+      const clockIsSlow = skewed && offset > 0;
+      const noted = readAppliedLedger();
+      // A row that could not be read still needs its note.
+      const ledger = damaged.size || historyCut ? noted : pruneAppliedLedger(noted, data, clockIsSlow);
+      const marks = readMarks(account);
+      const baseline = withLibrary ? readBaseline(account) : null;
+      const context = alone ? alone.context : withLibrary ? ((await sourceContextFor(extensions).catch((err: unknown) => void diary.failed('source-context', {}, err))) ?? undefined) : undefined;
+      const backupNames = [...local.library, ...(remote.library ?? [])].some((e) => e.sourceId.startsWith('backup:')) ? await loadBackupSourceNames() : undefined;
+      step = 'reconcile';
+      const reconcile = (catalog = alone?.catalog) =>
+        reconcileSyncState(local, remote, {
+          // Deletions depend on this date, so the library's one rules.
+          lastSyncAt: withLibrary ? marks.library : marks.history,
+          baseline,
+          applied: ledger,
+          pendingOps: ops,
+          migrations,
+          deviceId: getDeviceId(),
+          installedExtensions: extensions,
+          context: context && { ...context, catalog, backupNames },
+          snoozed: readSnoozedInterventions(),
+        });
+      let result = reconcile();
+      let catalog: ExternalRepoExtension[] | undefined;
+      // The repositories are large: they are only read when a source has no obvious equivalent.
+      if (!alone && result.interventions.some((i) => i.kind === 'missing-extension')) {
+        catalog = await loadRepoEntries().catch((err: unknown): ExternalRepoExtension[] => {
+          diary.failed('repositories', {}, err);
+          return [];
+        });
+        if (catalog.length) result = reconcile(catalog);
+        sameAccount();
+      }
 
-    step = 'apply';
-    const got = await databaseTurn(async () =>
-      restoresSoFar() === restoresBefore ? applyPlan(sameAccount, result.plan.local, found.progress, { ledger, dirty: appliedLedgerSize(ledger) < appliedLedgerSize(known), clockIsSlow }, diary) : null,
-    );
-    if (!got) {
-      diary.run.end('partial', { step, reason: 'Se restauró un respaldo mientras tanto: empieza de nuevo' });
+      logReconciled(diary, result);
+
+      step = 'apply';
+      // With the dates as they are in the database, whatever was put right.
+      const apply = () => applyPlan(sameAccount, result.plan.local, found.progress, { ledger, dirty: appliedLedgerSize(ledger) < appliedLedgerSize(noted), clockIsSlow }, diary);
+      const got = alone ? await apply() : await databaseTurn(async () => (changesSoFar() === changesBefore ? apply() : null));
+      if (!got) known.surroundings = { extensions, context, catalog };
+      return got && { got, data, ops, local, remote, marks, baseline, extensions, result };
+    };
+    const written = await (alone ? databaseTurn(inDatabase) : inDatabase());
+    if (!written) {
+      diary.run.end('partial', { step, reason: 'Se restauró un respaldo o se migró una obra mientras tanto: empieza de nuevo' });
       return null;
     }
+    const { got, data, ops, local, remote, marks, baseline, extensions, result } = written;
     const repos = withLibrary ? data.externalRepos : [];
     if (withLibrary) {
       const here = new Set(repos.map((r) => r.url));
