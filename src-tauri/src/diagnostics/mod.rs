@@ -76,6 +76,26 @@ impl<S> Filter<S> for DiagFilter {
     }
 }
 
+/// The console (logcat on Android) hides the same secrets as the files: anyone can read it with a
+/// cable, and it ends up pasted in reports. `tracing` writes each event at once, as one whole line.
+struct MaskedStderr;
+
+impl MaskedStderr {
+    fn mask(line: &[u8]) -> String {
+        mask::clean_text(&String::from_utf8_lossy(line))
+    }
+}
+
+impl std::io::Write for MaskedStderr {
+    fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+        std::io::stderr().write_all(Self::mask(line).as_bytes())?;
+        Ok(line.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::stderr().flush()
+    }
+}
+
 /// Starts logging: the subscriber (stderr + diagnostics), `log::` bridged, the panic hook and the
 /// flusher. Entries wait in memory until [`attach`] gives them a folder. Call it once, first.
 pub fn init() {
@@ -87,7 +107,7 @@ pub fn init() {
         _ => tracing::level_filters::LevelFilter::INFO,
     };
     let stderr = tracing_subscriber::fmt::layer()
-        .with_writer(std::io::stderr)
+        .with_writer(|| MaskedStderr)
         .with_ansi(false)
         .with_target(false)
         .with_filter(stderr_level);
@@ -370,6 +390,19 @@ pub(crate) mod capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_console_masks_what_the_files_mask() {
+        let line = b"2026-12-21T02:39:32Z  WARN img.test no respondi\xc3\xb3 area=\"network\" event=\"proxy.unreachable\" url.full=\"https://img.test/a/22.jpg?token=SECRET-22&w=300\" detail=\"Authorization: Bearer abc.def.ghi\"\n";
+        let got = MaskedStderr::mask(line);
+        for secret in ["SECRET-22", "abc.def.ghi"] {
+            assert!(!got.contains(secret), "{got}");
+        }
+        for kept in ["no respondió", "event=\"proxy.unreachable\"", "https://img.test/a/22.jpg", "w=300"] {
+            assert!(got.contains(kept), "{kept} in {got}");
+        }
+        assert!(got.ends_with('\n'), "each event keeps its own line");
+    }
 
     fn lines(dir: &Path) -> Vec<Value> {
         store::log_files(dir)
