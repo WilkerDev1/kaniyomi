@@ -1,15 +1,16 @@
 /** «Datos y almacenamiento»: location, backups, storage usage and export. */
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { CircleCheck, Download, History, Trash2, TriangleAlert } from 'lucide-react';
-import type { StorageStats } from '@shared/types';
+import { ChevronDown, CircleAlert, CircleCheck, Download, History, Trash2, TriangleAlert } from 'lucide-react';
+import type { BackupRestoreSummary, StorageStats } from '@shared/types';
 import { api, errorMessage } from '@/lib/api';
-import { buildBackup, downloadBackup, parseBackup, restoreBackup } from '@/lib/backup';
+import { exportBackup, restoreBackupFile, type SkippedEntry } from '@/lib/backup';
 import { log } from '@/lib/diagnostics';
 import { loadBackupSourceNames } from '@/lib/migration';
 import { formatCount, formatRelative } from '@/lib/format';
 import { formatBytes } from '@/views/DownloadsView';
 import { BACKUPS_EVENT, createBackup, dateStamp, deleteStoredBackup, downloadBlob, downloadText, listStoredBackups, restoreTachibk, type StoredBackup } from './backups';
 import { BarButton, ConfirmDialog, Dialog, Row, Segmented, Spinner, TextButton } from './kit';
+import { EXPORT_CONTENTS, exportLogs } from './logExport';
 import { EXPORT_COLUMNS, EXPORT_MIME, exportLibrary, type ExportColumn, type ExportFormat } from './libraryExport';
 import { choice, group, toggle, type ScreenDef, type SettingsCtx } from './model';
 
@@ -129,34 +130,62 @@ function ClearCacheRow({ ctx }: { ctx: SettingsCtx }) {
 
 /* ───────────── backups ───────────── */
 
-interface RestoreResult {
+/** What a restore left out. The core may still be one that does not say. */
+interface Skipped {
+  skippedTitles: number;
+  /** Chapters, episodes and history rows of titles that were restored. */
+  skippedItems: number;
+  /** The first ones, titles first. */
+  skipped: SkippedEntry[];
+}
+
+function skippedOf(summary: Partial<Record<keyof Skipped, unknown>>): Skipped {
+  const count = (v: unknown) => (typeof v === 'number' && v > 0 ? v : 0);
+  const text = (v: unknown) => (typeof v === 'string' ? v : '');
+  return {
+    skippedTitles: count(summary.skippedTitles),
+    skippedItems: count(summary.skippedItems),
+    skipped: (Array.isArray(summary.skipped) ? (summary.skipped as Array<Partial<SkippedEntry> | null>) : []).map((e) => ({
+      title: text(e?.title) || 'Sin título',
+      source: text(e?.source),
+      reason: text(e?.reason),
+    })),
+  };
+}
+
+interface RestoreResult extends Skipped {
   file: string;
   rows: Array<[label: string, value: string]>;
   warnings: string[];
+  /** Something else than rows is missing, such as the whole library: `warnings` says what. */
+  partial?: boolean;
   /** Entries came from another app's sources: some may need «Migrar». */
   migrate: boolean;
 }
 
 async function restoreFile(file: Blob, name: string, ctx: SettingsCtx): Promise<RestoreResult> {
   if (/\.json$/i.test(name)) {
-    const s = await restoreBackup(parseBackup(await file.text()), ctx.app.updateSettings);
+    const s = await restoreBackupFile(file, name, ctx.app.updateSettings);
     return {
+      ...skippedOf(s),
       file: name,
       rows: [
         ['Obras nuevas', formatCount(s.library)],
         ['Progreso / Historial', formatCount(s.progress)],
         ['Repositorios', formatCount(s.repos)],
         ['Preferencias', s.preferences ? 'Restauradas' : 'No incluidas'],
-        ['Omitidos (ya existían)', formatCount(s.skipped)],
+        ['Omitidos (ya existían)', formatCount(s.existing)],
       ],
-      warnings: [],
+      warnings: s.warnings,
+      partial: s.warnings.length > 0,
       migrate: false,
     };
   }
-  const s = await restoreTachibk(file, name);
+  const s: BackupRestoreSummary & Partial<Skipped> = await restoreTachibk(file, name);
   // The backup named the sources Kaniyomi lacks: Explorar → Migrar shows those names right away.
   void loadBackupSourceNames(true);
   return {
+    ...skippedOf(s),
     file: name,
     rows: [
       ['Mangas', formatCount(s.mangaCount)],
@@ -170,15 +199,67 @@ async function restoreFile(file: Blob, name: string, ctx: SettingsCtx): Promise<
   };
 }
 
+const plural = (n: number, one: string, many: string) => `${formatCount(n)} ${n === 1 ? one : many}`;
+
+function SkippedNote({ result, ctx }: { result: Skipped; ctx: SettingsCtx }) {
+  const { skippedTitles, skippedItems, skipped } = result;
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+  const rest = skippedTitles + skippedItems - skipped.length;
+  const run = async () => {
+    setBusy(true);
+    // Said here: the dialog covers the toasts.
+    setMessage(await exportLogs({ extensions: ctx.app.extensions, settings: ctx.settings }).catch((e: unknown) => `No se pudieron exportar: ${errorMessage(e)}`));
+    setBusy(false);
+  };
+  return (
+    <section className="mt-3 flex flex-col rounded-xl bg-[color-mix(in_srgb,var(--md-on-surface)_7%,transparent)] px-4 py-3">
+      {skippedTitles > 0 && <p className="text-[var(--md-on-surface)]">{plural(skippedTitles, 'título no se pudo restaurar', 'títulos no se pudieron restaurar')}</p>}
+      {skippedItems > 0 && (
+        <p className={skippedTitles ? 'text-[13px]' : 'text-[var(--md-on-surface)]'}>
+          {skippedTitles
+            ? `Tampoco ${plural(skippedItems, 'capítulo o episodio', 'capítulos o episodios')} de otros`
+            : plural(skippedItems, 'capítulo o episodio no se pudo restaurar', 'capítulos o episodios no se pudieron restaurar')}
+        </p>
+      )}
+      <p className="pt-0.5 text-[13px]">El resto de la copia está en tu biblioteca.</p>
+      {skipped.length > 0 && (
+        <details className="group">
+          <summary className="flex min-h-12 cursor-pointer items-center gap-1 font-medium text-[var(--md-primary)]">
+            Ver cuáles <ChevronDown size={20} aria-hidden className="transition-transform group-open:rotate-180" />
+          </summary>
+          <ul className="flex flex-col gap-3 pb-2">
+            {skipped.map((e, i) => (
+              <li key={i} className="flex flex-col break-words">
+                <span className="text-[var(--md-on-surface)]">{e.title}</span>
+                <span className="text-[13px] leading-[18px]">{[e.source, e.reason].filter(Boolean).join(' · ')}</span>
+              </li>
+            ))}
+            {rest > 0 && <li className="text-[13px]">Y {formatCount(rest)} más</li>}
+          </ul>
+        </details>
+      )}
+      <TextButton busy={busy} className="-ml-4 min-h-12 self-start" onClick={() => void run()}>
+        Exportar registros
+      </TextButton>
+      <p role="status" className="text-[13px] leading-[18px] break-words">
+        {message ?? EXPORT_CONTENTS}
+      </p>
+    </section>
+  );
+}
+
 function ResultDialog({ result, ctx, onClose }: { result: RestoreResult; ctx: SettingsCtx; onClose: () => void }) {
   const goTo = (view: 'browse' | 'library') => {
     onClose();
     ctx.app.navigate(view);
   };
+  const skipped = result.skippedTitles + result.skippedItems > 0;
+  const incomplete = skipped || result.partial;
   return (
     <Dialog
-      icon={CircleCheck}
-      title="Restauración completada"
+      icon={incomplete ? CircleAlert : CircleCheck}
+      title={incomplete ? 'Restauración completada con avisos' : 'Restauración completada'}
       onClose={onClose}
       actions={
         <>
@@ -197,6 +278,7 @@ function ResultDialog({ result, ctx, onClose }: { result: RestoreResult; ctx: Se
           </div>
         ))}
       </dl>
+      {skipped && <SkippedNote result={result} ctx={ctx} />}
       {result.migrate && (
         <p className="mt-3 rounded-xl bg-[var(--md-secondary-container)] px-4 py-3 text-[13px] leading-[19px] text-[var(--md-on-secondary-container)]">
           Si falta la fuente de alguna obra, instala su extensión o cámbiala de fuente en <strong className="font-medium">Explorar → Migrar</strong>.
@@ -381,6 +463,7 @@ function ExportRows({ ctx }: { ctx: SettingsCtx }): ReactNode {
   const { app } = ctx;
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState<'list' | 'full' | null>(null);
+  const [incomplete, setIncomplete] = useState<{ name: string; missing: string[] } | null>(null);
   const [format, setFormat] = useState<ExportFormat>('csv');
   const [columns, setColumns] = useState<ExportColumn[]>(['type', 'author', 'status']);
 
@@ -389,8 +472,9 @@ function ExportRows({ ctx }: { ctx: SettingsCtx }): ReactNode {
       setBusy(what);
       try {
         if (what === 'full') {
-          const name = downloadBackup(await buildBackup({ appVersion: app.appInfo?.version, platform: app.appInfo?.platform }));
-          app.toast(`Datos exportados · ${name}`, 'success');
+          const copy = await exportBackup({ appVersion: app.appInfo?.version, platform: app.appInfo?.platform });
+          if (copy.missing.length) setIncomplete(copy);
+          else app.toast(`Datos exportados · ${copy.name}`, 'success');
           return;
         }
         const library = await api().getLibrary();
@@ -421,6 +505,17 @@ function ExportRows({ ctx }: { ctx: SettingsCtx }): ReactNode {
         onClick={() => void run('full')}
         trailing={busy === 'full' ? <Spinner /> : undefined}
       />
+      {incomplete && (
+        <Dialog icon={CircleAlert} title="Respaldo incompleto" onClose={() => setIncomplete(null)} actions={<TextButton onClick={() => setIncomplete(null)}>Cerrar</TextButton>}>
+          <p className="break-words">Se exportó {incomplete.name}, pero no se pudo leer todo. Falta:</p>
+          <ul className="list-disc py-3 pl-5 text-[var(--md-on-surface)]">
+            {incomplete.missing.map((what) => (
+              <li key={what}>{what}</li>
+            ))}
+          </ul>
+          <p>Conserva tus copias anteriores y vuelve a exportarlo. Si se repite, exporta los registros en Ajustes → Avanzado.</p>
+        </Dialog>
+      )}
       {open && (
         <Dialog
           title="Lista de biblioteca"

@@ -82,7 +82,7 @@ function startAutoBackup(): void {
     try {
       await createBackup('auto');
     } catch (e) {
-      console.warn('[backup] automatic copy failed, will retry:', errorMessage(e));
+      log.error('backup', 'backup.auto_failed', 'La copia automática falló y se volverá a intentar', { reason: p.autoBackupFrequency, stats: { daysSinceLast: p.lastBackupAt ? Math.floor((Date.now() - p.lastBackupAt) / 86_400_000) : -1 } }, e);
     } finally {
       running = false;
     }

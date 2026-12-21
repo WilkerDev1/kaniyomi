@@ -6,7 +6,8 @@
  * ignores the download still leaves the copy reachable from «Copias guardadas».
  */
 import type { BackupRestoreSummary } from '@shared/types';
-import { api, errorMessage } from '@/lib/api';
+import { api } from '@/lib/api';
+import { log } from '@/lib/diagnostics';
 import { setPreferences } from '@/lib/preferences';
 
 export type BackupKind = 'auto' | 'manual';
@@ -86,7 +87,8 @@ async function withStore<T>(mode: IDBTransactionMode, run: (store: IDBObjectStor
       const tx = db.transaction(STORE, mode);
       const req = run(tx.objectStore(STORE));
       tx.oncomplete = () => resolve(req.result);
-      tx.onerror = () => reject(tx.error);
+      // At this point only the request knows why.
+      tx.onerror = () => reject(tx.error ?? req.error ?? new Error('IndexedDB no pudo guardar la copia'));
       tx.onabort = () => reject(tx.error ?? new Error('No hay espacio para guardar la copia'));
     });
   } finally {
@@ -134,12 +136,17 @@ export async function createBackup(kind: BackupKind): Promise<CreatedBackup | nu
   const blob = base64ToBlob(r.dataBase64);
   const fileName = `kaniyomi_${dateStamp()}.tachibk`;
   const copy = { kind, fileName, createdAt: Date.now(), size: blob.size, entries, blob };
+  const notKept = (level: 'warn' | 'error', err: unknown) =>
+    log[level]('backup', 'backup.copy_not_kept', 'La copia no se pudo guardar dentro de la app', { op: kind, step: 'keep', stats: { bytes: blob.size, entries } }, err);
   if (kind === 'manual') {
     downloadBlob(blob, fileName);
     // The download is the copy the user asked for; failing to also keep it here is not an error.
-    await keep(copy).catch((e) => console.warn('[backup] copy not kept in the app:', errorMessage(e)));
+    await keep(copy).catch((err: unknown) => notKept('warn', err));
   } else {
-    await keep(copy);
+    await keep(copy).catch((err: unknown) => {
+      notKept('error', err);
+      throw err;
+    });
   }
   setPreferences({ lastBackupAt: copy.createdAt });
   return { fileName, size: blob.size, mangaCount: r.mangaCount, animeCount: r.animeCount, categoriesCount: r.categoriesCount };
