@@ -6,7 +6,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { M, S, Social, add, api, both, chaptersOf, cloud, done, g, later, migrate, read, runFullSync, settle, signIn, site, sync, tablesOf, titles, type Any, type Device } from './sync-harness.mts';
+import { HOUR, M, S, Social, add, api, both, chaptersOf, cloud, done, g, later, migrate, read, runFullSync, settle, signIn, site, sync, tablesOf, titles, type Any, type Device } from './sync-harness.mts';
 
 cloud.records = true;
 const { getSyncState, settleLibrary } = await import('../src/views/settings/sync.tsx');
@@ -290,6 +290,54 @@ test('no room to write down the answer: nothing goes up, and it can be asked aga
   one.storage.quota = Infinity;
   assert.equal((await settleLibrary('join')).ok, true);
   assert.deepEqual(sizes('u2'), [2, 25]);
+});
+
+test('«Unir»: friends see nothing of what was joined, not even when the upload is cut; what is read afterwards, they do', async () => {
+  for (const cut of [false, true]) {
+    const [one] = await meeting();
+    await other('u1');
+    // These days: old things are never news.
+    await add(one, 'b');
+    await read(one, 'b', 1, 3);
+    await read(one, 'b', 4, 4, Date.now(), 7);
+    await sync(one);
+    await other('u2');
+    assert.equal((await tryToSync(one)).asked, true);
+    cloud.news = [];
+    if (cut) cloud.failAfterPush = true;
+    assert.equal((await settleLibrary('join')).ok, !cut);
+    cloud.failAfterPush = false;
+    later(HOUR);
+    await sync(one);
+    assert.deepEqual([sizes('u2'), cloud.news, S.readPendingOps().length], [[3, 29], [], 0]);
+    await read(one, 'b', 4, 5);
+    await sync(one);
+    assert.deepEqual(cloud.news.sort(), ['✓ /b/4', '✓ /b/5']);
+  }
+});
+
+test('«Unir» decides nothing else: what the account had removed or marked as unread stays so', async () => {
+  const [one, two] = await meeting();
+  await other('u1');
+  await add(one, 'c');
+  await read(one, 'c', 1, 2);
+  await sync(one);
+  later(HOUR);
+  await other('u2');
+  two.use();
+  await api().deleteHistoryEntry('c::/m', '/c/1');
+  await sync(two);
+  one.use();
+  assert.equal((await tryToSync(one)).asked, true);
+  assert.equal((await settleLibrary('join')).ok, true);
+  await settle(one, two);
+  for (const d of [one, two]) assert.deepEqual([done(d, 'c'), d.db.progress.has('c::/m|/c/1')], [4, false], d.name);
+});
+
+test('«Unir» with one half of the sync switched off: the other one is not news either when it goes up', () => {
+  const op = { kind: 'joined', at: 5 } as const;
+  const left = (library: boolean, history: boolean, half?: 'library' | 'history') => S.restoreLeft({ ...op, half }, { library, history, unread: new Set() });
+  assert.deepEqual([left(true, true), left(true, false), left(false, true), left(true, true, 'history'), left(true, false, 'history')], [[], [{ ...op, half: 'history' }], [{ ...op, half: 'library' }], [], [{ ...op, half: 'history' }]]);
 });
 
 test('the categories of each account come back as they were: in their order, hidden and empty ones too, also after a cut', async () => {

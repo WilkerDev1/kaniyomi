@@ -168,7 +168,8 @@ export function joinLibrary(peer: SyncPeer): void {
   // What was removed without a session was not removed from this account.
   writeSyncStorage(SYNC_STORAGE_KEYS.tombstones, readTombstones().filter((t) => t.account));
   // «Borrar historial» while the question was waiting was about the history that is here, not about the one in the account.
-  queuePendingOps([], readPendingOps().filter((op) => takesAway(op, peer.account)));
+  // And what is here is no news for the friends of this one.
+  queuePendingOps([{ kind: 'joined', at: Date.now(), account: peer.account }], readPendingOps().filter((op) => takesAway(op, peer.account)));
 }
 
 /** Leaves the device without library, history or categories, for those of `peer`, and puts aside trackers and bookmarks. Extensions, downloads and settings stay. */

@@ -352,7 +352,7 @@ async function applyPlan(still: () => void, plan: SyncPlan['local'], before: rea
 /** Changes waiting to be uploaded, without those of a half that is switched off. */
 const pendingOpsOf = (account: string): PendingOp[] =>
   readPendingOps(account).filter((op) => {
-    const half = op.kind === 'restored' ? op.half : isHistoryOp(op) ? 'history' : 'library';
+    const half = op.kind === 'restored' || op.kind === 'joined' ? op.half : isHistoryOp(op) ? 'history' : 'library';
     return half ? state.prefs[half] : state.prefs.library || state.prefs.history;
   });
 
