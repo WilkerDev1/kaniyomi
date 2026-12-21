@@ -46,6 +46,7 @@ import type {
 } from '@shared/types';
 import { useApp } from '@/context/AppContext';
 import { api, errorMessage } from '@/lib/api';
+import type { M3Icon } from '@/components/m3';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { useAsync } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
@@ -726,7 +727,7 @@ export function BarButton({
   spin,
   ...rest
 }: {
-  icon: LucideIcon;
+  icon: LucideIcon | M3Icon;
   label: string;
   active?: boolean;
   spin?: boolean;
@@ -745,7 +746,7 @@ export function BarButton({
       )}
       {...rest}
     >
-      <Icon size={23} strokeWidth={2} className={spin ? 'animate-spin' : undefined} />
+      <Icon size={23} className={spin ? 'animate-spin' : undefined} />
     </button>
   );
 }
@@ -887,7 +888,7 @@ export function Snackbar({
         <button
           type="button"
           onClick={action.onClick}
-          className="h-10 shrink-0 rounded-full px-3 font-medium text-(--m-inverse-primary) hover:bg-(--m-on-inverse)/8"
+          className="min-h-12 shrink-0 rounded-full px-3 font-medium text-(--m-inverse-primary) hover:bg-(--m-on-inverse)/8"
         >
           {action.label}
         </button>
@@ -907,7 +908,7 @@ export function RefreshSnackbar() {
               Actualizando biblioteca…
               {refresh.total > 0 && (
                 <span className="pr-2 tabular-nums opacity-70">
-                  {refresh.done}/{refresh.total}
+                  {refresh.done} de {refresh.total}
                 </span>
               )}
             </span>
@@ -1359,9 +1360,9 @@ export function UpdatesView({ active, onBack }: UpdatesViewProps) {
 
   return (
     <div style={M3_VARS} className="relative flex h-full flex-col bg-(--m-surface) font-sans text-(--m-on-surface)">
-      <header className={cn('flex h-16 shrink-0 items-center pr-1', onBack ? 'pl-1' : 'pl-4')}>
+      <header className={cn('flex min-h-16 shrink-0 items-center py-1 pr-1', onBack ? 'pl-1' : 'pl-4')}>
         {onBack && <BarButton icon={ArrowLeft} label="Volver" onClick={onBack} />}
-        <h1 className={cn('min-w-0 flex-1 truncate font-sans text-[22px] font-normal tracking-normal', onBack && 'pl-1')}>Novedades</h1>
+        <h1 className={cn('line-clamp-2 min-w-0 flex-1 font-sans text-[22px] leading-7 break-words font-normal tracking-normal', onBack && 'pl-1')}>Novedades</h1>
         <BarButton icon={CalendarDays} label="Calendario de estrenos" onClick={() => setScheduleOpen(true)} />
         <BarButton
           icon={RotateCw}

@@ -159,7 +159,6 @@ export function langName(lang: string | undefined): string {
   if (baseLang(l) === 'all') return 'Multi';
   if (l === 'es') return 'Español';
   if (langKey(l) === 'es-419') return 'Español (Latinoamérica)';
-  if (l === 'en') return 'English';
   if (l === 'other' || l === 'localsourcelang') return 'Otro';
   try {
     const n = langNames?.of(l.replace('_', '-')) ?? l.toUpperCase();
@@ -304,13 +303,16 @@ export function M3TopBar({ title, subtitle, onBack, children }: { title: ReactNo
   const ref = useRef<HTMLElement>(null);
   useHeaderBack(ref, onBack);
   return (
-    <header ref={ref} className={cn('flex h-16 shrink-0 items-center gap-1 bg-(--md-surface) pr-1.5', onBack ? 'pl-1.5' : 'pl-4')}>
-      {onBack && <M3IconButton icon={ArrowLeft} label="Volver" onClick={onBack} className="text-(--md-on-surface)" />}
-      <div className="flex min-w-0 flex-1 flex-col">
-        <h1 className="truncate text-[21px] leading-tight font-normal tracking-normal text-(--md-on-surface)">{title}</h1>
-        {subtitle && <span className="truncate text-[12.5px] text-(--md-on-surface-variant)">{subtitle}</span>}
+    <header ref={ref} className="flex min-h-16 shrink-0 flex-wrap items-center gap-x-1 bg-(--md-surface) py-1 pr-1.5">
+      {/* Large text: two lines, and the buttons go under the title rather than break a word of it. */}
+      <div className={cn('flex max-w-full min-w-min flex-1 items-center gap-1', onBack ? 'pl-1.5' : 'pl-4')}>
+        {onBack && <M3IconButton icon={ArrowLeft} label="Volver" onClick={onBack} className="text-(--md-on-surface)" />}
+        <div className="flex min-w-0 flex-1 flex-col">
+          <h1 className="line-clamp-2 text-[21px] leading-tight font-normal tracking-normal break-words text-(--md-on-surface)">{title}</h1>
+          {subtitle && <span className="line-clamp-2 text-[12.5px] text-(--md-on-surface-variant)">{subtitle}</span>}
+        </div>
       </div>
-      {children}
+      {children && <div className="ml-auto flex shrink-0 items-center gap-1">{children}</div>}
     </header>
   );
 }
@@ -358,7 +360,7 @@ export function M3SearchBar({
         enterKeyHint="search"
         aria-label={placeholder}
         placeholder={placeholder}
-        className="h-11 min-w-0 flex-1 bg-transparent px-1 text-[17px] text-(--md-on-surface) placeholder:text-(--md-on-surface-variant) focus:outline-none"
+        className="h-12 min-w-0 flex-1 bg-transparent px-1 text-[17px] text-(--md-on-surface) placeholder:text-(--md-on-surface-variant) focus:outline-none"
       />
       {value && (
         <M3IconButton

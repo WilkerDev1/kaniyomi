@@ -250,12 +250,12 @@ export function BrowseView({ active, initialTab }: { active: boolean; initialTab
 
 /* ═════════════════════ Fuentes ═════════════════════ */
 
-const GROUPS = ['Fijadas', 'Español', 'English', 'Multi', 'Otras'] as const;
+const GROUPS = ['Fijadas', 'Español', 'Inglés', 'Multi', 'Otras'] as const;
 
 function groupOf(ext: ExtensionMeta, pinned: Set<string>): (typeof GROUPS)[number] {
   if (pinned.has(ext.id)) return 'Fijadas';
   const lang = baseLang(ext.lang);
-  return lang === 'es' ? 'Español' : lang === 'en' ? 'English' : lang === 'all' ? 'Multi' : 'Otras';
+  return lang === 'es' ? 'Español' : lang === 'en' ? 'Inglés' : lang === 'all' ? 'Multi' : 'Otras';
 }
 
 function SourcesPanel({

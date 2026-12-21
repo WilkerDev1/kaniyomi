@@ -530,6 +530,8 @@ video::cue {
   *::before,
   *::after {
     animation-duration: 0.01ms !important;
+    /* Without this, an endless one flickers thousands of times a second. */
+    animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
   }
 }
@@ -542,6 +544,23 @@ video::cue {
   animation-iteration-count: 1 !important;
   transition-duration: 0.01ms !important;
   scroll-behavior: auto !important;
+}
+
+/* What is loading must still show it: a slow fade, with nothing moving. */
+@keyframes k-still-loading {
+  50% { opacity: 0.45; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .animate-spin,
+  .animate-pulse,
+  .k-skeleton {
+    animation: k-still-loading 2.4s ease-in-out infinite !important;
+  }
+}
+.k-reduced-motion .animate-spin,
+.k-reduced-motion .animate-pulse,
+.k-reduced-motion .k-skeleton {
+  animation: k-still-loading 2.4s ease-in-out infinite !important;
 }
 
 /* Ajustes → Reproductor → Tamaño de subtítulos */

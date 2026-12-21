@@ -7,7 +7,6 @@ import {
   ArchiveRestore,
   ArrowLeft,
   ArrowLeftRight,
-  Bell,
   Compass,
   EllipsisVertical,
   Eye,
@@ -25,6 +24,7 @@ import {
 import type { LibraryEntry, MediaType } from '@shared/types';
 import { useApp } from '@/context/AppContext';
 import { api, errorMessage } from '@/lib/api';
+import { IconUpdatesOutlined } from '@/components/m3';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { useAsync } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
@@ -247,10 +247,11 @@ export function LibraryView({ active, mediaType, downloadedOnly, onManageCategor
       {onlyDownloaded && (
         <p className="shrink-0 bg-(--m-tertiary) px-4 py-1 text-center text-[12px] leading-4 font-medium text-(--m-on-tertiary)">Solo descargados</p>
       )}
-      <header className={cn('flex h-16 shrink-0 items-center pr-1', query === null ? 'pl-4' : 'pl-1')}>
+      {/* With large text the title does not fit beside the buttons: they go under it. */}
+      <header className={cn('flex min-h-16 shrink-0 items-center py-1 pr-1', query === null ? 'flex-wrap pl-4' : 'pl-1')}>
         {query === null ? (
-          <div className="flex min-w-0 flex-1 items-center gap-2">
-            <h1 className="truncate font-sans text-[22px] font-normal tracking-normal">{TITLES[type]}</h1>
+          <div className="flex min-w-min flex-1 flex-wrap items-center gap-x-2">
+            <h1 className="font-sans text-[22px] leading-7 font-normal tracking-normal">{TITLES[type]}</h1>
             {entries.length > 0 && (
               <span className="rounded-full bg-(--m-container-high) px-2 text-[12px] leading-5 text-(--m-on-variant)" title="Obras en la biblioteca">
                 {entries.length}
@@ -276,14 +277,15 @@ export function LibraryView({ active, mediaType, downloadedOnly, onManageCategor
           </>
         )}
         {/* The bottom bar has no Novedades; on desktop it is in the rail. */}
-        {isMobile && query === null && <BarButton icon={Bell} label="Novedades" onClick={openUpdates} />}
+        {isMobile && query === null && <BarButton icon={IconUpdatesOutlined} label="Novedades" onClick={openUpdates} />}
         {query === null ? (
           <BarButton icon={Search} label="Buscar" onClick={() => setQuery('')} />
         ) : (
           query && <BarButton icon={X} label="Borrar búsqueda" onClick={() => setQuery('')} />
         )}
         <BarButton icon={ListFilter} label="Filtrar, ordenar y vista" active={filtering} onClick={() => setSheetOpen(true)} />
-        {query === null && (
+        {/* On phones it is in the menu: with it the title did not fit. */}
+        {!isMobile && query === null && (
           <BarButton icon={RotateCw} label="Actualizar biblioteca" spin={refresh.running} disabled={refresh.running || noSources} onClick={update} />
         )}
         <BarButton icon={EllipsisVertical} label="Más opciones" onClick={(e) => setOverflow(anchorBelow(e))} />
