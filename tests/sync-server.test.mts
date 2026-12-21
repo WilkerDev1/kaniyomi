@@ -256,7 +256,8 @@ test('a library with damaged values: the real server takes everything else', ser
   const token = await account(s, 'ana');
   const [one, two] = [new Device('uno'), new Device('dos')];
   await add(one, 'a');
-  await read(one, 'a', 1, 20);
+  // A chapter is dated some milliseconds after the one before: none may still be to come when it syncs.
+  await read(one, 'a', 1, 20, Date.now() - 1_000);
   const half = '😀'.slice(0, 1);
   const title = { sourceId: 'a', type: 'manga', url: '/x', title: 'Obra', category: 'Default', addedAt: 5, lastUpdatedAt: 5 };
   const chapter = { mediaId: 'a::/m', sourceId: 'a', type: 'manga', mediaTitle: 'Título', mediaUrl: '/m', itemName: 'Capítulo', itemNumber: 1, position: 3, total: 20, completed: false, updatedAt: 5 };
