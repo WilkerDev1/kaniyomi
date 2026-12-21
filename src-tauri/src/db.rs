@@ -2288,6 +2288,15 @@ mod tests {
     }
 
     #[test]
+    fn the_reader_starts_with_one_page_from_right_to_left_and_keeps_what_was_chosen() {
+        let db = Database::open_in_memory(AppSettings::defaults("x".into())).unwrap();
+        let reader = || db.get_settings().map(|s| (s.reader_mode, s.reader_direction)).unwrap();
+        assert_eq!(reader(), ("single".into(), "rtl".into()));
+        db.update_settings(&json!({ "readerMode": "vertical" })).unwrap();
+        assert_eq!(reader(), ("vertical".into(), "rtl".into()));
+    }
+
+    #[test]
     fn moves_the_old_lan_suwayomi_default_to_the_bridge_once() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("kaniyomi.db");

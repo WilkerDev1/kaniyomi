@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { dayBucket, formatDate, formatRelative, normalizeTs } from '../src/lib/format.ts';
 import { DEFAULT_PREFERENCES, formatPreferredDate, setPreferences } from '../src/lib/preferences.ts';
 
@@ -42,4 +43,11 @@ test('every screen follows «Formato de fecha»', () => {
   } finally {
     setPreferences({ dateFormat: DEFAULT_PREFERENCES.dateFormat, relativeTimestamps: DEFAULT_PREFERENCES.relativeTimestamps });
   }
+});
+
+test('the reader starts with one page, whole and from right to left, as the core does', () => {
+  const { readerMode, readerDirection, readerScale } = DEFAULT_PREFERENCES;
+  assert.deepEqual([readerMode, readerDirection, readerScale], ['single', 'rtl', 'smart']);
+  const core = readFileSync(new URL('../src-tauri/src/models.rs', import.meta.url), 'utf8');
+  assert.ok(core.includes(`reader_mode: "${readerMode}".into()`) && core.includes(`reader_direction: "${readerDirection}".into()`));
 });

@@ -220,7 +220,7 @@ export function createMockApi(): KaniyomiApi {
   const diagnostics = createMockDiagnostics('0.5.0');
   let settings: AppSettings = {
     preferredLangs: ['es', 'en'],
-    readerMode: 'vertical',
+    readerMode: 'single',
     readerDirection: 'rtl',
     playerAutoNext: true,
     suwayomiEnabled: false,

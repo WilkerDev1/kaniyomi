@@ -31,7 +31,9 @@ function ResetRow({ ctx }: { ctx: SettingsCtx }) {
           danger
           onClose={() => setAsking(false)}
           onConfirm={() => {
-            resetPreferences();
+            const { readerMode, readerDirection, playerAutoNext } = resetPreferences();
+            // The core keeps these too, and would bring the old ones back when the app opens.
+            void ctx.save({ readerMode, readerDirection, playerAutoNext });
             resetMigrationSettings();
             ctx.app.toast('Preferencias restablecidas', 'success');
           }}

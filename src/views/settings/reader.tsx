@@ -21,8 +21,8 @@ export const readerScreen: ScreenDef = {
       'readerMode',
       'Modo de lectura',
       [
-        { value: 'vertical', label: 'Tira larga (webtoon)' },
         { value: 'single', label: 'Página única' },
+        { value: 'vertical', label: 'Tira larga (webtoon)' },
         { value: 'double', label: 'Doble página' },
       ],
       { subtitle: 'Cada obra recuerda el suyo si lo cambias en el lector', onPick: (v) => void ctx.save({ readerMode: v as 'vertical' | 'single' | 'double' }) },

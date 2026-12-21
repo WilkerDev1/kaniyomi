@@ -6,6 +6,17 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y e
 
 ## [Sin publicar]
 
+### Cambiado
+
+- **El lector empieza en página única y de derecha a izquierda** en todos los títulos, con la página entera a la vista. Si ya elegiste otro modo, se conserva.
+
+### Corregido
+
+- **Estadísticas** cuenta todos los capítulos y episodios, no solo el último de cada obra.
+- **«Red local» en Android** ya conecta por `http://` con el nombre del equipo.
+- **«Restablecer las preferencias»** también devuelve el modo y el sentido de lectura a los de fábrica.
+- **Texto grande**: el título de un campo ya no tapa lo que se escribe.
+
 ## [0.5.0] - 2026-12-21
 
 ### Añadido

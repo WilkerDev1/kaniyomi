@@ -74,8 +74,8 @@ impl AppSettings {
     pub fn defaults(user_extensions_dir: String) -> Self {
         Self {
             preferred_langs: vec!["es".into(), "en".into()],
-            reader_mode: "vertical".into(),
-            reader_direction: "ltr".into(),
+            reader_mode: "single".into(),
+            reader_direction: "rtl".into(),
             player_auto_next: true,
             suwayomi_enabled: true,
             suwayomi_url: DEFAULT_SUWAYOMI_URL.into(),

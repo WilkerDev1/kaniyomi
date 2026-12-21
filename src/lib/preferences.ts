@@ -233,10 +233,10 @@ export const DEFAULT_PREFERENCES: Preferences = {
   libraryStartMode: 'all',
   librarySort: 'recent',
 
-  readerMode: 'vertical',
-  readerDirection: 'ltr',
+  readerMode: 'single',
+  readerDirection: 'rtl',
   readerBackground: 'black',
-  readerScale: 'fit-width',
+  readerScale: 'smart',
   keepScreenOn: true,
   fullscreenReader: true,
   showPageNumber: true,
@@ -539,7 +539,10 @@ function load(): Preferences {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     const parsed: unknown = raw ? JSON.parse(raw) : null;
-    return sanitize(isRecord(parsed) ? linkAliases(parsed, DEFAULT_PREFERENCES) : null);
+    if (!isRecord(parsed)) return sanitize(null);
+    // The defaults until 0.5.0. In a strip both look the same; one page at a time, only `smart` shows it whole on a wide screen.
+    if (parsed.readerMode === 'vertical' && parsed.readerScale === 'fit-width') parsed.readerScale = 'smart';
+    return sanitize(linkAliases(parsed, DEFAULT_PREFERENCES));
   } catch {
     return { ...DEFAULT_PREFERENCES };
   }
