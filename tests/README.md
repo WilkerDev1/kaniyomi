@@ -50,6 +50,14 @@ npx tsx tests/format.test.mts
 
 Timestamps in seconds and in milliseconds must give the same date, also before 2001.
 
+## Diagnostic logs (offline, ~1 s)
+
+```sh
+npx tsx tests/diagnostics.test.mts
+```
+
+Checks `src/lib/diagnostics.ts` and `src/lib/runLog.ts`: secrets never reach an entry, the fingerprint and the error kinds match the core (`src-tauri/src/diagnostics/redact.rs` has the same vectors), identical failures are grouped, logging never throws, and a sync with 10,000 failures stays cheap.
+
 ## Source migration matching (offline, ~1 s)
 
 ```sh
