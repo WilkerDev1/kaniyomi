@@ -13,12 +13,17 @@
 import type { CooldownReason, ExtensionHealth, ExtensionMeta, HostCooldown, HostHealthEvent } from '@shared/types';
 import { connection } from './connection';
 import { log } from './diagnostics';
+import { writeRaw } from './storage';
 
 const MINUTE = 60_000;
 /** Older observations say nothing about the source now. */
 export const HEALTH_TTL_MS = 30 * MINUTE;
 /** A host seen this recently is not probed again. */
 export const PROBE_FRESH_MS = 5 * MINUTE;
+/** A source whose site asks everyone for a browser check is asked last for this long, in case it changes. */
+export const PROTECTED_TTL_MS = 24 * 60 * MINUTE;
+/** Challenges in a row that mean the same for a source that had worked. */
+const LASTING_STRIKES = 3;
 /** «Probar conexión» tapped again this soon shows what is already known. */
 export const MANUAL_PING_GAP_MS = MINUTE;
 /** Different hosts failing this close together point to the device's own connection. */
@@ -113,7 +118,7 @@ export interface ClassifiedError {
 }
 
 const HTTP_RE = /\b(?:HTTP(?:\/\d(?:\.\d)?)?(?:\s+(?:error|status))?|status(?:\s+code)?)[\s:=]*(\d{3})\b/i;
-const CHALLENGE_RE = /cloudflare|captcha|just a moment|browser verification|verificación del navegador|ddos-guard|\bchallenge\b/i;
+const CHALLENGE_RE = /cloudflare|captcha|just a moment|anti-?bots?\b|browser verification|verificación del navegador|ddos-guard|\bchallenge\b/i;
 const RATE_RE = /too many requests|rate.?limit|demasiadas peticiones/i;
 const NETWORK_RE =
   /no se pudo (?:conectar|encontrar el sitio)|falló la conexión|request to \S+ failed|proxy error|unable to connect|typo in the url|network request failed|operation was aborted|tardó demasiado|no respond(?:e|ió)|did not respond|timed? ?out|unable to resolve|failed to (?:connect|fetch|lookup)|fetch failed|load failed|networkerror|network (?:error|is unreachable)|error sending request|dns error|connection (?:refused|reset|closed|aborted)|sin conexión|\b(?:ECONN\w+|ENOTFOUND|ENETUNREACH|EHOSTUNREACH|EAI_AGAIN|ETIMEDOUT|ERR_INTERNET_DISCONNECTED)\b/i;
@@ -165,6 +170,7 @@ export function formatPause(until: number, now = Date.now()): string {
 }
 
 export function healthLabel(health: ExtensionHealth | undefined, now = Date.now()): string {
+  if (health?.protectedBySite) return 'Protegida por su web';
   switch (health?.status) {
     case 'online':
       return health.latencyMs > 0 ? `Activa · ${Math.round(health.latencyMs)} ms` : 'Activa';
@@ -180,8 +186,12 @@ export function healthLabel(health: ExtensionHealth | undefined, now = Date.now(
   }
 }
 
+/** For a source nobody can say when to try again. */
+export const PROTECTED_TEXT = 'Su web pide una verificación que Kaniyomi no se salta.';
+
 /** Why a search got nothing from a source, for the user: the error itself is technical and often in English. */
-export function searchProblem(kind: ErrorKind | undefined, offline = isDeviceOffline()): string {
+export function searchProblem(kind: ErrorKind | undefined, offline = isDeviceOffline(), protectedBySite = false): string {
+  if (protectedBySite) return PROTECTED_TEXT;
   switch (kind) {
     case 'network':
       return offline ? 'Sin conexión a internet' : 'La fuente no respondió';
@@ -196,7 +206,8 @@ export function searchProblem(kind: ErrorKind | undefined, offline = isDeviceOff
 }
 
 /** Why Kaniyomi paused a source, in plain words. */
-export function cooldownExplanation(name: string, reason: CooldownReason | undefined): string {
+export function cooldownExplanation(name: string, reason: CooldownReason | undefined, protectedBySite = false): string {
+  if (protectedBySite) return `${PROTECTED_TEXT} Ábrela en el navegador o busca el título en otra fuente.`;
   const why =
     reason === 'rate_limited'
       ? `${name} avisó de que recibe demasiadas peticiones.`
@@ -234,9 +245,11 @@ interface EngineOptions {
   isOffline?: () => boolean;
   /** Told of every request nobody answered; true when that was not the site's fault. */
   unanswered?: () => boolean;
+  /** Where the sources protected by their site are remembered: id → until when. */
+  memory?: { load: () => Record<string, number>; save: (list: Record<string, number>) => void };
 }
 
-export function createSourceHealth({ now = Date.now, isOffline = isDeviceOffline, unanswered = connection.unanswered }: EngineOptions = {}) {
+export function createSourceHealth({ now = Date.now, isOffline = isDeviceOffline, unanswered = connection.unanswered, memory }: EngineOptions = {}) {
   const sources = new Map<string, { name: string; host: string }>();
   const observations = new Map<string, ExtensionHealth>();
   const cooldowns = new Map<string, ActiveCooldown>();
@@ -244,6 +257,9 @@ export function createSourceHealth({ now = Date.now, isOffline = isDeviceOffline
   const ended = new Map<string, { at: number; until: number }>();
   /** Host of a source → other hosts it calls (its API) that have been in cooldown. */
   const aliases = new Map<string, Set<string>>();
+  const protectedUntil = new Map(Object.entries(memory?.load() ?? {}));
+  /** Hosts whose sources have worked since the app started. */
+  const worked = new Set<string>();
   let netFailures: Array<{ host: string; at: number; undo: () => void }> = [];
 
   const listeners = new Set<() => void>();
@@ -270,6 +286,32 @@ export function createSourceHealth({ now = Date.now, isOffline = isDeviceOffline
   const cooldownForSource = (id: string): ActiveCooldown | undefined =>
     cooldownsOfSource(id).reduce<ActiveCooldown | undefined>((longest, c) => (!longest || c.until > longest.until ? c : longest), undefined);
 
+  const isProtected = (id: string): boolean => {
+    const left = (protectedUntil.get(id) ?? 0) - now();
+    // More than it can last: the clock was moved back.
+    return left > 0 && left <= PROTECTED_TTL_MS;
+  };
+
+  const saveProtected = () => {
+    for (const id of protectedUntil.keys()) if (!isProtected(id)) protectedUntil.delete(id);
+    memory?.save(Object.fromEntries(protectedUntil));
+  };
+
+  /** The site of `id` asked for a browser check, `strikes` times in a row. */
+  const noteChallenge = (id: string, strikes: number) => {
+    // One that was working is only paused: it may well come back.
+    if (worked.has(hostOfSource(id)) && strikes < LASTING_STRIKES) return;
+    protectedUntil.set(id, now() + PROTECTED_TTL_MS);
+    saveProtected();
+  };
+
+  const noteWorked = (host: string) => {
+    worked.add(host);
+    const back = [...protectedUntil.keys()].filter((id) => hostOfSource(id) === host);
+    back.forEach((id) => protectedUntil.delete(id));
+    if (back.length) saveProtected();
+  };
+
   const activeCooldowns = () => [...cooldowns.values()].filter((c) => c.until > now());
 
   const health = (id: string): ExtensionHealth => {
@@ -286,10 +328,16 @@ export function createSourceHealth({ now = Date.now, isOffline = isDeviceOffline
         cooldownReason: c.reason,
         host: c.host,
         source: 'passive',
+        ...(c.reason === 'challenge' && isProtected(id) && { protectedBySite: true }),
       };
     }
     const seen = observations.get(id);
-    if (seen && now() - seen.checkedAt < HEALTH_TTL_MS) return seen;
+    const fresh = seen && now() - seen.checkedAt < HEALTH_TTL_MS;
+    if (isProtected(id) && (!fresh || seen.cooldownReason === 'challenge')) {
+      const about: ExtensionHealth = seen ?? { id, status: 'degraded', latencyMs: 0, checkedAt: 0, host: sources.get(id)?.host || undefined };
+      return { ...about, status: 'degraded', cooldownReason: 'challenge', protectedBySite: true };
+    }
+    if (fresh) return seen;
     return { id, status: 'unknown', latencyMs: 0, checkedAt: seen?.checkedAt ?? 0, host: sources.get(id)?.host || undefined };
   };
 
@@ -301,6 +349,7 @@ export function createSourceHealth({ now = Date.now, isOffline = isDeviceOffline
     let next = Infinity;
     for (const c of cooldowns.values()) if (c.until > t) next = Math.min(next, c.until);
     for (const o of observations.values()) if (o.checkedAt + HEALTH_TTL_MS > t) next = Math.min(next, o.checkedAt + HEALTH_TTL_MS);
+    for (const until of protectedUntil.values()) if (until > t) next = Math.min(next, until);
     if (next === Infinity) return;
     expiryTimer = setTimeout(refresh, Math.min(next - t + 50, 2 ** 31 - 1));
     (expiryTimer as { unref?: () => void }).unref?.();
@@ -346,7 +395,10 @@ export function createSourceHealth({ now = Date.now, isOffline = isDeviceOffline
     }
     cooldowns.set(c.host, { ...current, ...c, message, since: same ? current.since : now() });
     // What was known before the pause is no longer true when it ends.
-    for (const id of sourcesUnder(c.host)) observations.delete(id);
+    for (const id of sourcesUnder(c.host)) {
+      observations.delete(id);
+      if (c.reason === 'challenge') noteChallenge(id, c.strikes);
+    }
     refresh();
   };
 
@@ -410,7 +462,10 @@ export function createSourceHealth({ now = Date.now, isOffline = isDeviceOffline
       if (paused.some((c) => token.startedAt <= c.since)) return;
       const host = hostOfSource(id);
       // The paused host may be its API instead of its site.
-      if (!token.thirdParty) for (const c of paused) endCooldown(c.host);
+      if (!token.thirdParty) {
+        noteWorked(host);
+        for (const c of paused) endCooldown(c.host);
+      }
       observe({ id, status: 'online', latencyMs: Math.max(1, Math.round(latencyMs)), checkedAt: now(), host, source: 'passive' });
     },
 
@@ -440,6 +495,7 @@ export function createSourceHealth({ now = Date.now, isOffline = isDeviceOffline
         if (!thirdParty) networkFailure(host, [id], message);
         return found;
       }
+      if (found.reason === 'challenge') noteChallenge(id, 1);
       observe({ id, status: 'degraded', latencyMs: 0, httpStatus: found.httpStatus, message, checkedAt: now(), cooldownReason: found.reason, host, source: 'passive' });
       return found;
     },
@@ -528,6 +584,15 @@ export function createSourceHealth({ now = Date.now, isOffline = isDeviceOffline
       if (c) throw new Error(`[cooldown host=${c.host} until=${c.until} reason=${c.reason}] ${sources.get(id)?.name ?? 'La fuente'} está en pausa (${formatPause(c.until, now())}) para protegerla.`);
     },
 
+    /** Its site asks for a browser check from the first request, as far as it is known. It is asked last. */
+    isProtected,
+    /** «Limpiar enfriamiento»: every source starts again like the others. */
+    forgetProtected(): void {
+      protectedUntil.clear();
+      saveProtected();
+      refresh();
+    },
+
     nameOf: (id: string) => sources.get(id)?.name,
     hostOfSource,
     cooldownForHost,
@@ -547,7 +612,22 @@ export function createSourceHealth({ now = Date.now, isOffline = isDeviceOffline
 }
 
 export type SourceHealth = ReturnType<typeof createSourceHealth>;
-export const sourceHealth = createSourceHealth();
+
+const PROTECTED_KEY = 'kaniyomi:sources.protected';
+
+/** Of this device: another one reaches the sites from another address. */
+function loadProtected(): Record<string, number> {
+  try {
+    const saved: unknown = JSON.parse(localStorage.getItem(PROTECTED_KEY) ?? '{}');
+    return Object.fromEntries(Object.entries(saved ?? {}).filter(([, until]) => typeof until === 'number'));
+  } catch {
+    return {};
+  }
+}
+
+export const sourceHealth = createSourceHealth({
+  memory: { load: loadProtected, save: (list) => void writeRaw(PROTECTED_KEY, Object.keys(list).length ? JSON.stringify(list) : null) },
+});
 
 /* ───────────────────────── one request at a time per host ───────────────────────── */
 

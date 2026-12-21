@@ -59,6 +59,7 @@ function CooldownRow({ ctx }: { ctx: SettingsCtx }) {
       await api().clearHostCooldown(undefined, 'reset');
       const requestedAt = Date.now();
       sourceHealth.replaceCooldowns(await api().getHostCooldowns(), requestedAt);
+      sourceHealth.forgetProtected();
       ctx.app.toast('Fuentes reanudadas', 'success');
     } catch (err) {
       ctx.app.toast(`No se pudo limpiar: ${errorMessage(err)}`, 'error');

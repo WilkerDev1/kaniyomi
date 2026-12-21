@@ -13,10 +13,12 @@ export type TitleProblem =
   /** The site answers with errors. */
   | 'failing'
   | 'refused'
+  /** The site asks for a browser check. */
+  | 'protected'
   | 'other';
 
 const kindOf = (err: string): TitleProblem => {
-  const { kind, httpStatus } = classifyError(err);
+  const { kind, httpStatus, reason } = classifyError(err);
   switch (kind) {
     case 'network':
       return 'silent';
@@ -24,7 +26,7 @@ const kindOf = (err: string): TitleProblem => {
       return 'failing';
     case 'cooldown':
     case 'blocked':
-      return 'refused';
+      return reason === 'challenge' ? 'protected' : 'refused';
     case 'answered':
       return httpStatus === 404 || httpStatus === 410 ? 'gone' : 'other';
     default:
@@ -33,7 +35,7 @@ const kindOf = (err: string): TitleProblem => {
 };
 
 /** What explains the rest goes first: `errors` are those of the data and of the chapters. */
-const FIRST: readonly TitleProblem[] = ['gone', 'refused', 'failing', 'silent', 'other'];
+const FIRST: readonly TitleProblem[] = ['gone', 'protected', 'refused', 'failing', 'silent', 'other'];
 
 export function titleProblem(errors: ReadonlyArray<string | null | undefined>, offline = isDeviceOffline()): TitleProblem | null {
   const found = errors.flatMap((err) => (err ? [kindOf(err)] : []));
@@ -62,6 +64,8 @@ export function problemText(problem: TitleProblem, { source, noun, saved }: { so
       return say(`${source} no responde`, 'Puede ser la fuente o tu conexión.');
     case 'failing':
       return say(`${source} está fallando`, 'Es un problema del sitio y suele durar poco.');
+    case 'protected':
+      return say(`${source} está protegida por su web`, 'Kaniyomi no se salta su verificación. Migra a otra fuente.', true);
     case 'refused':
       return say(`${source} rechazó la petición`, 'Prueba dentro de un rato.');
     default:

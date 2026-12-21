@@ -213,6 +213,14 @@ async function syncCooldowns(): Promise<void> {
   }
 }
 
+/** Ends the pause of these sources, as «Reintentar ahora» does: the next request to each site decides. */
+export async function endPauses(ids: readonly string[]): Promise<void> {
+  const hosts = new Set(ids.flatMap((id) => sourceHealth.cooldownForSource(id)?.host ?? []));
+  if (!hosts.size) return;
+  await Promise.all([...hosts].map((host) => api().clearHostCooldown(host, 'trial').catch(() => undefined)));
+  await syncCooldowns();
+}
+
 const HEALTH_SUMMARY = [
   ['online', 'activa', 'activas'],
   ['cooldown', 'en pausa', 'en pausa'],
@@ -364,8 +372,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
         // Its result reaches `sourceHealth` like that of any other request.
         await attempt().catch(() => undefined);
         await syncCooldowns();
-        const { status } = sourceHealth.health(sourceId);
+        const { status, protectedBySite } = sourceHealth.health(sourceId);
         if (status === 'online') toast(`${name} vuelve a responder`, 'success');
+        else if (protectedBySite) toast(`${name} sigue protegida por su web`);
         else if (status === 'cooldown') toast(`${name} sigue sin aceptar peticiones. La pausa continúa.`);
         else toast(`${name} todavía no responde bien. Inténtalo más tarde.`);
       } catch (err) {

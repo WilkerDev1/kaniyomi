@@ -17,6 +17,7 @@ import { isTypingTarget, useAsync, useStoredState } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
 import { useSwipeTabs } from '@/lib/swipeTabs';
 import { usePreferences } from '@/lib/preferences';
+import { protectedLast } from '@/lib/migrationSearch';
 import { searchProblem } from '@/lib/sourceHealth';
 import { needsSettings } from '@/lib/sourceSettings';
 import { Cover } from '@/components/Cover';
@@ -579,7 +580,7 @@ function GlobalSearchScreen({
         .sort((a, b) => a.name.localeCompare(b.name, 'es')),
     [extensions, hideNsfwSources, pinned, enabledLangs],
   );
-  const { results, retry } = useMultiSearch(sources, submitted);
+  const { results, retry, late } = useMultiSearch(sources, submitted);
   const seen = useRef(reconfigured.count);
   useEffect(() => {
     if (seen.current === reconfigured.count) return;
@@ -595,7 +596,7 @@ function GlobalSearchScreen({
   const listKey = `${submitted}\n${listed.map((e) => e.id).join(',')}`;
   const waiting = listed.some((e) => !results[e.id] || results[e.id].status === 'loading');
   const withHits = useStableRows(
-    listed.map((e) => ({ id: e.id, state: results[e.id]?.items.length ? 'hit' : !results[e.id] || results[e.id].status === 'loading' ? 'loading' : 'none' })),
+    protectedLast(listed, (e) => late.has(e.id)).map((e) => ({ id: e.id, state: results[e.id]?.items.length ? 'hit' : !results[e.id] || results[e.id].status === 'loading' ? 'loading' : 'none' })),
     listKey,
   );
   /** The search that has ended: a source asked again afterwards stays in its place. */
@@ -604,7 +605,7 @@ function GlobalSearchScreen({
   const ended = endedKey === listKey;
   const rows = [
     ...withHits.flatMap((id) => listed.find((e) => e.id === id) ?? []),
-    ...(ended && !onlyHits ? listed.filter((e) => !withHits.includes(e.id)) : []),
+    ...(ended && !onlyHits ? protectedLast(listed.filter((e) => !withHits.includes(e.id)), (e) => late.has(e.id)) : []),
   ];
   const answered = sources.filter((e) => results[e.id] && results[e.id].status !== 'loading').length;
 
@@ -664,7 +665,7 @@ function GlobalSearchScreen({
                     <PausedResult source={source} retry={retry} />
                   ) : result.status === 'error' ? (
                     <div className="flex items-center gap-2 px-4 pb-2 text-[13px] text-(--md-on-surface-variant)">
-                      <span className="line-clamp-2 min-w-0 flex-1 break-words">{needsSettings(result.error) ? result.error : searchProblem(result.kind)}</span>
+                      <span className="line-clamp-2 min-w-0 flex-1 break-words">{needsSettings(result.error) ? result.error : searchProblem(result.kind, undefined, result.kind === 'blocked' && extensionHealth[source.id]?.protectedBySite)}</span>
                       {source.configurable && needsSettings(result.error) ? (
                         <M3Button icon={Settings} label={`Abrir los ajustes de ${spokenName(source)}`} onClick={() => onSettings(source.id)}>
                           Ajustes

@@ -13,7 +13,7 @@ import { Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo
 import { createPortal } from 'react-dom';
 import { ArrowRight, ArrowRightLeft, Check, CheckCheck, ChevronDown, CircleAlert, ChevronRight, ChevronUp, Copy, EllipsisVertical, GripVertical, Gauge, Hourglass, Languages, ListOrdered, Pin, RotateCcw, Search, SearchX, Settings2, Trash2, TriangleAlert, WifiOff, X, type LucideIcon } from 'lucide-react';
 import type { ChapterOrEpisode, ExtensionMeta, MediaItem, MediaType } from '@shared/types';
-import { useApp } from '@/context/AppContext';
+import { endPauses, useApp } from '@/context/AppContext';
 import { api } from '@/lib/api';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { cn } from '@/lib/cn';
@@ -1123,7 +1123,7 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
   };
 
   /** Asks again, for these rows, the sources that did not answer; all of them if none did, or a pick failed. */
-  const retry = (list: readonly Row[]) => {
+  const retry = (list: readonly Row[], byUser = true) => {
     const again = new Map<string, Row>();
     for (const r of list) {
       const id = r.subject.mediaId;
@@ -1134,13 +1134,16 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
     }
     if (again.size) searchLog.current ??= startRunLog('migration', 'Migración masiva: búsqueda repetida', { total: again.size });
     setRows((rs) => rs.map((r) => (again.has(r.subject.mediaId) ? { ...r, status: 'queued', manual: false, inList: false, error: undefined, stopped: false } : r)));
-    queue.current?.add([...again.keys()]);
+    // The queue does not wait for a source protected by its site, so whoever asks for it again gets it now.
+    const closed = byUser ? list.flatMap((r) => r.failures).filter((f) => f.kind === 'protected') : [];
+    if (closed.length) void endPauses(closed.map((f) => f.id)).then(() => queue.current?.add([...again.keys()]));
+    else queue.current?.add([...again.keys()]);
   };
   const recover = useRef(() => undefined as void);
   recover.current = () => {
     const back = rows.filter((r) => gaveUp.current.has(r.subject.mediaId) && !r.skipped && canRetry(r));
     gaveUp.current.clear();
-    if (back.length) retry(back);
+    if (back.length) retry(back, false);
   };
   const retryAll = () => {
     setFilter('all');
