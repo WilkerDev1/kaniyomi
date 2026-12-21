@@ -683,6 +683,8 @@ export interface KaniyomiApi {
   carryProgress(entry: Omit<ProgressEntry, 'updatedAt'>, guard: CarryProgressGuard): Promise<CarriedProgress>;
   /** Deletes one progress row only if it is still the one saved at `updatedAt`. True if it deleted it. */
   deleteProgressIfUnchanged(mediaId: string, itemUrl: string, updatedAt: number): Promise<boolean>;
+  /** The same for many rows at once. Returns how many it deleted. */
+  deleteProgressRows(rows: ReadonlyArray<readonly [mediaId: string, itemUrl: string, updatedAt: number]>): Promise<number>;
   clearHistory(type?: MediaType): Promise<void>;
 
   // Categories (Anime & Manga)

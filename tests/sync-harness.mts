@@ -180,6 +180,11 @@ class Database {
       const k = `${id}|${url}`;
       return this.progress.get(k)?.updatedAt === updatedAt && this.progress.delete(k);
     },
+    deleteProgressRows: async (rows: Array<[string, string, number]>) => {
+      const gone = rows.filter(([id, url, updatedAt]) => this.progress.get(`${id}|${url}`)?.updatedAt === updatedAt);
+      for (const [id, url] of gone) this.progress.delete(`${id}|${url}`);
+      return gone.length;
+    },
   };
 }
 

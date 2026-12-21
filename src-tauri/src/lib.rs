@@ -1194,6 +1194,11 @@ async fn delete_progress_if_unchanged(
 }
 
 #[tauri::command]
+async fn delete_progress_rows(state: tauri::State<'_, AppState>, rows: Vec<(String, String, i64)>) -> CmdResult<usize> {
+    state.db.delete_progress_rows(&rows)
+}
+
+#[tauri::command]
 async fn journal_write(state: tauri::State<'_, AppState>, entries: Vec<journal::JournalEntry>) -> CmdResult<()> {
     state.db.journal_write(&entries)
 }
@@ -2449,6 +2454,7 @@ pub fn run() {
             set_library_category,
             delete_history_entry,
             delete_progress_if_unchanged,
+            delete_progress_rows,
             journal_write,
             journal_read,
             clear_history,

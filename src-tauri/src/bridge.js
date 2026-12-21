@@ -129,6 +129,7 @@
     deleteHistoryEntry: function (mediaId, itemUrl) { return invoke('delete_history_entry', { mediaId: mediaId, itemUrl: itemUrl }); },
     carryProgress: function (entry, guard) { return invoke('carry_progress', { entry: entry, guard: guard }); },
     deleteProgressIfUnchanged: function (mediaId, itemUrl, updatedAt) { return invoke('delete_progress_if_unchanged', { mediaId: mediaId, itemUrl: itemUrl, updatedAt: updatedAt }); },
+    deleteProgressRows: function (rows) { return invoke('delete_progress_rows', { rows: rows }); },
     clearHistory: function (type) { return invoke('clear_history', { type: type }); },
     listCategories: function (type) { return invoke('list_categories', { type: type }); },
     createCategory: function (input) { return invoke('create_category', { input: input }); },

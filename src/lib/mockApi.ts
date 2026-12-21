@@ -533,6 +533,11 @@ export function createMockApi(): KaniyomiApi {
       progress.delete(key);
       return true;
     },
+    async deleteProgressRows(rows) {
+      const unchanged = rows.filter(([mediaId, itemUrl, updatedAt]) => progress.get(`${mediaId}|${itemUrl}`)?.updatedAt === updatedAt);
+      for (const [mediaId, itemUrl] of unchanged) progress.delete(`${mediaId}|${itemUrl}`);
+      return unchanged.length;
+    },
     async clearHistory(type) {
       for (const [key, p] of progress) if (!type || p.type === type) progress.delete(key);
     },

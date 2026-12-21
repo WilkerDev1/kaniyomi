@@ -144,7 +144,7 @@ test('H1: a late answer about the first account does not replace the second one,
 /* ───────────── M1 · a migration while the sync runs ───────────── */
 
 const chaptersRead = (d: Device) => [...new Set([...d.db.progress.values()].filter((p) => p.completed).map((p) => p.itemNumber))].sort((a, b) => a - b);
-const WRITES = ['saveProgress', 'deleteHistoryEntry', 'deleteProgressIfUnchanged', 'addToLibrary', 'removeFromLibrary'];
+const WRITES = ['saveProgress', 'deleteHistoryEntry', 'deleteProgressIfUnchanged', 'deleteProgressRows', 'addToLibrary', 'removeFromLibrary'];
 const READS = ['getLibrary', 'getProgressPage', 'listExtensions'];
 /** Runs `job` once, before the call number `at` that this device's sync makes to its database. */
 function atCall(d: Device, methods: string[], at: number, job: () => void): { calls: number; restore: () => void } {
@@ -255,4 +255,46 @@ test('M1: a migration that has to wait for the sync says so, and goes on', async
   const quiet: string[] = [];
   await M.applyMigration(await plan(one, 'b', 'a'), HISTORY_FLAGS, 'migrate', undefined, () => quiet.push('waits'));
   assert.deepEqual(quiet, [], 'not when nobody is writing');
+});
+
+/* ───────────── M2 · a chapter read while the sync deletes ───────────── */
+
+test('M2: «Borrar historial» arrives while chapters are being read: what is read stays, on both devices', async () => {
+  for (const methods of [READS, WRITES]) {
+    for (let at = 1; ; at++) {
+      const [one, two] = await both();
+      later(1_000);
+      one.use();
+      await api().clearHistory('manga');
+      await sync(one);
+      let reading: Promise<unknown> | undefined;
+      const seen = atCall(two, methods, at, () => {
+        seen.restore();
+        reading = read(two, 'a', 5, 5, Date.now()).then(() => read(two, 'a', 25, 25, Date.now()));
+      });
+      await sync(two);
+      seen.restore();
+      const started = reading !== undefined;
+      await reading;
+      await settle(two, one);
+      for (const d of [one, two]) assert.deepEqual(chaptersRead(d), started ? [5, 25] : [], `${d.name}, ${methods[0]} ${at}`);
+      if (!started) break;
+    }
+  }
+});
+
+test('M2: clearing a history of 50 000 chapters takes a few calls', async () => {
+  const [one, two] = await world();
+  await add(one, 'a', OLD);
+  await read(one, 'a', 1, 50_000, OLD);
+  await settle(one, two);
+  later(1_000);
+  one.use();
+  await api().clearHistory('manga');
+  await sync(one);
+  const seen = atCall(two, WRITES, Infinity, () => undefined);
+  await sync(two);
+  seen.restore();
+  assert.equal(two.db.progress.size, 0);
+  assert.ok(seen.calls <= 60, `${seen.calls} calls`);
 });

@@ -645,6 +645,22 @@ impl Database {
         .map(|n| n > 0)
     }
 
+    /// The same for many rows, in one transaction. Returns how many were deleted.
+    pub fn delete_progress_rows(&self, rows: &[(String, String, i64)]) -> DbResult<usize> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let mut deleted = 0;
+            {
+                let mut stmt = tx.prepare("DELETE FROM progress WHERE media_id = ?1 AND item_url = ?2 AND updated_at = ?3")?;
+                for (media_id, item_url, updated_at) in rows {
+                    deleted += stmt.execute(params![media_id, item_url, updated_at])?;
+                }
+            }
+            tx.commit()?;
+            Ok(deleted)
+        })
+    }
+
     fn row_to_category(row: &Row) -> rusqlite::Result<CategoryEntry> {
         Ok(CategoryEntry {
             id: row.get("id")?,
@@ -2613,6 +2629,17 @@ mod tests {
         assert!(db.delete_progress_if_unchanged("new::/m", "/c/1", 2_000).unwrap());
         assert!(db.get_progress_for_media("new::/m").unwrap().is_empty());
         assert!(!db.delete_progress_if_unchanged("new::/m", "/c/1", 2_000).unwrap());
+
+        // Many at once: only those that nobody read again.
+        for n in 1..=5 {
+            seed(&db, &format!("/c/{n}"), 3.0, false, 1_000 + n);
+        }
+        seed(&db, "/c/3", 9.0, false, 5_000);
+        let rows: Vec<_> = (1..=6).map(|n| ("new::/m".to_string(), format!("/c/{n}"), 1_000 + n)).collect();
+        assert_eq!(db.delete_progress_rows(&rows).unwrap(), 4);
+        let left = db.get_progress_for_media("new::/m").unwrap();
+        assert_eq!((left.len(), left[0].item_url.as_str(), left[0].position), (1, "/c/3", 9.0));
+        assert_eq!(db.delete_progress_rows(&[]).unwrap(), 0);
     }
 
     #[test]

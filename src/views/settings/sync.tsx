@@ -255,6 +255,9 @@ interface Received {
   removed: number;
 }
 
+/** «Borrar historial» on another device may delete tens of thousands. */
+const DELETED_AT_ONCE = 1_000;
+
 /** A row the local database refuses does not stop the rest. */
 async function attempt<T>(diary: RunLog, step: string, item: Parameters<RunLog['failed']>[1], job: () => Promise<T>): Promise<{ value: T } | null> {
   try {
@@ -295,7 +298,14 @@ async function applyPlan(still: () => void, plan: SyncPlan['local'], before: rea
       rows.push({ saved, original });
       got.progress++;
     }
-    for (const { mediaId, itemUrl } of plan.deleteProgress) await write('progress-delete', { mediaId, itemUrl }, () => bridge.deleteHistoryEntry(mediaId, itemUrl));
+    // Only the rows that were read: a chapter opened meanwhile stays, and goes up with the next round.
+    const gone = plan.deleteProgress.flatMap((p) => {
+      const stamp = stampBefore.get(progressKey(p));
+      return stamp === undefined ? [] : [[p.mediaId, p.itemUrl, stamp] as const];
+    });
+    for (let i = 0; i < gone.length; i += DELETED_AT_ONCE) {
+      await write('progress-delete', { mediaId: gone[i][0], itemUrl: gone[i][1] }, () => bridge.deleteProgressRows(gone.slice(i, i + DELETED_AT_ONCE)));
+    }
     for (const original of plan.addToLibrary) {
       const { mediaId: id, sourceId, type, url, title, thumbnailUrl, author, status, headers, category } = original;
       const saved = await write('library-add', original, () =>
