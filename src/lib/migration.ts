@@ -21,7 +21,7 @@ import { log } from '@/lib/diagnostics';
 import { hostGate, sourceHealth } from '@/lib/sourceHealth';
 import { getDeviceId } from '@/lib/socialClient';
 import { writeRaw, writeStored } from '@/lib/storage';
-import { changeTurn, forgetMigration, noteMigration, queuePendingOps, readAppliedLedger, readPendingOps, readTombstones, type LeftOut, type PendingOp } from '@/lib/syncResolver';
+import { CLOCK_TOLERANCE_MS, changeTurn, forgetMigration, noteMigration, queuePendingOps, readAppliedLedger, readPendingOps, readTombstones, type LeftOut, type PendingOp } from '@/lib/syncResolver';
 import { bindingsFor, copyTrackerBindings, removeTrackerBindings } from '@/lib/trackerStore';
 import {
   CONFIDENT_MATCH,
@@ -553,7 +553,13 @@ async function withLaterProgress(plan: MigrationPlan): Promise<Pick<MigrationPla
   return { progress, mapping: mapChapters(progress, plan.chapters, { old: plan.oldChapters, titles: [plan.target.title] }) };
 }
 
-let lastQueued = 0;
+/** Date of the last change noted here, on the clock of this device: the next one is always after it. */
+export const queueClock = { last: 0 };
+/**
+ * The first moment after a date of the server. One far ahead only says that this clock is slow, which the sync puts
+ * right by itself: followed from here, it would be counted twice.
+ */
+const afterServer = (date: number) => (date - Date.now() <= CLOCK_TOLERANCE_MS ? date + 1 : 0);
 
 /**
  * What the sync must know of the new title. Its dates are the old ones, so without this a removal, or a
@@ -561,10 +567,10 @@ let lastQueued = 0;
  * `account`: the one signed in when it started writing, like in the other two.
  */
 export function carriedOps(account: string | undefined, targetId: string, inLibrary: boolean, moves: readonly { to: { url: string } }[], already: readonly ProgressEntry[]): PendingOp[] {
-  const removed = readTombstones().reduce((at, t) => (t.mediaId === targetId ? Math.max(at, t.deletedAt) : at), 0);
+  const removed = readTombstones().reduce((at, t) => (t.mediaId === targetId ? Math.max(at, t.agreed ? afterServer(t.deletedAt) : t.deletedAt + 1) : at), 0);
   // Always after what came before it, even within the same millisecond.
-  lastQueued = Math.max(Date.now(), lastQueued + 1, removed + 1);
-  const op = { mediaId: targetId, at: lastQueued, ...(account ? { account } : null) };
+  queueClock.last = Math.max(Date.now(), queueClock.last + 1, removed);
+  const op = { mediaId: targetId, at: queueClock.last, ...(account ? { account } : null) };
   const carried = new Set(moves.map((m) => m.to.url));
   const except = already.map((p) => p.itemUrl).filter((url) => !carried.has(url));
   return [
@@ -584,7 +590,7 @@ const newRecordId = (): string => {
  */
 export function recordMigration(account: string | undefined, { subject, target }: { subject: Pick<MigrationPlan['subject'], 'mediaId'>; target: MediaItem }, flags: MigrationFlags, category: string | undefined): { id: string; stored: boolean } {
   const known = readAppliedLedger().library;
-  lastQueued = Math.max(Date.now(), lastQueued + 1, ...[subject.mediaId, target.id].map((id) => (known[id]?.[1] ?? 0) + 1));
+  queueClock.last = Math.max(Date.now(), queueClock.last + 1, ...[subject.mediaId, target.id].flatMap((id) => (known[id] ? [known[id][0] + 1, afterServer(known[id][1])] : [])));
   const { sourceId, type, url, title, thumbnailUrl, author, status, headers } = target;
   const leave = (['progress', 'bookmarks', 'category', 'trackers'] as const satisfies readonly LeftOut[]).filter((f) => !flags[f]);
   // Covers inside the address (`data:`) are too long for a record; the title gets its own when it is opened.
@@ -595,7 +601,7 @@ export function recordMigration(account: string | undefined, { subject, target }
     id,
     from: subject.mediaId,
     to: target.id,
-    at: lastQueued,
+    at: queueClock.last,
     device: getDeviceId(),
     ...(category === undefined ? null : { category }),
     ...(leave.length ? { leave } : null),
@@ -796,11 +802,11 @@ export async function clearCarriedHistory(account: string | undefined, mediaId: 
       log.error('migration', 'migration.history_not_cleared', 'Un avance del título anterior no se pudo quitar', { 'media.id': mediaId, 'media.title': row.mediaTitle, 'item.name': row.itemName }, err);
     }
   }
-  lastQueued = Math.max(Date.now(), lastQueued + 1);
+  queueClock.last = Math.max(Date.now(), queueClock.last + 1);
   // Without a session it waits for the first one, while it takes little room. Past that nothing is lost: those
   // rows come back from the cloud to this title and the sync moves them again (`migrationFollow.ts`).
   const room = Boolean(account) || (items.length > 0 && JSON.stringify(readPendingOps()).length + JSON.stringify(items).length < MAX_UNOWNED_QUEUE);
-  const stored = queuePendingOps(room && items.length ? [{ kind: 'progress-moved', mediaId, items, at: lastQueued, ...(account ? { account } : null) }] : []);
+  const stored = queuePendingOps(room && items.length ? [{ kind: 'progress-moved', mediaId, items, at: queueClock.last, ...(account ? { account } : null) }] : []);
   return { failure, stored };
 }
 

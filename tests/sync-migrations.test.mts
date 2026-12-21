@@ -565,6 +565,49 @@ test('a clock two hours slow or fast on one of the devices', async () => {
   }
 });
 
+test('L1: a title received from a device with the right time, migrated on one with a slow clock: its record has the date of here', async () => {
+  const [one, two] = await pair();
+  await add(two, 'b');
+  await sync(two);
+  Date.now = () => clock() - 2 * HOUR;
+  try {
+    await sync(one);
+    await migrate(one, 'b', 'c');
+    const [record] = S.unsentMigrations('https://sync.example|u1');
+    assert.ok(record.at <= Date.now(), `${Math.round((record.at - Date.now()) / 60_000)} min ahead of its own clock`);
+    await sync(one);
+  } finally {
+    Date.now = clock;
+  }
+  const [sent] = [...cloud.migrations.values()] as Any[];
+  assert.ok(Math.abs(sent.at - now) < HOUR / 2, 'and the right one on the server');
+});
+
+test('L1: a clock one minute slow, which the sync does not correct: what was just received, or just removed, and then migrated stays migrated', async () => {
+  const [one, two] = await pair();
+  const slow = async (job: () => Promise<unknown>) => {
+    Date.now = () => clock() - 60_000;
+    try {
+      await job();
+    } finally {
+      Date.now = clock;
+    }
+  };
+  await add(two, 'b');
+  await sync(two);
+  await slow(() => sync(one).then(() => migrate(one, 'b', 'c')).then(() => sync(one)));
+  await settle(two);
+  await slow(() => sync(one));
+  for (const d of [one, two]) assert.equal(titles(d), 'ac', d.name);
+  two.use();
+  await api().removeFromLibrary(id('c'));
+  await sync(two);
+  await slow(() => sync(one).then(() => migrate(one, 'a', 'c')).then(() => sync(one)));
+  await settle(two);
+  await slow(() => sync(one));
+  endsIn([one, two], 'c', range(1, 20));
+});
+
 /* ───────────── random: `RUNS` and `SEED` in the environment look further ───────────── */
 
 test('everything at once, also removing, adding again, copying, cut uploads and wrong clocks: every device ends the same', async () => {

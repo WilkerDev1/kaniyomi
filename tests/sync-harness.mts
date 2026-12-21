@@ -304,11 +304,20 @@ g.fetch = async (url: string, init: Any = {}) => {
 
 /* ───────────── devices ───────────── */
 
+let queueClock: { last: number } | undefined;
+let inUse: Device | undefined;
 export class Device {
   db = new Database();
   storage = new Storage();
+  /** As in a real one, which knows nothing of the clocks of the others (`queueClock`). */
+  lastQueued = 0;
   constructor(readonly name: string) {}
   use() {
+    if (queueClock) {
+      if (inUse) inUse.lastQueued = queueClock.last;
+      queueClock.last = this.lastQueued;
+    }
+    inUse = this;
     g.localStorage = this.storage;
     g.kaniyomi = this.db.api;
     return this;
@@ -318,6 +327,7 @@ const opened = new Device('load').use();
 /** The storage the app finds when it opens, as `Device.storage` saved as JSON. */
 if (process.env.DEVICE_STORAGE) opened.storage.items = new Map(JSON.parse(process.env.DEVICE_STORAGE) as Array<[string, string]>);
 export const M = await import('../src/lib/migration.ts');
+queueClock = M.queueClock;
 export const { api, rawApi } = await import('../src/lib/api.ts');
 export const { runFullSync } = await import('../src/views/settings/sync.tsx');
 export const Social = await import('../src/lib/socialClient.ts');

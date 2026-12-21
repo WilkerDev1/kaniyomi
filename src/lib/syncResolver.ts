@@ -285,7 +285,7 @@ export interface SyncReconcileResult {
 
 const DEFAULT_CATEGORY = 'Default';
 /** Differences below this are network latency, not a wrong clock. */
-const CLOCK_TOLERANCE_MS = 2 * 60_000;
+export const CLOCK_TOLERANCE_MS = 2 * 60_000;
 const DAY_MS = 24 * 60 * 60_000;
 const TOMBSTONE_TTL_MS = 180 * DAY_MS;
 /** Going back less than this share of an item is normal reading. */
