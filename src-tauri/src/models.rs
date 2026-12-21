@@ -288,6 +288,24 @@ pub struct BackupRestoreSummary {
     pub skipped: Vec<SkippedEntry>,
 }
 
+/// A page of `get_progress_page`.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgressPage {
+    pub entries: Vec<ProgressEntry>,
+    /// `after` of the next page; none when this is the last one.
+    pub next: Option<i64>,
+    pub unreadable: Vec<UnreadableProgress>,
+}
+
+/// A stored row that is damaged.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnreadableProgress {
+    pub media_id: String,
+    pub error: String,
+}
+
 /// Entries of `BackupRestoreSummary::skipped`, at most.
 pub const MAX_SKIPPED: usize = 100;
 

@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { ChevronDown, CircleAlert, CircleCheck, Download, History, Trash2, TriangleAlert } from 'lucide-react';
 import type { BackupRestoreSummary, StorageStats } from '@shared/types';
 import { api, errorMessage } from '@/lib/api';
-import { exportBackup, restoreBackupFile, type SkippedEntry } from '@/lib/backup';
+import { exportBackup, restoreBackupFile } from '@/lib/backup';
 import { log } from '@/lib/diagnostics';
 import { loadBackupSourceNames } from '@/lib/migration';
 import { formatCount, formatRelative } from '@/lib/format';
@@ -130,28 +130,10 @@ function ClearCacheRow({ ctx }: { ctx: SettingsCtx }) {
 
 /* ───────────── backups ───────────── */
 
-/** What a restore left out. The core may still be one that does not say. */
-interface Skipped {
-  skippedTitles: number;
-  /** Chapters, episodes and history rows of titles that were restored. */
-  skippedItems: number;
-  /** The first ones, titles first. */
-  skipped: SkippedEntry[];
-}
+/** What a restore left out: the same in both kinds of copy. */
+type Skipped = Pick<BackupRestoreSummary, 'skippedTitles' | 'skippedItems' | 'skipped'>;
 
-function skippedOf(summary: Partial<Record<keyof Skipped, unknown>>): Skipped {
-  const count = (v: unknown) => (typeof v === 'number' && v > 0 ? v : 0);
-  const text = (v: unknown) => (typeof v === 'string' ? v : '');
-  return {
-    skippedTitles: count(summary.skippedTitles),
-    skippedItems: count(summary.skippedItems),
-    skipped: (Array.isArray(summary.skipped) ? (summary.skipped as Array<Partial<SkippedEntry> | null>) : []).map((e) => ({
-      title: text(e?.title) || 'Sin título',
-      source: text(e?.source),
-      reason: text(e?.reason),
-    })),
-  };
-}
+const skippedOf = ({ skippedTitles, skippedItems, skipped }: Skipped): Skipped => ({ skippedTitles, skippedItems, skipped });
 
 interface RestoreResult extends Skipped {
   file: string;
@@ -163,7 +145,7 @@ interface RestoreResult extends Skipped {
   migrate: boolean;
 }
 
-async function restoreFile(file: Blob, name: string, ctx: SettingsCtx): Promise<RestoreResult> {
+export async function restoreFile(file: Blob, name: string, ctx: SettingsCtx): Promise<RestoreResult> {
   if (/\.json$/i.test(name)) {
     const s = await restoreBackupFile(file, name, ctx.app.updateSettings);
     return {
@@ -181,7 +163,7 @@ async function restoreFile(file: Blob, name: string, ctx: SettingsCtx): Promise<
       migrate: false,
     };
   }
-  const s: BackupRestoreSummary & Partial<Skipped> = await restoreTachibk(file, name);
+  const s = await restoreTachibk(file, name);
   // The backup named the sources Kaniyomi lacks: Explorar → Migrar shows those names right away.
   void loadBackupSourceNames(true);
   return {
@@ -194,14 +176,14 @@ async function restoreFile(file: Blob, name: string, ctx: SettingsCtx): Promise<
       ['Progreso / Historial', formatCount(s.progressCount)],
       ['Fuentes mapeadas', formatCount(s.sourcesMapped)],
     ],
-    warnings: s.warnings ?? [],
+    warnings: s.warnings,
     migrate: s.mangaCount + s.animeCount > 0,
   };
 }
 
 const plural = (n: number, one: string, many: string) => `${formatCount(n)} ${n === 1 ? one : many}`;
 
-function SkippedNote({ result, ctx }: { result: Skipped; ctx: SettingsCtx }) {
+export function SkippedNote({ result, ctx }: { result: Skipped; ctx: SettingsCtx }) {
   const { skippedTitles, skippedItems, skipped } = result;
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);

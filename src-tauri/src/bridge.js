@@ -121,6 +121,7 @@
     removeFromLibrary: function (mediaId) { return invoke('remove_from_library', { mediaId: mediaId }); },
     isInLibrary: function (mediaId) { return invoke('is_in_library', { mediaId: mediaId }); },
     getHistory: function (limit) { return invoke('get_history', { limit: limit }); },
+    getProgressPage: function (after, limit) { return invoke('get_progress_page', { after: after, limit: limit }); },
     getProgressForMedia: function (mediaId) { return invoke('get_progress_for_media', { mediaId: mediaId }); },
     saveProgress: function (entry) { return invoke('save_progress', { entry: entry }); },
 

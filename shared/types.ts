@@ -302,6 +302,14 @@ export interface BackupRestoreSummary {
   skipped: Array<{ title: string; source: string; reason: string }>;
 }
 
+export interface ProgressPage {
+  entries: ProgressEntry[];
+  /** `after` of the next page; null on the last one. */
+  next: number | null;
+  /** Rows of this page that are damaged in the database. */
+  unreadable: Array<{ mediaId: string; error: string }>;
+}
+
 export interface BackupCreateResult {
   fileName: string;
   dataBase64: string;
@@ -612,7 +620,10 @@ export interface KaniyomiApi {
   removeFromLibrary(mediaId: string): Promise<void>;
   isInLibrary(mediaId: string): Promise<boolean>;
   setLibraryCategory(mediaId: string, category: string): Promise<LibraryEntry>;
+  /** Latest entry of each title, newest first: up to 1,000 titles. To read everything: `getProgressPage`. */
   getHistory(limit?: number): Promise<ProgressEntry[]>;
+  /** Every progress row, in pages of up to 2,000 (1,000 by default). `after` is the `next` of the page before. */
+  getProgressPage(after?: number, limit?: number): Promise<ProgressPage>;
   getProgressForMedia(mediaId: string): Promise<ProgressEntry[]>;
   /** An item already `completed` stays so, even when saved as not completed. To undo it: `deleteHistoryEntry`. */
   saveProgress(entry: Omit<ProgressEntry, 'updatedAt'>): Promise<ProgressEntry>;

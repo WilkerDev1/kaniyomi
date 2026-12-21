@@ -7,7 +7,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import Module from 'node:module';
-import type { DiagnosticsEntryInput, KaniyomiApi, LibraryEntry, ProgressEntry } from '../shared/types.ts';
+import { readFileSync } from 'node:fs';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import type { BackupRestoreSummary, DiagnosticsEntryInput, KaniyomiApi, LibraryEntry, ProgressEntry } from '../shared/types.ts';
 
 // The screens import pictures, which only Vite understands.
 (Module as unknown as { _extensions: Record<string, (m: { exports: unknown }, file: string) => void> })._extensions['.svg'] = (m, path) => {
@@ -17,6 +20,17 @@ import type { DiagnosticsEntryInput, KaniyomiApi, LibraryEntry, ProgressEntry } 
 /* ───────────── a browser with a small storage and a core that can fail ───────────── */
 
 const storage = new Map<string, string>();
+// Only what `restoreTachibk` needs.
+(globalThis as { FileReader?: unknown }).FileReader = class {
+  result = '';
+  onload?: () => void;
+  readAsDataURL(blob: Blob) {
+    void blob.arrayBuffer().then((b) => {
+      this.result = `data:;base64,${Buffer.from(b).toString('base64')}`;
+      this.onload?.();
+    });
+  }
+};
 /** Keys that no longer fit. */
 let full: (key: string) => boolean = () => false;
 class QuotaExceededError extends Error {
@@ -54,6 +68,7 @@ const resetCore = () => {
     updateSettings: async (p: unknown) => p,
     getLibrary: async () => [],
     getHistory: async () => [],
+    getProgressPage: async () => ({ entries: [], next: null, unreadable: [] }),
     getProgressForMedia: async () => [],
     listExternalRepos: async () => [],
     listCategories: async () => [],
@@ -93,6 +108,7 @@ const Backup = await import('../src/lib/backup.ts');
 const Tombstones = await import('../src/lib/syncResolver.ts');
 const { startUpdateLog } = await import('../src/lib/updateLog.ts');
 const { answerOr } = await import('../src/views/settings/logExport.ts');
+const { restoreFile, SkippedNote } = await import('../src/views/settings/data.tsx');
 const { runFullSync } = await import('../src/views/settings/sync.tsx');
 const { refreshLibrary } = await import('../src/views/UpdatesView.tsx');
 
@@ -311,7 +327,8 @@ const backupOf = (o: object) => ({ format: 'kaniyomi-backup', version: 1, librar
 test('an incomplete backup is still created, and says what it lacks', async () => {
   resetCore();
   core.getLibrary = async () => [title(1), title(2), title(3)];
-  core.getProgressForMedia = async (id: string) => (id === title(1).mediaId ? [read(1)] : Promise.reject(new Error('Database error: Invalid column type')));
+  const bad = (n: number) => ({ mediaId: title(n).mediaId, error: 'Database error: Invalid column type' });
+  core.getProgressPage = async () => ({ entries: [read(1)], next: null, unreadable: [bad(2), bad(3), bad(3)] });
   core.getSettings = async () => Promise.reject(new Error('nope'));
   const before = clicks;
   const { value, entries } = await record(() => Backup.exportBackup());
@@ -323,6 +340,63 @@ test('an incomplete backup is still created, and says what it lacks', async () =
   const whole = await record(() => Backup.exportBackup());
   assert.deepEqual(whole.value!.missing, []);
   assert.equal(end(whole.entries).context?.outcome, 'ok');
+});
+
+/** The core, with `rows` of progress and pages of `size`. */
+const paged = (rows: ProgressEntry[], size = 1000) => async (after = 0) => ({ entries: rows.slice(after, after + size), next: after + size < rows.length ? after + size : null, unreadable: [] });
+
+test('backups and sync carry the progress of more than 1,000 titles that are not in the library', async () => {
+  resetCore();
+  const rows = Array.from({ length: 2500 }, (_, i) => read(i + 1, { updatedAt: 1000 + i }));
+  rows.push(read(1, { itemUrl: '/c/2', updatedAt: 9000 }));
+  // What `getHistory` really does.
+  core.getHistory = async (limit: number) => rows.slice(0, Math.min(limit, 1000));
+  core.getProgressPage = paged(rows);
+  const saved: Blob[] = [];
+  const { createObjectURL } = URL;
+  URL.createObjectURL = (blob: Blob) => (saved.push(blob), 'blob:x');
+  const { value, entries } = await record(() => Backup.exportBackup());
+  URL.createObjectURL = createObjectURL;
+  assert.deepEqual(value!.missing, []);
+  const copy = JSON.parse(await saved[0].text());
+  assert.equal(copy.progress.length, 2501);
+  assert.equal(copy.history.length, 2500, 'one per title');
+  assert.equal(copy.history[0].itemUrl, '/c/2', 'the latest one, newest first');
+  assert.equal(stats(end(entries)).history, 2500);
+
+  let pushed: { progress: ProgressEntry[] } | undefined;
+  answer = (url, init) => {
+    if (url.endsWith('/snapshot')) return json({ ...snapshot, library: [] });
+    if (url.endsWith('/push')) pushed = JSON.parse(String(init.body));
+    return json({});
+  };
+  await record(() => runFullSync());
+  assert.equal(pushed?.progress.length, 2501);
+});
+
+test('when the progress cannot be read in pages, the library is still asked title by title', async () => {
+  resetCore();
+  core.getLibrary = async () => [title(1), title(2)];
+  core.getProgressPage = async (after: number) => (after ? Promise.reject(new Error('Database error: database disk image is malformed')) : { entries: [read(7)], next: 5, unreadable: [] });
+  core.getProgressForMedia = async (id: string) => (id === title(1).mediaId ? [read(1)] : Promise.reject(new Error('boom')));
+  const heard: string[] = [];
+  const { progress } = await Social.collectLocalSyncData((what, _err, id) => heard.push(`${what} ${id ?? ''}`.trim()));
+  assert.deepEqual(progress.map((p) => p.mediaId), [read(7).mediaId, read(1).mediaId]);
+  assert.deepEqual(heard, ['history', `progress ${title(2).mediaId}`]);
+});
+
+test('the restore dialog shows what the core says it left out', async () => {
+  resetCore();
+  // `the_summary_reaches_the_screen_as_it_expects` in `db.rs` checks that the core answers exactly this.
+  const summary = JSON.parse(readFileSync(new URL('./restore-summary.json', import.meta.url), 'utf8')) as BackupRestoreSummary;
+  core.restoreBackup = async () => summary;
+  core.getBackupSourceNames = async () => ({});
+  const result = await restoreFile(new Blob(['x']), 'copia.tachibk', {} as never);
+  assert.deepEqual([result.skippedTitles, result.skippedItems, result.skipped], [summary.skippedTitles, summary.skippedItems, summary.skipped]);
+  const html = renderToStaticMarkup(createElement(SkippedNote, { result, ctx: {} as never }));
+  assert.match(html, /2 títulos no se pudieron restaurar/);
+  assert.match(html, /1 capítulo o episodio/);
+  for (const { title: name, source, reason } of summary.skipped) assert.ok(name && reason && html.includes(name) && html.includes([source, reason].filter(Boolean).join(' · ')), html);
 });
 
 test('a backup that cannot read the library fails, inside its run', async () => {

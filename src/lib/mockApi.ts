@@ -483,6 +483,11 @@ export function createMockApi(): KaniyomiApi {
       await wait(120);
       return [...progress.values()].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, limit);
     },
+    async getProgressPage(after = 0, limit = 1000) {
+      const all = [...progress.values()];
+      const end = after + limit;
+      return { entries: all.slice(after, end), next: end < all.length ? end : null, unreadable: [] };
+    },
     async getProgressForMedia(mediaId) { return [...progress.values()].filter((p) => p.mediaId === mediaId); },
     async saveProgress(entry) {
       const key = `${entry.mediaId}|${entry.itemUrl}`;

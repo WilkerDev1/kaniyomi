@@ -16,7 +16,7 @@ use crate::backup::{
 };
 use crate::models::{
     headers_from_value, now_ms, validate_media_type, AppSettings, BackupRestoreSummary, CategoryEntry,
-    ExternalRepoConfig, LibraryEntry, MediaItemInput, ProgressEntry, ProgressInput, SkippedEntry, SourceHeaders,
+    ExternalRepoConfig, LibraryEntry, MediaItemInput, ProgressEntry, ProgressInput, ProgressPage, SkippedEntry, SourceHeaders, UnreadableProgress,
     DEFAULT_SUWAYOMI_URL, LAN_SUWAYOMI_URL, MAX_SKIPPED,
 };
 
@@ -531,6 +531,37 @@ impl Database {
             )?;
             let rows = stmt.query_map(params![limit], Self::row_to_progress)?;
             rows.collect()
+        })
+    }
+
+    /// Every progress row, in pages: `after` is the `next` of the page before (0 for the first). A
+    /// row that cannot be read is named instead of losing its page. Rows keep their rowid when they
+    /// are updated, so what is read or saved meanwhile never makes the pages skip one.
+    pub fn get_progress_page(&self, after: i64, limit: Option<i64>) -> DbResult<ProgressPage> {
+        let limit = limit.unwrap_or(1000).clamp(1, 2000);
+        self.with(|c| {
+            let mut stmt = c.prepare_cached(&format!(
+                "SELECT p.*, p.rowid AS row_id, {LIBRARY_DATA_OF_P} FROM progress p
+                  WHERE p.rowid > ?1 ORDER BY p.rowid LIMIT ?2"
+            ))?;
+            let mut rows = stmt.query(params![after, limit])?;
+            let mut page = ProgressPage::default();
+            let (mut read, mut last) = (0, after);
+            while let Some(row) = rows.next()? {
+                (read, last) = (read + 1, row.get("row_id")?);
+                match Self::row_to_progress(row) {
+                    Ok(entry) => page.entries.push(entry),
+                    Err(e) => page.unreadable.push(UnreadableProgress {
+                        media_id: match row.get_ref("media_id")? {
+                            rusqlite::types::ValueRef::Text(id) => String::from_utf8_lossy(id).into_owned(),
+                            _ => String::new(),
+                        },
+                        error: format!("Database error: {e}"),
+                    }),
+                }
+            }
+            page.next = (read == limit).then_some(last);
+            Ok(page)
         })
     }
 
@@ -2690,6 +2721,55 @@ mod tests {
         assert!(error.contains("2 obras"), "{error}");
         assert!(db.get_library().unwrap().is_empty());
         assert!(db.list_categories(None).unwrap().is_empty(), "not even the categories");
+    }
+
+    /// `tests/logs-coverage.test.mts` opens the restore dialog with this same file.
+    #[test]
+    fn the_summary_reaches_the_screen_as_it_expects() {
+        let db = refusing_bad_rows();
+        let summary = db
+            .restore_parsed_backup(&backup_of(vec![backup_title("/1", "One", &["/c1", "/bad"]), backup_title("/2", "bad Two", &[]), backup_title("", "", &[])]))
+            .unwrap();
+        let expected: Value = serde_json::from_str(include_str!("../../tests/restore-summary.json")).unwrap();
+        assert_eq!(serde_json::to_value(&summary).unwrap(), expected);
+    }
+
+    #[test]
+    fn every_progress_row_can_be_read_in_pages() {
+        let db = db();
+        // More titles than `get_history` gives, none in the library, and one with many chapters.
+        db.with(|c| {
+            c.execute_batch(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2500)
+                 INSERT INTO progress (media_id, item_url, source_id, type, media_title, media_url, item_name, updated_at)
+                 SELECT CASE WHEN i > 2300 THEN 's::/long' ELSE 's::/' || i END, '/c/' || i, 's', 'manga', 'T' || i, '/' || i, 'Cap', i FROM n;
+                 UPDATE progress SET position = 'broken' WHERE item_url = '/c/1500';",
+            )
+        })
+        .unwrap();
+        assert!(db.get_history(Some(5_000)).map_or(true, |h| h.len() == 1000), "the history screen keeps its own limit");
+        let (mut after, mut urls, mut pages, mut unreadable) = (0, std::collections::BTreeSet::new(), 0, Vec::new());
+        loop {
+            let page = db.get_progress_page(after, None).unwrap();
+            pages += 1;
+            if pages == 1 {
+                // Saved again while the pages are read: neither lost nor repeated.
+                db.with(|c| c.execute("UPDATE progress SET updated_at = 9999 WHERE item_url IN ('/c/3', '/c/2400')", [])).unwrap();
+            }
+            for entry in page.entries {
+                assert!(urls.insert(entry.item_url));
+            }
+            unreadable.extend(page.unreadable);
+            match page.next {
+                Some(next) => after = next,
+                None => break,
+            }
+        }
+        assert_eq!((pages, urls.len()), (3, 2499));
+        assert_eq!((unreadable.len(), unreadable[0].media_id.as_str()), (1, "s::/1500"));
+        assert!(unreadable[0].error.contains("Invalid column type"), "{}", unreadable[0].error);
+        let last = db.get_progress_page(2_000, Some(500)).unwrap();
+        assert!(db.get_progress_page(last.next.unwrap(), Some(500)).unwrap().entries.is_empty(), "a full last page is followed by an empty one");
     }
 
     /// Every fault says which title, source, step and position it was, for the log.

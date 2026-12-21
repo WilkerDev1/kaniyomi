@@ -15,8 +15,6 @@ import { BACKEND_SETTING_KEYS, getPreferences, importPreferences, pickBackendSet
 
 export const BACKUP_FORMAT = 'kaniyomi-backup';
 export const BACKUP_VERSION = 1;
-/** Titles whose latest progress is read, library aside. */
-const HISTORY_LIMIT = 1000;
 
 export interface KaniyomiBackup {
   format: typeof BACKUP_FORMAT;
@@ -25,7 +23,7 @@ export interface KaniyomiBackup {
   appVersion?: string;
   platform?: string;
   library: LibraryEntry[];
-  /** Latest entry per title (as returned by `getHistory(1000)`). */
+  /** Latest entry per title, newest first. */
   history: ProgressEntry[];
   /** Every chapter / episode progress row (superset of `history`). */
   progress: ProgressEntry[];
@@ -68,10 +66,16 @@ type Unread = 'history' | 'repositories' | 'progress' | 'settings';
 function describeMissing(unread: Partial<Record<Unread, number>>): string[] {
   return [
     unread.progress ? (unread.progress === 1 ? 'El progreso de 1 obra' : `El progreso de ${formatCount(unread.progress)} obras`) : '',
-    unread.history ? 'El historial de obras que no están en la biblioteca' : '',
+    unread.history ? 'Parte del historial' : '',
     unread.repositories ? 'Los repositorios' : '',
     unread.settings ? 'Los ajustes de la app' : '',
   ].filter(Boolean);
+}
+
+function latestPerTitle(progress: readonly ProgressEntry[]): ProgressEntry[] {
+  const latest = new Map<string, ProgressEntry>();
+  for (const p of progress) if (p.updatedAt >= (latest.get(p.mediaId)?.updatedAt ?? -Infinity)) latest.set(p.mediaId, p);
+  return [...latest.values()].sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
 /**
@@ -88,11 +92,11 @@ export async function exportBackup(meta: { appVersion?: string; platform?: strin
   let step = 'read';
   try {
     const bridge = rawApi();
-    const [{ library, progress, externalRepos }, history, settings] = await Promise.all([
+    const [{ library, progress, externalRepos }, settings] = await Promise.all([
       collectLocalSyncData(failed),
-      bridge.getHistory(HISTORY_LIMIT).catch(() => [] as ProgressEntry[]), // `collectLocalSyncData` reads it too, and reports it
       bridge.getSettings().catch((err: unknown) => void failed('settings', err)),
     ]);
+    const history = latestPerTitle(progress);
     step = 'write';
     const backup: KaniyomiBackup = {
       format: BACKUP_FORMAT,
@@ -113,7 +117,6 @@ export async function exportBackup(meta: { appVersion?: string; platform?: strin
       library: library.length,
       progress: progress.length,
       history: history.length,
-      historyAtLimit: history.length >= HISTORY_LIMIT,
       repositories: externalRepos.length,
       unread,
     });

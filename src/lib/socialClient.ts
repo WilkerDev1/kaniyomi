@@ -13,7 +13,7 @@
  * `offline` / `unauthorized` flags so the UI can degrade gracefully.
  */
 import { useSyncExternalStore } from 'react';
-import type { ExternalRepoConfig, LibraryEntry, MediaType, ProgressEntry } from '@shared/types';
+import type { ExternalRepoConfig, LibraryEntry, MediaType, ProgressEntry, ProgressPage } from '@shared/types';
 import type {
   ActivityEvent,
   AuthSession,
@@ -580,35 +580,61 @@ export function getDeviceId(): string {
 
 const progressKey = (p: Pick<ProgressEntry, 'mediaId' | 'itemUrl'>) => `${p.mediaId}|${p.itemUrl}`;
 
+type Unread = 'history' | 'repositories' | 'progress';
+type OnUnread = (what: Unread, err: unknown, mediaId?: string) => void;
+
+/**
+ * Every progress row, page by page, so a huge history neither blocks the screen nor is cut at the
+ * 1,000 titles of `getHistory`. A damaged row only loses its title («progress»); when a page cannot
+ * be read at all («history»), the titles of the library are still asked for one by one.
+ */
+async function readAllProgress(library: readonly LibraryEntry[], onError?: OnUnread): Promise<ProgressEntry[]> {
+  const bridge = rawApi();
+  const rows = new Map<string, ProgressEntry>();
+  const add = (list: readonly ProgressEntry[]) => list.forEach((p) => rows.set(progressKey(p), p));
+  const damaged = new Set<string>();
+  try {
+    let after: number | null = 0;
+    while (after !== null) {
+      const page: ProgressPage = await bridge.getProgressPage(after);
+      add(page.entries);
+      for (const { mediaId, error } of page.unreadable) {
+        if (!damaged.has(mediaId)) onError?.('progress', new Error(error), mediaId);
+        damaged.add(mediaId);
+      }
+      after = page.next;
+    }
+  } catch (err) {
+    onError?.('history', err);
+    const ids = library.map((l) => l.mediaId);
+    for (let i = 0; i < ids.length; i += 8) {
+      const chunk = await Promise.all(
+        ids.slice(i, i + 8).map((id) =>
+          bridge.getProgressForMedia(id).catch((e: unknown): ProgressEntry[] => {
+            onError?.('progress', e, id);
+            return [];
+          }),
+        ),
+      );
+      chunk.forEach(add);
+    }
+  }
+  return [...rows.values()];
+}
+
 /** Gathers everything worth syncing from the local bridge. `onError` hears of what could not be read. */
 export async function collectLocalSyncData(
-  onError?: (what: 'history' | 'repositories' | 'progress', err: unknown, mediaId?: string) => void,
+  onError?: OnUnread,
 ): Promise<Pick<SyncSnapshot, 'library' | 'progress' | 'externalRepos'>> {
   const bridge = rawApi();
-  const orEmpty =
-    <T>(what: 'history' | 'repositories' | 'progress', mediaId?: string) =>
-    (err: unknown): T[] => {
-      onError?.(what, err, mediaId);
-      return [];
-    };
-  const [library, history, externalRepos] = await Promise.all([
+  const [library, externalRepos] = await Promise.all([
     bridge.getLibrary(),
-    bridge.getHistory(1000).catch(orEmpty<ProgressEntry>('history')),
-    bridge.listExternalRepos().catch(orEmpty<ExternalRepoConfig>('repositories')),
+    bridge.listExternalRepos().catch((err: unknown): ExternalRepoConfig[] => {
+      onError?.('repositories', err);
+      return [];
+    }),
   ]);
-  // getHistory returns only the latest entry per title → expand per media.
-  const mediaIds = new Set<string>([...library.map((l) => l.mediaId), ...history.map((h) => h.mediaId)]);
-  const progress = new Map<string, ProgressEntry>();
-  const ids = [...mediaIds];
-  for (let i = 0; i < ids.length; i += 8) {
-    const chunk = await Promise.all(ids.slice(i, i + 8).map((id) => bridge.getProgressForMedia(id).catch(orEmpty<ProgressEntry>('progress', id))));
-    chunk.flat().forEach((p) => progress.set(progressKey(p), p));
-  }
-  history.forEach((h) => {
-    const k = progressKey(h);
-    if (!progress.has(k)) progress.set(k, h);
-  });
-  return { library, progress: [...progress.values()], externalRepos };
+  return { library, progress: await readAllProgress(library, onError), externalRepos };
 }
 
 export const fetchSnapshot = () => request<SyncSnapshot>('/api/sync/snapshot', { timeoutMs: 30_000 });

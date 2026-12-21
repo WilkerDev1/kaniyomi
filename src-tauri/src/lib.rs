@@ -52,7 +52,7 @@ use crate::ext_host::{EventSink, ExtHost, DEFAULT_TIMEOUT};
 use crate::host_guard::{ClearMode, Cooldown, CooldownReason, HostGuard, TrafficClass};
 use crate::models::{
     AnimeBridgeStatus, AppSettings, BackupCreateResult, BackupRestoreSummary, CategoryEntry, CustomExtensionRecord, ExternalRepoConfig,
-    ExternalRepoExtension, LibraryEntry, PingTarget, ProgressEntry, ProgressInput, SuwayomiStatus,
+    ExternalRepoExtension, LibraryEntry, PingTarget, ProgressEntry, ProgressInput, ProgressPage, SuwayomiStatus,
 };
 use crate::suwayomi::{is_suwayomi_source_id, SuwayomiClient};
 
@@ -1161,6 +1161,11 @@ async fn get_history(state: tauri::State<'_, AppState>, limit: Option<f64>) -> C
 }
 
 #[tauri::command]
+#[tauri::command]
+async fn get_progress_page(state: tauri::State<'_, AppState>, after: Option<i64>, limit: Option<i64>) -> CmdResult<ProgressPage> {
+    state.db.get_progress_page(after.unwrap_or(0), limit)
+}
+
 async fn get_progress_for_media(state: tauri::State<'_, AppState>, media_id: String) -> CmdResult<Vec<ProgressEntry>> {
     state.db.get_progress_for_media(&media_id)
 }
@@ -2381,6 +2386,7 @@ pub fn run() {
             create_category,
             update_category,
             delete_category,
+            get_progress_page,
             reorder_categories,
             restore_backup,
             create_backup,
