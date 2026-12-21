@@ -35,6 +35,7 @@ import {
   listed,
   losesMore,
   matchOf,
+  matchOfPlan,
   migrationFlagsStore,
   migrationPrefsStore,
   migrationRowStore,
@@ -960,7 +961,7 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
       return null;
     }
     if (migrationFlagsStore.get().progress && losesMore(plan, match)) {
-      patch(id, { busy: false, accepted: false, match: matchOf(match.source, match.item, match.score, plan.chapters, plan.progress) });
+      patch(id, { busy: false, accepted: false, match: matchOfPlan(plan, match) });
       return null;
     }
     return plan;

@@ -910,6 +910,12 @@ export function isIncluded(row: { subject: MigrationSubject; match: MatchResult 
 /** Whether, read again to migrate it, the match leaves more progress behind than the row said when it was accepted. */
 export const losesMore = (plan: Pick<MigrationPlan, 'mapping'>, match: MatchResult): boolean => missingOf(plan.mapping.coverage) > missingOf(match.coverage);
 
+/** The match as its plan found it. What it leaves behind is what the plan says: it may have asked the old source, which the search does not. */
+export const matchOfPlan = (plan: Pick<MigrationPlan, 'mapping' | 'chapters' | 'progress'>, { source, item, score }: MatchResult): MatchResult => ({
+  ...matchOf(source, item, score, plan.chapters, plan.progress),
+  coverage: plan.mapping.coverage,
+});
+
 /** Longest a chapter list read by the search is trusted when migrating. */
 const CHAPTERS_FRESH_MS = 10 * 60_000;
 

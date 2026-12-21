@@ -736,3 +736,18 @@ test('R2-2: storage full: none is saved, all stay and it is said', async () => {
   }
   assert.deepEqual(B.getBookmarks()['old::/m'], ['/c/1', '/c/2']);
 });
+
+test('matchOfPlan: a row sent back to review says what the plan found, so it can be accepted and then migrated (Codex)', () => {
+  const progress = [row({ itemUrl: '/old/2/3', itemName: 'Tomo 2 Capítulo 3', itemNumber: 3, completed: true })];
+  const chapters = range(1, 16).map(chapter);
+  const old = [1, 2].flatMap((v) => range(1, 8).map((n) => ({ ...chapter(n), url: `/old/${v}/${n}`, name: `Tomo ${v} Capítulo ${n}` })));
+  const match = M.matchOf({ id: 's', type: 'manga' } as Ext, { id: 's::/1', sourceId: 's', type: 'manga', url: '/1', title: 'X' }, 1, chapters, progress);
+  const plan = { chapters, progress, mapping: mapChapters(progress, chapters, { old, titles: ['X'] }) };
+  assert.equal(M.losesMore(plan, match), true);
+  const again = M.matchOfPlan(plan, match);
+  const subject = M.subjectFromMedia({ id: 'old::/m', sourceId: 'old', type: 'manga', url: '/m', title: 'X' });
+  assert.deepEqual(again.coverage, { covered: 0, total: 1 });
+  assert.equal(M.isIncluded({ subject, match: again }, true), false, 'the user has to look at it');
+  assert.equal(M.isIncluded({ subject, match: again, accepted: true }, true), true);
+  assert.equal(M.losesMore(plan, again), false, 'and then it goes on');
+});
