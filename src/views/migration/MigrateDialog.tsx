@@ -267,7 +267,7 @@ export function MigrateDialog({
                 </span>
               )}
             </p>
-            <LinearProgress value={pct} label={`${verb} «${subject.title}»`} />
+            <LinearProgress value={running.waiting ? undefined : pct} label={`${verb} «${subject.title}»`} />
           </div>
         ) : (
           <>

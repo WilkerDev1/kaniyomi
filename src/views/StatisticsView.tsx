@@ -8,6 +8,7 @@ import { useAsync } from '@/lib/hooks';
 import { formatCount } from '@/lib/format';
 import { formatBytes } from './DownloadsView';
 import { M3Error, M3Loading, M3MediaTabs, M3Screen, M3TopAppBar, useMediaTab, type SubScreenProps } from './HistoryView';
+import { useSourceLabel } from './migration/common';
 
 /** Rough average used to turn pages read into reading time. */
 const SECONDS_PER_PAGE = 12;
@@ -54,7 +55,8 @@ function computeStats(type: MediaType, library: LibraryEntry[], progress: Progre
 }
 
 export function StatisticsView({ active = true, onBack }: SubScreenProps) {
-  const { dataVersion, extensionById } = useApp();
+  const { dataVersion } = useApp();
+  const sourceLabel = useSourceLabel();
   const [tab, setTab] = useMediaTab();
   const data = useAsync(
     async () => {
@@ -127,7 +129,7 @@ export function StatisticsView({ active = true, onBack }: SubScreenProps) {
                 {stats.sources.slice(0, TOP_SOURCES).map(([id, count]) => (
                   <li key={id} className="flex flex-col gap-1.5">
                     <span className="flex items-baseline gap-3 text-[14px]">
-                      <span className="min-w-0 flex-1 truncate">{extensionById(id)?.name ?? id}</span>
+                      <span className="min-w-0 flex-1 truncate">{sourceLabel(id).name}</span>
                       <span className="text-[var(--md-on-surface-variant)] tabular-nums">{formatCount(count)}</span>
                     </span>
                     <span aria-hidden className="h-1 overflow-hidden rounded-full bg-[var(--md-surface-container-high)]">
