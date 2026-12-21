@@ -20,9 +20,9 @@ import org.robolectric.shadows.ShadowActivityManager
 class ProcessExitsTest {
     private val context: Context get() = RuntimeEnvironment.getApplication()
 
-    private fun ended(reason: Int, at: Long, importance: Int = 100) {
+    private fun ended(reason: Int, at: Long, importance: Int = 100, process: String = context.applicationInfo.processName) {
         val exit = ShadowActivityManager.ApplicationExitInfoBuilder.newBuilder()
-            .setReason(reason).setTimestamp(at).setImportance(importance).setStatus(9).setPss(512_000).setDescription("why")
+            .setProcessName(process).setReason(reason).setTimestamp(at).setImportance(importance).setStatus(9).setPss(512_000).setDescription("why")
             .build()
         shadowOf(context.getSystemService(ActivityManager::class.java)).addApplicationExitInfo(exit)
     }
@@ -44,6 +44,23 @@ class ProcessExitsTest {
         assertEquals(0, ProcessExits.takeNew(context).length())
         ended(ApplicationExitInfo.REASON_ANR, 4_000)
         assertEquals(listOf("anr"), ProcessExits.takeNew(context).reasons())
+    }
+
+    @Test
+    fun theHelperProcessesOfTheWebViewAreNotTheApp() {
+        assertEquals(0, ProcessExits.takeNew(context).length())
+        ended(ApplicationExitInfo.REASON_USER_REQUESTED, 1_000)
+        ended(ApplicationExitInfo.REASON_OTHER, 1_001, process = "com.google.android.webview:sandboxed_process0:org.chromium.content.app.SandboxedProcessService0:0")
+        ended(ApplicationExitInfo.REASON_SIGNALED, 1_002, process = "${context.packageName}:helper")
+        assertEquals(0, ProcessExits.takeNew(context).length())
+    }
+
+    @Test
+    fun theFirstTimeOnlyTakesNoteOfWhereToStart() {
+        repeat(6) { ended(ApplicationExitInfo.REASON_OTHER, 1_000L + it) }
+        assertEquals(0, ProcessExits.takeNew(context).length())
+        ended(ApplicationExitInfo.REASON_CRASH, 2_000)
+        assertEquals(listOf("crash"), ProcessExits.takeNew(context).reasons())
     }
 
     @Test

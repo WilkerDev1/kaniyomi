@@ -19,19 +19,28 @@ internal object ProcessExits {
     private const val MOST = 10
     private const val TRACE_CHARS = 3500
 
-    /** The ones that nobody asked for and were not returned before, oldest first, as `ProcessExit[]`. */
+    /**
+     * The ones that nobody asked for and were not returned before, oldest first, as `ProcessExit[]`.
+     *
+     * Android also keeps those of the WebView helper processes under this app's name: they end with it, also
+     * when the user closes it, and say nothing about the app. The first call only takes note of where to start.
+     */
     fun takeNew(context: Context): JSONArray {
         val out = JSONArray()
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return out
         val manager = context.getSystemService(ActivityManager::class.java) ?: return out
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val own = context.applicationInfo.processName
+        val exits = manager.getHistoricalProcessExitReasons(null, 0, 0).filter { it.processName == own }
+        val first = !prefs.contains(SEEN)
         val seen = prefs.getLong(SEEN, 0)
-        val new = manager.getHistoricalProcessExitReasons(null, 0, 0).filter { it.timestamp > seen }
+        val new = if (first) emptyList() else exits.filter { it.timestamp > seen }
         new.filter { nameOf(it.reason) != null }
             .sortedBy { it.timestamp }
             .takeLast(MOST)
             .forEach { out.put(describe(it)) }
-        new.maxOfOrNull { it.timestamp }?.let { prefs.edit().putLong(SEEN, it).apply() }
+        val last = exits.maxOfOrNull { it.timestamp } ?: 0
+        if (first || last > seen) prefs.edit().putLong(SEEN, last).apply()
         return out
     }
 
