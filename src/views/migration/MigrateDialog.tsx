@@ -68,7 +68,7 @@ function Check3({ checked, onChange, label, hint, disabled }: { checked: boolean
 /** How many bookmarks there are and, when some cannot go to the new title, why. */
 function bookmarksHint({ has, bookmarkMap, oldSourceFailed }: MigrationPlan): string {
   if (bookmarkMap.size >= has.bookmarks) return String(has.bookmarks);
-  return `Se pasan ${bookmarkMap.size} de ${has.bookmarks}: ${oldSourceFailed ? 'la fuente anterior no responde' : 'los demás no están en la nueva fuente'}`;
+  return `Se pasan ${bookmarkMap.size} de ${has.bookmarks}: ${oldSourceFailed ? 'no se puede consultar la fuente anterior' : 'los demás no están en la nueva fuente'}`;
 }
 
 /** Same footprint as the loaded body, so the dialog does not jump when the plan arrives. */

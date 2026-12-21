@@ -776,7 +776,7 @@ function bookmarkWarnings(plan: MigrationPlan, left: readonly string[], progress
   const chapter = plan.target.type === 'anime' ? ['su episodio no está', 'sus episodios no están'] : ['su capítulo no está', 'sus capítulos no están'];
   return [
     ...(unsaved ? [line(unsaved, 'no queda espacio en el almacenamiento')] : []),
-    ...(unknown ? [line(unknown, 'la fuente anterior no respondió')] : []),
+    ...(unknown ? [line(unknown, 'no se pudo consultar la fuente anterior')] : []),
     ...(missing ? [line(missing, `${chapter[missing === 1 ? 0 : 1]} en la nueva fuente`)] : []),
   ];
 }

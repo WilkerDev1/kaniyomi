@@ -1487,7 +1487,7 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
                   {run.index + 1} de {run.total}
                 </span>
               </p>
-              <LinearProgress value={run.index / run.total} label={run.mode === 'copy' ? 'Copiando títulos' : 'Migrando títulos'} />
+              <LinearProgress value={run.waiting ? undefined : run.index / run.total} label={run.mode === 'copy' ? 'Copiando títulos' : 'Migrando títulos'} />
               {run.waiting && (
                 <p role="status" className="text-[13px]">
                   {WAITING}

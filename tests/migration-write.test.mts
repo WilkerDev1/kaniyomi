@@ -667,7 +667,7 @@ test('R2-2: the old source does not answer: the bookmarks that cannot move are s
   assert.equal(plan.oldSourceFailed, true);
   const outcome = await M.applyMigration(plan, M.DEFAULT_FLAGS, 'migrate');
   assert.equal(outcome.bookmarks, 1);
-  assert.deepEqual(outcome.warnings, ['2 marcadores no se pasaron: la fuente anterior no respondió. Siguen en el título anterior']);
+  assert.deepEqual(outcome.warnings, ['2 marcadores no se pasaron: no se pudo consultar la fuente anterior. Siguen en el título anterior']);
   assert.equal(M.hasWarnings(outcome), true);
   assert.deepEqual(B.getBookmarks()['old::/m'], ['/c/2', '/c/3']);
   assert.deepEqual(B.getBookmarks()['new::/bm1'], ['/new/c/1']);

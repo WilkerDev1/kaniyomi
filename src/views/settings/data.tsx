@@ -146,7 +146,7 @@ export async function restoreFile(file: Blob, name: string, ctx: SettingsCtx): P
       file: name,
       rows: [
         ['Obras nuevas', formatCount(s.library)],
-        ['Capítulos con progreso', formatCount(s.progress)],
+        ['Capítulos o episodios con progreso', formatCount(s.progress)],
         ['Marcadores', formatCount(s.bookmarks)],
         ['Seguimientos', formatCount(s.trackers)],
         ['Repositorios', formatCount(s.repos)],
@@ -168,7 +168,7 @@ export async function restoreFile(file: Blob, name: string, ctx: SettingsCtx): P
       ['Mangas', formatCount(s.mangaCount)],
       ['Animes', formatCount(s.animeCount)],
       ['Categorías', formatCount(s.categoriesCount)],
-      ['Capítulos con progreso', formatCount(s.progressCount)],
+      [`${!s.animeCount ? 'Capítulos' : s.mangaCount ? 'Capítulos y episodios' : 'Episodios'} con progreso`, formatCount(s.progressCount)],
       ['Marcadores', formatCount(s.bookmarks)],
       ['Seguimientos', formatCount(s.trackers)],
       ['Repositorios', formatCount(s.reposCount)],
