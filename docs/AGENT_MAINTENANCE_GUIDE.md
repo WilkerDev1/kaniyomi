@@ -203,7 +203,8 @@ Para **añadir** una fuente integrada hay que tocar cuatro sitios: el archivo, s
    Lo leen `Cooldown::parse` en Rust y `parseCooldownError` en la interfaz.
 3. **El evento `kaniyomi:host-health`**, con la forma `HostHealthEvent` de [types.ts](../shared/types.ts). Rust lo emite y [bridge.js](../src-tauri/src/bridge.js) lo convierte en evento del DOM. Un evento que no esté en su lista `EVENTS` no llega a la interfaz.
 4. **Los mensajes del ext-host:** `syncHostCooldowns` hacia el proceso, `hostCooldown` y `hostCleared` desde él. Rust es el dueño de la lista, y aplicar la que envía no debe devolverla como novedad.
-5. **Lo que no pausa:** `404`, `5xx` sin `Retry-After`, un `403` simple en imágenes o vídeos, y la falta de conexión.
+5. **Los valores y las reglas** de [host-guard-vectors.json](../tests/host-guard-vectors.json): cuántas a la vez, cuánto dura cada pausa y el ritmo tras un aviso.
+6. **Lo que no pausa:** `404`, `5xx` sin `Retry-After`, un `403` simple en imágenes o vídeos, y la falta de conexión.
 
 ### 4.3 El control contra divergencias
 
@@ -211,11 +212,11 @@ Para **añadir** una fuente integrada hay que tocar cuatro sitios: el archivo, s
 
 La CI lo ejecuta en el trabajo `anime-bridge-check`. Para comprobarlo antes de subir nada: `cd sync-server/anime-bridge && ./gradlew test`.
 
-Entre Rust, TypeScript y Kotlin no hay un control automático equivalente. Hay [diferencias conocidas](HOST_GUARD_AND_RATE_LIMITING.md#7-diferencias-conocidas-entre-implementaciones). Si reduces una, o creas otra, actualiza esa tabla en el mismo cambio.
+Entre Rust, TypeScript y Kotlin, los tests de cada lenguaje leen los mismos casos de `tests/host-guard-vectors.json`: un valor cambiado en un solo sitio los hace fallar. Quedan algunas [diferencias conocidas](HOST_GUARD_AND_RATE_LIMITING.md#7-qué-es-igual-en-todas-las-implementaciones-y-qué-no). Si reduces una, o creas otra, actualiza esa tabla en el mismo cambio.
 
 ### 4.4 Cómo hacer un cambio de política
 
-1. Escribe el caso como test en **cada** entorno afectado, con relojes simulados o servidores locales. Nunca contra un sitio real.
+1. Añade el caso a `tests/host-guard-vectors.json` si cabe ahí; si no, escríbelo como test en **cada** entorno afectado. Siempre con relojes simulados o servidores locales. Nunca contra un sitio real.
 2. Cambia Rust y TypeScript, y después las dos copias de Kotlin.
 3. Comprueba la interfaz si cambian un motivo, un texto o un evento.
 4. Actualiza las tablas de [HOST_GUARD_AND_RATE_LIMITING.md](HOST_GUARD_AND_RATE_LIMITING.md).

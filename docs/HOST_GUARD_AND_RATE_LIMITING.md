@@ -48,7 +48,8 @@ La lógica está en [sourceHealth.ts](../src/lib/sourceHealth.ts). La función `
 | «Activa» | La última operación funcionó. |
 | «Con errores» | El sitio responde, pero algo falla: un `500` o un cambio en la web que rompe el parser. |
 | «En pausa · N min» | El host está en enfriamiento por exceso de peticiones. |
-| «Bloqueo Cloudflare» | El sitio pide una verificación que solo una persona debe resolver. |
+| «Protegida por su web» | El sitio pide una verificación desde la primera petición. Esperar no sirve (2.4). |
+| «Bloqueo Cloudflare» | Una fuente que funcionaba pide ahora una verificación que solo una persona debe resolver. |
 | «Restringida» | El sitio rechaza el acceso. |
 | «Sin conexión» | No se pudo llegar al sitio. |
 | «Sin datos todavía» | Nadie ha usado la fuente hace poco. No es un error. |
@@ -73,6 +74,18 @@ El botón de comprobar sigue existiendo, pero cuesta muy poco:
 - Se usan rutas ligeras cuando existen, como `https://api.mangadex.org/ping`.
 - Para las fuentes de Suwayomi se comprueba **solo el servidor Suwayomi**, nunca los sitios que hay detrás.
 - Un host en pausa no se comprueba: ya se sabe cómo está.
+
+### 2.4 Fuentes protegidas por su web
+
+Algunos sitios piden una verificación a todo el mundo desde la primera petición. Decir «vuelve en 10 min» sería falso: a los 10 min pedirían lo mismo. La interfaz recuerda esas fuentes y las trata aparte.
+
+- **Cuándo se marca.** Un desafío en una fuente que no ha funcionado desde que se abrió la app, o tres desafíos seguidos aunque funcionara antes. Un `429` o un bloqueo por código no la marcan.
+- **Qué cambia.** Se pregunta **la última** en la búsqueda global y en las migraciones, para que no retrase a las demás. Conserva su prioridad si tiene el título. La migración masiva no espera a que termine su pausa.
+- **Qué lee el usuario.** «Protegida por su web», sin minutos, con «Abrir en el navegador» y la opción de buscar en otra fuente.
+- **Cómo vuelve.** Una respuesta buena la devuelve a la normalidad en el acto, a ella y a las demás del mismo sitio. Si no, la marca caduca a las 24 h (`PROTECTED_TTL_MS`) desde el último desafío. «Limpiar enfriamiento de fuentes» borra todas.
+- **Reintentar pregunta siempre.** El botón termina la pausa del host y la petición sale en ese momento.
+
+La lista se guarda solo en ese dispositivo y no se sincroniza, porque otro dispositivo sale por otra dirección. Kaniyomi no intenta superar la verificación en ningún caso.
 
 ---
 
@@ -138,7 +151,7 @@ Los servidores de imágenes MD@Home (`*.mangadex.network`) son máquinas distint
 
 ### 4.1 Cuánto tráfico se permite
 
-Valores del núcleo Rust, por host:
+Valores por host, sin avisos recientes. Tras un aviso baja el ritmo (4.5):
 
 | Clase | Simultáneas | Inicios por segundo | Uso |
 |---|---|---|---|
@@ -198,30 +211,51 @@ stateDiagram-v2
 ```
 
 - **Una ráfaga es un solo aviso.** Si cinco peticiones en vuelo reciben un `429`, la pausa sube un escalón y no cinco. Si alguna respuesta pide esperar más, la pausa se alarga.
-- **Al vencer, pasa una sola petición.** Es el estado semiabierto: las demás esperan su resultado en vez de salir todas de golpe.
+- **Al vencer, pasa una sola petición.** Es el estado semiabierto: las demás esperan su resultado. Si va bien, salen espaciadas (4.5) y no todas de golpe.
 - **Los avisos se olvidan** con un éxito, o 6 h después de terminar la pausa (`STRIKE_MEMORY`).
 - **Las redirecciones también se vigilan.** `redirect_policy` se detiene antes de entrar en `/edge/challenge` o en un host en pausa.
 
-### 4.5 Persistencia y cambios de reloj
+### 4.5 Ritmo adaptable después de un aviso
+
+Un sitio que acaba de pedir calma no debería recibir enseguida el mismo ritmo que lo molestó. Cada aviso baja un escalón y las respuestas buenas lo recuperan. **Un sitio sin avisos no nota nada.**
+
+| Escalón | Entre documentos | Entre imágenes o descargas |
+|---|---|---|
+| 0 (normal) | 4 por segundo | Sin límite |
+| 1 | 500 ms | 125 ms |
+| 2 | 1 s | 250 ms |
+| 3 | 2 s | 500 ms |
+| 4 (el más lento) | 4 s | 1 s |
+
+- **Baja un escalón** con cada `429` o `503` con `Retry-After`. También con un desafío o un bloqueo, pero solo si el sitio había funcionado: a uno que rechaza a todos, ir más lento no le cambia nada.
+- **No baja** con tres `403` o `503` sin señales: suele ser un fallo de la web, no una queja por el ritmo.
+- **Sube un escalón** cada 20 documentos buenos (`RECOVER_AFTER`). Una imagen cuenta como un cuarto. Desde el más lento son 80 documentos.
+- **Tras cualquier pausa** se empieza al menos en el escalón 1, para que lo que esperaba no salga en ráfaga.
+- **Se olvida** a las 6 h de terminar la pausa, igual que los avisos.
+- **El vídeo nunca se frena**, porque se cortaría.
+
+Por qué esos valores: el primer escalón es la mitad del ritmo normal, suficiente para la mayoría de límites por minuto, y cada uno dobla la espera. El último, 15 documentos por minuto, sigue permitiendo abrir una ficha o un capítulo. Las imágenes van 4 veces más rápido porque un capítulo son decenas y suelen salir de una caché.
+
+### 4.6 Persistencia y cambios de reloj
 
 Las pausas de más de 1 min (`PERSIST_OVER`), o de hosts reincidentes, se guardan en `host-cooldowns.json`. Cerrar y abrir la app no es una forma de saltarse la espera.
 
 Como el plazo es una hora del reloj, un cambio de hora podría estropearlo. `fix_clock` conserva la duración prevista si el reloj retrocede, y ninguna pausa puede terminar más allá de 6 h desde ahora. Así, un reloj mal puesto no bloquea un sitio durante meses.
 
-### 4.6 Los dos botones
+### 4.7 Los dos botones
 
 | | «Reintentar ahora» | «Limpiar enfriamiento de fuentes» |
 |---|---|---|
 | **Dónde** | Tarjeta de la fuente en pausa | Ajustes → Avanzado |
 | **Modo** | `trial` | `reset` |
 | **Alcance** | Ese host | Todos |
-| **Qué hace** | Termina la espera y deja pasar **una** prueba. Recuerda los avisos. | Olvida pausas y avisos. Pide confirmación. |
+| **Qué hace** | Termina la espera y deja pasar **una** prueba. Recuerda los avisos. | Olvida pausas, avisos, ritmo y fuentes protegidas. Pide confirmación. |
 | **Si el sitio sigue bloqueando** | La pausa siguiente es más larga | Empieza otra vez por el primer escalón |
 | **Cuándo usarlo** | Casi siempre | Al cambiar de red o de IP, cuando el historial ya no vale |
 
 Ambos usan el comando `clear_host_cooldown`. Junto al primero está **«Abrir en el navegador»**, para que el usuario visite el sitio por su cuenta. Kaniyomi no copia cookies ni sesiones de ese navegador. Para cambiar de fuente está **Explorar → Migrar**.
 
-### 4.7 Servidores propios y red local
+### 4.8 Servidores propios y red local
 
 Tu Jellyfin, Kavita o Suwayomi no necesita que lo protejan de ti. No se regulan:
 
@@ -284,21 +318,32 @@ El coste es que Kaniyomi puede ser más lento cuando toda la biblioteca vive en 
 
 ---
 
-## 7. Diferencias conocidas entre implementaciones
+## 7. Qué es igual en todas las implementaciones y qué no
 
-Kotlin no es una traducción exacta de Rust. Estas diferencias existen hoy; tenlas en cuenta al depurar y no des por hecho que un valor de una tabla anterior vale en Android o en `anime-bridge`.
+Las cuatro implementaciones siguen las mismas reglas. Lo comprueban unos vectores comunes, [host-guard-vectors.json](../tests/host-guard-vectors.json): cada lenguaje lee ese archivo en sus tests y tiene que dar el mismo resultado.
 
-| Tema | Rust y ext-host | Kotlin (APK y `anime-bridge`) |
-|---|---|---|
-| Documentos simultáneos por host | 3 | 5 |
-| Memoria de avisos | 6 h | 24 h |
-| `403` o `503` sin señales de Cloudflare | Pausa tras 3 en un minuto | Se ignora |
-| `403` o `503` HTML con `Server: cloudflare`, sin más señales | Pausa tras 3 en un minuto | Se trata como un desafío; un JSON o una imagen se ignoran |
-| Al vencer la pausa | Pasa una sola prueba | Se reabre para todos; la prueba única solo se aplica con «Reintentar ahora» |
-| Presupuesto de `/at-home/server` | 30 por minuto | No tiene |
-| `Retry-After` y `X-RateLimit-Retry-After` a la vez | Gana la más larga | Gana la primera |
-| `Retry-After` en un desafío o bloqueo | Se usa si alarga la pausa | Se ignora |
-| Servidor propio con dominio público | Exento si es el Suwayomi configurado | Solo se reconocen nombres e IP locales |
+| Igual en Rust, ext-host, APK y `anime-bridge` | Valor |
+|---|---|
+| Documentos por host | 3 a la vez y 4 por segundo |
+| Al vencer una pausa | Pasa una sola prueba; el resto espera su resultado y sale poco a poco |
+| Ritmo adaptable tras un aviso (4.5) | Mismos escalones, misma recuperación y mismo olvido |
+| Memoria de avisos | 6 h desde el final de la pausa |
+| Escalas y límites de las pausas | Las de 4.2, siempre entre 5 s y 6 h |
+| `403` o `503` sin señales, aunque lleve `Server: cloudflare` | Pausa tras 3 en un minuto, solo en documentos |
+| `Retry-After` y `X-RateLimit-Retry-After` a la vez | Gana la más larga |
+| `Retry-After` en un desafío o bloqueo | Se usa si alarga la pausa |
+| Presupuesto de `/at-home/server` | 30 por minuto, esperado fuera de los turnos |
+
+Quedan estas diferencias. No cambian lo que recibe un sitio en el uso normal, pero conviene conocerlas al depurar:
+
+| Tema | Rust | ext-host | Kotlin (APK y `anime-bridge`) |
+|---|---|---|---|
+| Servidor propio con dominio público | Exento si es el Suwayomi configurado | Igual que Rust | Solo reconoce nombres e IP locales |
+| Clases de tráfico | Todas las de 4.1 | Documento y vídeo: no pide imágenes | Documento, imagen y vídeo |
+| «Limpiar enfriamiento de fuentes» | Olvida pausas, avisos y ritmo | Olvida pausas y avisos; el ritmo se recupera con respuestas buenas o en 6 h | Igual que Rust |
+| Espera del presupuesto de `/at-home/server` | Sin tope propio | Sin tope propio | Dentro de los 2 min que OkHttp da a cada llamada |
+
+El ritmo en sí no se guarda en disco. Al reabrir la app se deduce de los avisos de las pausas guardadas.
 
 ---
 
@@ -308,7 +353,8 @@ Kotlin no es una traducción exacta de Rust. Estas diferencias existen hoy; tenl
 |---|---|---|
 | «En pausa · N min» en varias fuentes a la vez | Comparten host | Esperar. Es el comportamiento correcto. |
 | La pausa es más larga cada vez | El sitio sigue bloqueando cada prueba | Dejar de reintentar y abrir el sitio en el navegador |
-| «Bloqueo Cloudflare» permanente | El sitio exige verificación a todos los clientes | Migrar los títulos a otra fuente |
+| «Protegida por su web» | El sitio exige verificación a todos los clientes | Usar el sitio en el navegador o migrar los títulos a otra fuente |
+| Un sitio va lento, pero no está en pausa | Avisó hace poco y se está recuperando (4.5) | Nada: vuelve solo. No hay que subir los límites. |
 | Todo aparece «Sin conexión» | Red del dispositivo, DNS o VPN | Revisar la red. No hace falta limpiar nada. |
 | Las imágenes dan `403` y la fuente está «Activa» | Falta el `Referer` | Corregir la extensión, no HostGuard |
 | `429` al usar `anime-bridge` con un solo usuario conectado | La IP del servidor es compartida, o la pausa viene de antes | Mirar `X-Kaniyomi-Cooldown` en la respuesta |
@@ -319,6 +365,8 @@ Los tests que fijan este comportamiento no salen a internet:
 npx tsx tests/host-guard.test.mts
 npx tsx tests/source-health.test.mts
 KANIYOMI_OFFLINE=1 cargo test --manifest-path src-tauri/Cargo.toml host_guard
+(cd src-tauri/android-plugin/android && gradle -Pandroid.useAndroidX=true :testDebugUnitTest)
+(cd sync-server/anime-bridge && ./gradlew test)
 ```
 
 ---

@@ -141,7 +141,7 @@ Guarda una copia cifrada y sin conexión de `/home/<usuario>/.config/kaniyomi-si
 ### Windows: aviso de SmartScreen
 - Como los binarios se firman con Ed25519/GPG (sin certificado comercial Authenticode de pago), Windows SmartScreen puede mostrar *"Windows protegió su PC"*. Pulsa **Más información → Ejecutar de todas formas**.
 
-### Una fuente aparece «En pausa» o con «Bloqueo Cloudflare»
+### Una fuente aparece «En pausa», «Protegida por su web» o con «Bloqueo Cloudflare»
 - Es el comportamiento previsto: el sitio ha pedido calma o exige una verificación, y Kaniyomi deja de insistir. Espera, abre el sitio en el navegador o cambia de fuente en **Explorar → Migrar**.
 - En `anime-bridge`, todos los usuarios salen por la IP del servidor, así que una pausa afecta a todos. La respuesta `429` indica la espera en `Retry-After`.
 - Más detalles en [HostGuard: diagnóstico rápido](HOST_GUARD_AND_RATE_LIMITING.md#8-diagnóstico-rápido).
