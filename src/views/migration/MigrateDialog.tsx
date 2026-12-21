@@ -1,7 +1,7 @@
 /**
  * «Seleccionar datos para incluir» (Aniyomi / Mihon `MigrateDialog`), with what Kaniyomi knows
- * before writing anything: how many chapters the new source has and how much of the progress
- * finds its place there.
+ * before writing anything: how many chapters the new source has and how much of what was
+ * read is there.
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Eye, ListX, TriangleAlert } from 'lucide-react';
@@ -13,12 +13,15 @@ import {
   CONFIDENT_MATCH,
   SAME_TITLE,
   applyMigration,
+  countChapters,
   describeOutcome,
   errorMessage,
   hasWarnings,
   migrationFlagsStore,
+  missingOf,
   planMigration,
   previewFromMigration,
+  readItems,
   titleSimilarity,
   useMigrationStore,
   type MigrationFlags,
@@ -31,10 +34,7 @@ import { Cover } from '@/components/Cover';
 import { m3Ripple } from '@/components/m3';
 import { Skeleton } from '@/components/ui';
 import { CooldownCard, M3Button, M3Dialog, langName } from '../ExtensionsView';
-import { LinearProgress, Notice, doneWord, itemsNoun, recordMigrated, reducedMotionNow } from './common';
-
-/** How long «Migrado» stays before the new title opens. */
-const SUCCESS_MS = 750;
+import { LinearProgress, Notice, doneWord, itemsNoun, recordMigrated } from './common';
 
 function Check3({ checked, onChange, label, hint, disabled }: { checked: boolean; onChange: (v: boolean) => void; label: string; hint?: string; disabled?: boolean }) {
   return (
@@ -155,10 +155,10 @@ export function MigrateDialog({
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [running, setRunning] = useState<{ mode: MigrationMode; done: number; total: number } | null>(null);
+  /** Done with warnings: it stays open until they are read. */
   const [finished, setFinished] = useState<MigrationOutcome | null>(null);
   const abort = useRef<AbortController | null>(null);
   const progressRef = useRef<HTMLDivElement>(null);
-  const doneTimer = useRef<number | undefined>(undefined);
   const same = item.id === subject.mediaId;
   const paused = extensionHealth[source.id]?.status === 'cooldown';
   /** Manga or anime: the extension says it for sure (a title's details may not). */
@@ -179,8 +179,6 @@ export function MigrateDialog({
     return () => ctrl.abort();
   }, [subject, item, same, attempt]);
 
-  useEffect(() => () => window.clearTimeout(doneTimer.current), []);
-
   // The buttons that had focus are replaced by the progress: keep focus inside the dialog.
   useEffect(() => {
     if (running || finished) progressRef.current?.focus({ preventScroll: true });
@@ -193,25 +191,21 @@ export function MigrateDialog({
 
   const summary = useMemo(() => {
     if (!plan) return null;
-    const { mapping, progress, chapters } = plan;
+    const { mapping, chapters } = plan;
+    const { covered, total } = mapping.coverage;
     const lines: string[] = [];
-    const latest = mapping.lastRead >= 0 ? ` · ${doneWord(kind)} hasta el ${mapping.lastRead}` : '';
-    lines.push(`${chapters.length} ${itemsNoun(kind, chapters.length)}${latest}`);
-    if (progress.length) {
-      lines.push(`Progreso: ${mapping.matched} de ${progress.length} ${mapping.matched === 1 ? 'encuentra' : 'encuentran'} su sitio`);
-    }
-    if (mapping.inferred) {
-      const n = mapping.inferred;
-      lines.push(
-        n === 1
-          ? `Se marcará como ${doneWord(kind)} 1 ${itemsNoun(kind, 1)} anterior que no estaba en tu historial`
-          : `Se marcarán como ${doneWord(kind, n)} ${n} ${itemsNoun(kind, n)} anteriores que no estaban en tu historial`,
-      );
-    }
+    const count = countChapters(chapters);
+    lines.push(`${count} ${itemsNoun(kind, count)}${mapping.lastRead >= 0 ? ` · ${doneWord(kind)} hasta el ${mapping.lastRead}` : ''}`);
+    if (total && covered === total) lines.push(total === 1 ? `Tu ${itemsNoun(kind, 1)} ${doneWord(kind)} está aquí` : `Tus ${readItems(kind, total)} están aquí`);
+    else if (total) lines.push(`${covered} de ${readItems(kind, total)} ${covered === 1 ? 'está' : 'están'} aquí`);
+    // Several uploads of one chapter are one chapter.
+    const n = countChapters(mapping.moves.filter((m) => !m.from).map((m) => m.to));
+    if (n) lines.push(n === 1 ? `También se marca como ${doneWord(kind)} 1 ${itemsNoun(kind, 1)} anterior` : `También se marcan como ${doneWord(kind, n)} ${n} ${itemsNoun(kind, n)} anteriores`);
     return lines;
   }, [plan, kind]);
 
-  const unmatched = plan?.mapping.unmatched.length ?? 0;
+  /** Chapters with progress that the new title does not have. */
+  const missing = plan ? missingOf(plan.mapping.coverage) : 0;
 
   const run = async (mode: MigrationMode) => {
     if (!plan) return;
@@ -219,12 +213,11 @@ export function MigrateDialog({
     try {
       const outcome = await applyMigration(plan, flags, mode, (done, total) => setRunning({ mode, done, total }));
       await recordMigrated([{ outcome, chapters: plan.chapters }]);
-      setFinished(outcome);
       // With warnings it stays open (no toast: they are read here) and «Continuar» opens the new title.
-      if (!hasWarnings(outcome)) {
+      if (hasWarnings(outcome)) setFinished(outcome);
+      else {
         toast(describeOutcome(outcome, source.name), 'success');
-        // A short «Migrado» with its check before the new title opens.
-        doneTimer.current = window.setTimeout(() => onDone(outcome), reducedMotionNow() ? 300 : SUCCESS_MS);
+        onDone(outcome);
       }
     } catch (err) {
       toast(
@@ -239,10 +232,9 @@ export function MigrateDialog({
     }
   };
 
-  const warned = finished !== null && hasWarnings(finished);
   const close = () => {
-    if (warned && finished) onDone(finished);
-    else if (!running && !finished) onClose();
+    if (finished) onDone(finished);
+    else if (!running) onClose();
   };
 
   const verb = running?.mode === 'copy' ? 'Copiando' : 'Migrando';
@@ -252,16 +244,12 @@ export function MigrateDialog({
     <M3Dialog
       open={!hidden}
       onClose={close}
-      title={finished ? `${finished.mode === 'copy' ? 'Copiado' : 'Migrado'}${warned ? ' con avisos' : ''}` : 'Seleccionar datos para incluir'}
+      title={finished ? `${finished.mode === 'copy' ? 'Copiado' : 'Migrado'} con avisos` : 'Seleccionar datos para incluir'}
       actions={
         finished ? (
-          warned ? (
-            <M3Button variant="filled" onClick={() => onDone(finished)} label={`Continuar y abrir «${finished.target.title}»`}>
-              Continuar
-            </M3Button>
-          ) : (
-            <span />
-          )
+          <M3Button variant="filled" onClick={() => onDone(finished)} label={`Continuar y abrir «${finished.target.title}»`}>
+            Continuar
+          </M3Button>
         ) : running ? (
           <div ref={progressRef} tabIndex={-1} className="flex w-full flex-col gap-2 px-2 pb-1 outline-none">
             <p role="status" aria-live="polite" className="flex items-center justify-between text-[14px] text-(--md-on-surface-variant) tabular-nums">
@@ -284,31 +272,17 @@ export function MigrateDialog({
         )
       }
     >
-      {finished && warned ? (
+      {finished ? (
         <div ref={progressRef} tabIndex={-1} className="flex flex-col gap-3 pb-2 outline-none">
           <p className="text-[15px] text-(--md-on-surface)">
             «{finished.target.title}» ya está en {source.name}
             {finished.mode === 'migrate' && !finished.oldRemoved ? ', pero el título anterior sigue en tu biblioteca.' : '.'}
           </p>
-          <Notice tone="warning" title={finished.warnings.length === 1 ? 'Algo no salió del todo bien' : `${finished.warnings.length} cosas no salieron del todo bien`}>
-            <ul className="flex list-disc flex-col gap-1 pl-4">
-              {finished.warnings.map((w) => (
-                <li key={w} className="break-words">
-                  {w}
-                </li>
-              ))}
-            </ul>
-          </Notice>
-        </div>
-      ) : finished ? (
-        <div ref={progressRef} tabIndex={-1} role="status" className="flex flex-col items-center gap-3 pt-2 pb-4 text-center outline-none">
-          <span className="m3-pop flex size-16 items-center justify-center rounded-full bg-(--md-primary) text-(--md-on-primary)">
-            <Check size={34} strokeWidth={3} className="m3-pop [animation-delay:120ms]" aria-hidden />
-          </span>
-          <p className="text-[16px] text-(--md-on-surface)">
-            «{finished.target.title}» ya está en {source.name}
-          </p>
-          <p className="text-[13px]">Abriendo…</p>
+          {finished.warnings.map((w) => (
+            <Notice key={w} tone="warning">
+              {w.replace(/\.?$/, '.')}
+            </Notice>
+          ))}
         </div>
       ) : (
         <>
@@ -369,14 +343,14 @@ export function MigrateDialog({
               </ul>
               {plan.chapters.length === 0 && (
                 <Notice tone="error" title={`${source.name} no lista ${noun} de este título`} className="mb-2">
-                  Puedes migrarlo igualmente, pero el progreso no tendrá dónde ir.
+                  {missing > 0 && 'Si migras, tu progreso solo queda en el Historial.'}
                 </Notice>
               )}
               <div className="-mx-2 flex flex-col">
                 <Check3
                   checked={flags.progress}
                   onChange={(v) => set({ progress: v })}
-                  label={kind === 'anime' ? 'Episodios y progreso' : 'Capítulos y progreso'}
+                  label="Progreso"
                   hint={plan.progress.length ? (kind === 'anime' ? 'Con el minuto donde lo dejaste' : 'Con la página donde lo dejaste') : 'No hay progreso guardado'}
                   disabled={!plan.progress.length}
                 />
@@ -399,9 +373,9 @@ export function MigrateDialog({
                   />
                 )}
               </div>
-              {flags.progress && unmatched > 0 && (
+              {flags.progress && missing > 0 && plan.chapters.length > 0 && (
                 <Notice tone="warning" icon={ListX} className="mt-2">
-                  {unmatched} {itemsNoun(kind, unmatched)} con progreso no {unmatched === 1 ? 'está' : 'están'} en {source.name}. Su progreso se queda en el título anterior.
+                  {readItems(kind, missing)} no {missing === 1 ? 'está' : 'están'} en {source.name}. Si migras, su progreso solo queda en el Historial.
                 </Notice>
               )}
               <p className="pt-3 text-[12.5px] leading-snug">Migrar sustituye el título. Copiar conserva los dos.</p>

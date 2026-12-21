@@ -3,7 +3,8 @@
  *
  *   plan  → reads the new title, its chapters and what the old one has (nothing is written).
  *   apply → writes the new title first and removes the old one last, so a failure never loses it.
- *   match → the smart search of mass migration: finds the title in the sources by priority.
+ *   match → the smart search of mass migration: finds the title in the sources by priority, and
+ *           checks that what was read is there.
  *
  * What it carries, each behind a flag the user can turn off: reading / watching progress (with the
  * page or second, not only «read»), bookmarks, category, tracker links. The date it was added and
@@ -18,9 +19,23 @@ import { copyChapterBookmarks, getBookmarks, removeChapterBookmarks } from '@/li
 import { hostGate, sourceHealth } from '@/lib/sourceHealth';
 import { queuePendingOp } from '@/lib/syncResolver';
 import { bindingsFor, copyTrackerBindings, removeTrackerBindings } from '@/lib/trackerStore';
-import { CONFIDENT_MATCH, MIN_MATCH, latestNumber, mapChapterUrls, mapChapters, smartQueries, titleSimilarity, type ChapterMapping } from '@/lib/migrationMatch';
+import {
+  CONFIDENT_MATCH,
+  GOOD_COVERAGE,
+  MIN_MATCH,
+  chaptersLeftBehind,
+  countChapters,
+  coverageRatio,
+  latestNumber,
+  mapChapterUrls,
+  mapChapters,
+  smartQueries,
+  titleSimilarity,
+  type ChapterMapping,
+  type Coverage,
+} from '@/lib/migrationMatch';
 
-export { CONFIDENT_MATCH, MIN_MATCH, SAME_TITLE, findDuplicates, hasNewChapters, titleSimilarity, latestNumber } from '@/lib/migrationMatch';
+export { CONFIDENT_MATCH, MIN_MATCH, SAME_TITLE, countChapters, findDuplicates, hasNewChapters, titleSimilarity, latestNumber, type Coverage } from '@/lib/migrationMatch';
 
 /* ═════════════════════ Small persisted stores ═════════════════════ */
 
@@ -390,6 +405,8 @@ export interface MigrationOutcome {
   mode: MigrationMode;
   /** Chapters of the new title whose progress this migration wrote, inferred ones included. */
   written: number;
+  /** The same counting each chapter once, however many uploads of it the new source lists. */
+  writtenChapters: number;
   /** Old progress rows now represented in the new title (written, or already there and as far). */
   carried: number;
   /** Saved rows that found their chapter in the new source (duplicates included; see `written`). */
@@ -398,6 +415,12 @@ export interface MigrationOutcome {
   inferred: number;
   /** Saved rows without a counterpart: they stay with the old title. */
   unmatched: number;
+  /**
+   * Saved chapters the new title does not stand for (each counted once), whatever the reason: not in
+   * the new source, or it already had other progress there. Their rows are never deleted: once the old
+   * title leaves the library, only Historial shows them. A migration with any has a warning.
+   */
+  leftBehind: number;
   bookmarks: number;
   trackers: number;
   /**
@@ -486,6 +509,8 @@ async function writeMigration(plan: MigrationPlan, flags: MigrationFlags, mode: 
 
   /** Old progress rows now represented in the new title. */
   const carried = new Set<string>();
+  /** Chapter of the new title → its row after carrying, to judge the other uploads of the same chapter. */
+  const now = new Map<string, ProgressEntry>();
   const writtenTo = new Set<string>();
   // Carried rows keep the date they were read, so History does not show them as read today. Inferred
   // ones go just before the oldest real row: never the latest of the title.
@@ -512,6 +537,7 @@ async function writeMigration(plan: MigrationPlan, flags: MigrationFlags, mode: 
       { notAfter: plan.plannedAt, sourceUpdatedAt: move.from?.updatedAt, at: move.from ? move.from.updatedAt : inferredAt },
     );
     if (result.written) writtenTo.add(move.to.url);
+    now.set(move.to.url, result.entry);
     if (move.from && carriesProgress(move.from, result.entry)) carried.add(move.from.itemUrl);
     step();
   }
@@ -561,14 +587,30 @@ async function writeMigration(plan: MigrationPlan, flags: MigrationFlags, mode: 
   }
   step();
 
+  // Two uploads of one chapter share a row in the new title: both are represented by it.
+  const represented = new Set(
+    plan.progress.filter((p) => carriesProgress(p, now.get(mapping.urlMap.get(p.itemUrl) ?? ''))).map((p) => p.itemUrl),
+  );
+  const left = chaptersLeftBehind(plan.progress, represented);
+  // Copying keeps the old title with its progress, and turning «Progreso» off is asking for this.
+  if (mode === 'migrate' && flags.progress && left.length) {
+    const missing = left.filter((p) => !mapping.urlMap.has(p.itemUrl)).length;
+    const where = oldRemoved ? 'solo queda en el Historial' : 'sigue en el título anterior';
+    if (missing) warnings.push(`${readItems(target.type, missing)} no ${missing === 1 ? 'está' : 'están'} en la nueva fuente. Su progreso ${where}`);
+    const refused = left.length - missing;
+    if (refused) warnings.push(`${readItems(target.type, refused)} ya ${refused === 1 ? 'tenía' : 'tenían'} otro progreso en el nuevo título. El anterior ${where}`);
+  }
+
   return {
     target,
     mode,
     written: writtenTo.size,
+    writtenChapters: countChapters(plan.chapters.filter((ch) => writtenTo.has(ch.url))),
     carried: carried.size,
     matched: flags.progress ? mapping.matched : 0,
     inferred: flags.progress ? mapping.inferred : 0,
     unmatched: flags.progress ? mapping.unmatched.length : plan.progress.length,
+    leftBehind: left.length,
     bookmarks: movedBookmarks.length,
     trackers: movedTrackers.length,
     oldRemoved,
@@ -601,18 +643,26 @@ export function countItems(type: MediaType, n: number): string {
   return `${n} ${type === 'anime' ? (n === 1 ? 'episodio' : 'episodios') : n === 1 ? 'capítulo' : 'capítulos'}`;
 }
 
+/** «1 capítulo leído», «3 episodios vistos». */
+export function readItems(type: MediaType, n: number): string {
+  return `${countItems(type, n)} ${type === 'anime' ? (n === 1 ? 'visto' : 'vistos') : n === 1 ? 'leído' : 'leídos'}`;
+}
+
 /** Whether the outcome needs a second look: a warning, or a migration that left the old title in place. */
 export function hasWarnings(o: Pick<MigrationOutcome, 'mode' | 'oldRemoved' | 'warnings'>): boolean {
   return o.warnings.length > 0 || (o.mode === 'migrate' && !o.oldRemoved);
 }
 
+/** «a, b y c». */
+export const listed = (parts: readonly string[]): string => (parts.length < 2 ? (parts[0] ?? '') : `${parts.slice(0, -1).join(', ')} y ${parts[parts.length - 1]}`);
+
 /** One line for a toast. */
 export function describeOutcome(o: MigrationOutcome, sourceName: string): string {
   const parts: string[] = [];
-  if (o.written) parts.push(`${countItems(o.target.type, o.written)} con progreso`);
+  if (o.writtenChapters) parts.push(`el progreso de ${countItems(o.target.type, o.writtenChapters)}`);
   if (o.trackers) parts.push(o.trackers === 1 ? '1 tracker' : `${o.trackers} trackers`);
   if (o.bookmarks) parts.push(o.bookmarks === 1 ? '1 marcador' : `${o.bookmarks} marcadores`);
-  const carriedWith = parts.length ? ` con ${parts.join(', ')}` : '';
+  const carriedWith = parts.length ? ` con ${listed(parts)}` : '';
   const warning = o.warnings.length ? `. ${o.warnings.join('. ')}` : '';
   if (o.mode === 'migrate' && !o.oldRemoved) {
     // The new title was added, but the old one is still there: say so instead of «migrado».
@@ -628,9 +678,58 @@ export interface MatchResult {
   item: MediaItem;
   score: number;
   chapters: ChapterOrEpisode[];
+  /** When `chapters` was read: an old list is read again before migrating (see `freshChapters`). */
+  readAt: number;
+  /** Different chapters in `chapters` (uploads of the same one count once). */
+  count: number;
   /** Highest chapter number of `chapters`, or -1. */
   latest: number;
+  /** How much of the saved progress has its chapter here. */
+  coverage: Coverage;
 }
+
+/** What is known of a result once its chapters are read. */
+export function matchOf(source: ExtensionMeta, item: MediaItem, score: number, chapters: ChapterOrEpisode[], progress: readonly ProgressEntry[]): MatchResult {
+  return {
+    source,
+    item: { ...item, type: item.type ?? source.type },
+    score,
+    chapters,
+    readAt: Date.now(),
+    count: countChapters(chapters),
+    latest: latestNumber(chapters),
+    coverage: mapChapters(progress, chapters).coverage,
+  };
+}
+
+/** Saved chapters a migration would leave behind. */
+export const missingOf = (c: Coverage): number => c.total - c.covered;
+
+/**
+ * Why a row of mass migration is not migrated until the user includes it, or null when nothing is wrong: part of what
+ * was read is not in the new source, or the title may be another work. With «Progreso» off nothing
+ * read was going to be carried, so only the title counts.
+ */
+export function reviewReason({ subject, match }: { subject: MigrationSubject; match: MatchResult | null }, carriesProgress: boolean): string | null {
+  if (!match) return null;
+  const { covered, total } = match.coverage;
+  if (carriesProgress && covered < total) return `${covered} de ${readItems(subject.type, total)} ${covered === 1 ? 'está' : 'están'} aquí`;
+  return match.score < CONFIDENT_MATCH ? 'El título no coincide del todo' : null;
+}
+
+/** Whether «Migrar» and «Copiar» take the row: it has a match, and nothing to review or the user accepted it. */
+export function isIncluded(row: { subject: MigrationSubject; match: MatchResult | null; accepted?: boolean }, carriesProgress: boolean): boolean {
+  return row.match !== null && (Boolean(row.accepted) || reviewReason(row, carriesProgress) === null);
+}
+
+/** Whether, read again to migrate it, the match leaves more progress behind than the row said when it was accepted. */
+export const losesMore = (plan: Pick<MigrationPlan, 'mapping'>, match: MatchResult): boolean => missingOf(plan.mapping.coverage) > missingOf(match.coverage);
+
+/** Longest a chapter list read by the search is trusted when migrating. */
+const CHAPTERS_FRESH_MS = 10 * 60_000;
+
+/** The chapters of the match for `planMigration`, or undefined when they are old and must be read again. */
+export const freshChapters = (match: MatchResult, now = Date.now()): ChapterOrEpisode[] | undefined => (now - match.readAt < CHAPTERS_FRESH_MS ? match.chapters : undefined);
 
 export interface MatchOptions {
   deep: boolean;
@@ -669,57 +768,98 @@ async function bestInSource(subject: MigrationSubject, source: ExtensionMeta, op
   return ranked();
 }
 
-async function withChapters(source: ExtensionMeta, found: { item: MediaItem; score: number }, signal?: AbortSignal): Promise<MatchResult | null> {
+interface Candidate {
+  source: ExtensionMeta;
+  /** Position of its source in the priority order. */
+  rank: number;
+  item: MediaItem;
+  score: number;
+}
+
+type Ranked = MatchResult & { rank: number };
+
+async function readCandidate(c: Candidate, progress: readonly ProgressEntry[], signal?: AbortSignal): Promise<Ranked | null> {
+  if (signal?.aborted) return null;
   try {
-    const chapters = await gated(source.id, () => api().getChaptersOrEpisodes(source.id, found.item.url), signal);
+    const chapters = await gated(c.source.id, () => api().getChaptersOrEpisodes(c.source.id, c.item.url), signal);
     // A match without chapters cannot carry any progress (Mihon drops it too).
-    if (!chapters.length) return null;
-    return { source, item: { ...found.item, type: found.item.type ?? source.type }, score: found.score, chapters, latest: latestNumber(chapters) };
+    return chapters.length ? { ...matchOf(c.source, c.item, c.score, chapters, progress), rank: c.rank } : null;
   } catch {
     return null;
   }
 }
 
-/** The best candidate of a source that has chapters: an empty first one does not hide the next. */
-async function matchInSource(subject: MigrationSubject, source: ExtensionMeta, opts: MatchOptions): Promise<MatchResult | null> {
-  for (const candidate of await bestInSource(subject, source, opts)) {
-    if (opts.signal?.aborted) return null;
-    const match = await withChapters(source, candidate, opts.signal);
-    if (match) return match;
+const isGood = (m: MatchResult) => coverageRatio(m.coverage) >= GOOD_COVERAGE;
+/** Most of the progress first, then the more alike title, then priority. */
+const byCoverage = (a: Ranked, b: Ranked) => coverageRatio(b.coverage) - coverageRatio(a.coverage) || b.score - a.score || a.rank - b.rank;
+
+/**
+ * Reads the chapters of the confident results of one source, best title first, until one covers what
+ * was read. An empty or incomplete first one does not hide the next. The doubtful ones are left for later: they
+ * only matter, and are only worth a request, when no source has a confident title.
+ */
+async function searchSource(subject: MigrationSubject, source: ExtensionMeta, rank: number, progress: readonly ProgressEntry[], opts: MatchOptions): Promise<{ confident: Ranked[]; doubtful: Candidate[] }> {
+  const candidates = (await bestInSource(subject, source, opts)).map((c) => ({ ...c, source, rank }));
+  const confident: Ranked[] = [];
+  for (const c of candidates.filter((x) => x.score >= CONFIDENT_MATCH)) {
+    const match = await readCandidate(c, progress, opts.signal);
+    if (match) confident.push(match);
+    if (match && isGood(match)) break;
   }
-  return null;
+  return { confident, doubtful: candidates.filter((x) => x.score < CONFIDENT_MATCH) };
+}
+
+/** Doubtful results whose chapters are read, at most, when nothing better exists. */
+const MAX_DOUBTFUL_READS = 6;
+
+/** Best of the doubtful results: the most alike title, and among equally alike ones the best coverage. */
+async function bestDoubtful(candidates: readonly Candidate[], progress: readonly ProgressEntry[], signal?: AbortSignal): Promise<MatchResult | null> {
+  const sorted = [...candidates].sort((a, b) => b.score - a.score || a.rank - b.rank).slice(0, MAX_DOUBTFUL_READS);
+  let best: Ranked | null = null;
+  for (const c of sorted) {
+    if (best && c.score < best.score) break;
+    const match = await readCandidate(c, progress, signal);
+    if (match && (!best || byCoverage(match, best) < 0)) best = match;
+    if (best && isGood(best)) break;
+  }
+  return best;
 }
 
 /**
  * Finds `subject` in `sources` (already in priority order).
  *
- * - Default: the first source by priority with a good match wins.
+ * - Default: the first source by priority with a confident title that has most of what was read
+ *   (`GOOD_COVERAGE`) wins, and the search stops there. If none has, every source was asked: the
+ *   confident title with the best coverage wins. A title that is not confident is only
+ *   returned when no source has a confident one.
  * - `preferMoreChapters`: every source is searched (three at a time, one request per host at a
- *   time) and the match with most chapters wins; ties go to the better title, then to priority.
+ *   time) and the confident match with most chapters wins; ties go to the coverage, then to the better title,
+ *   then to priority.
+ *
+ * A title without saved progress has nothing to cover, so any source with chapters is good. Fails
+ * if the saved progress cannot be read: it must not be taken for none.
  */
 export async function findMatch(subject: MigrationSubject, sources: readonly ExtensionMeta[], opts: MatchOptions): Promise<MatchResult | null> {
-  if (!opts.preferMoreChapters) {
-    for (const source of sources) {
-      if (opts.signal?.aborted) return null;
-      opts.onSource?.(source);
-      const match = await matchInSource(subject, source, opts);
-      if (match) return match;
-    }
-    return null;
-  }
-
-  const results: Array<{ match: MatchResult; rank: number }> = [];
+  const progress = await api().getProgressForMedia(subject.mediaId);
+  const confident: Ranked[] = [];
+  const doubtful: Candidate[] = [];
   const queue = sources.map((source, rank) => ({ source, rank }));
+  let found: Ranked | undefined;
   const worker = async () => {
-    for (let next = queue.shift(); next && !opts.signal?.aborted; next = queue.shift()) {
+    for (let next = queue.shift(); next && !found && !opts.signal?.aborted; next = queue.shift()) {
       opts.onSource?.(next.source);
-      const match = await matchInSource(subject, next.source, opts);
-      if (match) results.push({ match, rank: next.rank });
+      const result = await searchSource(subject, next.source, next.rank, progress, opts);
+      confident.push(...result.confident);
+      doubtful.push(...result.doubtful);
+      if (!opts.preferMoreChapters) found = result.confident.find(isGood);
     }
   };
-  await Promise.all(Array.from({ length: Math.min(3, queue.length) }, worker));
-  results.sort((a, b) => b.match.chapters.length - a.match.chapters.length || b.match.score - a.match.score || a.rank - b.rank);
-  return results[0]?.match ?? null;
+  // By priority they go one by one, or a slower first source could lose to the second.
+  await Promise.all(Array.from({ length: opts.preferMoreChapters ? Math.min(3, queue.length) : 1 }, worker));
+  if (opts.signal?.aborted) return null;
+  if (found) return found;
+  if (confident.length) return confident.sort(opts.preferMoreChapters ? (a, b) => b.count - a.count || byCoverage(a, b) : byCoverage)[0];
+  return bestDoubtful(doubtful, progress, opts.signal);
 }
 
 /** Latest chapter number read in a title, or -1 (to tell whether a match has newer chapters). */

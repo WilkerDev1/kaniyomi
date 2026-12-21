@@ -475,6 +475,35 @@ function chapterResolver(target: readonly ChapterOrEpisode[]) {
   return { indexed, resolve, seasonsMatch };
 }
 
+/**
+ * What makes two rows the same chapter for the reader: season, class and number, else the name. Uploads
+ * of one chapter by several groups share it, so counts say «31 capítulos» and not «60».
+ */
+const chapterKey = (id: Identity, name: string, url: string) => (id.n >= 0 && id.sure ? `${id.season ?? 1}|${classKey(id)}` : nameKey(name) || url);
+
+/** How many different chapters / episodes a list has: several uploads of one count once. */
+export function countChapters(list: ReadonlyArray<{ url: string } & Numbered>): number {
+  return new Set(list.map((it) => chapterKey(identify(it), it.name ?? it.itemName ?? '', it.url))).size;
+}
+
+/** Of the chapters with saved progress (each counted once), how many the new source has. */
+export interface Coverage {
+  covered: number;
+  total: number;
+}
+
+/**
+ * Share of the saved chapters a source must have to be taken without looking further. Sources rarely
+ * agree on extras and split chapters (10.5), so asking for all of them would search every source for
+ * almost every title; a tenth missing is that noise, more is a source with holes (or, as with
+ * official sites, only the first and last chapters). Any chapter left behind still sends the row to
+ * review: this only decides when to stop searching.
+ */
+export const GOOD_COVERAGE = 0.9;
+
+/** From 0 to 1. A title without saved progress has nothing to lose: 1. */
+export const coverageRatio = (c: Coverage): number => (c.total > 0 ? c.covered / c.total : 1);
+
 export interface ProgressMove {
   /** The saved progress it comes from; absent when it was inferred (see `fillGaps`). */
   from?: ProgressEntry;
@@ -493,6 +522,8 @@ export interface ChapterMapping {
   inferred: number;
   /** Saved progress rows with no counterpart: they stay in the history of the old title. */
   unmatched: ProgressEntry[];
+  /** The same in chapters instead of rows (see `Coverage`). */
+  coverage: Coverage;
   /** Highest chapter number read in the old title (extras aside), or -1. */
   lastRead: number;
   /** Item URL of each old chapter → its chapter in the new source (bookmarks follow it). */
@@ -517,6 +548,8 @@ export function mapChapters(progress: readonly ProgressEntry[], target: readonly
   const urlMap = new Map<string, string>();
   /** Old season (undefined: none) → highest sure episode read in it. */
   const readUpTo = new Map<number | undefined, number>();
+  /** Chapter of the old title → whether any of its rows found its place. */
+  const saved = new Map<string, boolean>();
   let matched = 0;
   let lastRead = -1;
   // Oldest first, so the last one read is written last and stays the latest in the history.
@@ -528,6 +561,8 @@ export function mapChapters(progress: readonly ProgressEntry[], target: readonly
       if (id.n > (readUpTo.get(id.season) ?? -1)) readUpTo.set(id.season, id.n);
     }
     const to = resolve(from, id)?.ch;
+    const key = chapterKey(id, from.itemName, from.itemUrl);
+    saved.set(key, Boolean(to) || Boolean(saved.get(key)));
     if (!to) {
       unmatched.push(from);
       continue;
@@ -561,9 +596,31 @@ export function mapChapters(progress: readonly ProgressEntry[], target: readonly
     matched,
     inferred: inferred.length,
     unmatched,
+    coverage: { covered: [...saved.values()].filter(Boolean).length, total: saved.size },
     lastRead,
     urlMap,
   };
+}
+
+/**
+ * The saved chapters that would not survive the migration, one row each, given the rows the new title
+ * now stands for (`represented`, by item URL). A finished chapter is only safe if a finished row of it is.
+ */
+export function chaptersLeftBehind(progress: readonly ProgressEntry[], represented: ReadonlySet<string>): ProgressEntry[] {
+  const groups = new Map<string, ProgressEntry[]>();
+  for (const row of progress) {
+    const key = chapterKey(identify(row), row.itemName, row.itemUrl);
+    const group = groups.get(key);
+    if (group) group.push(row);
+    else groups.set(key, [row]);
+  }
+  const lost: ProgressEntry[] = [];
+  for (const rows of groups.values()) {
+    const finished = rows.filter((row) => row.completed);
+    const relevant = finished.length ? finished : rows;
+    if (!relevant.some((row) => represented.has(row.itemUrl))) lost.push(relevant[0]);
+  }
+  return lost;
 }
 
 /**

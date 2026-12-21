@@ -260,7 +260,8 @@ test('apply: a write the database refuses keeps the old row (EC-1, EC-3)', async
   assert.equal(mine.get('/new/c/1')?.completed, false);
   // Chapter 2 is further in the new title: carried. Chapter 1's finished mark is not: it stays.
   assert.deepEqual((await api.getProgressForMedia('old::/m')).map((p) => p.itemUrl), ['/c/1']);
-  assert.doesNotMatch(M.describeOutcome(outcome, 'Nueva'), /con progreso/);
+  assert.doesNotMatch(M.describeOutcome(outcome, 'Nueva'), /el progreso de/);
+  assert.deepEqual(outcome.warnings, ['1 capítulo leído ya tenía otro progreso en el nuevo título. El anterior solo queda en el Historial']);
 });
 
 test('apply: the same pair tapped twice runs once (P-2)', async () => {
@@ -272,7 +273,7 @@ test('apply: the same pair tapped twice runs once (P-2)', async () => {
   const outcome = await first;
   assert.equal(outcome.written, 1);
   assert.equal(outcome.oldRemoved, false);
-  assert.match(M.describeOutcome(outcome, 'Nueva'), /copiado a Nueva con 1 capítulo con progreso/);
+  assert.match(M.describeOutcome(outcome, 'Nueva'), /copiado a Nueva con el progreso de 1 capítulo$/);
   // Once done, a new request runs again.
   assert.notEqual(M.applyMigration(plan, M.DEFAULT_FLAGS, 'copy'), first);
   await api.getLibrary();
@@ -368,12 +369,204 @@ test('plan: a read that never answers ends in an error, and Cancelar ends it at 
 
 test('describeOutcome: one episode is «1 episodio»; warnings are flagged (B5)', () => {
   const target: MediaItem = { id: 'new::/a', sourceId: 'new', type: 'anime', url: '/a', title: 'Frieren' };
-  const outcome = { target, mode: 'migrate' as const, written: 1, carried: 1, matched: 1, inferred: 0, unmatched: 0, bookmarks: 0, trackers: 0, oldRemoved: true, warnings: [] };
-  assert.match(M.describeOutcome(outcome, 'Nueva'), /con 1 episodio con progreso$/);
-  assert.match(M.describeOutcome({ ...outcome, written: 2 }, 'Nueva'), /con 2 episodios con progreso$/);
-  assert.match(M.describeOutcome({ ...outcome, target: { ...target, type: 'manga' } }, 'Nueva'), /con 1 capítulo con progreso$/);
+  const outcome = { target, mode: 'migrate' as const, written: 1, writtenChapters: 1, carried: 1, matched: 1, inferred: 0, unmatched: 0, leftBehind: 0, bookmarks: 0, trackers: 0, oldRemoved: true, warnings: [] };
+  assert.match(M.describeOutcome(outcome, 'Nueva'), /con el progreso de 1 episodio$/);
+  assert.match(M.describeOutcome({ ...outcome, writtenChapters: 2 }, 'Nueva'), /con el progreso de 2 episodios$/);
+  assert.match(M.describeOutcome({ ...outcome, target: { ...target, type: 'manga' } }, 'Nueva'), /con el progreso de 1 capítulo$/);
+  assert.match(M.describeOutcome({ ...outcome, bookmarks: 2, trackers: 1 }, 'Nueva'), /con el progreso de 1 episodio, 1 tracker y 2 marcadores$/);
   assert.equal(M.hasWarnings(outcome), false);
   assert.equal(M.hasWarnings({ ...outcome, oldRemoved: false }), true);
   assert.equal(M.hasWarnings({ ...outcome, mode: 'copy', oldRemoved: false }), false);
   assert.equal(M.hasWarnings({ ...outcome, warnings: ['Los trackers no se copiaron: x'] }), true);
+});
+
+/* ───────────── R2: coverage — a migration never loses what was read in silence ───────────── */
+
+type Ext = Parameters<typeof M.findMatch>[1][number];
+interface FakeTitle {
+  title: string;
+  chapters: number[];
+}
+
+/**
+ * Runs `job` with fake sources: every search of a source answers all its titles. `asked` counts the
+ * requests as `search:<source>` and `chapters:<source>`.
+ */
+async function withSources(sources: Record<string, FakeTitle[]>, job: (list: Ext[], asked: string[]) => Promise<void>) {
+  const api = rawApi();
+  const { search, getChaptersOrEpisodes } = api;
+  const asked: string[] = [];
+  api.search = async (id) => {
+    asked.push(`search:${id}`);
+    return { items: sources[id].map((t, i): MediaItem => ({ id: `${id}::/${i}`, sourceId: id, type: 'manga', url: `/${i}`, title: t.title })), hasNextPage: false };
+  };
+  api.getChaptersOrEpisodes = async (id, url) => {
+    asked.push(`chapters:${id}`);
+    return sources[id][Number(url.slice(1))].chapters.map((n) => ({ ...chapter(n), sourceId: id, mediaUrl: url, id: `${id}::${url}/${n}`, url: `${url}/${n}` }));
+  };
+  try {
+    await job(
+      Object.keys(sources).map((id) => ({ id, name: id, type: 'manga', lang: 'es', version: '1', baseUrl: `https://${id}.example`, supportsLatest: true, isBuiltIn: false }) as Ext),
+      asked,
+    );
+  } finally {
+    Object.assign(api, { search, getChaptersOrEpisodes });
+  }
+}
+
+const range = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => from + i);
+const OPTS = { deep: false, preferMoreChapters: false };
+
+/** A title with chapters 1…`read` finished and, with `partial`, the next one half read. */
+async function reader(title: string, read: number, partial = false) {
+  const api = rawApi();
+  const mediaId = `old::/${title}`;
+  await api.deleteHistoryEntry(mediaId);
+  for (const n of range(1, read + Number(partial))) {
+    await api.saveProgress(row({ mediaId, mediaTitle: title, itemUrl: `/old/${n}`, itemNumber: n, itemName: `Capítulo ${n}`, completed: n <= read }));
+  }
+  return M.subjectFromMedia({ id: mediaId, sourceId: 'old', type: 'manga', url: `/${title}`, title });
+}
+
+test('B1: a first source with only the last chapters loses to a later one that has what was read', async () => {
+  const subject = await reader('Dandadan', 12, true);
+  await withSources({ b1a: [{ title: 'Dandadan', chapters: range(188, 194) }], b1b: [{ title: 'Dandadan', chapters: range(1, 190) }], b1c: [{ title: 'Dandadan', chapters: range(1, 194) }] }, async (list, asked) => {
+    const match = await M.findMatch(subject, list, OPTS);
+    assert.equal(match?.source.id, 'b1b');
+    assert.deepEqual(match?.coverage, { covered: 13, total: 13 });
+    // It stops at the first good one.
+    assert.deepEqual(asked, ['search:b1a', 'chapters:b1a', 'search:b1b', 'chapters:b1b']);
+  });
+});
+
+test('B2: a doujinshi on the first source loses to the exact title on a later one', async () => {
+  const title = 'Sono Bisque Doll wa Koi wo Suru';
+  const subject = await reader(title, 20);
+  await withSources({ b2a: [{ title: `${title} - Pocky Game (Doujinshi)`, chapters: [1] }], b2b: [{ title, chapters: range(1, 115) }] }, async (list, asked) => {
+    const match = await M.findMatch(subject, list, OPTS);
+    assert.equal(match?.source.id, 'b2b');
+    assert.equal(match?.score, 1);
+    assert.equal(M.missingOf(match!.coverage), 0);
+    // The doubtful title was not even read.
+    assert.ok(!asked.includes('chapters:b2a'));
+  });
+  // Exact title but without the chapters, and the doujinshi first: still the exact one.
+  await withSources({ b2c: [{ title: `${title} (Doujinshi)`, chapters: range(1, 20) }], b2d: [{ title, chapters: [114, 115] }] }, async (list) => {
+    assert.equal((await M.findMatch(subject, list, OPTS))?.source.id, 'b2d');
+  });
+  // Nothing better anywhere: the doubtful one is offered, below confident.
+  await withSources({ b2e: [], b2f: [{ title: `${title} (Doujinshi)`, chapters: [1] }] }, async (list) => {
+    const match = await M.findMatch(subject, list, OPTS);
+    assert.equal(match?.source.id, 'b2f');
+    assert.ok(match!.score < M.CONFIDENT_MATCH);
+  });
+  // «Elegir la fuente con más capítulos» does not take another work for having more either.
+  await withSources({ b2g: [{ title: `${title} (Doujinshi)`, chapters: range(1, 300) }], b2h: [{ title, chapters: range(1, 115) }] }, async (list) => {
+    assert.equal((await M.findMatch(subject, list, { ...OPTS, preferMoreChapters: true }))?.source.id, 'b2h');
+  });
+});
+
+test('no source has what was read: the best one is offered, short of coverage', async () => {
+  const subject = await reader('Dandadan', 12, true);
+  await withSources({ n1: [{ title: 'Dandadan', chapters: range(188, 194) }], n2: [{ title: 'Dandadan', chapters: [1, 2, 3, 192] }], n3: [{ title: 'Dandadan', chapters: [1, 2, 3] }] }, async (list) => {
+    const match = await M.findMatch(subject, list, OPTS);
+    assert.equal(match?.source.id, 'n2');
+    assert.deepEqual(match?.coverage, { covered: 3, total: 13 });
+    // This is what sends the row to review and leaves it out of «Migrar N».
+    assert.equal(M.reviewReason({ subject, match }, true), '3 de 13 capítulos leídos están aquí');
+    assert.equal(M.reviewReason({ subject, match }, false), null);
+    assert.equal(M.isIncluded({ subject, match }, true), false);
+    assert.equal(M.isIncluded({ subject, match, accepted: true }, true), true);
+    assert.equal(M.isIncluded({ subject, match: null, accepted: true }, true), false);
+  });
+});
+
+test('reviewReason: titles under review, and clean ones', async () => {
+  const subject = await reader('Dandadan', 2);
+  await withSources({ i1: [{ title: 'Dandadan (Doujinshi)', chapters: [1, 2] }], i2: [{ title: 'Dandadan', chapters: [1, 2, 3] }] }, async ([doubtful, exact]) => {
+    assert.equal(M.reviewReason({ subject, match: await M.findMatch(subject, [doubtful], OPTS) }, true), 'El título no coincide del todo');
+    assert.equal(M.reviewReason({ subject, match: await M.findMatch(subject, [exact], OPTS) }, true), null);
+    assert.equal(M.reviewReason({ subject, match: null }, true), null);
+  });
+});
+
+test('a title with no progress takes the first source: nothing to cover', async () => {
+  const subject = await reader('Dandadan', 0);
+  await withSources({ p1: [{ title: 'Dandadan', chapters: range(188, 194) }], p2: [{ title: 'Dandadan', chapters: range(1, 194) }] }, async (list, asked) => {
+    const match = await M.findMatch(subject, list, OPTS);
+    assert.equal(match?.source.id, 'p1');
+    assert.deepEqual(match?.coverage, { covered: 0, total: 0 });
+    assert.deepEqual(asked, ['search:p1', 'chapters:p1']);
+    assert.equal(M.reviewReason({ subject, match }, true), null);
+  });
+});
+
+test('unreadable progress is an error, never «nothing read»', async () => {
+  const subject = await reader('Dandadan', 1);
+  const api = rawApi();
+  const read = api.getProgressForMedia;
+  api.getProgressForMedia = async () => {
+    throw new Error('base de datos ocupada');
+  };
+  try {
+    await withSources({ e1: [{ title: 'Dandadan', chapters: [9] }] }, async (list) => {
+      await assert.rejects(M.findMatch(subject, list, OPTS), /base de datos ocupada/);
+    });
+  } finally {
+    api.getProgressForMedia = read;
+  }
+});
+
+test('coverage counts chapters, not uploads', () => {
+  const progress = [row({ itemUrl: '/a', itemNumber: 1 }), row({ itemUrl: '/b', itemNumber: 1, itemName: 'Ch. 1 (otro grupo)' }), row({ itemUrl: '/c', itemNumber: 2, itemName: 'Capítulo 2' })];
+  assert.deepEqual(mapChapters(progress, [chapter(1)]).coverage, { covered: 1, total: 2 });
+  assert.equal(M.countChapters([chapter(1), { ...chapter(1), url: '/otro' }, chapter(2), { ...chapter(-1), url: '/x', name: 'Extra' }]), 3);
+});
+
+test('losesMore: chapters gone from the source between the search and «Migrar»', async () => {
+  const progress = [1, 2, 3].map((n) => row({ itemUrl: `/c/${n}`, itemNumber: n, itemName: `Capítulo ${n}`, completed: true }));
+  const match = M.matchOf({ id: 's', type: 'manga' } as Ext, { id: 's::/1', sourceId: 's', type: 'manga', url: '/1', title: 'X' }, 1, [1, 2].map(chapter), progress);
+  assert.equal(M.losesMore({ mapping: mapChapters(progress, [chapter(1)]) }, match), true);
+  assert.equal(M.losesMore({ mapping: mapChapters(progress, [1, 2, 4].map(chapter)) }, match), false);
+});
+
+test('freshChapters: a list read long ago is asked again', async () => {
+  const match = M.matchOf({ id: 's', type: 'manga' } as Ext, { id: 's::/1', sourceId: 's', type: 'manga', url: '/1', title: 'X' }, 1, [chapter(1)], []);
+  assert.equal(M.freshChapters(match)?.length, 1);
+  assert.equal(M.freshChapters(match, match.readAt + 11 * 60_000), undefined);
+});
+
+test('apply: progress left behind is a warning when migrating, and its rows stay (B1)', async () => {
+  const target: MediaItem = { id: 'new::/left', sourceId: 'new', type: 'manga', url: '/left', title: 'Título' };
+  const rows = [2, 50, 51].map((n) => row({ itemUrl: `/c/${n}`, itemNumber: n, itemName: `Capítulo ${n}`, completed: true }));
+  const { api, plan } = await setup([...rows, row({ itemUrl: '/c/51-b', itemNumber: 51, itemName: 'Ch. 51' })], target);
+  const copy = await M.applyMigration(plan, M.DEFAULT_FLAGS, 'copy');
+  assert.equal(copy.leftBehind, 2);
+  assert.equal(M.hasWarnings(copy), false, 'copying keeps the old title');
+
+  const again: MediaItem = { ...target, id: 'new::/left2', url: '/left2' };
+  const outcome = await M.applyMigration({ ...plan, target: again }, M.DEFAULT_FLAGS, 'migrate');
+  assert.equal(outcome.leftBehind, 2);
+  assert.equal(M.hasWarnings(outcome), true);
+  assert.deepEqual(outcome.warnings, ['2 capítulos leídos no están en la nueva fuente. Su progreso solo queda en el Historial']);
+  // True to the text: the rows are still there, under the old id.
+  assert.deepEqual((await api.getProgressForMedia('old::/m')).map((p) => p.itemUrl).sort(), ['/c/50', '/c/51', '/c/51-b']);
+  assert.ok((await api.getHistory(1000)).some((p) => p.mediaId === 'old::/m'));
+});
+
+test('apply: with «Progreso» off nothing was promised, so nothing is warned', async () => {
+  const target: MediaItem = { id: 'new::/off', sourceId: 'new', type: 'manga', url: '/off', title: 'Título' };
+  const { plan } = await setup([row({ itemUrl: '/c/90', itemNumber: 90, itemName: 'Capítulo 90', completed: true })], target);
+  const outcome = await M.applyMigration(plan, { ...M.DEFAULT_FLAGS, progress: false }, 'migrate');
+  assert.equal(outcome.leftBehind, 1);
+  assert.deepEqual(outcome.warnings, []);
+});
+
+test('apply: several uploads of one chapter are one in the toast', async () => {
+  const target: MediaItem = { id: 'new::/dup', sourceId: 'new', type: 'manga', url: '/dup', title: 'Título' };
+  const { plan: base } = await setup([row({ itemUrl: '/c/2', itemNumber: 2, itemName: 'Capítulo 2', completed: true })], target);
+  const chapters = [1, 1, 2, 2].map((n, i) => ({ ...chapter(n), url: `/new/${i}` }));
+  const outcome = await M.applyMigration({ ...base, chapters, mapping: mapChapters(base.progress, chapters) }, M.DEFAULT_FLAGS, 'migrate');
+  assert.equal(outcome.writtenChapters, 2);
+  assert.match(M.describeOutcome(outcome, 'Nueva'), /con el progreso de 2 capítulos$/);
 });
