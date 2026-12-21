@@ -32,6 +32,7 @@ import { rawApi } from './api';
 import { hostOf, log, type LogContext } from './diagnostics';
 import type { MigrationRecord } from './migrationRecords';
 import { writeStored } from './storage';
+import { renameSyncAccount } from './syncResolver';
 
 /** Production Kaniyomi Sync server (HTTPS, public). */
 export const DEFAULT_SYNC_SERVER_URL = 'https://kaniyomi.ishiroart.com';
@@ -135,18 +136,28 @@ interface SocialState {
   syncMeta: SyncMeta;
 }
 
-function isSession(v: unknown): v is AuthSession {
+const isText = (v: unknown): v is string => typeof v === 'string' && v !== '';
+/** The page of a captive portal, or any other answer with a 200, is not a user. */
+const isUser = (v: unknown): v is UserProfile => {
+  const u = v as UserProfile | null | undefined;
+  return Boolean(u && typeof u === 'object' && isText(u.id) && isText(u.username));
+};
+const isSession = (v: unknown): v is AuthSession => {
   const s = v as AuthSession | null;
-  return Boolean(s && typeof s.token === 'string' && s.token && s.user && typeof s.user.id === 'string');
-}
+  return Boolean(s && typeof s === 'object' && isText(s.token) && isUser(s.user));
+};
+
+/** A session that an older version stored without its user (see `healSession`). */
+let nameless: { serverUrl: string; token: string } | null = null;
 
 let state: SocialState = (() => {
   const stored = readJson<AuthSession>(SESSION_KEY);
   const session = isSession(stored) ? { ...stored, serverUrl: normalizeServerUrl(stored.serverUrl) } : null;
+  if (!session && isText(stored?.token) && isText(stored?.serverUrl)) nameless = { serverUrl: normalizeServerUrl(stored.serverUrl), token: stored.token };
   let storedServer = readJson<string>(SERVER_KEY);
   // Migration: logged-out installs that only ever had the old LAN default move to production.
-  if (!session && storedServer && normalizeServerUrl(storedServer) === LAN_SYNC_SERVER_URL) storedServer = null;
-  const serverUrl = normalizeServerUrl(session?.serverUrl ?? storedServer ?? DEFAULT_SYNC_SERVER_URL);
+  if (!session && !nameless && storedServer && normalizeServerUrl(storedServer) === LAN_SYNC_SERVER_URL) storedServer = null;
+  const serverUrl = normalizeServerUrl(session?.serverUrl ?? nameless?.serverUrl ?? storedServer ?? DEFAULT_SYNC_SERVER_URL);
   return { session, serverUrl, syncMeta: readJson<SyncMeta>(SYNC_META_KEY) ?? {} };
 })();
 
@@ -154,7 +165,10 @@ const listeners = new Set<() => void>();
 
 function setState(patch: Partial<SocialState>): void {
   state = { ...state, ...patch };
-  if ('session' in patch) writeStored(SESSION_KEY, state.session);
+  if ('session' in patch) {
+    nameless = null;
+    writeStored(SESSION_KEY, state.session);
+  }
   if ('serverUrl' in patch) writeStored(SERVER_KEY, state.serverUrl);
   if ('syncMeta' in patch) writeStored(SYNC_META_KEY, state.syncMeta);
   listeners.forEach((l) => l());
@@ -192,9 +206,12 @@ export function logout(): void {
   setState({ session: null });
 }
 
-/** `token`: the session that asked. If another one was opened meanwhile, the answer says nothing about it. */
-function updateSessionUser(user: UserProfile, token: string | undefined): void {
-  if (state.session && state.session.token === token) setState({ session: { ...state.session, user } });
+const NOT_THE_SERVER = 'La respuesta no es del servidor de Kaniyomi. Si la red pide iniciar sesión en una página, hazlo y vuelve a intentarlo.';
+/** `asked`: the session that asked. If another one was opened meanwhile, the answer says nothing about it. */
+function updateSessionUser(user: UserProfile, asked: AuthSession | null): UserProfile {
+  if (!isUser(user) || (asked && user.id !== asked.user.id)) throw new SocialApiError(NOT_THE_SERVER, { offline: true });
+  if (state.session && state.session.token === asked?.token) setState({ session: { ...state.session, user } });
+  return user;
 }
 
 /**
@@ -420,16 +437,17 @@ export async function checkServerHealth(
       serverUrl,
       timeoutMs: 6000,
     });
-    return { ok: res?.ok !== false, version: res?.version, service: res?.service };
+    if (!res || typeof res !== 'object' || res.ok !== true) return { ok: false, error: NOT_THE_SERVER };
+    return { ok: true, version: res?.version, service: res?.service };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
 }
 
 function startSession(serverUrl: string, res: { token: string; user: UserProfile }): AuthSession {
-  if (!res?.token || !res.user) {
-    log.error('network', 'server.bad_session', 'El servidor aceptó la cuenta, pero su respuesta no trae una sesión', { 'url.host': hostOf(serverUrl), reason: res?.token ? 'user' : 'session' });
-    throw new SocialApiError('Respuesta de autenticación inesperada del servidor.');
+  if (!isText(res?.token) || !isUser(res.user)) {
+    log.error('network', 'server.bad_session', 'El servidor aceptó la cuenta, pero su respuesta no trae una sesión', { 'url.host': hostOf(serverUrl), reason: isText(res?.token) ? 'user' : 'session' });
+    throw new SocialApiError(NOT_THE_SERVER);
   }
   const session: AuthSession = { serverUrl: normalizeServerUrl(serverUrl), token: res.token, user: res.user };
   setState({ session, serverUrl: session.serverUrl });
@@ -463,15 +481,35 @@ export async function register(input: RegisterInput, serverUrl = getServerUrl())
 
 /** Refreshes the cached profile; logs out on 401. */
 export async function fetchMe(): Promise<UserProfile> {
-  const token = state.session?.token;
+  const asked = state.session;
   try {
-    const user = await request<UserProfile>('/api/auth/me');
-    updateSessionUser(user, token);
-    return user;
+    return updateSessionUser(await request<UserProfile>('/api/auth/me'), asked);
   } catch (err) {
-    if (err instanceof SocialApiError && err.unauthorized && state.session?.token === token) logout();
+    if (err instanceof SocialApiError && err.unauthorized && state.session?.token === asked?.token) logout();
     throw err;
   }
+}
+
+/**
+ * Asks again who the session of an older version belongs to, if it was stored without its user: its token is still
+ * good. Until the server answers it waits, and nobody is signed in. Never throws.
+ */
+export async function healSession(): Promise<void> {
+  const mine = nameless;
+  if (!mine) return;
+  try {
+    const user = await request<UserProfile>('/api/auth/me', mine);
+    if (nameless !== mine || !isUser(user)) return;
+    // What was removed or migrated meanwhile was written down under nobody.
+    renameSyncAccount(`${mine.serverUrl}|undefined`, `${mine.serverUrl}|${user.id}`);
+    setState({ session: { ...mine, user }, serverUrl: mine.serverUrl });
+  } catch (err) {
+    if (err instanceof SocialApiError && err.unauthorized && nameless === mine) logout();
+  }
+}
+if (nameless && typeof window !== 'undefined') {
+  const again = () => void healSession().then(() => nameless && setTimeout(again, 60_000));
+  setTimeout(again, 0);
 }
 
 export interface ProfilePatch {
@@ -486,15 +524,14 @@ export interface ProfilePatch {
 }
 
 export async function updateProfile(patch: ProfilePatch): Promise<UserProfile> {
-  const token = state.session?.token;
-  const user = await request<UserProfile>('/api/profile', { method: 'PATCH', body: patch });
-  updateSessionUser(user, token);
-  return user;
+  const asked = state.session;
+  return updateSessionUser(await request<UserProfile>('/api/profile', { method: 'PATCH', body: patch }), asked);
 }
 
 /** `POST /api/auth/change-password` — the session token stays valid. */
 export async function changePassword(currentPassword: string, newPassword: string): Promise<void> {
-  await request<unknown>('/api/auth/change-password', { method: 'POST', body: { currentPassword, newPassword } });
+  const res = await request<{ ok?: boolean } | null>('/api/auth/change-password', { method: 'POST', body: { currentPassword, newPassword } });
+  if (res?.ok !== true) throw new SocialApiError(NOT_THE_SERVER);
 }
 
 /** Full public profile of a friend / club member (respects their privacy switches). */

@@ -1658,6 +1658,16 @@ export function claimMigrations(account: string): void {
   if (unowned.length) writeSyncStorage(SYNC_STORAGE_KEYS.migrations, { ...book, [account]: [...(book[account] ?? []), ...unowned] });
 }
 
+/** Everything written down for `from` is of `to`. */
+export function renameSyncAccount(from: string, to: string): void {
+  const rename = <T extends { account?: string }>(v: T): T => (v.account === from ? { ...v, account: to } : v);
+  const [tombstones, ops] = [readTombstones(), readPendingOps()];
+  if (tombstones.some((t) => t.account === from)) writeSyncStorage(SYNC_STORAGE_KEYS.tombstones, tombstones.map(rename));
+  if (ops.some((op) => op.account === from)) writeSyncStorage(SYNC_STORAGE_KEYS.pendingOps, enqueuePendingOps([], ops.map(rename)));
+  const { [from]: records, ...book } = recordBook();
+  if (records) writeSyncStorage(SYNC_STORAGE_KEYS.migrations, { ...book, [to]: mergeRecords(book[to] ?? [], records) });
+}
+
 /** After a sync: what the server has now. `inCloud`: the ones it had plus the ones it just accepted. */
 export function saveSentMigrations(account: string, inCloud: readonly MigrationRecord[]): void {
   const book = recordBook();
