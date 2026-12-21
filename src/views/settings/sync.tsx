@@ -282,6 +282,13 @@ async function applyPlan(plan: SyncPlan['local'], before: readonly ProgressEntry
 const pendingOpsOf = (account: string): PendingOp[] =>
   readPendingOps(account).filter((op) => (isHistoryOp(op) ? state.prefs.history : state.prefs.library));
 
+/**
+ * Titles whose progress could not be read in the last round. What a migration carried to them waits in the
+ * queue: confirming it would leave those rows without protection once they can be read again.
+ */
+let unread: ReadonlySet<string> = new Set();
+const waitsForRow = (op: PendingOp) => op.kind === 'progress-carried' && unread.has(op.mediaId);
+
 /** Library as it was after the last sync; null until the first one of this session. */
 let lastSeen: string | null = null;
 let progressDirty = false;
@@ -334,8 +341,14 @@ async function syncRound(trigger: 'manual' | 'auto'): Promise<Received & { pendi
     diary.failed(`storage-${key.slice('kaniyomi:sync.'.length)}`, {}, err);
   });
   try {
+    const damaged = new Set<string>();
+    let historyCut = false;
     const [data, categories, extensions] = await Promise.all([
-      collectLocalSyncData((what, err, mediaId) => diary.failed(`read-${what}`, { mediaId }, err)),
+      collectLocalSyncData((what, err, mediaId) => {
+        if (mediaId) damaged.add(mediaId);
+        historyCut ||= what === 'history';
+        diary.failed(`read-${what}`, { mediaId }, err);
+      }),
       rawApi()
         .listCategories()
         .catch((err: unknown) => void diary.failed('read-categories', {}, err)),
@@ -348,6 +361,12 @@ async function syncRound(trigger: 'manual' | 'auto'): Promise<Received & { pendi
     ]);
     // After the database: a migration queues what it is about to write before writing it.
     const ops = pendingOpsOf(account);
+    if (historyCut) {
+      // Only the titles of the library were read one by one.
+      const here = new Set(data.library.map((l) => l.mediaId));
+      for (const op of ops) if (op.kind === 'progress-carried' && !here.has(op.mediaId)) damaged.add(op.mediaId);
+    }
+    unread = damaged;
     sameAccount();
 
     // A half that is switched off is left out on both sides, so nothing in it looks missing.
@@ -434,7 +453,7 @@ async function syncRound(trigger: 'manual' | 'auto'): Promise<Received & { pendi
     }
 
     step = 'confirm';
-    confirmPendingOps(ops);
+    confirmPendingOps(ops.filter((op) => !waitsForRow(op)));
     if (withLibrary) {
       const late = readTombstones(account).filter((t) => t.deletedAt >= startedAt);
       const lateIds = new Set(late.map((t) => t.mediaId));
@@ -529,7 +548,8 @@ const autoActive = () => hasDesktopBridge() && state.prefs.auto && (state.prefs.
 
 async function somethingToSync(): Promise<boolean> {
   if (lastSeen === null || progressDirty || Date.now() - state.lastSyncAt > PULL_EVERY_MS) return true;
-  if (pendingOpsOf(currentAccount()).length) return true;
+  // Those that wait for a damaged row would start a sync every minute.
+  if (pendingOpsOf(currentAccount()).some((op) => !waitsForRow(op))) return true;
   return state.prefs.library && fingerprint(await rawApi().getLibrary()) !== lastSeen;
 }
 

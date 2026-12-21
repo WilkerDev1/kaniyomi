@@ -138,6 +138,7 @@ Lo migrado conserva sus fechas originales (`addedAt`, `updatedAt`), que son las 
 
 - `carriedAt`, `keptAt` y `moved` viajan en el avance, como `resetAt`. Una versión anterior de la app los ignora sin perder nada.
 - Los avisos se encolan **antes** de escribir y otra vez al terminar: si la app se cierra a medias no falta ninguno, y una sincronización en curso no los confirma antes de tiempo.
+- Una fila que no se pudo leer (`unreadable` en `getProgressPage`) no cuenta como borrada, y el `progress-carried` de su obra no se confirma hasta que se lea.
 - Sin sesión también se encolan los dos primeros, sin cuenta, y valen para la primera que inicie sesión. `progress-moved` no: la primera sincronización de una cuenta solo añade.
 - Si la cola no cabe en `localStorage`, la migración avisa de que hay que sincronizar antes de cerrar la app.
 

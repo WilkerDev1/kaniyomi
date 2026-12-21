@@ -18,6 +18,7 @@ import { api, errorMessage, rawApi, sourceContext, syncAccount } from '@/lib/api
 import { copyChapterBookmarks, getBookmarks, removeChapterBookmarks } from '@/lib/bookmarks';
 import { log } from '@/lib/diagnostics';
 import { hostGate, sourceHealth } from '@/lib/sourceHealth';
+import { writeRaw, writeStored } from '@/lib/storage';
 import { queuePendingOps, readTombstones, type PendingOp } from '@/lib/syncResolver';
 import { bindingsFor, copyTrackerBindings, removeTrackerBindings } from '@/lib/trackerStore';
 import {
@@ -64,11 +65,8 @@ function persisted<T>(key: string | null, initial: T, parse?: (stored: unknown) 
     get: () => value,
     set: (v) => {
       value = v;
-      try {
-        if (key) localStorage.setItem(`kaniyomi:${key}`, JSON.stringify(v));
-      } catch {
-        /* storage blocked: it lasts until the app closes */
-      }
+      // Without room it lasts until the app closes.
+      if (key) writeStored(`kaniyomi:${key}`, v);
       listeners.forEach((l) => l());
     },
     subscribe: (l) => {
@@ -222,7 +220,10 @@ export function loadBackupSourceNames(force = false): Promise<Record<string, str
     const seq = ++backupNamesSeq;
     backupNamesRequest = api()
       .getBackupSourceNames()
-      .catch(() => ({}))
+      .catch((err: unknown) => {
+        log.warn('migration', 'migration.backup_names_failed', 'No se pudieron leer los nombres de las fuentes de la copia de seguridad', undefined, err);
+        return {};
+      })
       .then((names): Record<string, string> | Promise<Record<string, string>> => {
         // An older request answering after a forced reload must not overwrite the fresh names.
         if (seq !== backupNamesSeq) return backupNamesRequest ?? backupNames ?? {};
@@ -334,6 +335,11 @@ export interface PlanOptions {
   timeoutMs?: number;
 }
 
+/** A read that failed without stopping the migration: what was decided without it is then explained in the log. */
+function logMissing(event: string, message: string, subject: Pick<MigrationSubject, 'mediaId' | 'title'>, sourceId: string, err: unknown): void {
+  log.warn('migration', `migration.${event}`, message, { ...sourceContext(sourceId), 'media.id': subject.mediaId, 'media.title': subject.title }, err);
+}
+
 /** Reads everything a migration needs. Nothing is written. Every read gives up after `PLAN_READ_TIMEOUT`. */
 export async function planMigration(subject: MigrationSubject, result: MediaItem, signal?: AbortSignal, opts: PlanOptions = {}): Promise<MigrationPlan> {
   const plannedAt = Date.now();
@@ -341,18 +347,28 @@ export async function planMigration(subject: MigrationSubject, result: MediaItem
   const limit = <T,>(p: Promise<T>) => withDeadline(p, opts.timeoutMs ?? PLAN_READ_TIMEOUT, signal);
   const known = opts.chapters?.length ? [...opts.chapters] : null;
   let oldSourceFailed = false;
+  const missing = (event: string, message: string, sourceId: string, err: unknown) => {
+    if (!signal?.aborted) logMissing(event, message, subject, sourceId, err);
+  };
   const [details, chapters, progress, downloadIds, oldChapters] = await Promise.all([
-    limit(gated(result.sourceId, () => api().getDetails(result.sourceId, result.url), signal)).catch(() => null),
+    limit(gated(result.sourceId, () => api().getDetails(result.sourceId, result.url), signal)).catch((err: unknown) => {
+      missing('details_failed', 'La nueva fuente no dio los detalles del título', result.sourceId, err);
+      return null;
+    }),
     known ? Promise.resolve(known) : limit(gated(result.sourceId, () => api().getChaptersOrEpisodes(result.sourceId, result.url), signal)),
     limit(api().getProgressForMedia(subject.mediaId)),
     // Every download of the title, queued or finished: the ones «Borrar descargas» would delete.
     limit(api().listDownloads())
       .then((all) => all.filter((t) => t.mediaId === subject.mediaId).map((t) => t.id))
-      .catch(() => [] as string[]),
+      .catch((err: unknown): string[] => {
+        missing('downloads_failed', 'No se pudieron leer las descargas del título anterior', subject.sourceId, err);
+        return [];
+      }),
     // Bookmarks are bare URLs: the old source's list says which chapter each one is, if it still answers.
     bookmarked.length
-      ? limit(gated(subject.sourceId, () => api().getChaptersOrEpisodes(subject.sourceId, subject.url), signal)).catch(() => {
+      ? limit(gated(subject.sourceId, () => api().getChaptersOrEpisodes(subject.sourceId, subject.url), signal)).catch((err: unknown) => {
           oldSourceFailed = true;
+          missing('old_source_failed', 'La fuente anterior no dio sus capítulos: algunos marcadores pueden quedarse', subject.sourceId, err);
           return [] as ChapterOrEpisode[];
         })
       : Promise.resolve([] as ChapterOrEpisode[]),
@@ -439,7 +455,7 @@ function copyReaderSettings(from: string, to: string): void {
   try {
     for (const prefix of READER_KEYS) {
       const value = localStorage.getItem(`kaniyomi:${prefix}${from}`);
-      if (value !== null && localStorage.getItem(`kaniyomi:${prefix}${to}`) === null) localStorage.setItem(`kaniyomi:${prefix}${to}`, value);
+      if (value !== null && localStorage.getItem(`kaniyomi:${prefix}${to}`) === null) writeRaw(`kaniyomi:${prefix}${to}`, value);
     }
   } catch {
     /* storage blocked: the new title uses the defaults */
@@ -615,13 +631,14 @@ async function writeMigration(plan: MigrationPlan, flags: MigrationFlags, mode: 
     try {
       return job();
     } catch (err) {
+      log.error('migration', 'migration.step_failed', what, { 'media.id': subject.mediaId, 'media.title': subject.title }, err);
       warnings.push(`${what}: ${errorMessage(err)}`);
       return fallback;
     }
   };
   const bookmarked = flags.bookmarks ? (getBookmarks()[subject.mediaId] ?? []) : [];
   const movedBookmarks = flags.bookmarks ? attempt('Los marcadores no se copiaron', [] as string[], () => copyChapterBookmarks(subject.mediaId, target.id, plan.bookmarkMap)) : [];
-  const movedTrackers = flags.trackers ? attempt('Los trackers no se copiaron', [] as ReturnType<typeof copyTrackerBindings>, () => copyTrackerBindings(subject.mediaId, target.id)) : [];
+  const movedTrackers = flags.trackers ? attempt('El seguimiento no se copió', [] as ReturnType<typeof copyTrackerBindings>, () => copyTrackerBindings(subject.mediaId, target.id)) : [];
   copyReaderSettings(subject.mediaId, target.id);
 
   // From here on the new title is complete: nothing may throw, or the screen would say the migration
@@ -639,7 +656,7 @@ async function writeMigration(plan: MigrationPlan, flags: MigrationFlags, mode: 
     }
     // The old title stays whole if it could not leave the library: it is then a copy.
     if (oldRemoved) {
-      if (movedTrackers.length) attempt('Los trackers del título anterior no se quitaron', undefined, () => removeTrackerBindings(subject.mediaId, movedTrackers));
+      if (movedTrackers.length) attempt('El seguimiento del título anterior no se quitó', undefined, () => removeTrackerBindings(subject.mediaId, movedTrackers));
       if (movedBookmarks.length) attempt('Los marcadores del título anterior no se quitaron', undefined, () => removeChapterBookmarks(subject.mediaId, movedBookmarks));
       if (carried.size) {
         const { failure, stored } = await clearCarriedHistory(subject.mediaId, progress, carried);
@@ -724,6 +741,7 @@ async function clearCarriedHistory(mediaId: string, planned: readonly ProgressEn
       if (await api().deleteProgressIfUnchanged(mediaId, row.itemUrl, row.updatedAt)) items.push([row.itemUrl, row.updatedAt, row.completed ? -1 : row.position]);
     } catch (err) {
       failure ??= errorMessage(err);
+      log.error('migration', 'migration.history_not_cleared', 'Un avance del título anterior no se pudo quitar', { 'media.id': mediaId, 'media.title': row.mediaTitle, 'item.name': row.itemName }, err);
     }
   }
   lastQueued = Math.max(Date.now(), lastQueued + 1);
@@ -753,7 +771,7 @@ export const listed = (parts: readonly string[]): string => (parts.length < 2 ? 
 export function describeOutcome(o: MigrationOutcome, sourceName: string): string {
   const parts: string[] = [];
   if (o.writtenChapters) parts.push(`el progreso de ${countItems(o.target.type, o.writtenChapters)}`);
-  if (o.trackers) parts.push(o.trackers === 1 ? '1 tracker' : `${o.trackers} trackers`);
+  if (o.trackers) parts.push('el seguimiento');
   if (o.bookmarks) parts.push(o.bookmarks === 1 ? '1 marcador' : `${o.bookmarks} marcadores`);
   const carriedWith = parts.length ? ` con ${listed(parts)}` : '';
   const warning = o.warnings.length ? `. ${o.warnings.join('. ')}` : '';
@@ -857,7 +875,10 @@ async function bestInSource(subject: MigrationSubject, source: ExtensionMeta, op
       items = (await gated(source.id, () => api().search(source.id, query, 1), opts.signal)).items;
     } catch (err) {
       // A source that fails or is paused has no (more) matches, but it did not say it has none.
-      if (!opts.signal?.aborted) opts.onFailed?.(source, err);
+      if (!opts.signal?.aborted) {
+        logMissing('search_failed', 'Una fuente no respondió a la búsqueda', subject, source.id, err);
+        opts.onFailed?.(source, err);
+      }
       break;
     }
     for (const item of items) {
@@ -881,14 +902,17 @@ interface Candidate {
 
 type Ranked = MatchResult & { rank: number };
 
-async function readCandidate(c: Candidate, progress: readonly ProgressEntry[], { signal, onFailed }: MatchOptions): Promise<Ranked | null> {
+async function readCandidate(subject: MigrationSubject, c: Candidate, progress: readonly ProgressEntry[], { signal, onFailed }: MatchOptions): Promise<Ranked | null> {
   if (signal?.aborted) return null;
   try {
     const chapters = await gated(c.source.id, () => api().getChaptersOrEpisodes(c.source.id, c.item.url), signal);
     // A match without chapters cannot carry any progress (Mihon drops it too).
     return chapters.length ? { ...matchOf(c.source, c.item, c.score, chapters, progress), rank: c.rank } : null;
   } catch (err) {
-    if (!signal?.aborted) onFailed?.(c.source, err);
+    if (!signal?.aborted) {
+      logMissing('chapters_failed', 'Una fuente no dio los capítulos de un resultado', subject, c.source.id, err);
+      onFailed?.(c.source, err);
+    }
     return null;
   }
 }
@@ -902,7 +926,7 @@ async function searchSource(subject: MigrationSubject, source: ExtensionMeta, ra
   const candidates = (await bestInSource(subject, source, opts)).map((c) => ({ ...c, source, rank }));
   const confident: Ranked[] = [];
   for (const c of candidates.filter((x) => x.score >= CONFIDENT_MATCH)) {
-    const match = await readCandidate(c, progress, opts);
+    const match = await readCandidate(subject, c, progress, opts);
     if (match) confident.push(match);
     if (match && hasGoodCoverage(match)) break;
   }
@@ -913,12 +937,12 @@ async function searchSource(subject: MigrationSubject, source: ExtensionMeta, ra
 const MAX_DOUBTFUL_READS = 6;
 
 /** Best of the doubtful results: the most alike title, and among equally alike ones the best coverage. */
-async function bestDoubtful(candidates: readonly Candidate[], progress: readonly ProgressEntry[], opts: MatchOptions): Promise<MatchResult | null> {
+async function bestDoubtful(subject: MigrationSubject, candidates: readonly Candidate[], progress: readonly ProgressEntry[], opts: MatchOptions): Promise<MatchResult | null> {
   const sorted = [...candidates].sort((a, b) => b.score - a.score || a.rank - b.rank).slice(0, MAX_DOUBTFUL_READS);
   let best: Ranked | null = null;
   for (const c of sorted) {
     if (best && c.score < best.score) break;
-    const match = await readCandidate(c, progress, opts);
+    const match = await readCandidate(subject, c, progress, opts);
     if (match && (!best || byCoverage(match, best) < 0)) best = match;
     if (best && hasGoodCoverage(best)) break;
   }
@@ -970,7 +994,7 @@ export async function findMatch(subject: MigrationSubject, sources: readonly Ext
   if (opts.signal?.aborted) return null;
   if (found) return found;
   if (confident.length) return opts.preferMoreChapters ? confident.sort((a, b) => b.count - a.count || byCoverage(a, b))[0] : pickMatch(confident);
-  const best = await bestDoubtful(doubtful, progress, searchOpts);
+  const best = await bestDoubtful(subject, doubtful, progress, searchOpts);
   if (!best && sources.length > 0 && failed.size === sources.length && !opts.signal?.aborted) throw new Error(NO_ANSWER);
   return best;
 }
@@ -979,7 +1003,10 @@ export async function findMatch(subject: MigrationSubject, sources: readonly Ext
 export async function lastReadNumber(mediaId: string): Promise<number> {
   const progress = await api()
     .getProgressForMedia(mediaId)
-    .catch(() => []);
+    .catch((err: unknown): ProgressEntry[] => {
+      log.warn('migration', 'migration.last_read_failed', 'No se pudo leer el último capítulo leído', { 'media.id': mediaId }, err);
+      return [];
+    });
   return latestNumber(progress.filter((p) => p.completed).map((p) => ({ number: p.itemNumber, name: p.itemName })));
 }
 

@@ -53,6 +53,8 @@ const later = (ms: number) => void (now += ms);
 class Database {
   library = new Map<string, LibraryEntry>();
   progress = new Map<string, ProgressEntry>();
+  /** Rows that cannot be read. */
+  damaged = new Set<string>();
   key = (p: { mediaId: string; itemUrl: string }) => `${p.mediaId}|${p.itemUrl}`;
   upsert(out: ProgressEntry, force: boolean, keepCompleted: boolean) {
     const here = this.progress.get(this.key(out));
@@ -87,10 +89,15 @@ class Database {
     },
     setLibraryCategory: async (id: string, category: string) => Object.assign(this.library.get(id) as LibraryEntry, { category }),
     removeFromLibrary: async (id: string) => void this.library.delete(id),
-    getHistory: async (limit = 50) => {
-      const latest = new Map<string, ProgressEntry>();
-      for (const p of this.progress.values()) if ((latest.get(p.mediaId)?.updatedAt ?? 0) < p.updatedAt) latest.set(p.mediaId, p);
-      return [...latest.values()].slice(0, limit);
+    // Few rows per page, so every test crosses several.
+    getProgressPage: async (after = 0) => {
+      const all = [...this.progress.values()];
+      const page = all.slice(after, after + 7);
+      return {
+        entries: page.filter((p) => !this.damaged.has(this.key(p))).map((p) => ({ ...p })),
+        next: after + 7 < all.length ? after + 7 : null,
+        unreadable: page.filter((p) => this.damaged.has(this.key(p))).map(({ mediaId }) => ({ mediaId, error: 'Database error: Invalid column type' })),
+      };
     },
     getProgressForMedia: async (id: string) => [...this.progress.values()].filter((p) => p.mediaId === id).map((p) => ({ ...p })),
     saveProgress: async (e: Any) => {
@@ -319,6 +326,29 @@ test('chapters marked as unread long ago in B do not empty it when A is migrated
     assert.equal(done(d, 'b'), 20, d.name);
     assert.equal(pageOf(d, 'b', 21), 9, d.name);
   }
+});
+
+test('rows that cannot be read are not taken as deleted, nor lose what the migration said of them', async () => {
+  const [one, two] = await both();
+  await read(one, 'b', 1, 20, OLD);
+  await sync(one);
+  one.use();
+  await api().deleteHistoryEntry('b::/m');
+  await settle(one, two);
+  await migrate(one, 'a', 'b');
+  // Two syncs while the database cannot give them.
+  for (let n = 1; n <= 10; n++) one.db.damaged.add(`b::/m|/b/${n}`);
+  await sync(one);
+  await sync(two);
+  await sync(one);
+  assert.equal(done(one, 'b'), 20);
+  one.db.damaged.clear();
+  await settle(one, two);
+  for (const d of [one, two]) {
+    assert.equal(titles(d), 'b', d.name);
+    assert.equal(done(d, 'b'), 20, d.name);
+  }
+  assert.equal(S.readPendingOps().length, 0, 'nothing is left waiting');
 });
 
 test('another device offline for days: what it read in A since then is never deleted', async () => {

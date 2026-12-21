@@ -360,13 +360,17 @@ interface ParsedName {
   extra: boolean;
 }
 
+const blank = (m: string) => ' '.repeat(m.length);
 const toNumber = (raw: string) => Number(raw.replace(',', '.'));
 
 const EXTRAS_IN_NAME = new RegExp(EXTRA_IN_NAME.source, 'giu');
+/** Cheap look before `EXTRA_IN_NAME`: almost no name has any of these. */
+const MAY_BE_EXTRA = /extra|spec|omake|ova|oad|ona|side|bonus|gaiden|spin/i;
+const findExtra = (name: string) => (MAY_BE_EXTRA.test(name) ? EXTRA_IN_NAME.exec(name) : null);
 
 /** Where a word for an extra is, leaving out the title of the work («The Novel's Extra - Chapter 5»). */
 function extraIndex(name: string, titles: readonly string[]): number | undefined {
-  const first = EXTRA_IN_NAME.exec(name)?.index;
+  const first = findExtra(name)?.index;
   if (first === undefined || !titles.length) return first;
   const lower = name.toLowerCase();
   const inTitle = titles.map((t) => [lower.indexOf(t), t.length]).filter(([at]) => at >= 0);
@@ -388,7 +392,6 @@ function parseName(raw: string, needGuess = true, titles: readonly string[] = []
     const sw = /season|temporada|saison|staffel/i.test(name) ? SEASON_IN_NAME.exec(name) : null;
     if (sw) season = Number(sw[1] ?? sw[2]);
     // Blanked (same length, so positions hold): resolutions, and the season phrase, so «Season 2 - Ep 3» reads 3 and not the 2.
-    const blank = (m: string) => ' '.repeat(m.length);
     const cleaned = name.replace(/\b\d{3,4}p\b/gi, blank);
     const label = NUMBER_IN_NAME.exec(sw ? cleaned.replace(sw[0], blank) : cleaned);
     if (label) labelled = { n: toNumber(label[1]), at: label.index };
@@ -522,7 +525,7 @@ function titlesWithExtra(items: readonly Numbered[], known: readonly string[]): 
   const starts = new Map<string, number>();
   for (const it of items) {
     const name = it.name ?? it.itemName ?? '';
-    const m = EXTRA_IN_NAME.exec(name);
+    const m = findExtra(name);
     if (!m || !NUMBER_IN_NAME.test(name.slice(m.index + m[0].length))) continue;
     const start = name.slice(0, m.index + m[0].length).trim().toLowerCase();
     if (!/\d/.test(start) && several(start)) starts.set(start, (starts.get(start) ?? 0) + 1);
@@ -568,17 +571,17 @@ function numberAcross(list: ReadonlyArray<{ id: Identity; parsed: ParsedName }>)
     ends.set(id.season, { min: Math.min(e?.min ?? id.n, id.n), max: Math.max(e?.max ?? id.n, id.n) });
   }
   /** Seasons whose numbers go on from the one before, instead of starting again. */
-  const goesOn = new Set<number>();
+  const continued = new Set<number>();
   for (const [season, { min }] of ends) {
     const before = [...ends].filter(([s]) => s < season).map(([, e]) => e.max);
-    if (before.length && min > Math.max(...before) && min > 10 * (season - 1)) goesOn.add(season);
+    if (before.length && min > Math.max(...before) && min > 10 * (season - 1)) continued.add(season);
   }
   for (const { id, parsed } of list) {
     if (!id.sure || id.n < 0) continue;
     if (id.season === undefined || id.season === 1) id.across = id.n;
     else if (numberKey(id.given) !== numberKey(id.n)) id.across = id.given;
     else if (parsed.seasonEpisode || !parsed.labelled) continue;
-    else if (goesOn.has(id.season) || (![...ends.keys()].some((s) => s < (id.season as number)) && parsed.seasonLast && id.n > LONGER_THAN_A_SEASON * (id.season - 1)))
+    else if (continued.has(id.season) || (![...ends.keys()].some((s) => s < (id.season as number)) && parsed.seasonLast && id.n > LONGER_THAN_A_SEASON * (id.season - 1)))
       id.across = id.n;
   }
 }
@@ -603,9 +606,9 @@ const byVolume = (ids: readonly Identity[]) => {
   }
 };
 
+const goesOn = (id: Identity) => id.season !== undefined && id.season > 1 && id.across === id.n;
 /** One season numbered from its start and the other from the beginning of the work: the same number is not the same chapter. */
 const sameNumbering = (a: Identity, b: Identity) => {
-  const goesOn = (id: Identity) => id.season !== undefined && id.season > 1 && id.across === id.n;
   return a.season === undefined || b.season === undefined || goesOn(a) === goesOn(b);
 };
 

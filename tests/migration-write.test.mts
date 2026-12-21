@@ -373,11 +373,11 @@ test('describeOutcome: one episode is «1 episodio»; warnings are flagged (B5)'
   assert.match(M.describeOutcome(outcome, 'Nueva'), /con el progreso de 1 episodio$/);
   assert.match(M.describeOutcome({ ...outcome, writtenChapters: 2 }, 'Nueva'), /con el progreso de 2 episodios$/);
   assert.match(M.describeOutcome({ ...outcome, target: { ...target, type: 'manga' } }, 'Nueva'), /con el progreso de 1 capítulo$/);
-  assert.match(M.describeOutcome({ ...outcome, bookmarks: 2, trackers: 1 }, 'Nueva'), /con el progreso de 1 episodio, 1 tracker y 2 marcadores$/);
+  assert.match(M.describeOutcome({ ...outcome, bookmarks: 2, trackers: 1 }, 'Nueva'), /con el progreso de 1 episodio, el seguimiento y 2 marcadores$/);
   assert.equal(M.hasWarnings(outcome), false);
   assert.equal(M.hasWarnings({ ...outcome, oldRemoved: false }), true);
   assert.equal(M.hasWarnings({ ...outcome, mode: 'copy', oldRemoved: false }), false);
-  assert.equal(M.hasWarnings({ ...outcome, warnings: ['Los trackers no se copiaron: x'] }), true);
+  assert.equal(M.hasWarnings({ ...outcome, warnings: ['El seguimiento no se copió: x'] }), true);
 });
 
 /* ───────────── R2: coverage — a migration never loses what was read in silence ───────────── */

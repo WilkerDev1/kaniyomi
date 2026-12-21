@@ -218,6 +218,55 @@ test('an upload that times out says how much it was sending', async () => {
 
 /* ───────────── server ───────────── */
 
+test('migration: what a source did not answer is recorded, and the plan goes on without it', async () => {
+  const M = await import('../src/lib/migration.ts');
+  const chapter = { id: 'n::/m/1', sourceId: 'mangapill-en', mediaUrl: '/m', url: '/n/1', name: 'Capítulo 1', number: 1 };
+  Object.assign(core, {
+    getDetails: async () => {
+      throw new Error('fetch bridge returned HTTP 500');
+    },
+    getChaptersOrEpisodes: async (id: string) => {
+      if (id !== 'mangapill-en') throw new Error('fetch bridge returned HTTP 502');
+      return [chapter];
+    },
+    listDownloads: async () => {
+      throw new Error('Database error: busy');
+    },
+    search: async () => {
+      throw new Error('fetch bridge returned HTTP 503');
+    },
+    getProgressForMedia: async () => {
+      throw new Error('Database error: busy');
+    },
+  });
+  storage.set('kaniyomi:bookmarks.v1', JSON.stringify({ 's1::/m/1': ['/c/1'] }));
+  const subject = { mediaId: 's1::/m/1', sourceId: 's1', type: 'manga' as const, url: '/m/1', title: 'Título 1' };
+  const result = { id: 'mangapill-en::/m', sourceId: 'mangapill-en', type: 'manga' as const, url: '/m', title: 'Título 1' };
+  // The saved progress cannot be read: no plan, and one entry that says so.
+  const stopped = await record(() => M.planMigration(subject, result));
+  assert.match(stopped.error!.message, /busy/);
+  assert.equal(byEvent(stopped.entries, 'migration.plan_failed').length, 1);
+  assert.equal((await record(() => M.lastReadNumber('s1::/m/1'))).entries.filter((e) => e.event === 'migration.last_read_failed').length, 1);
+
+  core.getProgressForMedia = async () => [read(1)];
+  const { entries, value: plan } = await record(() => M.planMigration(subject, result));
+  assert.equal(plan?.oldSourceFailed, true);
+  for (const event of ['details_failed', 'downloads_failed', 'old_source_failed']) {
+    const [entry] = byEvent(entries, `migration.${event}`);
+    assert.equal(entry?.context?.['media.title'], 'Título 1', event);
+    assert.ok(entry.error?.message, event);
+  }
+  // Nothing of the addresses of its chapters or bookmarks.
+  assert.doesNotMatch(JSON.stringify(entries.filter((e) => e.event?.startsWith('migration.'))), /\/c\/1|\/n\/1/);
+
+  const source = { id: 's9', name: 's9', type: 'manga', lang: 'es', version: '1', baseUrl: 'https://s9.example' } as Parameters<typeof M.findMatch>[1][number];
+  const search = await record(() => M.findMatch(subject, [source], { deep: false, preferMoreChapters: false }));
+  assert.match(search.error!.message, /no respondieron/);
+  assert.equal(byEvent(search.entries, 'migration.search_failed')[0]?.context?.['source.id'], 's9');
+  storage.delete('kaniyomi:bookmarks.v1');
+  resetCore();
+});
+
 test('login and requests: route, status and cause, never credentials, names or bodies', async () => {
   const secrets = /hunter2|ana@example\.org|tok-secreto|pepita|cuerpo privado|INVITE9/;
   answer = () => json({ error: 'cuerpo privado' }, 401);
