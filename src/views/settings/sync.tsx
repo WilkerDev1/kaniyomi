@@ -20,7 +20,7 @@ import { followMigrations, type FollowInput } from '@/lib/migrationFollow';
 import { logReconciled, startRunLog, statusOf, type RunLog } from '@/lib/runLog';
 import { isBackgroundCut, throughCuts } from '@/lib/sourceHealth';
 import { onStorageFailure, writeStored } from '@/lib/storage';
-import { LOG_KEY, MARKS_KEY, clearLibraryFor, joinLibrary, keepWithLibrary, libraryOfAnother, ownLibrary } from '@/lib/syncOwner';
+import { LOG_KEY, MARKS_KEY, bringCategoriesBack, clearLibraryFor, joinLibrary, keepWithLibrary, libraryOfAnother, ownLibrary } from '@/lib/syncOwner';
 import { cleanLibraryEntry, cleanProgressEntry, cleanRows, type LeftOutRow } from '@/lib/syncRows';
 import { OLD_SERVER_LIMITS, UPLOAD_LIMITS, uploadPlan } from '@/lib/syncUpload';
 import {
@@ -462,6 +462,7 @@ async function syncAll(trigger: Trigger): ReturnType<typeof wholeRound> {
   if (!peer) throw new Error('Inicia sesión para sincronizar.');
   await mustOwnLibrary(peer, trigger);
   keepWithLibrary();
+  await bringCategoriesBack(peer).catch((err: unknown) => void log.warn('sync', 'sync.categories_waiting', 'No se pudo recuperar el orden de las categorías: se intentará en la próxima sincronización', undefined, err));
   const first = await wholeRound(peer, trigger);
   if (!(await followMigrations({ ...first.follow, manual: trigger === 'manual', peer }))) return first;
   const second = await wholeRound(peer, trigger);

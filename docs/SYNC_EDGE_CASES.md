@@ -236,6 +236,8 @@ Si el servidor exige una más alta (`KANIYOMI_MIN_SYNC_PROTOCOL`), responde `426
 - **Unir las dos bibliotecas**: como una primera sincronización. Lo que se quitó sin sesión iniciada, o el historial borrado mientras esperaba la pregunta, no se quita de la cuenta.
 - Sin biblioteca ni historial no hay nada que mezclar, y no pregunta.
 
+**Categorías.** El servidor solo conoce la de cada obra, no su orden, ni las ocultas, ni las vacías. Antes de quitarlas se anotan para su cuenta (`kaniyomi:sync.categories`) y, cuando vuelve, se crean en el mismo orden antes de recibir sus obras. Entre dispositivos distintos el orden sigue sin viajar.
+
 **Seguimientos y marcadores** (`keeper.ts`). Solo están en este dispositivo y son de una persona, así que van con la biblioteca:
 
 - Con «Usar solo lo de esta cuenta», o si la anterior no dejó nada, sus sesiones de AniList y MyAnimeList, los vínculos de las obras y los marcadores se apartan a su nombre y los de la cuenta que entra se ponen en uso. Al volver, cada una encuentra los suyos. Con «Unir» se quedan, y se les suma lo que esa cuenta tuviera apartado.

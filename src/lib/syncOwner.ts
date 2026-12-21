@@ -2,12 +2,13 @@
  * Whose library is in this device. A sync joins what is here with what the account has, so when another account signs
  * in it would upload the library of the first one to it: `sync.tsx` asks before that, and applies the answer with this.
  */
+import type { CategoryEntry, MediaType } from '@shared/types';
 import { rawApi } from '@/lib/api';
 import { bookmarkKeeper } from '@/lib/bookmarks';
 import { journal } from '@/lib/journal';
 import { getSession, mustBeSignedInAs, syncPeer, type SyncPeer } from '@/lib/socialClient';
 import { writeStored } from '@/lib/storage';
-import { BASELINE_KEY, SYNC_STORAGE_KEYS, changeTurn, emptyAppliedLedger, forgetChanges, queuePendingOps, readPendingOps, readTombstones, saveAppliedLedger, writeSyncStorage, type PendingOp } from '@/lib/syncResolver';
+import { BASELINE_KEY, SYNC_STORAGE_KEYS, categoryName, changeTurn, emptyAppliedLedger, forgetChanges, queuePendingOps, readPendingOps, readTombstones, saveAppliedLedger, writeSyncStorage, type PendingOp } from '@/lib/syncResolver';
 import { trackerKeeper } from '@/lib/trackerStore';
 
 const OWNER_KEY = 'kaniyomi:sync.owner';
@@ -64,6 +65,44 @@ function handOver(owner: LibraryOwner, peer: SyncPeer, spare?: readonly string[]
 export function keepWithLibrary(): void {
   const [owner, peer] = [libraryOwner(), syncPeer()];
   if (owner && peer && userOf(owner.account) === userOf(peer.account)) handOver(owner, peer);
+}
+
+/* The server only knows the category of each title: their order, the hidden ones and the empty ones are of this device. */
+
+const CATEGORIES_KEY = 'kaniyomi:sync.categories';
+type Shelf = ReadonlyArray<Pick<CategoryEntry, 'name' | 'type' | 'hidden'>>;
+const sameCategory = (a: Shelf[number]) => (b: Shelf[number]) => a.type === b.type && categoryName(a.name) === categoryName(b.name);
+
+async function putCategoriesAside(user: string): Promise<void> {
+  const kept = read<Record<string, Shelf>>(CATEGORIES_KEY) ?? {};
+  const here = (await rawApi().listCategories()).map(({ name, type, hidden }) => ({ name, type, hidden }));
+  // Some are already there when the app closed while they were being removed.
+  const before = kept[user] ?? [];
+  // Without room only the order is lost.
+  if (here.length) writeStored(CATEGORIES_KEY, { ...kept, [user]: [...before, ...here.filter((c) => !before.some(sameCategory(c)))] });
+}
+
+/** Before the titles of `peer` arrive, which would create theirs in any order. */
+export async function bringCategoriesBack(peer: SyncPeer): Promise<void> {
+  const user = userOf(peer.account);
+  const { [user]: mine, ...others } = read<Record<string, Shelf>>(CATEGORIES_KEY) ?? {};
+  if (!mine) return;
+  const bridge = rawApi();
+  const here = await bridge.listCategories();
+  for (const type of ['manga', 'anime'] satisfies MediaType[]) {
+    const ids: number[] = [];
+    for (const c of mine.filter((m) => m.type === type)) {
+      let entry = here.find(sameCategory(c));
+      if (!entry) {
+        mustBeSignedInAs(peer);
+        entry = await bridge.createCategory({ name: c.name, type });
+        if (c.hidden) await bridge.updateCategory({ id: entry.id, hidden: true });
+      }
+      ids.push(entry.id);
+    }
+    if (ids.length) await bridge.reorderCategories(type, ids);
+  }
+  writeStored(CATEGORIES_KEY, Object.keys(others).length ? others : null);
 }
 
 /** Null when nobody has synced here yet: what there is belongs to whoever does it first. */
@@ -143,6 +182,7 @@ export function clearLibraryFor(peer: SyncPeer): Promise<void> {
     forgetSync();
     writeStored(OWNER_KEY, owner);
     await journal?.flush(); // the database is on disk at once, and the storage is not
+    if (owner) await putCategoriesAside(userOf(owner.account));
     const bridge = rawApi();
     for (const { mediaId } of await bridge.getLibrary()) await bridge.removeFromLibrary(mediaId);
     await bridge.clearHistory();

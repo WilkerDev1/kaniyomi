@@ -42,7 +42,21 @@ g.dispatchEvent ??= () => true;
 const categories = new Map<Device, Any[]>();
 function prepare(d: Device) {
   categories.set(d, [{ id: 7, name: 'De Ana', type: 'manga' }]);
-  d.db.api.listCategories = async () => categories.get(d);
+  let id = 7;
+  const all = () => categories.get(d) as Any[];
+  d.db.api.listCategories = async () => all().map((c) => ({ ...c }));
+  // As the core: after the others of its type, and by its order.
+  d.db.api.createCategory = async ({ name, type }: Any) => {
+    if (all().some((c) => c.name === name && c.type === type)) throw new Error('UNIQUE constraint failed');
+    const c = { id: ++id, name, type, sortOrder: all().length, hidden: false };
+    categories.set(d, [...all(), c]);
+    return c;
+  };
+  d.db.api.updateCategory = async ({ id: which, ...patch }: Any) => Object.assign(all().find((c) => c.id === which), patch);
+  d.db.api.reorderCategories = async (type: string, ids: number[]) => {
+    const place = (c: Any) => (ids.includes(c.id) ? ids.indexOf(c.id) : ids.length);
+    categories.set(d, [...all().filter((c) => c.type !== type), ...all().filter((c) => c.type === type).sort((a, b) => place(a) - place(b))]);
+  };
   d.db.api.deleteCategory = async (id: number) => void categories.set(d, (categories.get(d) as Any[]).filter((c) => c.id !== id));
   d.db.api.createBackup = async () => ({ dataBase64: Buffer.from(titles(d)).toString('base64'), mangaCount: d.db.library.size, animeCount: 0, categoriesCount: 0, bookmarksLeftOut: 0 });
 }
@@ -276,6 +290,48 @@ test('no room to write down the answer: nothing goes up, and it can be asked aga
   one.storage.quota = Infinity;
   assert.equal((await settleLibrary('join')).ok, true);
   assert.deepEqual(sizes('u2'), [2, 25]);
+});
+
+test('the categories of each account come back as they were: in their order, hidden and empty ones too, also after a cut', async () => {
+  const [one] = await meeting();
+  await other('u1');
+  one.use();
+  const names = () => (categories.get(one) as Any[]).map((c) => `${c.name}${c.hidden ? ' (oculta)' : ''}`);
+  const make = async (...list: string[]) => {
+    for (const name of list) await api().createCategory({ name, type: 'manga' });
+  };
+  categories.set(one, []);
+  await make('Zeta', 'Vacía', 'Beta', 'Alfa');
+  await api().updateCategory({ id: (categories.get(one) as Any[])[1].id, hidden: true });
+  await add(one, 'b');
+  await api().setLibraryCategory('a::/m', 'Alfa');
+  await api().setLibraryCategory('b::/m', 'Zeta');
+  await sync(one);
+  const ana = ['Zeta', 'Vacía (oculta)', 'Beta', 'Alfa'];
+  assert.deepEqual(names(), ana);
+
+  await other('u2');
+  assert.equal((await tryToSync(one)).asked, true);
+  assert.equal((await settleLibrary('replace')).ok, true);
+  assert.deepEqual(names(), [], 'the other account does not see them');
+  await make('De Luis', 'Otra');
+
+  await other('u1');
+  assert.equal((await tryToSync(one)).asked, true);
+  // Closed after removing one of those of u2, and asked again.
+  const { deleteCategory } = one.db.api;
+  let n = 0;
+  one.db.api.deleteCategory = async (id: number) => (++n === 2 ? Promise.reject(new Error('se cerró la app')) : deleteCategory(id));
+  await assert.rejects(settleLibrary('replace'), /se cerró/);
+  one.db.api.deleteCategory = deleteCategory;
+  assert.equal((await settleLibrary('replace')).ok, true);
+  assert.deepEqual(names(), ana);
+  assert.deepEqual([...one.db.library.values()].map((e) => `${e.sourceId} ${e.category}`).sort(), ['a Alfa', 'b Zeta']);
+
+  await other('u2');
+  assert.equal((await tryToSync(one)).asked, true);
+  assert.equal((await settleLibrary('replace')).ok, true);
+  assert.deepEqual(names(), ['De Luis', 'Otra']);
 });
 
 /* ───────────── trackers and bookmarks ───────────── */
