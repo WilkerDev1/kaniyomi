@@ -13,10 +13,12 @@ import { useApkInstallStage } from '@/lib/apkInstall';
 import { cn } from '@/lib/cn';
 import { log, type LogContext } from '@/lib/diagnostics';
 import { formatCount, formatRelative, formatTime } from '@/lib/format';
+import { DEFAULT_FLAGS, recordMigration } from '@/lib/migration';
 import {
   SYNC_STORAGE_KEYS,
   apkInstallInput,
   categoryName,
+  forgetMigration,
   parseSourceId,
   planInterventionChoice,
   queuePendingOps,
@@ -206,7 +208,7 @@ interface ChoiceTrace {
 }
 
 /** Writes a conflict or duplicate choice here and queues it for the server. */
-async function applyChoice(item: Exclude<SyncInterventionItem, MissingExtensionIntervention>, choice: SyncActionKind, account: string | undefined, trace: ChoiceTrace): Promise<string> {
+export async function applyChoice(item: Exclude<SyncInterventionItem, MissingExtensionIntervention>, choice: SyncActionKind, account: string | undefined, trace: ChoiceTrace): Promise<string> {
   if (choice === 'keep-both') return 'Se conservan las dos';
   // rawApi: none of this is new reading, so trackers must not hear about it.
   const bridge = rawApi();
@@ -242,7 +244,15 @@ async function applyChoice(item: Exclude<SyncInterventionItem, MissingExtensionI
   if (rows.length) saveAppliedLedger(recordAppliedProgress(readAppliedLedger(), rows));
   if (plan.removeFromLibrary.length) trace.step = 'library-remove';
   for (const mediaId of plan.removeFromLibrary) {
-    await bridge.removeFromLibrary(mediaId);
+    // Another device may be asked the same and keep the other one: with both records, one of them stays.
+    const target = item.kind === 'duplicate-title' && item.remote.mediaId === mediaId ? { ...item.local, id: item.local.mediaId } : null;
+    const record = target && recordMigration({ subject: { mediaId }, target }, DEFAULT_FLAGS, item.kind === 'duplicate-title' ? item.remote.category : undefined);
+    try {
+      await bridge.removeFromLibrary(mediaId);
+    } catch (err) {
+      if (record) forgetMigration(record.id);
+      throw err;
+    }
     recordTombstone(mediaId, account, now);
   }
   queuePendingOps(plan.ops.map((op) => ({ ...op, account })));

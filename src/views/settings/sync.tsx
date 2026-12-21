@@ -15,8 +15,10 @@ import { cn } from '@/lib/cn';
 import { log } from '@/lib/diagnostics';
 import { formatCount, formatRelative, hostOf } from '@/lib/format';
 import { loadBackupSourceNames } from '@/lib/migration';
+import { followMigrations, type FollowInput } from '@/lib/migrationFollow';
 import { logReconciled, startRunLog, statusOf, type RunLog } from '@/lib/runLog';
 import { onStorageFailure, writeStored } from '@/lib/storage';
+import { OLD_SERVER_LIMITS, UPLOAD_LIMITS, uploadPlan } from '@/lib/syncUpload';
 import {
   DEFAULT_ANIME_BRIDGE_URL,
   DEFAULT_SUWAYOMI_URL,
@@ -36,7 +38,6 @@ import {
   isSuwayomiBridgeUrl,
   login,
   normalizeServerUrl,
-  pushSnapshot,
   setServerUrl,
   subscribeSocial,
   suwayomiTokenFor,
@@ -46,6 +47,7 @@ import {
   BASELINE_KEY,
   appliedLedgerSize,
   buildSyncBaseline,
+  claimMigrations,
   createSyncClock,
   databaseTurn,
   isHistoryOp,
@@ -63,7 +65,9 @@ import {
   restoredIds,
   restoresSoFar,
   saveAppliedLedger,
+  saveSentMigrations,
   saveTombstones,
+  unsentMigrations,
   type AppliedLedger,
   type AutoResolution,
   type PendingOp,
@@ -100,6 +104,8 @@ interface SyncState {
   lastSyncAt: number;
   /** Why the automatic sync is waiting to try again. */
   syncError: string | null;
+  /** The server no longer syncs with this version: nothing is lost, it goes on after updating. */
+  outdated: boolean;
   /** What was decided without asking, newest first. */
   log: AutoResolution[];
 }
@@ -117,6 +123,7 @@ let state: SyncState = {
   outcome: null,
   lastSyncAt: 0,
   syncError: null,
+  outdated: false,
   log: read<AutoResolution[]>(LOG_KEY) ?? [],
 };
 const listeners = new Set<() => void>();
@@ -318,13 +325,23 @@ function enqueue<T>(job: () => Promise<T>): Promise<T> {
 }
 
 type Trigger = 'manual' | 'auto';
+const isOutdated = (err: unknown) => err instanceof SocialApiError && err.outdated;
 
 /** A backup restored while the round was reading makes it start again. */
-async function syncAll(trigger: Trigger) {
+async function wholeRound(trigger: Trigger) {
   for (;;) {
     const done = await syncRound(trigger);
     if (done) return done;
   }
+}
+
+/** A round, and another one if it found something read in titles that are other ones now. */
+async function syncAll(trigger: Trigger): ReturnType<typeof wholeRound> {
+  const first = await wholeRound(trigger);
+  if (!(await followMigrations({ ...first.follow, manual: trigger === 'manual' }))) return first;
+  const second = await wholeRound(trigger);
+  const sum = (key: keyof Received) => first[key] + second[key];
+  return { ...second, library: sum('library'), moved: sum('moved'), progress: sum('progress'), removed: sum('removed'), remembered: first.remembered && second.remembered };
 }
 
 /**
@@ -332,7 +349,7 @@ async function syncAll(trigger: Trigger) {
  * here, upload, confirm, ask. Any step may fail: the next round starts over with the same result.
  * Null when a backup was restored before it wrote anything: what it had read is old.
  */
-async function syncRound(trigger: Trigger): Promise<(Received & { pending: number; remembered: boolean }) | null> {
+async function syncRound(trigger: Trigger): Promise<Received & { pending: number; remembered: boolean; follow: Omit<FollowInput, 'manual'> } | null> {
   const account = currentAccount();
   const { library: withLibrary, history: withHistory } = state.prefs;
   if (!account) throw new Error('Inicia sesión para sincronizar.');
@@ -347,7 +364,10 @@ async function syncRound(trigger: Trigger): Promise<(Received & { pending: numbe
   try {
     snapshot = await fetchSnapshot();
   } catch (err) {
-    if (diary) diary.abort('download', err);
+    if (isOutdated(err)) {
+      log.warn('sync', 'sync.outdated', 'El servidor pide una versión más reciente de Kaniyomi: la sincronización queda en pausa', { step: 'download', reason: trigger, 'http.status_code': statusOf(err) });
+      diary?.run.end('failed', { step: 'download' });
+    } else if (diary) diary.abort('download', err);
     else {
       const level = !isOfflineError(err) ? 'error' : state.syncError === null ? 'warn' : 'info';
       log[level]('sync', 'sync.failed', 'La sincronización automática no pudo leer el servidor', { step: 'download', 'http.status_code': statusOf(err) }, err);
@@ -372,6 +392,9 @@ async function syncRound(trigger: Trigger): Promise<(Received & { pending: numbe
     // One that is being restored right now is read whole.
     await databaseTurn(async () => undefined);
     const restoresBefore = restoresSoFar();
+    // Before the database: a migration writes its record after the new title, so one read here is complete.
+    if (withLibrary) claimMigrations(account);
+    const migrations = withLibrary ? unsentMigrations(account) : undefined;
     const [data, categories, extensions] = await Promise.all([
       collectLocalSyncData((what, err, mediaId) => {
         if (mediaId) damaged.add(mediaId);
@@ -412,6 +435,7 @@ async function syncRound(trigger: Trigger): Promise<(Received & { pending: numbe
       library: withLibrary ? snapshot.library : [],
       progress: withHistory ? snapshot.progress : [],
       deletedMediaIds: withLibrary ? snapshot.deletedMediaIds : [],
+      migrations: snapshot.migrations,
       serverTime: snapshot.serverTime,
     };
     const { skewed, offset } = createSyncClock(Date.now(), snapshot.serverTime);
@@ -431,6 +455,7 @@ async function syncRound(trigger: Trigger): Promise<(Received & { pending: numbe
         baseline,
         applied: ledger,
         pendingOps: ops,
+        migrations,
         deviceId: getDeviceId(),
         installedExtensions: extensions,
         context: context && { ...context, catalog, backupNames },
@@ -473,8 +498,8 @@ async function syncRound(trigger: Trigger): Promise<(Received & { pending: numbe
     const externalRepos = repos.filter((r) => !there.has(r.url));
     const { push } = result.plan;
     step = 'upload';
-    if (push.library.length || push.progress.length || push.deletedMediaIds.length || externalRepos.length) {
-      await pushSnapshot({ ...push, externalRepos, deviceId: getDeviceId() }).catch((err: unknown) => {
+    if (push.library.length || push.progress.length || push.deletedMediaIds.length || push.migrations.length || externalRepos.length) {
+      await uploadPlan(push, externalRepos, getDeviceId(), snapshot.migrations ? UPLOAD_LIMITS : OLD_SERVER_LIMITS).catch((err: unknown) => {
         // Too many rows for the server or the connection: how much was sent tells.
         diary.run.warn(
           'sync.upload_failed',
@@ -500,6 +525,7 @@ async function syncRound(trigger: Trigger): Promise<(Received & { pending: numbe
     const left = ops.flatMap((op) => restoreLeft(op, { library: withLibrary, history: withHistory, unread: damaged }));
     queuePendingOps(left, ops.filter((op) => !waitsForRow(op)));
     if (withLibrary) {
+      if (snapshot.migrations) saveSentMigrations(account, [...snapshot.migrations, ...push.migrations]);
       const late = readTombstones(account).filter((t) => t.deletedAt >= startedAt);
       const lateIds = new Set(late.map((t) => t.mediaId));
       saveTombstones([...result.tombstones.filter((t) => !lateIds.has(t.mediaId)), ...late], account);
@@ -532,7 +558,13 @@ async function syncRound(trigger: Trigger): Promise<(Received & { pending: numbe
       waiting: result.interventions.length,
       autoResolved: result.autoResolved.length,
     });
-    return { ...got, pending: result.interventions.length, remembered: !forgotten.size };
+    const follow = {
+      follow: result.follow,
+      withProgress: new Set([...data.progress, ...result.plan.local.saveProgress].map((p) => p.mediaId)),
+      extensions,
+      sourceMappings: result.sourceMappings,
+    };
+    return { ...got, pending: result.interventions.length, remembered: !forgotten.size, follow };
   } catch (err) {
     diary.abort(step, err);
     progressDirty = true;
@@ -568,10 +600,10 @@ export async function runFullSync(): Promise<{ ok: boolean; text: string }> {
     ].filter(Boolean);
     outcome = { ok: true, text: parts.length ? parts.join(' · ') : 'Todo al día' };
     retryNow();
-    update({ outcome, lastSyncAt: Date.now(), syncError: null });
+    update({ outcome, lastSyncAt: Date.now(), syncError: null, outdated: false });
   } catch (e) {
     outcome = { ok: false, text: errorMessage(e) };
-    update({ outcome });
+    update({ outcome, outdated: isOutdated(e) });
     if (e instanceof SocialApiError && e.unauthorized) void fetchMe().catch(() => undefined); // closes an expired session
   } finally {
     update({ syncing: false });
@@ -601,6 +633,8 @@ async function somethingToSync(): Promise<boolean> {
 
 /** After a failure each attempt waits twice as long as the one before, up to this. */
 const MAX_RETRY_MS = 30 * 60_000;
+/** With an app the server no longer accepts, only an update (or a change of mind on the server) helps. */
+const OUTDATED_RETRY_MS = 60 * 60_000;
 let failures = 0;
 let retryAt = 0;
 /** The next attempt does not wait: something that could have been the reason has changed. */
@@ -608,7 +642,11 @@ function retryNow(): void {
   failures = 0;
   retryAt = 0;
 }
-function postpone(): void {
+function postpone(outdated: boolean): void {
+  if (outdated) {
+    retryAt = Date.now() + OUTDATED_RETRY_MS;
+    return;
+  }
   // A little less than whole minutes: the check every minute must not skip one.
   retryAt = Date.now() + Math.min(LIBRARY_CHECK_MS * 2 ** failures, MAX_RETRY_MS) - 5_000;
   failures = Math.min(failures + 1, 10);
@@ -616,16 +654,16 @@ function postpone(): void {
 
 async function autoSync(): Promise<void> {
   // A clock set back must not leave it waiting for hours.
-  if (!autoActive() || (Date.now() < retryAt && retryAt - Date.now() <= MAX_RETRY_MS)) return;
+  if (!autoActive() || (Date.now() < retryAt && retryAt - Date.now() <= OUTDATED_RETRY_MS)) return;
   try {
     const got = await enqueue(async () => (autoActive() && (await somethingToSync()) ? syncAll('auto') : null));
     if (!got) return;
     retryNow();
-    update({ lastSyncAt: Date.now(), syncError: null });
+    update({ lastSyncAt: Date.now(), syncError: null, outdated: false });
     if (got.library || got.moved || got.progress || got.removed) appliedListeners.forEach((l) => l());
   } catch (e) {
-    postpone();
-    update({ syncError: errorMessage(e) }); // everything stays pending for the next attempt
+    postpone(isOutdated(e));
+    update({ syncError: errorMessage(e), outdated: isOutdated(e) }); // everything stays pending for the next attempt
     if (e instanceof SocialApiError && e.unauthorized) void fetchMe().catch(() => undefined);
   }
 }
@@ -651,7 +689,7 @@ export function startAutoSync(): void {
     if (!document.hidden) void autoSync();
   }, LIBRARY_CHECK_MS);
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) retryAt = 0; // whoever comes back to the app expects it up to date
+    if (!document.hidden && !state.outdated) retryAt = 0; // whoever comes back to the app expects it up to date
     void autoSync();
   });
   window.addEventListener('online', () => {
@@ -669,7 +707,7 @@ export function startAutoSync(): void {
     retryNow();
     clearSyncInterventions();
     writeStored(LOG_KEY, null);
-    update({ log: [], lastSyncAt: 0, outcome: null, syncError: null });
+    update({ log: [], lastSyncAt: 0, outcome: null, syncError: null, outdated: false });
     void autoSync();
   });
 }
@@ -850,8 +888,8 @@ export function useLastSync(): { lastSyncAt: number; lastError: string | null } 
 }
 
 /** Signing out lives in «Mi perfil», one row above. */
-function SyncAction() {
-  const { prefs, syncing, outcome } = useSyncState();
+function SyncAction({ onUpdate }: { onUpdate: () => void }) {
+  const { prefs, syncing, outcome, outdated } = useSyncState();
   const nothing = !prefs.library && !prefs.history;
   const { lastSyncAt: last } = useLastSync();
   const when = last ? `Última sincronización: ${formatRelative(last)}` : 'Todavía no has sincronizado este dispositivo';
@@ -861,16 +899,23 @@ function SyncAction() {
       <M3Button icon={syncing ? SpinningSync : RefreshCw} disabled={nothing || syncing} aria-busy={syncing} onClick={() => void runFullSync()} className="w-full sm:w-auto">
         Sincronizar ahora
       </M3Button>
-      <p role="status" className={cn('min-w-0 text-[13px] leading-[18px] break-words', outcome?.ok === false ? 'text-[var(--md-error)]' : 'text-[var(--md-on-surface-variant)]')}>
+      {outdated && !syncing && (
+        <M3Button variant="tonal" onClick={onUpdate} className="w-full sm:w-auto">
+          Actualizar
+        </M3Button>
+      )}
+      <p role="status" className={cn('min-w-0 text-[13px] leading-[18px] break-words', outcome?.ok === false && !outdated ? 'text-[var(--md-error)]' : 'text-[var(--md-on-surface-variant)]')}>
         {syncing
           ? 'Sincronizando…'
           : nothing
             ? 'Activa abajo qué quieres sincronizar.'
-            : outcome
-              ? outcome.ok
-                ? `${when} · ${outcome.text}`
-                : `No se pudo sincronizar: ${outcome.text}`
-              : when}
+            : outdated
+              ? 'Actualiza Kaniyomi para seguir sincronizando. Lo que hagas mientras tanto se guarda aquí y se subirá después.'
+              : outcome
+                ? outcome.ok
+                  ? `${when} · ${outcome.text}`
+                  : `No se pudo sincronizar: ${outcome.text}`
+                : when}
       </p>
     </div>
   );
@@ -1250,22 +1295,24 @@ export const syncScreen: ScreenDef = {
   // `SettingsView` subscribes to both stores read here (`useSocial`, `useSyncState`).
   build: (ctx) => {
     const { settings, app } = ctx;
-    const { prefs, lastSyncAt, syncError } = state;
+    const { prefs, lastSyncAt, syncError, outdated } = state;
     const signedIn = getSession() !== null;
     const autoStatus = !prefs.auto
       ? ''
       : !signedIn
         ? 'Empezará cuando inicies sesión.'
-        : syncError
-          ? 'No se pudo sincronizar: se volverá a intentar.'
-          : lastSyncAt
-            ? `Última vez: ${formatRelative(lastSyncAt)}`
-            : '';
+        : outdated
+          ? 'En pausa hasta que actualices Kaniyomi.'
+          : syncError
+            ? 'No se pudo sincronizar: se volverá a intentar.'
+            : lastSyncAt
+              ? `Última vez: ${formatRelative(lastSyncAt)}`
+              : '';
     return [
       group('Cuenta y sincronización en la nube', [
         { kind: 'custom', title: 'Cuenta de Kaniyomi', subtitle: 'Iniciar sesión, perfil, cerrar sesión', keywords: 'nube usuario conectado sincronizar comunidad', render: () => <AccountRow ctx={ctx} /> },
         signedIn
-          ? { kind: 'custom', title: 'Sincronizar ahora', keywords: 'nube cuenta subir descargar dispositivos', render: () => <SyncAction /> }
+          ? { kind: 'custom', title: 'Sincronizar ahora', keywords: 'nube cuenta subir descargar dispositivos', render: () => <SyncAction onUpdate={() => void ctx.app.checkForUpdatesNow(true)} /> }
           : null,
         signedIn ? { kind: 'custom', title: 'Cosas por revisar', keywords: 'asuntos conflictos extensiones faltan', render: () => <PendingRow /> } : null,
         { kind: 'custom', title: 'Servidor de sincronización', subtitle: getServerUrl(), keywords: 'nube cuenta sincronizar url probar kaniyomi sync', render: () => <ServerRow ctx={ctx} /> },

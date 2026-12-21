@@ -54,9 +54,11 @@ async function removedEverywhere() {
 for (const kind of KINDS) {
   test(`${kind}: signed in, what had been removed is back on both devices`, async () => {
     const { one, two, copy } = await removedEverywhere();
+    cloud.news = [];
     const s = await restore(one, kind, copy);
     assert.deepEqual([...s.restoredIds], [id('a')]);
     await settle(one, two);
+    assert.deepEqual(cloud.news, [], 'friends do not see it as just added');
     same([one, two], 'a', 20);
     assert.equal(S.readPendingOps().length, 0, 'nothing is left waiting');
     assert.equal(rowOf(one, 'a', 5)?.updatedAt, copy.progress[4].updatedAt, 'with the dates of the copy');

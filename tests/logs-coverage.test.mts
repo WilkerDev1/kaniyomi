@@ -202,7 +202,7 @@ test('an upload that times out says how much it was sending', async () => {
   const library = Array.from({ length: 300 }, (_, i) => title(i + 10));
   core.getLibrary = async () => library;
   answer = (url) => {
-    if (url.endsWith('/snapshot')) return json({ ...snapshot, library: [] });
+    if (url.includes('/snapshot')) return json({ ...snapshot, library: [] });
     throw new DOMException('The operation was aborted.', 'AbortError');
   };
   const { entries, value } = await record(() => runFullSync());
@@ -415,8 +415,8 @@ test('backups and sync carry the progress of more than 1,000 titles that are not
 
   let pushed: { progress: ProgressEntry[] } | undefined;
   answer = (url, init) => {
-    if (url.endsWith('/snapshot')) return json({ ...snapshot, library: [] });
-    if (url.endsWith('/push')) pushed = JSON.parse(String(init.body));
+    if (url.includes('/snapshot')) return json({ ...snapshot, library: [] });
+    if (url.includes('/push')) pushed = JSON.parse(String(init.body));
     return json({});
   };
   await record(() => runFullSync());

@@ -20,13 +20,21 @@ import type {
   ProgressEntry,
 } from '@shared/types';
 import { joinProgress } from './joinProgress';
+import { mergeRecords, parseRecord, recordsAbout, resolveMigrations, type LeftOut, type MigrationRecord } from './migrationRecords';
 import { writeRaw } from './storage';
+
+export type { LeftOut, MigrationRecord } from './migrationRecords';
 
 /* ───────────────────────── types ───────────────────────── */
 
 export interface SyncTombstone {
   mediaId: string;
+  /** In what the server gives and takes, never before the last update of the title: it compares those two dates. */
   deletedAt: number;
+  /** When it was really removed. Reading the title elsewhere moves `deletedAt` past it. Older servers do not keep it. */
+  removedAt?: number;
+  /** Kept here after a sync: its date is already the server's, whatever this device's clock says. */
+  agreed?: true;
   /** Account the deletion belongs to; without it, it applies to any. */
   account?: string;
 }
@@ -62,6 +70,8 @@ export interface RemoteSyncState {
   progress?: readonly SyncProgressEntry[];
   categories?: readonly CategoryEntry[];
   deletedMediaIds?: readonly SyncTombstone[];
+  /** Absent when the server keeps none (an older one): then they are neither sent nor applied. */
+  migrations?: readonly MigrationRecord[];
   serverTime?: number;
 }
 
@@ -107,6 +117,8 @@ export interface SyncReconcileMeta {
   baseline?: SyncBaseline | null;
   applied?: AppliedLedger | null;
   pendingOps?: readonly PendingOp[];
+  /** Migrations of this account made here and not uploaded yet. Without them (library left out of the sync) none is applied. */
+  migrations?: readonly MigrationRecord[];
   deviceId?: string;
   /** Without both of these, sources are not checked. */
   installedExtensions?: readonly ExtensionMeta[];
@@ -209,6 +221,7 @@ export type AutoResolutionKind =
   | 'wipe-protection'
   | 'category'
   | 'source-mapped'
+  | 'migration'
   | 'pending-ops';
 
 /** One line of the log in Ajustes → Sincronización. */
@@ -234,8 +247,20 @@ export interface SyncPlan {
   push: {
     library: LibraryEntry[];
     progress: SyncProgressEntry[];
-    deletedMediaIds: Array<{ mediaId: string; deletedAt: number }>;
+    deletedMediaIds: Array<{ mediaId: string; deletedAt: number; removedAt: number }>;
+    migrations: MigrationRecord[];
+    /** Titles of `library` that friends must not see as just added: migrated, or restored from a backup. */
+    quietMediaIds: string[];
   };
+}
+
+/** A migrated title whose progress, bookmarks and tracker, if this device still has any, belong to another one. */
+export interface FollowMigration {
+  from: string;
+  to: LibraryEntry;
+  /** When it was decided, in server time. */
+  at: number;
+  leave: readonly LeftOut[];
 }
 
 export interface SyncReconcileResult {
@@ -250,6 +275,8 @@ export interface SyncReconcileResult {
   sourceMappings: Record<string, { resolvedSourceId: string; lookup: 'url' | 'title' }>;
   /** Titles waiting for a category choice. */
   unsettledMediaIds: string[];
+  /** Migrated titles, with where they are now. */
+  follow: FollowMigration[];
   plan: SyncPlan;
 }
 
@@ -357,6 +384,9 @@ const resetIsLater = (p: SyncProgressEntry, { at, moved }: Reset) => (moved ? Ma
 /** Whether `reset` erases `p`. A migration that took a half read row never erases a finished one. */
 const erases = (reset: Reset, p: SyncProgressEntry) => p.updatedAt <= reset.at && resetIsLater(p, reset) && !(reset.moved && reset.moved[1] >= 0 && p.completed);
 
+/** When the reset a row carries was decided: two of them may have the same `resetAt`, the date of the row they took. */
+const decidedAt = (p: SyncProgressEntry) => Math.max(num(p.resetAt), num(p.moved?.[0]));
+
 const latestOf = (a: number | undefined, b: number | undefined) => Math.max(num(a), num(b)) || undefined;
 
 /**
@@ -366,12 +396,13 @@ const latestOf = (a: number | undefined, b: number | undefined) => Math.max(num(
  * one that has a position wins (the furthest one on a tie).
  */
 export function mergeProgressEntries(a: SyncProgressEntry, b: SyncProgressEntry): SyncProgressEntry {
-  const last = num(a.resetAt) !== num(b.resetAt) ? num(a.resetAt) > num(b.resetAt) : isCleared(a) || !isCleared(b);
+  const order = num(a.resetAt) - num(b.resetAt) || decidedAt(a) - decidedAt(b);
+  const last = order ? order > 0 : isCleared(a) || !isCleared(b);
   const [reset, other] = last ? [a, b] : [b, a];
   const resetAt = num(reset.resetAt);
   const withReset = (p: SyncProgressEntry): SyncProgressEntry => (resetAt ? { ...p, resetAt, moved: reset.moved } : p);
   if (resetAt) {
-    if (num(other.resetAt) < resetAt && erases({ at: resetAt, moved: reset.moved }, other)) return withReset(reset);
+    if (order && erases({ at: resetAt, moved: reset.moved }, other)) return withReset(reset);
     // Read again since, or brought here by a migration: an empty row has nothing to add.
     if (isCleared(reset) && !isCleared(other)) return withReset(other);
   }
@@ -935,7 +966,7 @@ export function reconcileSyncState(local: LocalSyncState, remote: RemoteSyncStat
   const interventions: SyncInterventionItem[] = [];
   const plan: SyncPlan = {
     local: { createCategories: [], addToLibrary: [], removeFromLibrary: [], setCategory: [], saveProgress: [], deleteProgress: [] },
-    push: { library: [], progress: [], deletedMediaIds: [] },
+    push: { library: [], progress: [], deletedMediaIds: [], migrations: [], quietMediaIds: [] },
   };
 
   if (clock.skewed) {
@@ -989,7 +1020,7 @@ export function reconcileSyncState(local: LocalSyncState, remote: RemoteSyncStat
   /* ── 2 · deletions ── */
   const localDeleted = new Map<string, number>();
   const bury = (id: string, at: number) => localDeleted.set(id, Math.max(at, localDeleted.get(id) ?? 0));
-  for (const t of opState.tombstones ?? []) bury(t.mediaId, clock.local(t.deletedAt));
+  for (const t of opState.tombstones ?? []) bury(t.mediaId, t.agreed ? clock.remote(t.deletedAt) : clock.local(t.deletedAt));
   // Gone since the last sync without a tombstone: this device lost them (a damaged database, an old
   // copy restored). Every way the user has to remove a title leaves one, so a loss never deletes.
   const protectedIds = new Set(Object.keys(baseline ?? {}).filter((id) => !mine.has(id) && !localDeleted.has(id)));
@@ -1005,7 +1036,16 @@ export function reconcileSyncState(local: LocalSyncState, remote: RemoteSyncStat
       : `Primera sincronización con esta cuenta: se ${restoredCount === 1 ? 'conservó' : 'conservaron'} ${plural(restoredCount, 'obra', 'obras')} de la nube que aquí se habían quitado.`);
   }
   const remoteDeleted = new Map<string, number>();
-  for (const t of validTombstones(remote.deletedMediaIds)) remoteDeleted.set(t.mediaId, Math.max(clock.remote(t.deletedAt), remoteDeleted.get(t.mediaId) ?? 0));
+  /** The date a row has to get past on the server to replace the tombstone. */
+  const tombstoneStamp = new Map<string, number>();
+  for (const t of validTombstones(remote.deletedMediaIds)) {
+    remoteDeleted.set(t.mediaId, Math.max(clock.remote(num(t.removedAt) || t.deletedAt), remoteDeleted.get(t.mediaId) ?? 0));
+    tombstoneStamp.set(t.mediaId, Math.max(t.deletedAt, tombstoneStamp.get(t.mediaId) ?? 0));
+  }
+  const deletion = (mediaId: string, removedAt: number) => {
+    const stamp = tombstoneStamp.get(mediaId);
+    return { mediaId, deletedAt: Math.max(removedAt, remoteLibraryStamp.get(mediaId) ?? 0, stamp ? stamp + 1 : 0), removedAt };
+  };
 
   const tombstones = new Map<string, number>();
   const addedAt = (e: LibraryEntry | undefined) => (e ? e.addedAt || e.lastUpdatedAt : 0);
@@ -1029,7 +1069,7 @@ export function reconcileSyncState(local: LocalSyncState, remote: RemoteSyncStat
       tombstones.set(id, deletedAt);
       if (rawLibrary.has(id)) plan.local.removeFromLibrary.push(id);
       // The server compares with the last update, and reading elsewhere moves that past the deletion.
-      if (r || deletedHere > deletedThere) plan.push.deletedMediaIds.push({ mediaId: id, deletedAt: Math.max(deletedAt, remoteLibraryStamp.get(id) ?? 0) });
+      if (r || deletedHere > deletedThere) plan.push.deletedMediaIds.push(deletion(id, deletedAt));
       if (l) log('deletion', `«${title}» se quitó en otro dispositivo y también se quitó aquí.`, id);
       else if (r) log('deletion', `«${title}» sigue eliminada: la quitaste en este dispositivo.`, id);
       continue;
@@ -1040,7 +1080,7 @@ export function reconcileSyncState(local: LocalSyncState, remote: RemoteSyncStat
     if (!l || !r) {
       const only = (l ?? r) as LibraryEntry;
       // The server only revives a deleted title when its last update is later than the deletion.
-      const entry = l && deletedThere ? { ...only, lastUpdatedAt: Math.max(only.lastUpdatedAt, only.addedAt, deletedThere + 1) } : only;
+      const entry = l && deletedThere ? { ...only, lastUpdatedAt: Math.max(only.lastUpdatedAt, only.addedAt, (tombstoneStamp.get(id) ?? deletedThere) + 1) } : only;
       merged.set(id, entry);
       if (l) plan.push.library.push(entry);
       continue;
@@ -1076,6 +1116,74 @@ export function reconcileSyncState(local: LocalSyncState, remote: RemoteSyncStat
     const pushes = (decision.winner === 'local' && differs) || entry.lastUpdatedAt > r.lastUpdatedAt || entry.addedAt > r.addedAt;
     if (pushes && !unsettled.has(id)) plan.push.library.push({ ...entry, lastUpdatedAt: Math.max(entry.lastUpdatedAt, remoteLibraryStamp.get(id) ?? 0) });
   }
+
+  /* ── 9 · migrations ── */
+  const follow: FollowMigration[] = [];
+  /** When each title came back or became another one: its `addedAt` says that date, but the user added nothing. */
+  const cameBack = new Map([...restoreDates(ops)].map(([id, at]) => [id, clock.local(at)]));
+  if (meta.migrations && Array.isArray(remote.migrations)) {
+    const stored = remote.migrations.flatMap((r) => parseRecord(r) ?? []).map((r) => ({ ...r, at: clock.remote(r.at) }));
+    const inCloud = new Set(stored.map((r) => r.id));
+    const records = mergeRecords(stored, meta.migrations.map((r) => ({ ...r, at: clock.local(r.at) })));
+    plan.push.migrations = records.filter((r) => !inCloud.has(r.id));
+    const { redirects, arrivals } = resolveMigrations(records);
+    for (const [id, { at }] of arrivals) cameBack.set(id, Math.max(at, cameBack.get(id) ?? 0));
+    const removed = new Set<string>();
+    const repush = (e: LibraryEntry) => {
+      plan.push.library = [...plan.push.library.filter((p) => p.mediaId !== e.mediaId), { ...e, lastUpdatedAt: Math.max(e.lastUpdatedAt, remoteLibraryStamp.get(e.mediaId) ?? 0) }];
+    };
+    /** The new title, where this device knows it only from the record. Null: the user removed it later. */
+    const appear = (id: string, old: Pick<LibraryEntry, 'category' | 'lastUpdatedAt'>): LibraryEntry | null | undefined => {
+      const { at, by } = arrivals.get(id) ?? { at: 0, by: undefined };
+      const deletedAt = Math.max(localDeleted.get(id) ?? 0, remoteDeleted.get(id) ?? 0);
+      if (deletedAt >= at) return null;
+      const entry = by?.entry ?? records.find((r) => r.to === id && r.entry)?.entry;
+      if (!entry) return undefined;
+      const added: LibraryEntry = { ...entry, mediaId: id, category: old.category, addedAt: at, lastUpdatedAt: Math.max(at, old.lastUpdatedAt, (tombstoneStamp.get(id) ?? 0) + 1) };
+      merged.set(id, added);
+      tombstones.delete(id);
+      plan.push.deletedMediaIds = plan.push.deletedMediaIds.filter((d) => d.mediaId !== id);
+      plan.local.removeFromLibrary = plan.local.removeFromLibrary.filter((m) => m !== id);
+      repush(added);
+      return added;
+    };
+    for (const [from, { end, by, at }] of redirects) {
+      const old = merged.get(from);
+      // Added again after it was migrated: the user wants both.
+      if (old && old.addedAt > at && old.addedAt > (arrivals.get(from)?.at ?? 0)) continue;
+      const own = by.from === from;
+      // Opposite ones on two devices: each removed what the other kept, and the one that lost had removed the title that stays.
+      const lost = !old && !merged.has(end) && (localDeleted.has(end) || remoteDeleted.has(end)) ? records.find((r) => r.from === end) : undefined;
+      if (lost) appear(end, { category: lost.category ?? by.category ?? DEFAULT_CATEGORY, lastUpdatedAt: at });
+      if (old) {
+        const target = merged.get(end) ?? appear(end, old);
+        if (target === undefined) continue; // nothing says what the new title is: the old one stays
+        const changed = own && by.category !== undefined ? categoryKey(old.category) !== categoryKey(by.category) : true;
+        const free = target && (isDefault(target.category) || (own && by.category !== undefined && categoryKey(target.category) === categoryKey(by.category)));
+        if (target && free && changed && !isDefault(old.category) && !by.leave?.includes('category')) {
+          target.category = old.category;
+          target.lastUpdatedAt = Math.max(target.lastUpdatedAt, clock.ceiling);
+          repush(target);
+        }
+        merged.delete(from);
+        removed.add(from);
+        const deletedAt = Math.max(at, old.addedAt);
+        tombstones.set(from, deletedAt);
+        if (theirs.has(from)) plan.push.deletedMediaIds.push(deletion(from, deletedAt));
+        if (rawLibrary.has(from)) plan.local.removeFromLibrary.push(from);
+        log('migration', target ? `«${old.title}» se migró a otra fuente: solo queda la nueva, con el avance de todos tus dispositivos.` : `«${old.title}» se migró y después se quitó en otro dispositivo.`, from);
+      }
+      const to = merged.get(end);
+      if (to) follow.push({ from, to, at, leave: own ? (by.leave ?? []) : [] });
+    }
+    if (removed.size) {
+      plan.push.library = plan.push.library.filter((e) => !removed.has(e.mediaId));
+      removed.forEach((id) => unsettled.delete(id));
+      interventions.splice(0, interventions.length, ...interventions.filter((i) => !('mediaId' in i && removed.has(i.mediaId))));
+    }
+  }
+
+  plan.push.quietMediaIds = plan.push.library.filter((e) => e.addedAt <= (cameBack.get(e.mediaId) ?? 0)).map((e) => e.mediaId);
 
   const categories = mergeCategories(local.categories, remote.categories, [...merged.values()]);
   // Without the local list there is no telling which ones are missing.
@@ -1123,7 +1231,7 @@ export function reconcileSyncState(local: LocalSyncState, remote: RemoteSyncStat
     let l = myProgress.get(key);
     const r = theirProgress.get(key);
     const reset = !l && r ? resetOf(key, r) : undefined;
-    if (r && reset) l = { ...r, position: 0, completed: false, updatedAt: reset.at, resetAt: reset.at, moved: reset.moved, carriedAt: undefined, keptAt: undefined };
+    if (r && reset) l = { ...r, position: 0, completed: false, updatedAt: reset.at, resetAt: Math.max(reset.at, num(r.resetAt)), moved: reset.moved, carriedAt: undefined, keptAt: undefined };
     else if (l && !l.resetAt) {
       // Started again after marking it as unread, or brought back by another migration.
       const last = resetsOf(key, l).reduce((a, b) => (b.at > a.at ? b : a), { at: 0 } as Reset);
@@ -1223,9 +1331,10 @@ export function reconcileSyncState(local: LocalSyncState, remote: RemoteSyncStat
     mergedLibrary: [...merged.values()].sort((a, b) => b.lastUpdatedAt - a.lastUpdatedAt),
     mergedProgress: mergedProgress.sort((a, b) => b.updatedAt - a.updatedAt),
     mergedCategories: categories.merged,
-    tombstones: [...tombstones].map(([mediaId, deletedAt]) => ({ mediaId, deletedAt })),
+    tombstones: [...tombstones].map(([mediaId, deletedAt]) => ({ mediaId, deletedAt, agreed: true as const })),
     sourceMappings,
     unsettledMediaIds: [...unsettled],
+    follow,
     plan,
   };
 }
@@ -1381,6 +1490,7 @@ export const SYNC_STORAGE_KEYS = {
   applied: 'kaniyomi:sync.applied',
   snoozed: 'kaniyomi:sync.snoozed',
   interventions: 'kaniyomi:sync.interventions',
+  migrations: 'kaniyomi:sync.migrations',
 } as const;
 type StorageKey = (typeof SYNC_STORAGE_KEYS)[keyof typeof SYNC_STORAGE_KEYS];
 
@@ -1491,6 +1601,61 @@ export function restoreLeft(op: PendingOp, synced: { library: boolean; history: 
 /** Call with the same list given to `reconcileSyncState`, once the push was accepted. */
 export function confirmPendingOps(sent: readonly PendingOp[]): void {
   writeSyncStorage(SYNC_STORAGE_KEYS.pendingOps, acknowledgePendingOps(readPendingOps(), sent));
+}
+
+/* Migration records, by the account they belong to. Those under '' were made without a session. */
+
+/** `sent`: the server has it. It stays, without its details, to know what later migrations came after. */
+type StoredRecord = MigrationRecord & { sent?: true };
+/** Of each account, how many sent ones are kept, and how many of nobody's. */
+const MAX_SENT_RECORDS = 2_000;
+const MAX_UNOWNED_RECORDS = 3_000;
+
+function recordBook(): Record<string, StoredRecord[]> {
+  const v = readSyncStorage(SYNC_STORAGE_KEYS.migrations);
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return {};
+  const parse = (r: unknown): StoredRecord[] => {
+    const record = parseRecord(r);
+    return record ? [{ ...record, ...((r as StoredRecord).sent ? { sent: true as const } : null) }] : [];
+  };
+  return Object.fromEntries(Object.entries(v).map(([account, list]) => [account, Array.isArray(list) ? list.flatMap(parse) : []]));
+}
+const newest = (list: readonly StoredRecord[], size: number) => (list.length > size ? [...list].sort((a, b) => b.at - a.at).slice(0, size) : [...list]);
+
+/** Migrations of `account` that the server does not have yet. */
+export const unsentMigrations = (account: string): MigrationRecord[] => (recordBook()[account] ?? []).filter((r) => !r.sent).map(({ sent: _sent, ...r }) => r);
+
+/** Writes down a migration, with or without a session. Returns whether it was stored for good. */
+export function noteMigration(record: Omit<MigrationRecord, 'after'>): boolean {
+  const account = currentAccount() ?? '';
+  const book = recordBook();
+  const mine = book[account] ?? [];
+  const after = recordsAbout([...mine, ...(account ? (book[''] ?? []) : [])], [record.from, record.to]);
+  const list: StoredRecord[] = [...mine, { ...record, ...(after.length ? { after } : null) }];
+  book[account] = account ? list : newest(list, MAX_UNOWNED_RECORDS);
+  writeSyncStorage(SYNC_STORAGE_KEYS.migrations, book);
+  return !memory.has(SYNC_STORAGE_KEYS.migrations);
+}
+
+/** The migration did not finish: nothing to tell the others. */
+export function forgetMigration(id: string): void {
+  writeSyncStorage(SYNC_STORAGE_KEYS.migrations, Object.fromEntries(Object.entries(recordBook()).map(([account, list]) => [account, list.filter((r) => r.id !== id || r.sent)])));
+}
+
+/** Before a sync sends anything: those made without a session are of this account from now on, and of no other. */
+export function claimMigrations(account: string): void {
+  const { '': unowned = [], ...book } = recordBook();
+  if (unowned.length) writeSyncStorage(SYNC_STORAGE_KEYS.migrations, { ...book, [account]: [...(book[account] ?? []), ...unowned] });
+}
+
+/** After a sync: what the server has now. `inCloud`: the ones it had plus the ones it just accepted. */
+export function saveSentMigrations(account: string, inCloud: readonly MigrationRecord[]): void {
+  const book = recordBook();
+  const sent = new Set(inCloud.map((r) => r.id));
+  const waiting = (book[account] ?? []).filter((r) => !r.sent && !sent.has(r.id));
+  const known = newest(inCloud.map(({ id, from, to, at, after }) => ({ id, from, to, at, ...(after ? { after } : null), sent: true })), MAX_SENT_RECORDS);
+  const next = { ...book, [account]: [...known, ...waiting] };
+  if (JSON.stringify(next) !== JSON.stringify(book)) writeSyncStorage(SYNC_STORAGE_KEYS.migrations, next);
 }
 
 export function readAppliedLedger(): AppliedLedger {

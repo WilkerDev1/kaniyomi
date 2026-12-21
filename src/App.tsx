@@ -27,6 +27,7 @@ import { DownloadsView } from '@/views/DownloadsView';
 import { CategoriesView } from '@/views/CategoriesView';
 import { StatisticsView } from '@/views/StatisticsView';
 import { SettingsView } from '@/views/SettingsView';
+import { useSyncState } from '@/views/settings/sync';
 import { SocialView } from '@/views/SocialView';
 import { MoreMobileView, useMoreFlags, type MoreDestination } from '@/views/MoreMobileView';
 
@@ -296,9 +297,25 @@ function Shell() {
         onExtensionsChanged={() => void refreshExtensions()}
         onResolved={() => bumpData()}
       />
+      <OutdatedNotice hidden={Boolean(reader || player)} onUpdate={() => void app.checkForUpdatesNow(true)} />
       <M3Snackbar open={exitPrompt} message="Pulsa atrás de nuevo para salir" duration={BACK_EXIT_WINDOW_MS} onClose={hideExitPrompt} />
       <Toasts />
     </div>
+  );
+}
+
+/** The sync server asks for a newer app. Said once per run, never over a chapter; Ajustes → Sincronización keeps saying it. */
+function OutdatedNotice({ hidden, onUpdate }: { hidden: boolean; onUpdate: () => void }) {
+  const { outdated } = useSyncState();
+  const [seen, setSeen] = useState(false);
+  return (
+    <M3Snackbar
+      open={outdated && !seen && !hidden}
+      message="Actualiza Kaniyomi para seguir sincronizando"
+      duration={12_000}
+      action={{ label: 'Actualizar', onClick: onUpdate }}
+      onClose={() => setSeen(true)}
+    />
   );
 }
 

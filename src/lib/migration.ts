@@ -19,8 +19,9 @@ import { withReason } from '@/lib/plainErrors';
 import { copyChapterBookmarks, getBookmarks, removeChapterBookmarks } from '@/lib/bookmarks';
 import { log } from '@/lib/diagnostics';
 import { hostGate, sourceHealth } from '@/lib/sourceHealth';
+import { getDeviceId } from '@/lib/socialClient';
 import { writeRaw, writeStored } from '@/lib/storage';
-import { queuePendingOps, readTombstones, type PendingOp } from '@/lib/syncResolver';
+import { forgetMigration, noteMigration, queuePendingOps, readAppliedLedger, readPendingOps, readTombstones, type LeftOut, type PendingOp } from '@/lib/syncResolver';
 import { bindingsFor, copyTrackerBindings, removeTrackerBindings } from '@/lib/trackerStore';
 import {
   CONFIDENT_MATCH,
@@ -452,7 +453,7 @@ export interface MigrationOutcome {
 
 const READER_KEYS = ['reader.mode.', 'reader.dir.'];
 
-function copyReaderSettings(from: string, to: string): void {
+export function copyReaderSettings(from: string, to: string): void {
   try {
     for (const prefix of READER_KEYS) {
       const value = localStorage.getItem(`kaniyomi:${prefix}${from}`);
@@ -476,6 +477,12 @@ export function carriesProgress(from: Pick<ProgressEntry, 'completed' | 'positio
 
 /** One migration at a time, app-wide: two that share a title must not read each other's half-writes. */
 let applying: Promise<unknown> = Promise.resolve();
+/** Runs `job` when no migration is writing, and makes the next ones wait for it. */
+export function betweenMigrations<T>(job: () => Promise<T>): Promise<T> {
+  const run = applying.then(job);
+  applying = run.catch(() => undefined);
+  return run;
+}
 /** Migrations queued or running, by `old → new`: a second tap gets the same one. */
 const applyingPairs = new Map<string, Promise<MigrationOutcome>>();
 
@@ -497,8 +504,7 @@ export function applyMigration(plan: MigrationPlan, flags: MigrationFlags, mode:
   const key = `${plan.subject.mediaId} → ${plan.target.id}`;
   const pending = applyingPairs.get(key);
   if (pending) return pending;
-  const run = applying.then(() => logged(plan, mode, () => writeMigration(plan, flags, mode, onStep)));
-  applying = run.catch(() => undefined);
+  const run = betweenMigrations(() => logged(plan, mode, () => writeMigration(plan, flags, mode, onStep)));
   applyingPairs.set(key, run);
   const done = () => {
     if (applyingPairs.get(key) === run) applyingPairs.delete(key);
@@ -547,7 +553,7 @@ let lastQueued = 0;
  * What the sync must know of the new title. Its dates are the old ones, so without this a removal, or a
  * «Marcar como no leído», older than the migration would erase it. `already`: chapters it had of its own.
  */
-function carriedOps(targetId: string, inLibrary: boolean, moves: readonly { to: { url: string } }[], already: readonly ProgressEntry[]): PendingOp[] {
+export function carriedOps(targetId: string, inLibrary: boolean, moves: readonly { to: { url: string } }[], already: readonly ProgressEntry[]): PendingOp[] {
   const account = syncAccount();
   const removed = readTombstones().reduce((at, t) => (t.mediaId === targetId ? Math.max(at, t.deletedAt) : at), 0);
   // Always after what came before it, even within the same millisecond.
@@ -559,6 +565,37 @@ function carriedOps(targetId: string, inLibrary: boolean, moves: readonly { to: 
     ...(inLibrary ? [{ kind: 'library-carried' as const, ...op }] : []),
     ...(moves.length || already.length ? [{ kind: 'progress-carried' as const, ...op, ...(except.length ? { except } : null) }] : []),
   ];
+}
+
+const newRecordId = (): string => {
+  const bytes = globalThis.crypto?.getRandomValues?.(new Uint8Array(12)) ?? Array.from({ length: 12 }, () => Math.floor(Math.random() * 256));
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+};
+
+/**
+ * The durable record of a migration, for this user's other devices. Written just before the old title is
+ * removed and dated after everything known about both, so nothing done until now looks like a later decision.
+ */
+export function recordMigration({ subject, target }: { subject: Pick<MigrationPlan['subject'], 'mediaId'>; target: MediaItem }, flags: MigrationFlags, category: string | undefined): { id: string; stored: boolean } {
+  const known = readAppliedLedger().library;
+  lastQueued = Math.max(Date.now(), lastQueued + 1, ...[subject.mediaId, target.id].map((id) => (known[id]?.[1] ?? 0) + 1));
+  const { sourceId, type, url, title, thumbnailUrl, author, status, headers } = target;
+  const leave = (['progress', 'bookmarks', 'category', 'trackers'] as const satisfies readonly LeftOut[]).filter((f) => !flags[f]);
+  // Covers inside the address (`data:`) are too long for a record; the title gets its own when it is opened.
+  const extra = { thumbnailUrl: thumbnailUrl && thumbnailUrl.length < 2_048 ? thumbnailUrl : undefined, author, status, headers };
+  const entry = { sourceId, type, url, title, ...(JSON.stringify(extra).length < 4_096 ? extra : null) };
+  const id = newRecordId();
+  const stored = noteMigration({
+    id,
+    from: subject.mediaId,
+    to: target.id,
+    at: lastQueued,
+    device: getDeviceId(),
+    ...(category === undefined ? null : { category }),
+    ...(leave.length ? { leave } : null),
+    entry,
+  });
+  return { id, stored };
 }
 
 const QUEUE_FULL = 'No queda espacio para guardar los cambios pendientes de sincronizar: sincroniza antes de cerrar la app';
@@ -647,12 +684,15 @@ async function writeMigration(plan: MigrationPlan, flags: MigrationFlags, mode: 
   let oldRemoved = false;
   if (mode === 'migrate') {
     oldRemoved = !old;
+    const record = recordMigration(plan, flags, old?.category);
+    queued &&= record.stored;
     if (old) {
       try {
         await api().removeFromLibrary(subject.mediaId);
         oldRemoved = true;
       } catch {
         // `api()` has logged why.
+        forgetMigration(record.id);
         warnings.push('El título anterior sigue en tu biblioteca: no se pudo quitar. Puedes quitarlo a mano');
       }
     }
@@ -662,7 +702,7 @@ async function writeMigration(plan: MigrationPlan, flags: MigrationFlags, mode: 
       if (movedBookmarks.length) attempt('Los marcadores del título anterior no se quitaron', undefined, () => removeChapterBookmarks(subject.mediaId, movedBookmarks));
       if (carried.size) {
         const { failure, stored } = await clearCarriedHistory(subject.mediaId, progress, carried);
-        queued = stored;
+        queued &&= stored;
         if (failure) warnings.push(withReason('El historial del título anterior no se pudo limpiar', failure));
       }
       if (flags.deleteDownloads && plan.downloadIds.length) {
@@ -727,13 +767,16 @@ function bookmarkWarnings(plan: MigrationPlan, left: readonly string[], progress
   ];
 }
 
+/** Characters the queue may take before anyone signs in. */
+const MAX_UNOWNED_QUEUE = 400_000;
+
 /**
  * Deletes the old progress rows that were carried, each only if it is still the row the plan read
  * (progress synced or read in meanwhile stays). The sync hears of them in one entry, with the date and point
  * of each: other devices keep whatever they read past it. Returns the first error, if any, and whether
  * that entry was stored.
  */
-async function clearCarriedHistory(mediaId: string, planned: readonly ProgressEntry[], carried: ReadonlySet<string>): Promise<{ failure: string | null; stored: boolean }> {
+export async function clearCarriedHistory(mediaId: string, planned: readonly ProgressEntry[], carried: ReadonlySet<string>): Promise<{ failure: string | null; stored: boolean }> {
   const account = syncAccount();
   let failure: string | null = null;
   const items: Array<[string, number, number]> = [];
@@ -747,7 +790,10 @@ async function clearCarriedHistory(mediaId: string, planned: readonly ProgressEn
     }
   }
   lastQueued = Math.max(Date.now(), lastQueued + 1);
-  const stored = queuePendingOps(account && items.length ? [{ kind: 'progress-moved', mediaId, items, at: lastQueued, account }] : []);
+  // Without a session it waits for the first one, while it takes little room. Past that nothing is lost: those
+  // rows come back from the cloud to this title and the sync moves them again (`migrationFollow.ts`).
+  const room = Boolean(account) || (items.length > 0 && JSON.stringify(readPendingOps()).length + JSON.stringify(items).length < MAX_UNOWNED_QUEUE);
+  const stored = queuePendingOps(room && items.length ? [{ kind: 'progress-moved', mediaId, items, at: lastQueued, ...(account ? { account } : null) }] : []);
   return { failure, stored };
 }
 

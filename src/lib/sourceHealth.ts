@@ -580,7 +580,9 @@ export function createHostGate({ gap = jitter, stuckMs = 120_000 }: { gap?: () =
         const start = async () => {
           try {
             guard?.();
-            const wait = l.endedAt ? l.endedAt + gap() - Date.now() : 0;
+            const pause = gap();
+            // Never longer than the pause: a clock set back must not leave the source waiting for hours.
+            const wait = l.endedAt ? Math.min(pause, l.endedAt + pause - Date.now()) : 0;
             if (wait > 0) {
               await sleep(wait);
               guard?.();

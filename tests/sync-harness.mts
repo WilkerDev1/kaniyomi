@@ -50,6 +50,8 @@ export const clock = () => {
 };
 Date.now = clock;
 export const later = (ms: number) => void (now += ms);
+/** The date of a real server is not in our hands: against one, the devices are given a date near its own. */
+export const setNow = (ms: number) => void (now = ms);
 
 /* ───────────── database (src-tauri/src/db.rs) ───────────── */
 
@@ -116,13 +118,20 @@ class Database {
     },
     setLibraryCategory: async (id: string, category: string) => Object.assign(this.library.get(id) as LibraryEntry, { category }),
     removeFromLibrary: async (id: string) => void this.library.delete(id),
+    /** What Kaniyomi 0.4.2 used instead of the pages: the last row of each title, newest first. */
+    getHistory: async (limit = 100) => {
+      const last = new Map<string, ProgressEntry>();
+      for (const p of this.progress.values()) if (p.updatedAt >= (last.get(p.mediaId)?.updatedAt ?? 0)) last.set(p.mediaId, p);
+      return [...last.values()].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, limit).map((p) => ({ ...p }));
+    },
     // Few rows per page, so every test crosses several.
     getProgressPage: async (after = 0) => {
       const all = [...this.progress.values()];
-      const page = all.slice(after, after + 7);
+      const size = all.length > 1_000 ? 5_000 : 7;
+      const page = all.slice(after, after + size);
       return {
         entries: page.filter((p) => !this.damaged.has(this.key(p))).map((p) => ({ ...p })),
-        next: after + 7 < all.length ? after + 7 : null,
+        next: after + size < all.length ? after + size : null,
         unreadable: page.filter((p) => this.damaged.has(this.key(p))).map(({ mediaId }) => ({ mediaId, error: 'Database error: Invalid column type' })),
       };
     },
@@ -192,6 +201,8 @@ export const cloud = {
   /** Rows of each upload, and its size. */
   batches: [] as Array<{ rows: number; chars: number }>,
   failAfterPush: false,
+  /** What friends would see: titles added and chapters finished in the last days (`added_library`, `completed_item`). */
+  news: [] as string[],
   /** Uploads accepted before the connection is cut. */
   cutAfter: Infinity,
   /** Largest body accepted, in characters. */
@@ -205,7 +216,7 @@ export const tablesOf = (user: string): Tables => {
 export function resetCloud(): void {
   for (const t of [cloud.library, cloud.progress, cloud.migrations]) t.clear();
   others.clear();
-  Object.assign(cloud, { offline: false, pushes: 0, batches: [], failAfterPush: false, cutAfter: Infinity, maxBody: Infinity, minProtocol: 0 });
+  Object.assign(cloud, { offline: false, pushes: 0, batches: [], news: [], failAfterPush: false, cutAfter: Infinity, maxBody: Infinity, minProtocol: 0 });
 }
 const put = (table: Map<string, Row>, id: string, at: number, data: string) => {
   const cur = table.get(id);
@@ -226,7 +237,7 @@ function answer(url: URL, user: string, raw: string | undefined): { status: numb
       body: {
         library: live.map(([, r]) => JSON.parse(r.data)),
         progress: [...t.progress.values()].map((r) => JSON.parse(r.data)),
-        deletedMediaIds: [...t.library].filter(([, r]) => r.deleted).map(([mediaId, r]) => ({ mediaId, deletedAt: r.at })),
+        deletedMediaIds: [...t.library].filter(([, r]) => r.deleted).map(([mediaId, r]) => ({ mediaId, deletedAt: r.at, ...(r.data ? { removedAt: Number(r.data) } : null) })),
         externalRepos: [],
         ...(cloud.records ? { migrations: structuredClone([...t.migrations.values()]) } : null),
         serverTime: serverTime(),
@@ -240,10 +251,16 @@ function answer(url: URL, user: string, raw: string | undefined): { status: numb
     const rows = (['library', 'progress', 'deletedMediaIds', 'migrations'] as const).reduce((n, k) => n + (body[k]?.length ?? 0), 0);
     cloud.batches.push({ rows, chars: raw?.length ?? 0 });
     for (const m of (cloud.records && body.migrations) || []) if (!t.migrations.has(m.id)) t.migrations.set(m.id, { ...m, at: Math.min(m.at, serverTime() + 300_000) });
+    const recent = (at: number) => at >= serverTime() - 3 * DAY;
+    for (const e of body.library ?? []) if (t.library.get(e.mediaId)?.deleted !== false && !body.quietMediaIds?.includes(e.mediaId) && recent(e.addedAt)) cloud.news.push(`+ ${e.mediaId}`);
+    for (const p of body.progress ?? []) {
+      const was = t.progress.get(`${p.mediaId}|${p.itemUrl}`);
+      if (p.completed && !(was && JSON.parse(was.data).completed) && !(p.carriedAt >= p.updatedAt) && recent(p.updatedAt)) cloud.news.push(`✓ ${p.itemUrl}`);
+    }
     for (const e of body.library ?? []) put(t.library, e.mediaId, e.lastUpdatedAt, JSON.stringify(e));
     for (const d of body.deletedMediaIds ?? []) {
       const cur = t.library.get(d.mediaId);
-      if (!cur || (cur.deleted ? d.deletedAt > cur.at : d.deletedAt >= cur.at)) t.library.set(d.mediaId, { at: d.deletedAt, deleted: true, data: '' });
+      if (!cur || (cur.deleted ? d.deletedAt > cur.at : d.deletedAt >= cur.at)) t.library.set(d.mediaId, { at: d.deletedAt, deleted: true, data: cloud.records && d.removedAt ? String(d.removedAt) : '' });
     }
     for (const p of body.progress ?? []) put(t.progress, `${p.mediaId}|${p.itemUrl}`, p.updatedAt, JSON.stringify(p));
     if (cloud.failAfterPush) throw new Error('se cortó la conexión');
@@ -253,6 +270,8 @@ function answer(url: URL, user: string, raw: string | undefined): { status: numb
   }
   return { status: 200, body: {} };
 }
+/** The one that uses the network. */
+export const realFetch = g.fetch as typeof fetch;
 g.fetch = async (url: string, init: Any = {}) => {
   if (cloud.offline) throw new Error('offline');
   const { status, body } = answer(new URL(url), /^Bearer (.+)$/.exec(init.headers?.Authorization ?? '')?.[1] ?? '', init.body);
@@ -271,7 +290,9 @@ export class Device {
     return this;
   }
 }
-new Device('load').use();
+const opened = new Device('load').use();
+/** The storage the app finds when it opens, as `Device.storage` saved as JSON. */
+if (process.env.DEVICE_STORAGE) opened.storage.items = new Map(JSON.parse(process.env.DEVICE_STORAGE) as Array<[string, string]>);
 export const M = await import('../src/lib/migration.ts');
 export const { api, rawApi } = await import('../src/lib/api.ts');
 export const { runFullSync } = await import('../src/views/settings/sync.tsx');

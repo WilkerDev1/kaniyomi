@@ -30,6 +30,7 @@ import type {
 } from '@shared/social-types';
 import { rawApi } from './api';
 import { hostOf, log, type LogContext } from './diagnostics';
+import type { MigrationRecord } from './migrationRecords';
 import { writeStored } from './storage';
 
 /** Production Kaniyomi Sync server (HTTPS, public). */
@@ -205,19 +206,26 @@ export function useSocial(): SocialState {
 export class SocialApiError extends Error {
   readonly status?: number;
   readonly offline: boolean;
+  /** Offline because it took too long, not because nobody was there. */
+  readonly timedOut: boolean;
   readonly body?: unknown;
   /** Size of the request's body, in characters: an upload may be too large for the server or the connection. */
   readonly sentChars?: number;
-  constructor(message: string, opts: { status?: number; offline?: boolean; body?: unknown; sentChars?: number; cause?: unknown } = {}) {
+  constructor(message: string, opts: { status?: number; offline?: boolean; timedOut?: boolean; body?: unknown; sentChars?: number; cause?: unknown } = {}) {
     super(message, opts.cause === undefined ? undefined : { cause: opts.cause });
     this.name = 'SocialApiError';
     this.status = opts.status;
     this.offline = Boolean(opts.offline);
+    this.timedOut = Boolean(opts.timedOut);
     this.body = opts.body;
     this.sentChars = opts.sentChars;
   }
   get unauthorized(): boolean {
     return this.status === 401;
+  }
+  /** The server no longer syncs with this version of the app. Everything else goes on. */
+  get outdated(): boolean {
+    return this.status === 426;
   }
 }
 
@@ -285,8 +293,8 @@ function requestLogger(base: string, path: string, method: string, sentChars: nu
     refused(status: number, statusText: string): void {
       unreachable.clear();
       const what = `${method} ${route}: HTTP ${status}${statusText ? ` ${statusText}` : ''}`;
-      // An expired session or a wrong password are answers, not faults.
-      log[status === 401 ? 'warn' : 'error'](area, 'server.request_failed', what, context({ 'http.status_code': status }), what);
+      // An expired session, a wrong password or an app to update are answers, not faults.
+      log[status === 401 || status === 426 ? 'warn' : 'error'](area, 'server.request_failed', what, context({ 'http.status_code': status }), what);
     },
     unreadable(reason: 'body' | 'json', receivedChars: number, error: unknown): void {
       log.warn(
@@ -330,7 +338,7 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
       aborted
         ? `${base} no respondió a tiempo. Comprueba tu conexión (o que naski esté encendido si usas el servidor LAN).`
         : `No se pudo conectar con ${base}. Comprueba que kaniyomi-sync está en marcha y que la URL es correcta.`,
-      { offline: true, sentChars: payload?.length, cause: err },
+      { offline: true, timedOut: aborted, sentChars: payload?.length, cause: err },
     );
     diary.offline(error, aborted);
     throw error;
@@ -359,7 +367,7 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
       (res.status === 401
         ? 'Sesión caducada o credenciales inválidas.'
         : res.status === 404
-          ? `Endpoint ${path} no disponible en este servidor (¿versión antigua de kaniyomi-sync?).`
+          ? `Endpoint ${path.split('?')[0]} no disponible en este servidor (¿versión antigua de kaniyomi-sync?).`
           : res.statusText || `HTTP ${res.status}`);
     throw new SocialApiError(msg, { status: res.status, body, sentChars: payload?.length });
   }
@@ -564,8 +572,10 @@ export interface SyncSnapshot {
   library: LibraryEntry[];
   progress: ProgressEntry[];
   externalRepos: ExternalRepoConfig[];
-  deletedMediaIds?: Array<{ mediaId: string; deletedAt: number }>;
+  deletedMediaIds?: Array<{ mediaId: string; deletedAt: number; removedAt?: number }>;
   deletedRepoIds?: Array<{ id: string; deletedAt: number }>;
+  /** Absent in servers that keep none. */
+  migrations?: MigrationRecord[];
   serverTime?: number;
 }
 
@@ -637,9 +647,24 @@ export async function collectLocalSyncData(
   return { library, progress: await readAllProgress(library, onError), externalRepos };
 }
 
-export const fetchSnapshot = () => request<SyncSnapshot>('/api/sync/snapshot', { timeoutMs: 30_000 });
-export const pushSnapshot = (payload: Partial<SyncSnapshot> & { deviceId?: string }) =>
-  request<unknown>('/api/sync/push', { method: 'POST', body: payload, timeoutMs: 30_000 });
+/**
+ * How this app syncs, told in every request so the server can ask to update one that is too old. In the
+ * address and not in a header: the servers before it only allow the headers they know.
+ * 1 (says nothing): up to v0.4.2. 2: migration records and uploads in pieces.
+ */
+export const SYNC_PROTOCOL = 2;
+const syncPath = (path: string) => `/api/sync/${path}?protocol=${SYNC_PROTOCOL}`;
+/** A cut answer, or the page of a captive portal, must not pass for an empty cloud. */
+const whole = <T extends object>(answer: T | string | undefined, valid: (answer: T) => boolean): T => {
+  if (answer && typeof answer === 'object' && valid(answer)) return answer;
+  throw new SocialApiError('La respuesta del servidor llegó incompleta. Inténtalo de nuevo.');
+};
+
+export const fetchSnapshot = async (): Promise<SyncSnapshot> =>
+  whole(await request<SyncSnapshot>(syncPath('snapshot'), { timeoutMs: 60_000 }), (s) => Array.isArray(s.library) && Array.isArray(s.progress));
+/** `reply=stats`: without it (and in older servers) the answer is everything the account has. */
+export const pushSnapshot = async (payload: Partial<SyncSnapshot> & { deviceId?: string }): Promise<void> =>
+  void whole(await request<object>(`${syncPath('push')}&reply=stats`, { method: 'POST', body: payload, timeoutMs: 60_000 }), () => true);
 
 /* ───────────────────────── avatars ───────────────────────── */
 
