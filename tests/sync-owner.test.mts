@@ -387,6 +387,7 @@ test('the categories of each account come back as they were: in their order, hid
 
 const T = await import('../src/lib/trackerStore.ts');
 const B = await import('../src/lib/bookmarks.ts');
+const { asideOf, createKeeper, parseAside } = await import('../src/lib/keeper.ts');
 /** The store as it starts with what the storage has now. By `require`: Node 22 gives nothing for an address with `?`. */
 function trackersAgain(): typeof T {
   const load = createRequire(import.meta.url);
@@ -535,6 +536,27 @@ test('the app closes at any point of the change: no login is ever in use for the
     }
     one.storage.items = new Map(moments.at(-1));
   }
+});
+
+test('both accounts have things and the app closes before the library changes hands: they are never mixed', () => {
+  let saved = '{"mine":["luis"],"others":{"ana":["ana"]}}';
+  const keeper = createKeeper<string[]>({
+    read: () => {
+      const { mine, ...aside } = JSON.parse(saved);
+      return { mine, ...parseAside(aside, (v) => v as string[]) };
+    },
+    write: ({ mine, ...aside }) => ((saved = JSON.stringify({ mine, ...asideOf(aside) })), true),
+    empty: [],
+    join: (mine, theirs) => [...mine, ...theirs],
+  });
+  const mine = () => JSON.parse(saved).mine;
+  assert.ok(keeper.handOver('luis', 'ana'));
+  assert.deepEqual(mine(), ['ana']);
+  // The library is still said to be of Luis.
+  assert.ok(keeper.handOver('luis', 'luis'));
+  assert.deepEqual(mine(), ['luis']);
+  assert.ok(keeper.handOver('luis', 'ana') && keeper.handOver('luis', 'ana'));
+  assert.deepEqual(mine(), ['ana']);
 });
 
 test('closed halfway, whoever comes back reads with their own trackers even without syncing', async () => {
