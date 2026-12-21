@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{json, Value};
 
-use super::redact::MAX_SAMPLES;
+use super::redact::MAX_RESTORE_SAMPLES;
 use crate::backup::{self, BackupFault, ParsedBackup, ParsedBackupCategory, ParsedBackupHistory};
 use crate::db::InstalledSources;
 
@@ -32,7 +32,7 @@ pub struct Finding {
 impl Finding {
     pub(crate) fn add(&mut self, sample: impl FnOnce() -> Value) {
         self.count += 1;
-        if self.samples.len() < MAX_SAMPLES {
+        if self.samples.len() < MAX_RESTORE_SAMPLES {
             self.samples.push(sample());
         }
     }

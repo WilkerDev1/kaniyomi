@@ -296,10 +296,17 @@ export interface BackupRestoreSummary {
   warnings: string[];
   /** Titles of the backup that are damaged and were left out. */
   skippedTitles: number;
-  /** Chapters, episodes and history rows left out of titles that were restored. */
+  /** Chapters, episodes, history rows and links to trackers left out of titles that were restored. */
   skippedItems: number;
-  /** Up to 100 of them, titles first. `source` is empty when the backup does not name it. */
+  /** How many of `skippedItems` are chapters or episodes. */
+  skippedChapters: number;
+  /**
+   * Titles left out, then those that lost rows, one line each. The first 100. `source` is empty
+   * when the backup does not name it.
+   */
   skipped: Array<{ title: string; source: string; reason: string }>;
+  /** Lines that do not fit in `skipped`. */
+  skippedUnlisted: number;
   /** Repositories of extensions added. */
   reposCount: number;
   /** Media id of every title written, or already here and in the copy. */

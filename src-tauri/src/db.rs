@@ -823,6 +823,9 @@ impl Database {
             mapped: HashSet::new(),
             titles: Vec::new(),
             rows: Vec::new(),
+            lines: 0,
+            unnamed: Finding::default(),
+            given_names: Vec::new(),
             restored: 0,
             report,
         };
@@ -841,6 +844,7 @@ impl Database {
         summary.bookmarks.append(&mut restore.other_bookmarks);
         // Titles first: they are what the user misses.
         summary.skipped = restore.titles.into_iter().chain(restore.rows).take(MAX_SKIPPED).collect();
+        summary.skipped_unlisted = restore.lines - summary.skipped.len();
         tx.commit().map_err(|e| restore_stopped(&e))?;
         Ok(summary)
     }
@@ -1328,6 +1332,12 @@ struct Restore<'a> {
     mapped: HashSet<(bool, i64)>,
     titles: Vec<SkippedEntry>,
     rows: Vec<SkippedEntry>,
+    /// Lines for the user, also those that did not fit in the two above.
+    lines: usize,
+    /// Titles the copy does not name.
+    unnamed: Finding,
+    /// The first names given to them.
+    given_names: Vec<String>,
     restored: usize,
     report: &'a mut dyn FnMut(&BackupFault, bool),
 }
@@ -1431,7 +1441,12 @@ impl Restore<'_> {
         if trackers > 0 {
             warnings.push(say(trackers, "1 seguimiento es de un servicio que Kaniyomi no tiene", "{n} seguimientos son de servicios que Kaniyomi no tiene"));
         }
+        let unnamed = self.unnamed.count as usize;
+        if unnamed > 0 {
+            warnings.push(describe_unnamed(unnamed, &self.given_names));
+        }
         for (event, found, message) in [
+            ("restore.title_unnamed", &self.unnamed, "Obras sin nombre en la copia: llevan el final de su dirección"),
             ("restore.category_kept", &self.other_category, "Obras que ya estaban en otra categoría: siguen en ella"),
             ("restore.several_categories", &self.several_categories, "Obras en varias categorías: se quedan con la primera"),
         ] {
@@ -1502,6 +1517,9 @@ impl Restore<'_> {
 
     /// `lost`: rows of this title that could not be read.
     fn title<'t>(&mut self, at: TitleToRestore<'t>, items: impl Iterator<Item = ItemToRestore<'t>>, lost: &[&BackupFault]) -> rusqlite::Result<()> {
+        let unnamed = at.title.trim().is_empty() && !at.url.trim().is_empty();
+        let name = if unnamed { backup::name_from_url(at.url) } else { at.title.to_owned() };
+        let at = TitleToRestore { title: &name, ..at };
         let mut fault = BackupFault {
             anime: at.anime,
             title_index: at.index,
@@ -1561,6 +1579,13 @@ impl Restore<'_> {
             self.mapped.insert((at.anime, at.source));
         }
         let sample = |reason: String| serde_json::json!({ "media.title": at.title, "media.id": title.media_id, "reason": reason });
+        // One that is already here keeps its name.
+        if unnamed && (!at.favorite || title.name_in_library(conn)? == name) {
+            self.unnamed.add(|| sample("sin nombre en la copia".into()));
+            if self.given_names.len() < NAMES_SAID {
+                self.given_names.push(name.clone());
+            }
+        }
         if let Some(kept) = kept {
             self.other_category.add(|| sample(format!("«{kept}» aquí, «{}» en la copia", at.category)));
         }
@@ -1592,6 +1617,8 @@ impl Restore<'_> {
         }
         if !skipped.is_empty() {
             self.summary.skipped_items += skipped.len();
+            self.summary.skipped_chapters += skipped.iter().filter(|step| matches!(**step, "chapter" | "episode")).count();
+            self.lines += 1;
             if self.rows.len() < MAX_SKIPPED {
                 self.rows.push(skipped_entry(&fault, describe_rows(&skipped)));
             }
@@ -1618,6 +1645,7 @@ impl Restore<'_> {
     fn skip_title(&mut self, fault: &BackupFault, reason: &str) {
         (self.report)(fault, false);
         self.summary.skipped_titles += 1;
+        self.lines += 1;
         if self.titles.len() < MAX_SKIPPED {
             self.titles.push(skipped_entry(fault, reason.into()));
         }
@@ -1649,6 +1677,23 @@ fn describe_rows(steps: &[&str]) -> String {
         _ => parts.join(""),
     };
     format!("{list} con datos dañados")
+}
+
+/// Names said in the notice; the log has more.
+const NAMES_SAID: usize = 5;
+
+/// The renderer says the same of the `.json` copies (`describeUnnamed`).
+fn describe_unnamed(count: usize, names: &[String]) -> String {
+    let quoted: Vec<String> = names.iter().map(|name| format!("«{name}»")).collect();
+    if count == 1 {
+        return format!("1 obra no tenía nombre en la copia. Ahora se llama {}", quoted.join(""));
+    }
+    let list = match quoted.split_last() {
+        _ if count > names.len() => format!("{} y {} más", quoted.join(", "), count - names.len()),
+        Some((last, rest)) if !rest.is_empty() => format!("{} y {last}", rest.join(", ")),
+        _ => quoted.join(""),
+    };
+    format!("{count} obras no tenían nombre en la copia. Ahora se llaman: {list}")
 }
 
 fn count_categories(names: &HashMap<i64, &str>, orders: &[i64]) -> usize {
@@ -1868,6 +1913,11 @@ impl<'a> BackupTitle<'a> {
                 date_added
         ])?;
         Ok(())
+    }
+
+    /// The one it has now, whoever gave it.
+    fn name_in_library(&self, conn: &Connection) -> rusqlite::Result<String> {
+        conn.prepare_cached("SELECT title FROM library WHERE media_id = ?1")?.query_row([&self.media_id], |r| r.get(0))
     }
 
     fn progress(&self) -> ProgressEntry {
@@ -2981,6 +3031,45 @@ mod tests {
         let kept: Vec<String> = db.get_progress_for_media("backup:77::/1").unwrap().into_iter().map(|p| p.item_url).collect();
         assert_eq!(kept.len(), 2, "{kept:?}");
         assert_eq!(db.get_library().unwrap()[0].last_updated_at, 6_000);
+    }
+
+    /// «Y 2 más» under a list that already had everything: one line can stand for several rows.
+    #[test]
+    fn the_summary_says_what_was_left_out_and_what_does_not_fit_in_the_list() {
+        let db = refusing_bad_rows();
+        let lost = |step: &'static str, index| BackupFault { title: "One".into(), step, item: Some(crate::backup::FaultItem { index, ..Default::default() }), ..Default::default() };
+        let mut parsed = backup_of(vec![backup_title("/1", "One", &["/c1"])]);
+        parsed.faults = vec![lost("chapter", 0), lost("chapter", 1), lost("history", 0), lost("tracking", 0)];
+        let summary = db.restore_parsed_backup(&parsed).unwrap();
+        assert_eq!((summary.skipped_items, summary.skipped_chapters), (4, 2), "a visit or a link is not a chapter");
+        assert_eq!((summary.skipped.len(), summary.skipped_unlisted), (1, 0), "all of them are in that line");
+
+        let many = (0..150).map(|i| backup_title(&format!("/t{i}"), &format!("T {i}"), &["/bad", "/bad-too"])).collect();
+        let summary = db.restore_parsed_backup(&backup_of(many)).unwrap();
+        assert_eq!((summary.skipped_items, summary.skipped.len(), summary.skipped_unlisted), (300, MAX_SKIPPED, 50));
+    }
+
+    #[test]
+    fn a_title_without_a_name_takes_the_end_of_its_address_and_the_user_is_told() {
+        let db = db();
+        db.restore_parsed_backup(&backup_of(vec![backup_title("/manga/known", "Known", &[])])).unwrap();
+        let parsed = backup_of(vec![
+            backup_title("/manga/soft-1/?token=abc", "", &["/c1"]),
+            backup_title("/manga/ma%C3%B1ana.html", " \n", &[]),
+            backup_title("/manga/known", "", &[]),
+            backup_title("/", "", &[]),
+            backup_title("/5", "Five", &[]),
+        ]);
+        let summary = db.restore_parsed_backup(&parsed).unwrap();
+        assert_eq!((summary.manga_count, summary.skipped_titles), (5, 0));
+        let mut names: Vec<String> = db.get_library().unwrap().into_iter().map(|e| e.title).collect();
+        names.sort();
+        assert_eq!(names, ["Five", "Known", "Sin título", "mañana", "soft-1"]);
+        assert_eq!(db.get_progress_for_media("backup:77::/manga/soft-1/?token=abc").unwrap()[0].media_title, "soft-1");
+        assert_eq!(summary.warnings, ["3 obras no tenían nombre en la copia. Ahora se llaman: «soft-1», «mañana» y «Sin título»"]);
+        // The second time they are already here with that name.
+        let one = db.restore_parsed_backup(&backup_of(vec![backup_title("/manga/soft-9", "", &[])])).unwrap();
+        assert_eq!(one.warnings, ["1 obra no tenía nombre en la copia. Ahora se llama «soft-9»"]);
     }
 
     #[test]

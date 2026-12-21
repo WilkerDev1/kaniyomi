@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use super::redact::{self, MAX_CONTEXT_BYTES, MAX_SAMPLES};
+use super::redact::{self, MAX_CONTEXT_BYTES};
 
 pub const FILE_PREFIX: &str = "kaniyomi";
 pub const FILE_SUFFIX: &str = "ndjson";
@@ -853,9 +853,9 @@ fn seed_samples(entry: &mut Entry) {
     }
 }
 
-/// Grouped entries keep which titles they were about, up to [`MAX_SAMPLES`].
+/// Grouped entries keep which titles they were about, up to [`redact::max_samples`].
 fn merge_samples(group: &mut Entry, entry: &Entry) {
-    let full = matches!(group.context.get("samples"), Some(Value::Array(s)) if s.len() >= MAX_SAMPLES);
+    let full = matches!(group.context.get("samples"), Some(Value::Array(s)) if s.len() >= redact::max_samples(&group.area));
     if !full && group.level <= Level::Warn {
         add_samples(group, samples_of(entry));
     }
@@ -869,11 +869,12 @@ fn add_samples(entry: &mut Entry, more: Vec<Value>) {
         Some(Value::Array(samples)) => samples,
         _ => Vec::new(),
     };
+    let most = redact::max_samples(&entry.area);
     let size = |v: &Value| serde_json::to_string(v).map_or(0, |s| s.len());
     let mut bytes: usize = samples.iter().map(size).sum();
     for sample in more {
         let len = size(&sample);
-        if samples.len() < MAX_SAMPLES && !samples.contains(&sample) && (samples.is_empty() || bytes + len <= MAX_CONTEXT_BYTES) {
+        if samples.len() < most && !samples.contains(&sample) && (samples.is_empty() || bytes + len <= MAX_CONTEXT_BYTES) {
             bytes += len;
             samples.push(sample);
         }
@@ -986,6 +987,7 @@ fn modified_ms(path: &Path) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
+    use super::redact::MAX_SAMPLES;
     use super::*;
 
     const T0: i64 = 1_798_000_000_000; // 2026-12-23
@@ -1264,6 +1266,27 @@ mod tests {
         assert!(samples.contains(&json!({ "media.title": "Inner 3", "reason": "why" })), "{samples:?}");
         assert!(samples.contains(&json!({ "media.title": "Title 2", "step": "chapters" })), "{samples:?}");
         assert_eq!(samples.iter().filter(|s| s["media.title"] == "Shared").count(), 1);
+    }
+
+    /// A restore names every title it left out, not only the first ten.
+    #[test]
+    fn a_restore_keeps_a_hundred_samples_within_the_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        for (event, titles, name) in [("restore.few", 24, "Dañada".to_owned()), ("restore.many", 300, "Dañada".to_owned()), ("restore.long", 100, "título larguísimo ".repeat(8))] {
+            for i in 0..titles {
+                let mut e = entry(Level::Warn, event, "s", "truncated", T0 + i);
+                e.area = "restore".into();
+                e.context.insert("media.title".into(), json!(format!("{i} {name}")));
+                s.record(e, T0 + i);
+            }
+        }
+        s.flush_sync(T0 + 10_000);
+        let kept = |event: &str| all(dir.path(), event)[0]["context"]["samples"].clone();
+        assert_eq!(kept("restore.few").as_array().unwrap().len(), 24);
+        assert_eq!(kept("restore.many").as_array().unwrap().len(), 100);
+        let long = kept("restore.long");
+        assert!(long.as_array().unwrap().len() < 100 && long.to_string().len() < MAX_CONTEXT_BYTES + 512, "{}", long.to_string().len());
     }
 
     /// R2: with the folder full, the newest entries were refused, `run.end` too.

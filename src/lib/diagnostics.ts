@@ -20,6 +20,10 @@ const MAX_SAMPLE_STR = 200;
 export const MAX_STACK = 4096;
 export const MAX_CHAIN = 8;
 export const MAX_SAMPLES = 10;
+/** A restore has to name every title it left out. */
+const MAX_RESTORE_SAMPLES = 100;
+/** Samples an entry of this area gathers; `MAX_CONTEXT_BYTES` can stop it before. */
+const maxSamples = (area: DiagnosticsArea): number => (area === 'restore' ? MAX_RESTORE_SAMPLES : MAX_SAMPLES);
 const MAX_CONTEXT_BYTES = 8 * 1024;
 
 /** Keep in step with `CONTEXT_KEYS` in redact.rs. */
@@ -133,7 +137,7 @@ function cleanSamples(value: unknown): unknown[] | undefined {
   if (!Array.isArray(value)) return undefined;
   const out: unknown[] = [];
   for (const item of value) {
-    if (out.length >= MAX_SAMPLES) break;
+    if (out.length >= MAX_RESTORE_SAMPLES) break;
     if (!item || typeof item !== 'object') continue;
     const kept: Record<string, unknown> = {};
     for (const k of SAMPLE_KEYS) {
@@ -370,6 +374,8 @@ interface Group {
   entry: DiagnosticsEntryInput;
   count: number;
   lastTs: number;
+  /** No room for more samples. */
+  full?: boolean;
 }
 
 export const BREADCRUMBS_KEPT = 50;
@@ -559,9 +565,10 @@ export function createDiagnostics(options: DiagnosticsOptions = {}) {
       group.lastTs = ts;
       counters.grouped++;
       const samples = group.entry.context?.samples as unknown[] | undefined;
-      if ((lvl === 'error' || lvl === 'warn') && (samples?.length ?? 0) < MAX_SAMPLES) {
-        const merged = mergeSamples(samples, samplesOf(ctx));
-        if (merged) group.entry.context = { ...group.entry.context, samples: merged };
+      if ((lvl === 'error' || lvl === 'warn') && !group.full) {
+        const merged = mergeSamples(samples, samplesOf(ctx, area), area);
+        if (merged.samples) group.entry.context = { ...group.entry.context, samples: merged.samples };
+        group.full = merged.full;
       }
       return;
     }
@@ -572,7 +579,7 @@ export function createDiagnostics(options: DiagnosticsOptions = {}) {
     const entry: DiagnosticsEntryInput = { ts, level: lvl, area, event: truncate(event, 64), message: redactText(message) };
     const clean = sanitizeContext(ctx);
     if (lvl === 'error' || lvl === 'warn') {
-      const seed = mergeSamples(undefined, samplesOf(ctx));
+      const { samples: seed } = mergeSamples(undefined, samplesOf(ctx, area), area);
       if (seed) clean.samples = seed;
     }
     if (Object.keys(clean).length) entry.context = clean;
@@ -655,30 +662,35 @@ const cleanCrumb = (data: Record<string, string | number | boolean>): Record<str
   Object.fromEntries(Object.entries(data).map(([k, v]) => [k, isSensitiveName(k) ? '***' : typeof v === 'string' ? truncate(redactText(v), 120) : v]));
 
 /** The titles or items an entry is about: the samples it came with, and then itself. */
-function samplesOf(ctx: Record<string, unknown>): unknown[] {
-  const all = Array.isArray(ctx.samples) ? ctx.samples.slice(0, MAX_SAMPLES) : [];
+function samplesOf(ctx: Record<string, unknown>, area: DiagnosticsArea): unknown[] {
+  const all = Array.isArray(ctx.samples) ? ctx.samples.slice(0, maxSamples(area)) : [];
   if (SUBJECT_KEYS.some((k) => ctx[k] !== undefined)) {
     all.push(Object.fromEntries([...SUBJECT_KEYS, 'step', 'reason'].filter((k) => ctx[k] !== undefined).map((k) => [k, ctx[k]])));
   }
   return all;
 }
 
-/** Up to `MAX_SAMPLES` different ones; undefined when there are none. */
-function mergeSamples(samples: unknown[] | undefined, more: unknown[]): unknown[] | undefined {
+/** The different ones, undefined when there are none, and whether there is no room for more. */
+function mergeSamples(samples: unknown[] | undefined, more: unknown[], area: DiagnosticsArea): { samples?: unknown[]; full: boolean } {
+  let full = false;
   const out = samples ? [...samples] : [];
   const seen = new Set(out.map((s) => JSON.stringify(s)));
   let size = [...seen].reduce((n, s) => n + utf8Length(s), 0);
   for (const raw of more) {
-    if (out.length >= MAX_SAMPLES) break;
+    if (out.length >= maxSamples(area)) break;
     const sample = cleanSamples([raw])?.[0];
     if (!sample) continue;
     const key = JSON.stringify(sample);
-    if (seen.has(key) || (out.length && size + utf8Length(key) > MAX_CONTEXT_BYTES)) continue;
+    if (seen.has(key)) continue;
+    if (out.length && size + utf8Length(key) > MAX_CONTEXT_BYTES) {
+      full = true;
+      continue;
+    }
     seen.add(key);
     size += utf8Length(key);
     out.push(sample);
   }
-  return out.length ? out : undefined;
+  return { samples: out.length ? out : undefined, full: full || out.length >= maxSamples(area) };
 }
 
 export type Diagnostics = ReturnType<typeof createDiagnostics>;

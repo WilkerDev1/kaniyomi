@@ -154,6 +154,17 @@ test('identical failures travel as one entry with a count and samples', async ()
   assert.equal(second.context?.['source.id'], 'other');
 });
 
+test('a restore names up to 100 titles, within the size', async () => {
+  const l = capture();
+  for (let i = 0; i < 24; i++) l.warn('restore', 'restore.few', 'x', { 'media.title': `T${i}` }, new Error('malformed'));
+  for (let i = 0; i < 300; i++) l.warn('restore', 'restore.many', 'x', { 'media.title': `T${i}` }, new Error('malformed'));
+  for (let i = 0; i < 300; i++) l.warn('restore', 'restore.long', 'x', { 'media.title': `${i} ${'título larguísimo '.repeat(8)}` }, new Error('malformed'));
+  await l.flush();
+  const [few, many, long] = l.entries().map((e) => e.context?.samples as unknown[]);
+  assert.deepEqual([few.length, many.length], [24, 100]);
+  assert.ok(long.length < 100 && JSON.stringify(long).length <= 8 * 1024 + 256, String(long.length));
+});
+
 test('different failures with the same text stay apart, and samples are merged', async () => {
   const l = capture();
   const fail = (context: Record<string, unknown>, runId?: string) => l.error('sync', 'sync.entry_failed', 'No se pudo', context, new Error('HTTP 500'), { runId });

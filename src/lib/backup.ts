@@ -63,10 +63,13 @@ export interface RestoreSummary {
   /** Titles that were already here. */
   existing: number;
   skippedTitles: number;
-  /** Progress rows. */
+  /** Progress rows: each one is a chapter or an episode. */
   skippedItems: number;
+  skippedChapters: number;
   /** The first `MAX_SKIPPED` of them, titles first. */
   skipped: SkippedEntry[];
+  /** Those that do not fit in `skipped`. */
+  skippedUnlisted: number;
   warnings: string[];
   /** Media id of every title written, or already here and in the copy. */
   restoredIds: string[];
@@ -193,6 +196,30 @@ interface Rejected extends SkippedEntry {
   itemUrl?: string;
 }
 
+/** Name for a title the copy does not name: the end of its address, without query nor extension. As `name_from_url` of the core. */
+export function nameFromUrl(url: string): string {
+  const last = url.split(/[?#]/)[0].split('/').filter((part) => part.trim()).pop() ?? '';
+  let name = last;
+  try {
+    name = decodeURIComponent(last);
+  } catch {
+    /* a loose «%» */
+  }
+  return Array.from(name.trim().replace(/(?:\.html?)+$/, '').trim()).slice(0, 120).join('') || 'Sin título';
+}
+
+/** Names said in the notice; the log has more. */
+const NAMES_SAID = 5;
+
+/** As `describe_unnamed` of the core. */
+export function describeUnnamed(names: readonly string[]): string {
+  const quoted = names.slice(0, NAMES_SAID).map((name) => `«${name}»`);
+  if (names.length === 1) return `1 obra no tenía nombre en la copia. Ahora se llama ${quoted[0]}`;
+  const more = names.length - quoted.length;
+  const list = more ? `${quoted.join(', ')} y ${formatCount(more)} más` : `${quoted.slice(0, -1).join(', ')} y ${quoted.at(-1)}`;
+  return `${formatCount(names.length)} obras no tenían nombre en la copia. Ahora se llaman: ${list}`;
+}
+
 const str = (v: unknown): string => (typeof v === 'string' ? v : '');
 const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
 const record = (v: unknown): Record<string, unknown> => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
@@ -204,7 +231,6 @@ function flawOf(section: Section, row: Record<string, unknown>): string | null {
   const needs: Array<[field: string, reason: string]> =
     section === 'library'
       ? [
-          ['title', 'No tiene título'],
           ['mediaId', 'No tiene identificador'],
           ['sourceId', 'No indica su fuente'],
           ['url', 'No tiene dirección'],
@@ -219,6 +245,8 @@ function flawOf(section: Section, row: Record<string, unknown>): string | null {
   return section !== 'repositories' && row.type !== 'manga' && row.type !== 'anime' ? 'No es ni manga ni anime' : null;
 }
 
+const NOTHING_CHANGED = 'No se cambió nada en tu biblioteca';
+
 /** Reads the file and sets its damaged rows apart. Throws a Spanish message when it is not a backup. */
 export function parseBackup(text: string): { backup: KaniyomiBackup; rejected: Rejected[]; damaged: Section[] } {
   let raw: unknown;
@@ -227,11 +255,11 @@ export function parseBackup(text: string): { backup: KaniyomiBackup; rejected: R
   } catch (err) {
     // The parser quotes a piece of the file: only where it stopped is kept.
     const where = (err instanceof Error ? err.message : String(err)).replace(/["'][\s\S]*["']/, '…');
-    throw new Error('El archivo está dañado o no es un JSON válido.', { cause: new Error(where) });
+    throw new Error(`El archivo está incompleto o dañado. ${NOTHING_CHANGED}`, { cause: new Error(where) });
   }
   const o = raw as Record<string, unknown> | null;
   if (!o || typeof o !== 'object' || (o.format !== BACKUP_FORMAT && !Array.isArray(o.library))) {
-    throw new Error('Este archivo no parece un respaldo de Kaniyomi.');
+    throw new Error(`Este archivo no parece un respaldo de Kaniyomi. ${NOTHING_CHANGED}`);
   }
   const rejected: Rejected[] = [];
   const damaged = new Set<Section>();
@@ -306,7 +334,7 @@ export async function restoreBackupFile(file: Blob, name: string, applySettings:
   const diary = startRunLog('restore', 'Restauración de un respaldo .json iniciada', { 'file.name': name, stats: { bytes: file.size } });
   const summary: RestoreSummary = {
     library: 0, progress: 0, categories: 0, bookmarks: 0, trackers: 0, repos: 0, preferences: false, settings: false,
-    existing: 0, skippedTitles: 0, skippedItems: 0, skipped: [], warnings: [], restoredIds: [], libraryWasEmpty: false,
+    existing: 0, skippedTitles: 0, skippedItems: 0, skippedChapters: 0, skipped: [], skippedUnlisted: 0, warnings: [], restoredIds: [], libraryWasEmpty: false,
   };
   const at = { step: 'read' };
   let contents: Record<string, unknown> = { bytes: file.size };
@@ -317,7 +345,7 @@ export async function restoreBackupFile(file: Blob, name: string, applySettings:
   };
   try {
     const text = await file.text().catch((err: unknown) => {
-      throw new Error('No se pudo leer el archivo. Vuelve a elegirlo', { cause: err });
+      throw new Error(`No se pudo leer el archivo. Vuelve a elegirlo. ${NOTHING_CHANGED}`, { cause: err });
     });
     at.step = 'parse';
     const parsed = parseBackup(text);
@@ -357,7 +385,7 @@ async function writeBackup(
 
   const skip = (section: Section, entry: SkippedEntry) => {
     if (section === 'library') summary.skippedTitles++;
-    else if (section === 'progress') summary.skippedItems++;
+    else if (section === 'progress') summary.skippedChapters = ++summary.skippedItems;
     else lostRepos++;
     const list = section === 'library' ? summary.skipped : section === 'progress' ? items : null;
     if (list && list.length < MAX_SKIPPED) list.push({ title: entry.title, source: entry.source, reason: entry.reason });
@@ -403,7 +431,10 @@ async function writeBackup(
 
   const have = new Map(local.map((l) => [l.mediaId, l.category]));
   let otherCategory = 0;
-  for (const e of backup.library) {
+  const unnamed: string[] = [];
+  for (const row of backup.library) {
+    const named = Boolean(str(row.title).trim());
+    const e = named ? row : { ...row, title: nameFromUrl(row.url) };
     const category = categoryName(e.category);
     const mine = have.get(e.mediaId);
     if (mine !== undefined) {
@@ -438,11 +469,17 @@ async function writeBackup(
       have.set(e.mediaId, category);
       touch(e.mediaId);
       summary.library++;
+      if (!named) {
+        unnamed.push(e.title);
+        diary.run.warn('restore.title_unnamed', 'Obra sin nombre en la copia: lleva el final de su dirección', { ...sourceContext(e.sourceId), 'media.id': e.mediaId, 'media.title': e.title });
+      }
     } catch (err) {
       refused('library', 'library-add', e, err);
     }
   }
   if (otherCategory) summary.warnings.push(otherCategory === 1 ? '1 obra ya estaba en otra categoría y sigue en ella' : `${formatCount(otherCategory)} obras ya estaban en otra categoría y siguen en ella`);
+
+  if (unnamed.length) summary.warnings.push(describeUnnamed(unnamed));
 
   // Progress: it joins what is here (see `joinProgress`).
   at.step = 'progress';
@@ -525,6 +562,7 @@ async function writeBackup(
 
   // Titles first: they are what the user misses.
   summary.skipped = [...summary.skipped, ...items].slice(0, MAX_SKIPPED);
+  summary.skippedUnlisted = summary.skippedTitles + summary.skippedItems - summary.skipped.length;
   if (lostRepos) summary.warnings.push(lostRepos === 1 ? '1 repositorio no se pudo añadir.' : `${formatCount(lostRepos)} repositorios no se pudieron añadir.`);
 
   // Preferences + portable backend settings

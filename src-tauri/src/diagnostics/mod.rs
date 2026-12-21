@@ -418,7 +418,7 @@ mod tests {
         flush();
 
         let got = lines(&logs);
-        let restore = got.iter().find(|l| l["event"] == "restore.unknown_source").expect("span event");
+        let restore = got.iter().find(|l| l["event"] == "restore.unknown_source" && l["runId"] == "run-test").expect("span event");
         assert_eq!(restore["runId"], "run-test");
         assert_eq!(restore["traceId"], "trace-test");
         assert_eq!(restore["area"], "restore");
@@ -426,7 +426,7 @@ mod tests {
         assert!(!restore["message"].as_str().unwrap().contains("abc"));
 
         // D4: which title, source, step and position broke it.
-        let skipped = got.iter().find(|l| l["event"] == "restore.item_skipped").expect("skipped row");
+        let skipped = got.iter().find(|l| l["event"] == "restore.item_skipped" && l["runId"] == "run-test").expect("skipped row");
         assert_eq!((&skipped["count"], &skipped["error"]["kind"]), (&serde_json::json!(2), &serde_json::json!("backup.malformed")));
         assert_eq!(skipped["context"]["source.id"], "backup:77");
         let samples = &skipped["context"]["samples"];

@@ -1309,7 +1309,7 @@ async fn restore_backup(app: tauri::AppHandle, input: RestoreBackupInput, trace_
             .filter_map(|s| Some(((s.media_type == "anime", s.id.parse().ok()?), s.source_id)))
             .collect();
         let decoded = backup::decode_backup_base64(&input.data_base64)
-            .map_err(|error| RestoreFailure { message: backup::user_message(&error).into(), error });
+            .map_err(|error| RestoreFailure { message: backup::user_message(&error), error });
         let restored = decoded.and_then(|parsed| {
             let audit = diagnostics::restore::audit(&parsed, &installed);
             diagnostics::restore::log_audit(&parsed, &audit);
@@ -1335,6 +1335,7 @@ async fn restore_backup(app: tauri::AppHandle, input: RestoreBackupInput, trace_
                     "unknownSourceTitles": audit.unknown_sources.values().map(|s| s.titles).sum::<u64>(),
                     "skippedTitles": summary.skipped_titles,
                     "skippedItems": summary.skipped_items,
+                    "skippedChapters": summary.skipped_chapters,
                     "warnings": summary.warnings.len(),
                     "itemsWithoutUrl": audit.items_without_url.count,
                     "historyMismatch": audit.orphan_history.count,

@@ -69,6 +69,13 @@ pub const CONTEXT_KEYS: &[&str] = &[
 /// Keys of a `samples` item.
 const SAMPLE_KEYS: &[&str] = &["media.id", "media.title", "source.id", "item.name", "item.url", "index", "step", "reason"];
 pub const MAX_SAMPLES: usize = 10;
+/// A restore has to name every title it left out.
+pub const MAX_RESTORE_SAMPLES: usize = 100;
+
+/// Samples an entry of this area gathers; [`MAX_CONTEXT_BYTES`] can stop it before.
+pub fn max_samples(area: &str) -> usize {
+    if area == "restore" { MAX_RESTORE_SAMPLES } else { MAX_SAMPLES }
+}
 const MAX_STATS: usize = 64;
 
 fn re(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
@@ -180,7 +187,7 @@ pub fn clean_samples(value: &Value) -> Option<Value> {
                 .collect();
             (!kept.is_empty()).then_some(Value::Object(kept))
         })
-        .take(MAX_SAMPLES)
+        .take(MAX_RESTORE_SAMPLES)
         .collect();
     (!out.is_empty()).then_some(Value::Array(out))
 }

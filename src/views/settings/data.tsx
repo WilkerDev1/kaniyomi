@@ -131,9 +131,9 @@ function ClearCacheRow({ ctx }: { ctx: SettingsCtx }) {
 /* ───────────── backups ───────────── */
 
 /** What a restore left out: the same in both kinds of copy. */
-type Skipped = Pick<BackupRestoreSummary, 'skippedTitles' | 'skippedItems' | 'skipped'>;
+type Skipped = Pick<BackupRestoreSummary, 'skippedTitles' | 'skippedItems' | 'skippedChapters' | 'skipped' | 'skippedUnlisted'>;
 
-const skippedOf = ({ skippedTitles, skippedItems, skipped }: Skipped): Skipped => ({ skippedTitles, skippedItems, skipped });
+const skippedOf = ({ skippedTitles, skippedItems, skippedChapters, skipped, skippedUnlisted }: Skipped): Skipped => ({ skippedTitles, skippedItems, skippedChapters, skipped, skippedUnlisted });
 
 interface RestoreResult extends Skipped {
   file: string;
@@ -189,13 +189,17 @@ export async function restoreFile(file: Blob, name: string, ctx: SettingsCtx): P
 const plural = (n: number, one: string, many: string) => `${formatCount(n)} ${n === 1 ? one : many}`;
 
 export function SkippedNote({ result, ctx }: { result: Skipped; ctx: SettingsCtx }) {
-  const { skippedTitles, skippedItems, skipped } = result;
+  const { skippedTitles, skippedItems, skippedChapters, skipped, skippedUnlisted: rest } = result;
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const names = useBackupSourceNames();
   /** `backup:<id>` says nothing to a reader. */
   const sourceLabel = (source: string) => (source.startsWith('backup:') ? names[source] || 'Fuente sin instalar' : source);
-  const rest = skippedTitles + skippedItems - skipped.length;
+  const others = skippedItems - skippedChapters;
+  const items = [
+    skippedChapters && plural(skippedChapters, 'capítulo o episodio', 'capítulos o episodios'),
+    others && plural(others, 'dato de historial o seguimiento', 'datos de historial o seguimiento'),
+  ].filter(Boolean);
   const run = async () => {
     setBusy(true);
     // Said here: the dialog covers the toasts.
@@ -218,8 +222,8 @@ export function SkippedNote({ result, ctx }: { result: Skipped; ctx: SettingsCtx
       {skippedItems > 0 && (
         <p className={skippedTitles ? 'text-[13px]' : 'text-[var(--md-on-surface)]'}>
           {skippedTitles
-            ? `Tampoco ${plural(skippedItems, 'capítulo o episodio', 'capítulos o episodios')} de otros`
-            : plural(skippedItems, 'capítulo o episodio no se pudo restaurar', 'capítulos o episodios no se pudieron restaurar')}
+            ? `Tampoco ${items.join(' ni ')} de otros`
+            : `${items.join(' y ')} ${skippedItems === 1 ? 'no se pudo restaurar' : 'no se pudieron restaurar'}`}
         </p>
       )}
       <p className="pt-0.5 text-[13px]">El resto de la copia está en tu biblioteca.</p>

@@ -225,7 +225,7 @@ test('odd values of a hand-edited .json copy do not reach the core', async () =>
 /* ───────────── .tachibk ───────────── */
 
 const summary: BackupRestoreSummary = {
-  format: 'mihon', mangaCount: 1, animeCount: 0, categoriesCount: 0, progressCount: 0, sourcesMapped: 0, warnings: ['Aviso del núcleo'], skippedTitles: 0, skippedItems: 0, skipped: [],
+  format: 'mihon', mangaCount: 1, animeCount: 0, categoriesCount: 0, progressCount: 0, sourcesMapped: 0, warnings: ['Aviso del núcleo'], skippedTitles: 0, skippedItems: 0, skippedChapters: 0, skipped: [], skippedUnlisted: 0,
   reposCount: 0, restoredIds: ['s::/m/1'], libraryWasEmpty: false,
   bookmarks: [['s::/m/1', ['/c/1', '/c/2']]],
   tracking: [

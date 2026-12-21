@@ -101,9 +101,9 @@ pub fn describe_warnings(warnings: &[BackupWarning]) -> Vec<String> {
 }
 
 /// What the user reads when a decoder of this module fails. Its error is technical, for the log.
-pub fn user_message(error: &str) -> &'static str {
+pub fn user_message(error: &str) -> String {
     let says = |text: &str| error.contains(text);
-    if says("JSON backups") {
+    let cause = if says("JSON backups") {
         "Las copias .json de Tachiyomi son de una versión muy antigua y no se pueden restaurar"
     } else if says("larger than") || says("exceeds") {
         "La copia es demasiado grande para restaurarla"
@@ -111,9 +111,22 @@ pub fn user_message(error: &str) -> &'static str {
         "El archivo está vacío"
     } else if says("not an Aniyomi") {
         "Este archivo no es una copia de Aniyomi, Mihon ni Tachiyomi"
+    } else if says("gzip data") || says("truncated") {
+        "El archivo está incompleto o dañado: puede que la copia o la descarga no terminara"
     } else {
         "Este archivo no es una copia válida o está dañado"
-    }
+    };
+    format!("{cause}. No se cambió nada en tu biblioteca")
+}
+
+/// Name for a title the copy does not name: the end of its address, without query nor extension.
+/// The renderer does the same with the `.json` ones (`nameFromUrl`).
+pub fn name_from_url(url: &str) -> String {
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    let last = path.rsplit('/').find(|part| !part.trim().is_empty()).unwrap_or_default();
+    let name = crate::diagnostics::mask::percent_decode(last, false);
+    let name = name.trim().trim_end_matches(".html").trim_end_matches(".htm").trim();
+    if name.is_empty() { "Sin título".into() } else { name.chars().take(120).collect() }
 }
 
 /// A title of a backup, or one row of it, that could not be read or restored. Enough to find it in
@@ -1638,11 +1651,18 @@ mod tests {
         assert!(decode_backup_base64("").unwrap_err().contains("empty"));
         // The user reads a plain sentence; the technical one is only for the log.
         let read = |file: &str| user_message(&decode_backup_base64(file).unwrap_err());
-        assert_eq!(read(""), "El archivo está vacío");
-        assert_eq!(read("¡no!"), "Este archivo no es una copia válida o está dañado");
+        assert_eq!(read(""), "El archivo está vacío. No se cambió nada en tu biblioteca");
+        assert_eq!(read("¡no!"), "Este archivo no es una copia válida o está dañado. No se cambió nada en tu biblioteca");
         assert!(read("e30=").contains(".json"));
         assert!(read("MA8=").starts_with("Este archivo no es una copia de"), "{}", read("MA8="));
         assert!(user_message("Invalid backup file: the backup is larger than 128 MiB").contains("grande"));
+    }
+
+    #[test]
+    fn a_copy_cut_in_the_middle_says_that_nothing_changed() {
+        let whole = encode_backup_bytes(&sample_backup()).unwrap();
+        let error = decode_backup_bytes(&whole[..whole.len() * 6 / 10]).unwrap_err();
+        assert_eq!(user_message(&error), "El archivo está incompleto o dañado: puede que la copia o la descarga no terminara. No se cambió nada en tu biblioteca", "{error}");
     }
 
     /// Bytes written by hand from the Kotlin models, so a mistake shared by our encoder and

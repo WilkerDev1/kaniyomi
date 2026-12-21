@@ -448,6 +448,18 @@ test('the restore dialog shows what the core says it left out', async () => {
   for (const { title: name, source, reason } of summary.skipped) assert.ok(name && reason && html.includes(name) && html.includes([source, reason].filter(Boolean).join(' · ')), html);
 });
 
+test('the note counts chapters apart and only says «más» when the list is cut', () => {
+  const note = (result: object) => renderToStaticMarkup(createElement(SkippedNote, { result: { skippedTitles: 0, skippedItems: 0, skippedChapters: 0, skippedUnlisted: 0, skipped: [], ...result } as never, ctx: {} as never }));
+  const one = [{ title: 'Con daños', source: '', reason: '2 capítulos y 1 entrada del historial con datos dañados' }];
+  const html = note({ skippedTitles: 1, skippedItems: 3, skippedChapters: 2, skipped: [{ title: 'Rota', source: '', reason: 'Está dañada' }, ...one] });
+  assert.match(html, /Tampoco 2 capítulos o episodios ni 1 dato de historial o seguimiento de otros/);
+  assert.doesNotMatch(html, /Y [0-9.]+ más/);
+  assert.match(note({ skippedItems: 3, skippedChapters: 2, skipped: one }), />2 capítulos o episodios y 1 dato de historial o seguimiento no se pudieron restaurar</);
+  assert.match(note({ skippedItems: 1, skipped: one }), />1 dato de historial o seguimiento no se pudo restaurar</);
+  assert.match(note({ skippedItems: 1, skippedChapters: 1, skipped: one }), />1 capítulo o episodio no se pudo restaurar</);
+  assert.match(note({ skippedTitles: 150, skippedUnlisted: 50, skipped: one }), /Y 50 más/);
+});
+
 test('a backup that cannot read the library fails, inside its run', async () => {
   resetCore();
   core.getLibrary = async () => Promise.reject(new Error('Database error: disk I/O error'));
@@ -465,6 +477,7 @@ test('a file that is not a backup leaves a failed run, without its text', async 
   ] as const) {
     const { error, entries } = await restore(text, 'roto.json');
     assert.match(error!.message, message);
+    assert.match(error!.message, /No se cambió nada en tu biblioteca$/);
     assert.equal(byEvent(entries, 'run.start')[0].context?.['file.name'], 'roto.json');
     assert.equal(byEvent(entries, 'restore.failed')[0].context?.step, 'parse');
     assert.equal(end(entries).context?.outcome, 'failed');
@@ -491,18 +504,18 @@ test('damaged rows are skipped, counted and listed; the rest is restored', async
       externalRepos: { not: 'a list' },
     }),
   );
-  assert.deepEqual(added, ['Título 1', 'Título 6']);
-  assert.equal(value!.library, 2);
+  assert.deepEqual(added, ['Título 1', '2', 'Título 6']);
+  assert.equal(value!.library, 3);
   assert.equal(value!.existing, 1, 'what was already here is not a failure');
   assert.equal(value!.progress, 1);
-  assert.equal(value!.skippedTitles, 5);
+  assert.equal(value!.skippedTitles, 4);
   assert.equal(value!.skippedItems, 2, 'the same row in the history counts once');
+  assert.deepEqual([value!.skippedChapters, value!.skippedUnlisted], [2, 0]);
   assert.deepEqual(
     value!.skipped.map((s) => [s.title, s.reason]),
     [
-      ['/m/2', 'No tiene título'],
-      ['Sin título', 'No tiene título'],
-      ['Sin título', 'No tiene título'],
+      ['Sin título', 'No tiene identificador'],
+      ['Sin título', 'No tiene identificador'],
       ['Título 5', 'No es ni manga ni anime'],
       ['Título 3', 'No se pudo guardar en la biblioteca'],
       ['Título 4', 'No indica el capítulo o episodio'],
@@ -510,9 +523,10 @@ test('damaged rows are skipped, counted and listed; the rest is restored', async
     ],
   );
   assert.match(value!.warnings[0], /repositorios/);
+  assert.equal(value!.warnings[1], '1 obra no tenía nombre en la copia. Ahora se llama «2»');
   assert.equal(end(entries).context?.outcome, 'partial');
-  assert.equal(stats(end(entries)).skippedTitles, 5);
-  assert.deepEqual(stats(end(entries)).byStep, { 'repositories-damaged': 1, 'library-damaged': 4, 'progress-damaged': 1, 'library-add': 1, progress: 1 });
+  assert.equal(stats(end(entries)).skippedTitles, 4);
+  assert.deepEqual(stats(end(entries)).byStep, { 'repositories-damaged': 1, 'library-damaged': 3, 'progress-damaged': 1, 'library-add': 1, progress: 1 });
 });
 
 test('the list holds 100 at most, titles first', async () => {
@@ -520,6 +534,7 @@ test('the list holds 100 at most, titles first', async () => {
   const { value } = await restore(backupOf({ library: Array.from({ length: 250 }, (_, i) => title(i, { url: '' })), progress: [{ ...read(1), itemUrl: '' }] }));
   assert.equal(value!.skippedTitles, 250);
   assert.equal(value!.skipped.length, Backup.MAX_SKIPPED);
+  assert.equal(value!.skippedUnlisted, 151);
   const few = (await restore(backupOf({ library: [title(1, { url: '' })], progress: [{ ...read(1), itemUrl: '' }] }))).value!;
   assert.deepEqual(few.skipped.map((s) => s.title), ['Título 1', 'Título 1']);
 });

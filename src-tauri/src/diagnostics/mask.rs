@@ -192,7 +192,7 @@ fn extension_of(s: &str) -> Option<&str> {
 // ---------------------------------------------------------------------------------------------
 // URLs
 
-fn percent_decode(s: &str, plus: bool) -> String {
+pub(crate) fn percent_decode(s: &str, plus: bool) -> String {
     if !s.contains('%') && !(plus && s.contains('+')) {
         return s.to_owned();
     }

@@ -282,10 +282,14 @@ pub struct BackupRestoreSummary {
     pub warnings: Vec<String>,
     /// Titles of the backup that are damaged and were left out.
     pub skipped_titles: usize,
-    /// Chapters, episodes and history rows left out of titles that were restored.
+    /// Chapters, episodes, history rows and links to trackers left out of titles that were restored.
     pub skipped_items: usize,
-    /// Up to [`MAX_SKIPPED`] of them, titles first.
+    /// How many of `skipped_items` are chapters or episodes.
+    pub skipped_chapters: usize,
+    /// Titles left out, then those that lost rows, one line each. The first [`MAX_SKIPPED`].
     pub skipped: Vec<SkippedEntry>,
+    /// Lines that do not fit in `skipped`.
+    pub skipped_unlisted: usize,
     /// Repositories of extensions added.
     pub repos_count: usize,
     /// Media id of every title written, or already here and in the copy.
