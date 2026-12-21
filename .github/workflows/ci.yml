@@ -61,12 +61,13 @@ jobs:
       - run: npx tsx tests/virtual-rows.test.mts
       - run: npx tsx tests/library-query.test.mts
       - run: npx tsx tests/history.test.mts
+      - run: npx tsx tests/sync-notices.test.mts
       - run: npx tsx tests/text.test.mts
       - run: npx tsx tests/journal.test.mts
       - run: npx tsx tests/connection.test.mts
+      - run: npx tsx tests/page-recovery.test.mts
       - run: npx tsx tests/title-problem.test.mts
       - run: npm run test:trackers
-      - run: npx tsx tests/page-recovery.test.mts
         env:
           OFFLINE: '1'
       - name: Bundle the mobile runtime for browsers

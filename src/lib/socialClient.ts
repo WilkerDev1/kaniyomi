@@ -31,6 +31,7 @@ import type {
 import { rawApi } from './api';
 import { hostOf, log, type LogContext } from './diagnostics';
 import type { MigrationRecord } from './migrationRecords';
+import { isDeviceOffline } from './sourceHealth';
 import { writeStored } from './storage';
 import { renameSyncAccount } from './syncResolver';
 
@@ -353,6 +354,16 @@ function requestLogger(base: string, path: string, method: string, sentChars: nu
   };
 }
 
+/** Nobody answered, for the user. The technical part is in the log (`diary.offline`). */
+export function noAnswer(base: string, timedOut: boolean, offline = isDeviceOffline()): string {
+  if (offline) return 'Sin conexión a internet. Revisa el wifi o los datos móviles.';
+  if (timedOut) return 'El servidor no respondió a tiempo. Revisa tu conexión o inténtalo más tarde.';
+  // Whoever chose the server can do something about it.
+  return base === DEFAULT_SYNC_SERVER_URL
+    ? 'No se pudo conectar con el servidor. Revisa tu conexión o inténtalo más tarde.'
+    : `No se pudo conectar con ${base.replace(/^https?:\/\//, '')}. Revisa que la dirección sea correcta y que el servidor esté encendido.`;
+}
+
 async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
   const base = normalizeServerUrl(opts.serverUrl ?? getServerUrl());
   const headers: Record<string, string> = { Accept: 'application/json' };
@@ -378,12 +389,7 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
     });
   } catch (err) {
     const aborted = (err as { name?: string })?.name === 'AbortError';
-    const error = new SocialApiError(
-      aborted
-        ? `${base} no respondió a tiempo. Comprueba tu conexión (o que naski esté encendido si usas el servidor LAN).`
-        : `No se pudo conectar con ${base}. Comprueba que kaniyomi-sync está en marcha y que la URL es correcta.`,
-      { offline: true, timedOut: aborted, sentChars: payload?.length, cause: err },
-    );
+    const error = new SocialApiError(noAnswer(base, aborted), { offline: true, timedOut: aborted, sentChars: payload?.length, cause: err });
     diary.offline(error, aborted);
     throw error;
   } finally {
