@@ -393,15 +393,20 @@ test('P-4: long titles and long chapter lists stay fast', () => {
 
   const target = Array.from({ length: 10_000 }, (_, i) => ch(i + 1));
   const progress = Array.from({ length: 10_000 }, (_, i) => row(`/old/${i}`, i + 1, `Capítulo ${i + 1}`, i < 9_000));
-  const t1 = performance.now();
-  const m = mapChapters(progress, target);
-  const t2 = performance.now();
-  const urls = mapChapterUrls(progress.map(bookmarkOf), target);
-  const t3 = performance.now();
+  // The fastest of three: a busy machine must not look like a slow matcher.
+  const timed = <T,>(work: () => T): [T, number] => {
+    const runs = Array.from({ length: 3 }, () => {
+      const start = performance.now();
+      return [work(), performance.now() - start] as [T, number];
+    });
+    return runs.reduce((best, r) => (r[1] < best[1] ? r : best));
+  };
+  const [m, mapMs] = timed(() => mapChapters(progress, target));
+  const [urls, urlsMs] = timed(() => mapChapterUrls(progress.map(bookmarkOf), target));
   assert.equal(m.matched, 10_000);
   assert.equal(urls.size, 10_000);
-  assert.ok(t2 - t1 < 200, `mapChapters on 10 000 chapters took ${t2 - t1} ms`);
-  assert.ok(t3 - t2 < 200, `mapChapterUrls on 10 000 chapters took ${t3 - t2} ms`);
+  assert.ok(mapMs < 200, `mapChapters on 10 000 chapters took ${mapMs} ms`);
+  assert.ok(urlsMs < 200, `mapChapterUrls on 10 000 chapters took ${urlsMs} ms`);
   // Only the read ones, never twice.
   const inferredOnly = mapChapters([row('/o', 9_000, 'Capítulo 9000')], target);
   assert.equal(inferredOnly.inferred, 8_999);
