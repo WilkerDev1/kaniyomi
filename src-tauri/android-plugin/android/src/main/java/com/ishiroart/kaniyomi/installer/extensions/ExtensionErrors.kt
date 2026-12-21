@@ -2,6 +2,7 @@ package com.ishiroart.kaniyomi.installer.extensions
 
 import eu.kanade.tachiyomi.network.HttpException
 import eu.kanade.tachiyomi.network.interceptor.CloudflareChallengeException
+import org.json.JSONObject
 import java.io.InterruptedIOException
 import java.net.ConnectException
 import java.net.UnknownHostException
@@ -21,6 +22,39 @@ internal fun describeExtensionError(error: Throwable): String {
     val root = chain.last()
     return "La extensión falló: ${root.message?.takeIf { it.isNotBlank() } ?: root.javaClass.simpleName}"
 }
+
+/** Splits, in the text of a rejected call, what the user reads from what the log keeps. See `failure.rs`. */
+internal const val FAILURE_MARK = '\u001e'
+private const val FRAMES = 12
+private const val MAX_FAILURE_CHARS = 3500
+
+/** Frames of these packages do not say which part of the extension failed. */
+private val PLUMBING = listOf("java.", "javax.", "android.", "dalvik.", "libcore.", "sun.", "jdk.", "kotlin.", "kotlinx.", "okhttp3.", "okio.", "rx.", "com.android.")
+
+/** [describeExtensionError] and, behind [FAILURE_MARK], the exception. A paused site has nothing to add. */
+internal fun describeWithFailure(error: Throwable): String {
+    val message = describeExtensionError(error)
+    if (message.startsWith("[cooldown ")) return message
+    val at = failingFrame(error)
+    return message + FAILURE_MARK + JSONObject().putOpt("at", at?.toString()).put("stack", failureStack(error))
+}
+
+/** The root cause with its first frames, and one line for each exception that wrapped it. */
+internal fun failureStack(error: Throwable): String {
+    val chain = generateSequence(error) { it.cause }.take(8).toList().asReversed()
+    val lines = chain.flatMapIndexed { i, e ->
+        // `toString` may be the extension's own.
+        val head = e.javaClass.name + (runCatching { e.message }.getOrNull()?.let { ": ${it.take(500)}" } ?: "")
+        listOf(if (i == 0) head else "Wrapped by: $head") + e.stackTrace.take(if (i == 0) FRAMES else 2).map { "\tat $it" }
+    }
+    return lines.joinToString("\n").take(MAX_FAILURE_CHARS)
+}
+
+/** The first frame of the extension or of Kaniyomi, in the cause that is nearest to the problem. */
+private fun failingFrame(error: Throwable): StackTraceElement? =
+    generateSequence(error) { it.cause }.take(8).toList().asReversed().firstNotNullOfOrNull { e ->
+        e.stackTrace.firstOrNull { frame -> PLUMBING.none(frame.className::startsWith) }
+    }
 
 private fun describeKnown(e: Throwable): String? = when (e) {
     is ApkExtensionException, is CloudflareChallengeException -> e.message

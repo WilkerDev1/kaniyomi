@@ -52,6 +52,8 @@ import { cn } from '@/lib/cn';
 import { formatNumber, formatRelative, formatTime, itemShort, normalizeTs, sortItemsAsc } from '@/lib/format';
 import { FREQUENCY_MS, formatPreferredDate, getPreferences, usePreference } from '@/lib/preferences';
 import { classifyError, hostGate, isDeviceOffline, sourceHealth, stripCooldownPrefix } from '@/lib/sourceHealth';
+import { writeRaw } from '@/lib/storage';
+import { startUpdateLog, type UpdateLog } from '@/lib/updateLog';
 import { Cover } from '@/components/Cover';
 
 /* ═════════════════════════ Material 3 tokens ═════════════════════════ */
@@ -122,11 +124,7 @@ export function createStoredStore<T>(key: string, initial: T): Store<T> {
     /* storage blocked or corrupt → defaults */
   }
   return createStore(start, (value) => {
-    try {
-      localStorage.setItem(storageKey, JSON.stringify(value));
-    } catch {
-      /* quota or blocked storage → keep it in memory */
-    }
+    writeRaw(storageKey, JSON.stringify(value)); // when it does not fit, it stays in memory
   });
 }
 
@@ -514,7 +512,7 @@ interface UpdateRun {
  * Asks for the chapters of every title, 5 sites at once and one title at a time in each, with a random
  * pause in between. A site that starts refusing is left alone for the rest of the run.
  */
-async function checkTitles(targets: LibraryEntry[], now: number, onProgress: (checked: number) => void): Promise<UpdateRun> {
+async function checkTitles(targets: LibraryEntry[], now: number, diary: UpdateLog, onProgress: (checked: number) => void): Promise<UpdateRun> {
   const run: UpdateRun = { learned: {}, found: [], checked: 0, reached: 0, silent: 0, failed: 0, deferred: 0, offline: false };
   const byHost = new Map<string, LibraryEntry[]>();
   for (const e of targets) {
@@ -530,6 +528,7 @@ async function checkTitles(targets: LibraryEntry[], now: number, onProgress: (ch
       const left = entries.length - i;
       if (run.offline || isDeviceOffline()) {
         run.offline = true;
+        diary.failed(entries.slice(i), 'Sin conexión: el dispositivo se quedó sin red');
         return;
       }
       try {
@@ -544,20 +543,24 @@ async function checkTitles(targets: LibraryEntry[], now: number, onProgress: (ch
           const { known, fresh } = diffItems(entry, items, knownStore.get()[entry.mediaId], now);
           run.learned[entry.mediaId] = known;
           run.found.push(...fresh);
-        }
+        } else diary.empty(entry);
       } catch (err) {
         const { kind } = classifyError(err);
         if (kind === 'cooldown' || kind === 'blocked') {
+          diary.failed(entries.slice(i), err);
           // A pause that began during this run: the site did answer.
           if (kind === 'blocked' || (sourceHealth.cooldownForSource(entry.sourceId)?.since ?? 0) >= now) run.reached += 1;
           run.deferred += left;
           onProgress(left);
           return;
         }
+        // Also an answer that came too late: the request may still end well, but this update did not see it.
+        diary.failed([entry], err);
         if (kind === 'network') {
           run.silent += 1;
           silentInARow += 1;
           if (silentInARow >= MAX_SILENT) {
+            if (left > 1) diary.failed(entries.slice(i + 1), err);
             run.silent += left - 1;
             onProgress(left);
             return;
@@ -594,22 +597,24 @@ function slowNotice(targets: LibraryEntry[]): string | null {
 }
 
 /** Checks every library title of `type` for new chapters / episodes. One run at a time, app-wide. */
-export async function refreshLibrary(type: MediaType | 'all', hasSource: (sourceId: string) => boolean): Promise<void> {
+export async function refreshLibrary(type: MediaType | 'all', hasSource: (sourceId: string) => boolean, trigger: 'manual' | 'auto' = 'manual'): Promise<void> {
   if (refreshStore.get().running) return;
   refreshStore.set({ running: true, done: 0, total: 0, notice: null, message: null });
   let message: string;
+  const diary = startUpdateLog(trigger, type);
   try {
     const library = await api().getLibrary();
     const ofType = library.filter((e) => type === 'all' || e.type === type);
     const before = knownStore.get();
     const reachable = ofType.filter((e) => hasSource(e.sourceId));
+    for (const e of ofType) if (!hasSource(e.sourceId)) diary.withoutSource(e);
     // Like Aniyomi, finished titles are only read once.
     const targets = reachable.filter((e) => !(before[e.mediaId] && (e.status === 'COMPLETED' || e.status === 'CANCELLED')));
     const missing = ofType.length - reachable.length;
     refreshStore.set({ ...refreshStore.get(), total: targets.length, notice: slowNotice(targets) });
 
     const now = Date.now();
-    const { learned, found, checked, reached, silent, failed, deferred, offline } = await checkTitles(targets, now, (n) => {
+    const { learned, found, checked, reached, silent, failed, deferred, offline } = await checkTitles(targets, now, diary, (n) => {
       const s = refreshStore.get();
       refreshStore.set({ ...s, done: s.done + n });
     });
@@ -626,6 +631,7 @@ export async function refreshLibrary(type: MediaType | 'all', hasSource: (source
       feedStore.set({ ...feedStore.get(), last });
     }
 
+    diary.end({ library: ofType.length, total: targets.length, finished: reachable.length - targets.length, checked, found: found.length, silent, failed, deferred, offline });
     const nothing = targets.length > 0 && checked === 0;
     message = [
       !ofType.length
@@ -650,6 +656,7 @@ export async function refreshLibrary(type: MediaType | 'all', hasSource: (source
       .filter(Boolean)
       .join(' · ');
   } catch (err) {
+    diary.abort(err);
     message = `No se pudo actualizar: ${errorMessage(err)}`;
   }
   refreshStore.set({ running: false, done: 0, total: 0, notice: null, message });
@@ -672,7 +679,7 @@ export function useScheduledLibraryRefresh(): void {
     const check = () => {
       if (isDeviceOffline()) return;
       const { anime = 0, manga = 0 } = feedStore.get().last;
-      if (Date.now() - Math.min(anime, manga) >= every) void refreshLibrary('all', (id) => Boolean(extensionById(id)));
+      if (Date.now() - Math.min(anime, manga) >= every) void refreshLibrary('all', (id) => Boolean(extensionById(id)), 'auto');
     };
     const first = window.setTimeout(check, 15_000);
     const timer = window.setInterval(check, 15 * 60_000);

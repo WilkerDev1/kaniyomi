@@ -6,7 +6,10 @@
  * must NOT trigger the tracker auto-sync listeners wired on `api().saveProgress`.
  */
 import type { AppSettings, ExternalRepoConfig, LibraryEntry, MediaItem, ProgressEntry } from '@shared/types';
-import { rawApi } from './api';
+import { errorMessage, rawApi, sourceContext } from './api';
+import { log } from './diagnostics';
+import { formatCount } from './format';
+import { startRunLog, type RunLog } from './runLog';
 import { collectLocalSyncData } from './socialClient';
 import { BACKEND_SETTING_KEYS, getPreferences, importPreferences, pickBackendSettings, type Preferences } from './preferences';
 
@@ -20,7 +23,7 @@ export interface KaniyomiBackup {
   appVersion?: string;
   platform?: string;
   library: LibraryEntry[];
-  /** Latest entry per title (as returned by `getHistory(1000)`). */
+  /** Latest entry per title, newest first. */
   history: ProgressEntry[];
   /** Every chapter / episode progress row (superset of `history`). */
   progress: ProgressEntry[];
@@ -29,35 +32,100 @@ export interface KaniyomiBackup {
   settings: Partial<AppSettings>;
 }
 
+/** One row of the file that could not be restored, for the user. */
+export interface SkippedEntry {
+  title: string;
+  source: string;
+  reason: string;
+}
+
+/** The `skipped…` fields are those of `BackupRestoreSummary`, the summary of the `.tachibk` ones. */
 export interface RestoreSummary {
   library: number;
   progress: number;
   repos: number;
   preferences: boolean;
   settings: boolean;
-  skipped: number;
+  /** Titles that were already here. */
+  existing: number;
+  skippedTitles: number;
+  /** Progress rows. */
+  skippedItems: number;
+  /** The first `MAX_SKIPPED` of them, titles first. */
+  skipped: SkippedEntry[];
+  warnings: string[];
 }
 
-export async function buildBackup(meta: { appVersion?: string; platform?: string } = {}): Promise<KaniyomiBackup> {
-  const bridge = rawApi();
-  const [{ library, progress, externalRepos }, history, settings] = await Promise.all([
-    collectLocalSyncData(),
-    bridge.getHistory(1000).catch(() => [] as ProgressEntry[]),
-    bridge.getSettings().catch(() => null),
-  ]);
-  return {
-    format: BACKUP_FORMAT,
-    version: BACKUP_VERSION,
-    exportedAt: Date.now(),
-    appVersion: meta.appVersion,
-    platform: meta.platform,
-    library,
-    history,
-    progress,
-    externalRepos,
-    preferences: getPreferences(),
-    settings: settings ? pickBackendSettings(settings) : {},
+export const MAX_SKIPPED = 100;
+
+/* ───────────────────────── create ───────────────────────── */
+
+type Unread = 'history' | 'repositories' | 'progress' | 'settings';
+
+/** What the user will miss, in their words. */
+function describeMissing(unread: Partial<Record<Unread, number>>): string[] {
+  return [
+    unread.progress ? (unread.progress === 1 ? 'El progreso de 1 obra' : `El progreso de ${formatCount(unread.progress)} obras`) : '',
+    unread.history ? 'Parte del historial' : '',
+    unread.repositories ? 'Los repositorios' : '',
+    unread.settings ? 'Los ajustes de la app' : '',
+  ].filter(Boolean);
+}
+
+function latestPerTitle(progress: readonly ProgressEntry[]): ProgressEntry[] {
+  const latest = new Map<string, ProgressEntry>();
+  for (const p of progress) if (p.updatedAt >= (latest.get(p.mediaId)?.updatedAt ?? -Infinity)) latest.set(p.mediaId, p);
+  return [...latest.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+/**
+ * Creates the `.json` and hands it to the browser as a download. What could not be read does not
+ * stop it, but comes back in `missing`: the user must know that the copy is not whole.
+ */
+export async function exportBackup(meta: { appVersion?: string; platform?: string } = {}): Promise<{ name: string; missing: string[] }> {
+  const run = log.startRun('backup', 'Creación de un respaldo .json iniciada');
+  const unread: Partial<Record<Unread, number>> = {};
+  const failed = (what: Unread, err: unknown, mediaId?: string) => {
+    unread[what] = (unread[what] ?? 0) + 1;
+    run.error('backup.read_failed', `Falta algo en el respaldo (${what})`, { step: `read-${what}`, 'media.id': mediaId }, err);
   };
+  let step = 'read';
+  try {
+    const bridge = rawApi();
+    const [{ library, progress, externalRepos }, settings] = await Promise.all([
+      collectLocalSyncData(failed),
+      bridge.getSettings().catch((err: unknown) => void failed('settings', err)),
+    ]);
+    const history = latestPerTitle(progress);
+    step = 'write';
+    const backup: KaniyomiBackup = {
+      format: BACKUP_FORMAT,
+      version: BACKUP_VERSION,
+      exportedAt: Date.now(),
+      appVersion: meta.appVersion,
+      platform: meta.platform,
+      library,
+      history,
+      progress,
+      externalRepos,
+      preferences: getPreferences(),
+      settings: settings ? pickBackendSettings(settings) : {},
+    };
+    const name = downloadBackup(backup);
+    const missing = describeMissing(unread);
+    run.end(missing.length ? 'partial' : 'ok', {
+      library: library.length,
+      progress: progress.length,
+      history: history.length,
+      repositories: externalRepos.length,
+      unread,
+    });
+    return { name, missing };
+  } catch (err) {
+    run.error('backup.failed', `El respaldo se detuvo en «${step}»`, { step }, err);
+    run.end('failed', { step, unread });
+    throw err;
+  }
 }
 
 export function backupFileName(d = new Date()): string {
@@ -65,8 +133,7 @@ export function backupFileName(d = new Date()): string {
   return `kaniyomi-backup-${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}.json`;
 }
 
-/** Triggers a browser download of the backup JSON. */
-export function downloadBackup(backup: KaniyomiBackup): string {
+function downloadBackup(backup: KaniyomiBackup): string {
   const name = backupFileName();
   const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
@@ -81,53 +148,199 @@ export function downloadBackup(backup: KaniyomiBackup): string {
   return name;
 }
 
-function arr<T>(v: unknown): T[] {
-  return Array.isArray(v) ? (v as T[]) : [];
+/* ───────────────────────── read ───────────────────────── */
+
+type Section = 'library' | 'progress' | 'repositories';
+
+interface Rejected extends SkippedEntry {
+  section: Section;
+  mediaId?: string;
+  itemUrl?: string;
 }
 
-/** Parses + shallow-validates a backup file. Throws a Spanish message when invalid. */
-export function parseBackup(text: string): KaniyomiBackup {
+const str = (v: unknown): string => (typeof v === 'string' ? v : '');
+/** Name of a source for the user; its id when this device does not know it. */
+const sourceName = (sourceId: string): string => str(sourceContext(sourceId)['source.name']) || sourceId || 'Fuente desconocida';
+
+/** Why a row cannot be restored, or null. The core asks for the same fields. */
+function flawOf(section: Section, row: Record<string, unknown>): string | null {
+  const needs: Array<[field: string, reason: string]> =
+    section === 'library'
+      ? [
+          ['title', 'No tiene título'],
+          ['mediaId', 'No tiene identificador'],
+          ['sourceId', 'No indica su fuente'],
+          ['url', 'No tiene dirección'],
+        ]
+      : section === 'progress'
+        ? [
+            ['mediaId', 'No indica de qué obra es'],
+            ['itemUrl', 'No indica el capítulo o episodio'],
+          ]
+        : [['url', 'No tiene dirección']];
+  for (const [field, reason] of needs) if (!str(row[field])) return reason;
+  return section === 'library' && row.type !== 'manga' && row.type !== 'anime' ? 'No es ni manga ni anime' : null;
+}
+
+/** Reads the file and sets its damaged rows apart. Throws a Spanish message when it is not a backup. */
+export function parseBackup(text: string): { backup: KaniyomiBackup; rejected: Rejected[]; damaged: Section[] } {
   let raw: unknown;
   try {
     raw = JSON.parse(text);
-  } catch {
-    throw new Error('El archivo no es un JSON válido.');
+  } catch (err) {
+    // The parser quotes a piece of the file: only where it stopped is kept.
+    const where = (err instanceof Error ? err.message : String(err)).replace(/["'][\s\S]*["']/, '…');
+    throw new Error('El archivo está dañado o no es un JSON válido.', { cause: new Error(where) });
   }
   const o = raw as Record<string, unknown> | null;
   if (!o || typeof o !== 'object' || (o.format !== BACKUP_FORMAT && !Array.isArray(o.library))) {
     throw new Error('Este archivo no parece un respaldo de Kaniyomi.');
   }
-  return {
+  const rejected: Rejected[] = [];
+  const damaged = new Set<Section>();
+  const seen = new Set<string>();
+  const rows = <T>(section: Section, value: unknown): T[] => {
+    if (value === undefined || value === null) return [];
+    if (!Array.isArray(value)) {
+      damaged.add(section);
+      return [];
+    }
+    return value.filter((item: unknown): item is T => {
+      const row = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+      const reason = flawOf(section, row);
+      if (!reason) return true;
+      const [mediaId, itemUrl] = [str(row.mediaId), str(row.itemUrl)];
+      // `history` repeats rows of `progress`.
+      const key = section === 'progress' && (mediaId || itemUrl) ? `${mediaId}|${itemUrl}` : '';
+      if (key && seen.has(key)) return false;
+      seen.add(key);
+      rejected.push({
+        section,
+        title: str(row.title) || str(row.mediaTitle) || str(row.name) || str(row.itemName) || str(row.url) || 'Sin título',
+        source: section === 'repositories' ? 'Repositorio' : sourceName(str(row.sourceId) || mediaId.split('::').slice(0, -1).join('::')),
+        reason,
+        mediaId,
+        itemUrl,
+      });
+      return false;
+    });
+  };
+  const backup: KaniyomiBackup = {
     format: BACKUP_FORMAT,
     version: Number(o.version) || 1,
     exportedAt: Number(o.exportedAt) || 0,
     appVersion: typeof o.appVersion === 'string' ? o.appVersion : undefined,
     platform: typeof o.platform === 'string' ? o.platform : undefined,
-    library: arr<LibraryEntry>(o.library).filter((l) => l && typeof l.mediaId === 'string' && typeof l.url === 'string'),
-    history: arr<ProgressEntry>(o.history).filter((p) => p && typeof p.mediaId === 'string' && typeof p.itemUrl === 'string'),
-    progress: arr<ProgressEntry>(o.progress).filter((p) => p && typeof p.mediaId === 'string' && typeof p.itemUrl === 'string'),
-    externalRepos: arr<ExternalRepoConfig>(o.externalRepos).filter((r) => r && typeof r.url === 'string'),
+    library: rows<LibraryEntry>('library', o.library),
+    history: rows<ProgressEntry>('progress', o.history),
+    progress: rows<ProgressEntry>('progress', o.progress),
+    externalRepos: rows<ExternalRepoConfig>('repositories', o.externalRepos),
     preferences: (o.preferences ?? {}) as Preferences,
     settings: pickBackendSettings(o.settings),
   };
+  return { backup, rejected, damaged: [...damaged] };
 }
+
+/* ───────────────────────── restore ───────────────────────── */
 
 /** Machine-specific settings that should never be restored onto another device. */
 const NON_PORTABLE: ReadonlyArray<(typeof BACKEND_SETTING_KEYS)[number]> = ['userExtensionsDir', 'proxyPort'];
 
-export async function restoreBackup(
-  backup: KaniyomiBackup,
-  applySettings: (patch: Partial<AppSettings>) => Promise<void>,
-): Promise<RestoreSummary> {
+const DAMAGED: Record<Section, string> = {
+  library: 'La biblioteca del archivo está dañada y no se pudo leer.',
+  progress: 'El progreso del archivo está dañado y no se pudo leer entero.',
+  repositories: 'Los repositorios del archivo están dañados y no se pudieron leer.',
+};
+
+/** The database or the disk gave up: every other row would fail as well. */
+const DEVICE_FAILURE_RE = /\bdisk\b|read-?only|is locked|unable to open|not a database|no such table|out of memory|no space left|enospc|permission denied|acceso denegado/i;
+export const isDeviceFailure = (err: unknown): boolean => DEVICE_FAILURE_RE.test(errorMessage(err));
+
+type ApplySettings = (patch: Partial<AppSettings>) => Promise<void>;
+
+/**
+ * Restores a `.json` file. A damaged row is skipped, counted and listed, and the rest goes on; a
+ * file that is not a backup, or a database that cannot be written, stops it.
+ */
+export async function restoreBackupFile(file: Blob, name: string, applySettings: ApplySettings): Promise<RestoreSummary> {
+  const diary = startRunLog('restore', 'Restauración de un respaldo .json iniciada', { 'file.name': name, stats: { bytes: file.size } });
+  const summary: RestoreSummary = { library: 0, progress: 0, repos: 0, preferences: false, settings: false, existing: 0, skippedTitles: 0, skippedItems: 0, skipped: [], warnings: [] };
+  const at = { step: 'read' };
+  let contents: Record<string, unknown> = { bytes: file.size };
+  /** Numbers only: the list of what was skipped already is in the entries of the run. */
+  const totals = () => {
+    const { skipped: _list, warnings, ...counts } = summary;
+    return { ...counts, warnings: warnings.length, file: contents };
+  };
+  try {
+    const text = await file.text();
+    at.step = 'parse';
+    const parsed = parseBackup(text);
+    const { backup } = parsed;
+    contents = {
+      format: `${backup.format} v${backup.version}`,
+      bytes: file.size,
+      library: backup.library.length,
+      progress: backup.progress.length,
+      history: backup.history.length,
+      repositories: backup.externalRepos.length,
+      damagedRows: parsed.rejected.length,
+    };
+    await writeBackup(parsed, applySettings, diary, summary, at);
+    diary.end(totals());
+    return summary;
+  } catch (err) {
+    diary.run.warn('restore.stopped', 'Lo que se había restaurado al detenerse', { step: at.step, stats: totals() });
+    diary.abort(at.step, err);
+    throw err;
+  }
+}
+
+async function writeBackup(
+  { backup, rejected, damaged }: ReturnType<typeof parseBackup>,
+  applySettings: ApplySettings,
+  diary: RunLog,
+  summary: RestoreSummary,
+  at: { step: string },
+): Promise<void> {
   const bridge = rawApi();
-  const summary: RestoreSummary = { library: 0, progress: 0, repos: 0, preferences: false, settings: false, skipped: 0 };
+  const items: SkippedEntry[] = [];
+  let lostRepos = 0;
+
+  const skip = (section: Section, entry: SkippedEntry) => {
+    if (section === 'library') summary.skippedTitles++;
+    else if (section === 'progress') summary.skippedItems++;
+    else lostRepos++;
+    const list = section === 'library' ? summary.skipped : section === 'progress' ? items : null;
+    if (list && list.length < MAX_SKIPPED) list.push({ title: entry.title, source: entry.source, reason: entry.reason });
+  };
+  /** A row that this device refused. It only stops the restore when no other row could be saved either. */
+  const refused = (section: Section, step: string, row: { mediaId?: string; sourceId?: string; title?: string; itemUrl?: string; category?: string }, err: unknown) => {
+    if (isDeviceFailure(err)) throw new Error(`La base de datos de Kaniyomi no se pudo escribir, así que la restauración se detuvo. Lo que ya se había restaurado se conserva. (${errorMessage(err)})`, { cause: err });
+    diary.failed(step, row, err);
+    skip(section, { title: row.title || 'Sin título', source: sourceName(row.sourceId ?? ''), reason: errorMessage(err) });
+  };
+
+  for (const section of damaged) {
+    diary.failed(`${section}-damaged`, {}, 'No es una lista');
+    summary.warnings.push(DAMAGED[section]);
+  }
+  for (const row of rejected) {
+    diary.failed(`${row.section}-damaged`, { mediaId: row.mediaId, title: row.title, itemUrl: row.itemUrl }, row.reason);
+    skip(row.section, row);
+  }
 
   // Library
-  const local = await bridge.getLibrary().catch(() => [] as LibraryEntry[]);
+  at.step = 'library';
+  const local = await bridge.getLibrary().catch((err: unknown): LibraryEntry[] => {
+    if (isDeviceFailure(err)) throw new Error(`La base de datos de Kaniyomi no se pudo leer, así que no se restauró nada. (${errorMessage(err)})`, { cause: err });
+    diary.failed('read-library', {}, err);
+    return [];
+  });
   const have = new Set(local.map((l) => l.mediaId));
   for (const e of backup.library) {
     if (have.has(e.mediaId)) {
-      summary.skipped++;
+      summary.existing++;
       continue;
     }
     const item: MediaItem = {
@@ -145,12 +358,13 @@ export async function restoreBackup(
       await bridge.addToLibrary(item, e.category || undefined);
       have.add(e.mediaId);
       summary.library++;
-    } catch {
-      summary.skipped++;
+    } catch (err) {
+      refused('library', 'library-add', e, err);
     }
   }
 
   // Progress (newest wins)
+  at.step = 'progress';
   const rows = new Map<string, ProgressEntry>();
   for (const p of [...backup.history, ...backup.progress]) {
     const k = `${p.mediaId}|${p.itemUrl}`;
@@ -160,7 +374,14 @@ export async function restoreBackup(
   const mediaIds = [...new Set([...rows.values()].map((p) => p.mediaId))];
   const localProgress = new Map<string, number>();
   for (let i = 0; i < mediaIds.length; i += 8) {
-    const chunk = await Promise.all(mediaIds.slice(i, i + 8).map((id) => bridge.getProgressForMedia(id).catch(() => [] as ProgressEntry[])));
+    const chunk = await Promise.all(
+      mediaIds.slice(i, i + 8).map((mediaId) =>
+        bridge.getProgressForMedia(mediaId).catch((err: unknown): ProgressEntry[] => {
+          diary.failed('read-progress', { mediaId }, err);
+          return [];
+        }),
+      ),
+    );
     chunk.flat().forEach((p) => localProgress.set(`${p.mediaId}|${p.itemUrl}`, p.updatedAt ?? 0));
   }
   for (const [k, p] of rows) {
@@ -170,13 +391,17 @@ export async function restoreBackup(
     try {
       await bridge.saveProgress(rest);
       summary.progress++;
-    } catch {
-      /* skip rows the local DB refuses */
+    } catch (err) {
+      refused('progress', 'progress', { ...p, title: [p.mediaTitle, p.itemName].filter(Boolean).join(' · ') }, err);
     }
   }
 
   // External repos
-  const repos = await bridge.listExternalRepos().catch(() => [] as ExternalRepoConfig[]);
+  at.step = 'repositories';
+  const repos = await bridge.listExternalRepos().catch((err: unknown): ExternalRepoConfig[] => {
+    diary.failed('read-repositories', {}, err);
+    return [];
+  });
   const urls = new Set(repos.map((r) => r.url));
   for (const r of backup.externalRepos) {
     if (urls.has(r.url)) continue;
@@ -184,12 +409,17 @@ export async function restoreBackup(
       await bridge.addExternalRepo({ name: r.name, url: r.url, type: r.type });
       urls.add(r.url);
       summary.repos++;
-    } catch {
-      /* ignore */
+    } catch (err) {
+      refused('repositories', 'repository', { itemUrl: r.url }, err);
     }
   }
 
+  // Titles first: they are what the user misses.
+  summary.skipped = [...summary.skipped, ...items].slice(0, MAX_SKIPPED);
+  if (lostRepos) summary.warnings.push(lostRepos === 1 ? '1 repositorio no se pudo añadir.' : `${formatCount(lostRepos)} repositorios no se pudieron añadir.`);
+
   // Preferences + portable backend settings
+  at.step = 'settings';
   if (backup.preferences && typeof backup.preferences === 'object' && Object.keys(backup.preferences).length) {
     importPreferences(backup.preferences);
     summary.preferences = true;
@@ -200,6 +430,4 @@ export async function restoreBackup(
     await applySettings(portable);
     summary.settings = true;
   }
-
-  return summary;
 }

@@ -56,6 +56,7 @@ import { useSwipeTabs } from '@/lib/swipeTabs';
 import { formatCount, hashHue, hostOf } from '@/lib/format';
 import { usePreference, usePreferences } from '@/lib/preferences';
 import { cooldownExplanation, formatPause, healthLabel, stripCooldownPrefix } from '@/lib/sourceHealth';
+import { writeRaw } from '@/lib/storage';
 import { parseSourceId } from '@/lib/syncResolver';
 import { customSuwayomiToken } from '@/views/settings/sync';
 import { SourceSettingsScreen } from '@/views/SourceSettingsScreen';
@@ -88,13 +89,7 @@ function createStore<T>(initial: T, key?: string): Store<T> {
     get: () => value,
     set: (v) => {
       value = v;
-      if (key) {
-        try {
-          localStorage.setItem(`kaniyomi:${key}`, JSON.stringify(v));
-        } catch {
-          /* storage blocked */
-        }
-      }
+      if (key) writeRaw(`kaniyomi:${key}`, JSON.stringify(v));
       listeners.forEach((l) => l());
     },
     subscribe: (l) => {

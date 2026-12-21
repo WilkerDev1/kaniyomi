@@ -280,6 +280,43 @@ pub struct BackupRestoreSummary {
     pub progress_count: usize,
     pub sources_mapped: usize,
     pub warnings: Vec<String>,
+    /// Titles of the backup that are damaged and were left out.
+    pub skipped_titles: usize,
+    /// Chapters, episodes and history rows left out of titles that were restored.
+    pub skipped_items: usize,
+    /// Up to [`MAX_SKIPPED`] of them, titles first.
+    pub skipped: Vec<SkippedEntry>,
+}
+
+/// A page of `get_progress_page`.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgressPage {
+    pub entries: Vec<ProgressEntry>,
+    /// `after` of the next page; none when this is the last one.
+    pub next: Option<i64>,
+    pub unreadable: Vec<UnreadableProgress>,
+}
+
+/// A stored row that is damaged.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnreadableProgress {
+    pub media_id: String,
+    pub error: String,
+}
+
+/// Entries of `BackupRestoreSummary::skipped`, at most.
+pub const MAX_SKIPPED: usize = 100;
+
+/// Something a restore left out, in words for the user. The technical cause is in the log.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkippedEntry {
+    pub title: String,
+    /// Name of the source, when the backup gives it.
+    pub source: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize)]

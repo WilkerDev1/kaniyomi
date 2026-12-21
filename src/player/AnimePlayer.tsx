@@ -24,7 +24,8 @@ import {
 } from 'lucide-react';
 import type { NativePlayerCapabilities, NativePlayRequest, NativePlayResult, ProgressEntry, VideoSource } from '@shared/types';
 import { useApp, useImmersive, type PlaybackSession } from '@/context/AppContext';
-import { api, errorMessage } from '@/lib/api';
+import { api, errorMessage, sourceContext } from '@/lib/api';
+import { hostOf, log, type LogContext } from '@/lib/diagnostics';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { isTypingTarget, useStoredState } from '@/lib/hooks';
 import { looksLikeHls } from '@/lib/proxy';
@@ -141,6 +142,23 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
   const completedRef = useRef(false);
   const hideTimer = useRef<number | undefined>(undefined);
 
+  const videoFailed = (event: string, message: string, context?: LogContext, err?: unknown) =>
+    log.error(
+      'player',
+      event,
+      message,
+      {
+        ...sourceContext(servedBy),
+        'media.id': media.id,
+        'media.title': media.title,
+        'item.name': episode?.name,
+        'item.url': episode?.url,
+        ...(source && { 'url.full': source.url, 'url.host': hostOf(source.url) }),
+        ...context,
+      },
+      err,
+    );
+
   /* ───── Progress for the episode drawer ───── */
   useEffect(() => {
     api()
@@ -206,7 +224,10 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
         if (!alive) return;
         setSources(list);
         setSrcIdx(pickPreferredSource(list, getPreferences()));
-        if (!list.length) setListError('La fuente no devolvió servidores de video para este episodio.');
+        if (!list.length) {
+          setListError('La fuente no devolvió servidores de video para este episodio.');
+          videoFailed('player.no_servers', 'La fuente no devolvió servidores de vídeo', { 'url.full': undefined, 'url.host': undefined });
+        }
       })
       .catch((err) => alive && setListError(errorMessage(err)))
       .finally(() => alive && setListLoading(false));
@@ -241,6 +262,7 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
           seeker.hold();
           hls.recoverMediaError();
         } else {
+          videoFailed('player.stream_failed', `HLS: ${data.details}`, { 'http.status_code': data.response?.code, step: data.type }, data.error);
           setPlayError(`HLS: ${data.details}${data.response?.code ? ` (HTTP ${data.response.code})` : ''}`);
           setBuffering(false);
         }
@@ -282,7 +304,8 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
           const url = URL.createObjectURL(new Blob([text], { type: 'text/vtt' }));
           created.push(url);
           return url;
-        } catch {
+        } catch (err) {
+          videoFailed('player.subtitles_failed', 'No se cargaron unos subtítulos', { 'url.full': s.url, 'url.host': hostOf(s.url) }, err);
           return proxied;
         }
       }),
@@ -373,7 +396,7 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
 
     if (!result.ok) {
       if (!mounted.current) return;
-      console.warn('[player] native playback failed:', result.error);
+      videoFailed('player.native_failed', 'El reproductor nativo no pudo abrir el vídeo', { op: result.backend || nativeName }, result.error);
       toast(`No se pudo usar ${nativeName}. Sigues en el reproductor integrado.`);
       pendingSeek.current = result.positionSec || startAt;
       setEngine('webview');
@@ -708,6 +731,7 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
     if (!v?.error || !source) return;
     if (looksLikeHls(source.url, source.isHls) && Hls.isSupported()) return; // handled by hls.js
     const codes: Record<number, string> = { 1: 'Reproducción abortada', 2: 'Error de red', 3: 'Error de decodificación', 4: 'Formato no soportado' };
+    videoFailed('player.stream_failed', codes[v.error.code] ?? 'Error de video', { step: `code ${v.error.code}` }, v.error.message || undefined);
     setPlayError(`${codes[v.error.code] ?? 'Error de video'}${v.error.message ? ` — ${v.error.message}` : ''}`);
     setBuffering(false);
   };

@@ -50,6 +50,20 @@ npx tsx tests/format.test.mts
 
 Timestamps in seconds and in milliseconds must give the same date, also before 2001.
 
+## Diagnostic logs (offline, ~1 s)
+
+```sh
+npx tsx tests/diagnostics.test.mts
+```
+
+Checks `src/lib/diagnostics.ts` and `src/lib/runLog.ts`: secrets never reach an entry, the fingerprint and the error kinds match the core (both sides read `diagnostics-vectors.json`), identical failures are grouped, logging never throws, and a sync with 10,000 failures stays cheap.
+
+```sh
+npx tsx tests/logs-coverage.test.mts
+```
+
+Runs the real sync, `.json` backups, library update, server client and command wrapper against a fake core, server and storage, and checks what each failure leaves in the log: a full `localStorage`, an upload that times out, damaged backup rows (skipped, counted and listed), a database that stops a restore, commands that answer with an `error`. Backups and sync carry the progress of more than 1,000 titles, and the restore dialog shows `restore-summary.json`, which a test in `src-tauri/src/db.rs` checks is what the core really answers. Also that credentials, names and file contents never reach it, and that callers get the same results and errors as before.
+
 ## Source migration matching (offline, ~1 s)
 
 ```sh

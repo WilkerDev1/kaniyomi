@@ -18,6 +18,10 @@ pub enum Error {
     #[cfg(target_os = "android")]
     #[error(transparent)]
     PluginInvoke(#[from] tauri::plugin::mobile::PluginInvokeError),
+    /// The extension host refused a call; the text is already meant for the user.
+    #[cfg(target_os = "android")]
+    #[error("{0}")]
+    Extension(String),
 }
 
 impl Serialize for Error {

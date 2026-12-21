@@ -42,6 +42,8 @@ jobs:
       - run: npx tsx tests/migration-write.test.mts
       - run: npx tsx tests/migration-search.test.mts
       - run: npx tsx tests/migration-batch.test.mts
+      - run: npx tsx tests/diagnostics.test.mts
+      - run: npx tsx tests/logs-coverage.test.mts
       - run: npm run test:trackers
         env:
           OFFLINE: '1'

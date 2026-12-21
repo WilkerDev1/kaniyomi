@@ -1,0 +1,16 @@
+{
+  "format": "mihon",
+  "mangaCount": 1,
+  "animeCount": 0,
+  "categoriesCount": 1,
+  "progressCount": 1,
+  "sourcesMapped": 0,
+  "warnings": [],
+  "skippedTitles": 2,
+  "skippedItems": 1,
+  "skipped": [
+    { "title": "bad Two", "source": "Dead Scans", "reason": "Tiene datos que no son válidos" },
+    { "title": "Sin título", "source": "Dead Scans", "reason": "La copia no guarda su dirección" },
+    { "title": "One", "source": "Dead Scans", "reason": "1 capítulo con datos dañados" }
+  ]
+}

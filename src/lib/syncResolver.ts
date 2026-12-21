@@ -19,6 +19,7 @@ import type {
   MediaType,
   ProgressEntry,
 } from '@shared/types';
+import { writeRaw } from './storage';
 
 /* ───────────────────────── types ───────────────────────── */
 
@@ -1170,13 +1171,8 @@ export function readSyncStorage(key: StorageKey): unknown {
 
 export function writeSyncStorage(key: StorageKey, value: unknown): void {
   const raw = JSON.stringify(value);
-  try {
-    if (typeof localStorage === 'undefined') throw new Error('no storage');
-    localStorage.setItem(key, raw);
-    memory.delete(key);
-  } catch {
-    memory.set(key, raw);
-  }
+  if (writeRaw(key, raw)) memory.delete(key);
+  else memory.set(key, raw);
 }
 
 const readList = (key: StorageKey): unknown[] => {

@@ -22,6 +22,7 @@ import type {
   UpdateInfo,
   UpdateProgressEvent,
 } from '@shared/types';
+import { createMockDiagnostics } from './mockDiagnostics';
 import { assertMockConfigured, getMockPreferences, mockConfigurableSource, setMockPreference } from './mockSourcePreferences';
 import { DEFAULT_ANIME_BRIDGE_URL, DEFAULT_SUWAYOMI_URL } from './socialClient';
 
@@ -215,6 +216,7 @@ export default class TintaRoja extends KaniyomiMangaSource {
 `;
 
 export function createMockApi(): KaniyomiApi {
+  const diagnostics = createMockDiagnostics('0.4.2');
   let settings: AppSettings = {
     preferredLangs: ['es', 'en'],
     readerMode: 'vertical',
@@ -481,6 +483,11 @@ export function createMockApi(): KaniyomiApi {
       await wait(120);
       return [...progress.values()].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, limit);
     },
+    async getProgressPage(after = 0, limit = 1000) {
+      const all = [...progress.values()];
+      const end = after + limit;
+      return { entries: all.slice(after, end), next: end < all.length ? end : null, unreadable: [] };
+    },
     async getProgressForMedia(mediaId) { return [...progress.values()].filter((p) => p.mediaId === mediaId); },
     async saveProgress(entry) {
       const key = `${entry.mediaId}|${entry.itemUrl}`;
@@ -580,6 +587,9 @@ export function createMockApi(): KaniyomiApi {
         progressCount: data.progress.length,
         sourcesMapped: new Set(data.library.map((e) => e.sourceId)).size,
         warnings: [],
+        skippedTitles: 0,
+        skippedItems: 0,
+        skipped: [],
       };
     },
 
@@ -805,6 +815,12 @@ export function createMockApi(): KaniyomiApi {
         message: 'Vista previa web: la descarga es simulada, no se instaló nada.',
       };
     },
+    logDiagnostics: diagnostics.logDiagnostics,
+    getDiagnosticsStatus: diagnostics.getDiagnosticsStatus,
+    setDiagnosticsConfig: diagnostics.setDiagnosticsConfig,
+    exportDiagnostics: diagnostics.exportDiagnostics,
+    shareDiagnostics: diagnostics.shareDiagnostics,
+    clearDiagnostics: diagnostics.clearDiagnostics,
   };
   return api;
 }

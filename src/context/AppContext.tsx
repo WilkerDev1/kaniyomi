@@ -23,12 +23,14 @@ import type {
   UpdateInfo,
 } from '@shared/types';
 import { api, errorMessage, hasDesktopBridge, onProgressSaved } from '@/lib/api';
+import { log } from '@/lib/diagnostics';
 import { handleProgressSaved, PROVIDER_LABEL, trackerErrorMessage } from '@/lib/trackerStore';
 import { buildApkCoverUrl, buildProxyImageUrl, buildProxyStreamUrl } from '@/lib/proxy';
 import { sortItemsAsc } from '@/lib/format';
 import { getPreferences, usePreference } from '@/lib/preferences';
 import { animeBridgeTokenFor, suwayomiTokenFor, useSocial } from '@/lib/socialClient';
 import { isDeviceOffline, MANUAL_PING_GAP_MS, sourceHealth } from '@/lib/sourceHealth';
+import { failingStorageKeys, onStorageFailure } from '@/lib/storage';
 import type { SettingsSection } from '@/views/settings/model';
 import { customSuwayomiToken, onSyncApplied, setSyncWatching } from '@/views/settings/sync';
 
@@ -267,10 +269,22 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const toastId = useRef(0);
 
   const toast = useCallback((message: string, tone: Toast['tone'] = 'info') => {
+    if (tone === 'error') log.breadcrumb('toast', message);
     const id = ++toastId.current;
     setToasts((t) => [...t.slice(-3), { id, tone, message }]);
     window.setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), tone === 'error' ? 6000 : 3500);
   }, []);
+  // Said once: links to trackers, bookmarks or sync state would otherwise vanish without a word.
+  useEffect(() => {
+    let told = false;
+    const tell = () => {
+      if (told) return;
+      told = true;
+      toast('No queda espacio para los datos de la app. Los últimos cambios pueden perderse al cerrarla', 'error');
+    };
+    if (failingStorageKeys().length) tell();
+    return onStorageFailure(tell);
+  }, [toast]);
   const dismissToast = useCallback((id: number) => setToasts((t) => t.filter((x) => x.id !== id)), []);
 
   const refreshExtensions = useCallback(
@@ -614,6 +628,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }, 2500);
     return () => window.clearTimeout(timer);
   }, [autoCheckUpdates, isDesktop, checkForUpdatesNow]);
+
+  // Breadcrumbs: which screen, title or chapter was open when something failed.
+  useEffect(() => log.breadcrumb('navigation', `Pantalla: ${view}`, { screen: view }), [view]);
+  useEffect(() => {
+    if (detail) log.breadcrumb('navigation', 'Ficha abierta', { 'source.id': detail.sourceId, 'media.title': detail.seed?.title ?? '' });
+  }, [detail]);
+  useEffect(() => {
+    const s = reader ?? player;
+    if (s) log.breadcrumb('navigation', reader ? 'Lector abierto' : 'Reproductor abierto', { 'source.id': s.servedBy ?? s.media.sourceId, 'media.id': s.media.id });
+  }, [reader, player]);
 
   const openDetail = useCallback((target: DetailTarget) => setDetail(target), []);
   const closeDetail = useCallback(() => setDetail(null), []);

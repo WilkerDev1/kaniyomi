@@ -9,6 +9,7 @@ import { CircleHelp, Search, X } from 'lucide-react';
 import type { AppSettings } from '@shared/types';
 import { useApp } from '@/context/AppContext';
 import { api } from '@/lib/api';
+import { log } from '@/lib/diagnostics';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { useAsync } from '@/lib/hooks';
 import { mirrorBackendSettings, usePreferences, type Preferences } from '@/lib/preferences';
@@ -214,6 +215,9 @@ export function SettingsView({ active = true, initialSection, onBack }: Settings
 
   const ctx = useSettingsCtx(open);
   const top = stack[stack.length - 1];
+  useEffect(() => {
+    if (active) log.breadcrumb('navigation', `Ajustes: ${top}`, { screen: `settings/${top}` });
+  }, [active, top]);
   const section = twoPane && top === 'main' ? 'appearance' : top;
   const leave = onBack ?? (isMobile ? () => navigate('more') : undefined);
   const back = () => {
