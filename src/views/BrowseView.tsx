@@ -17,6 +17,7 @@ import { isTypingTarget, useAsync, useStoredState } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
 import { useSwipeTabs } from '@/lib/swipeTabs';
 import { usePreferences } from '@/lib/preferences';
+import { searchProblem } from '@/lib/sourceHealth';
 import { needsSettings } from '@/lib/sourceSettings';
 import { Cover } from '@/components/Cover';
 import { PosterCard, PosterGrid, PosterSkeleton } from '@/components/PosterCard';
@@ -55,6 +56,7 @@ import {
   type CatalogTab,
 } from './ExtensionsView';
 import { MigrateView, PausedResult, useMultiSearch } from './MigrateView';
+import { useStableRows } from './migration/common';
 import { SourceSettingsScreen } from './SourceSettingsScreen';
 
 export { HealthDot, HealthPill, SourceGlyph };
@@ -234,7 +236,7 @@ export function BrowseView({ active, initialTab }: { active: boolean; initialTab
       {installer.ui}
       <M3Dialog open={dialog === 'help'} onClose={() => setDialog(null)} title="Migrar de fuente">
         <p>Elige la fuente de origen y después uno o varios títulos. Kaniyomi los busca en tus fuentes por orden de prioridad.</p>
-        <p className="mt-3">Tú decides qué se lleva: progreso, marcadores, categoría y trackers. El título antiguo solo se quita cuando todo lo demás se ha guardado.</p>
+        <p className="mt-3">Tú decides qué se lleva: progreso, marcadores, categoría y seguimiento. El título antiguo solo se quita cuando todo lo demás se ha guardado.</p>
         <p className="mt-3">Arriba aparecen, con un triángulo, las fuentes que no tienes instaladas (por ejemplo las de una copia de Aniyomi o Mihon): esas son las que conviene migrar.</p>
       </M3Dialog>
     </div>
@@ -580,13 +582,25 @@ function GlobalSearchScreen({
     if (results[reconfigured.sourceId]) void retry(reconfigured.sourceId);
   }, [reconfigured, results, retry]);
 
-  const rows = useMemo(() => {
-    const rank = (e: ExtensionMeta) => {
-      const r = results[e.id];
-      return (r?.items.length ? 0 : !r || r.status === 'loading' ? 2 : 4) + (pinned.includes(e.id) ? 0 : 1);
-    };
-    return sources.filter((e) => (type === 'all' || e.type === type) && (!onlyHits || (results[e.id]?.items.length ?? 0) > 0)).sort((a, b) => rank(a) - rank(b));
-  }, [sources, results, type, onlyHits, pinned]);
+  // Results only go under the ones already shown, so nothing moves under the finger. The rest go last, once all answered.
+  const listed = useMemo(
+    () => sources.filter((e) => type === 'all' || e.type === type).sort((a, b) => Number(pinned.includes(b.id)) - Number(pinned.includes(a.id))),
+    [sources, type, pinned],
+  );
+  const listKey = `${submitted}\n${listed.map((e) => e.id).join(',')}`;
+  const waiting = listed.some((e) => !results[e.id] || results[e.id].status === 'loading');
+  const withHits = useStableRows(
+    listed.map((e) => ({ id: e.id, state: results[e.id]?.items.length ? 'hit' : !results[e.id] || results[e.id].status === 'loading' ? 'loading' : 'none' })),
+    listKey,
+  );
+  /** The search that has ended: a source asked again afterwards stays in its place. */
+  const [endedKey, setEndedKey] = useState('');
+  if (submitted && !waiting && endedKey !== listKey) setEndedKey(listKey);
+  const ended = endedKey === listKey;
+  const rows = [
+    ...withHits.flatMap((id) => listed.find((e) => e.id === id) ?? []),
+    ...(ended && !onlyHits ? listed.filter((e) => !withHits.includes(e.id)) : []),
+  ];
   const answered = sources.filter((e) => results[e.id] && results[e.id].status !== 'loading').length;
 
   return (
@@ -619,64 +633,71 @@ function GlobalSearchScreen({
             Busca un título en {sources.length === 1 ? 'tu fuente' : `tus ${sources.length} fuentes`} a la vez.
           </p>
         ) : rows.length === 0 ? (
-          <ListNote>{answered < sources.length ? 'Buscando…' : `Ninguna fuente tiene resultados para «${submitted}».`}</ListNote>
+          <ListNote>{!ended ? 'Buscando…' : `Ninguna fuente tiene resultados para «${submitted}».`}</ListNote>
         ) : (
-          rows.map((source) => {
-            const result = results[source.id];
-            return (
-              <section key={source.id} aria-label={spokenName(source)}>
-                <button type="button" onClick={() => onOpenSource(source.id, submitted)} className="flex min-h-14 w-full items-center gap-3 px-4 text-left hover:bg-(--md-on-surface)/4 focus-visible:-outline-offset-2">
-                  <span className="flex min-w-0 flex-1 flex-col">
-                    <span className="truncate text-[15.5px] text-(--md-on-surface)">{source.name}</span>
-                    <span className="flex items-center gap-1.5 text-[12.5px] text-(--md-on-surface-variant)">
-                      {langName(source.lang)} · {source.type === 'anime' ? 'Anime' : 'Manga'}
-                      <OriginBadge ext={source} />
-                      {result?.status === 'paused' && extensionHealth[source.id]?.status === 'cooldown' && <HealthPill health={extensionHealth[source.id]} />}
+          <>
+            {rows.map((source) => {
+              const result = results[source.id];
+              return (
+                <section key={source.id} aria-label={spokenName(source)}>
+                  <button type="button" onClick={() => onOpenSource(source.id, submitted)} className="flex min-h-14 w-full items-center gap-3 px-4 text-left hover:bg-(--md-on-surface)/4 focus-visible:-outline-offset-2">
+                    <span className="flex min-w-0 flex-1 flex-col">
+                      <span className="truncate text-[15.5px] text-(--md-on-surface)">{source.name}</span>
+                      <span className="flex items-center gap-1.5 text-[12.5px] text-(--md-on-surface-variant)">
+                        {langName(source.lang)} · {source.type === 'anime' ? 'Anime' : 'Manga'}
+                        <OriginBadge ext={source} />
+                        {result?.status === 'paused' && extensionHealth[source.id]?.status === 'cooldown' && <HealthPill health={extensionHealth[source.id]} />}
+                      </span>
                     </span>
-                  </span>
-                  <ArrowRight size={20} className="shrink-0 text-(--md-on-surface-variant)" aria-hidden />
-                </button>
-                {!result || result.status === 'loading' ? (
-                  <div className="px-4 py-3">
-                    <Spinner size={20} />
-                  </div>
-                ) : result.status === 'paused' ? (
-                  <PausedResult source={source} retry={retry} />
-                ) : result.status === 'error' ? (
-                  <div className="flex items-center gap-2 px-4 pb-2 text-[13px] text-(--md-on-surface-variant)">
-                    <span className="line-clamp-2 min-w-0 flex-1 break-words">{result.error}</span>
-                    {source.configurable && needsSettings(result.error) ? (
-                      <M3Button icon={Settings} label={`Abrir los ajustes de ${spokenName(source)}`} onClick={() => onSettings(source.id)}>
-                        Ajustes
-                      </M3Button>
-                    ) : (
-                      <M3Button icon={RefreshCw} label={`Reintentar en ${spokenName(source)}`} onClick={() => void retry(source.id)}>
-                        Reintentar
-                      </M3Button>
-                    )}
-                  </div>
-                ) : result.items.length === 0 ? (
-                  <p className="px-4 pb-3 text-[13px] text-(--md-on-surface-variant)">Sin resultados</p>
-                ) : (
-                  <ul className="k-noscroll flex gap-3 overflow-x-auto px-4 pt-1 pb-3">
-                    {result.items.slice(0, 20).map((item) => (
-                      <li key={item.id} className="w-[108px] shrink-0">
-                        <button type="button" onClick={() => openDetail({ sourceId: item.sourceId, url: item.url, seed: item })} className="flex w-full flex-col gap-1.5 text-left">
-                          <span className="relative block aspect-[2/3] w-full overflow-hidden rounded-lg">
-                            <Cover url={item.thumbnailUrl} headers={item.headers} sourceId={item.sourceId} title={item.title} className={cn('absolute inset-0 h-full w-full', libraryIds.has(item.id) && 'opacity-50')} />
-                            {libraryIds.has(item.id) && (
-                              <span className="absolute top-1 left-1 rounded bg-(--md-primary) px-1.5 py-0.5 text-[10.5px] font-medium text-(--md-on-primary)">En biblioteca</span>
-                            )}
-                          </span>
-                          <span className="line-clamp-2 text-[12.5px] leading-snug text-(--md-on-surface)">{item.title}</span>
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </section>
-            );
-          })
+                    <ArrowRight size={20} className="shrink-0 text-(--md-on-surface-variant)" aria-hidden />
+                  </button>
+                  {!result || result.status === 'loading' ? (
+                    <div className="px-4 py-3">
+                      <Spinner size={20} />
+                    </div>
+                  ) : result.status === 'paused' ? (
+                    <PausedResult source={source} retry={retry} />
+                  ) : result.status === 'error' ? (
+                    <div className="flex items-center gap-2 px-4 pb-2 text-[13px] text-(--md-on-surface-variant)">
+                      <span className="line-clamp-2 min-w-0 flex-1 break-words">{needsSettings(result.error) ? result.error : searchProblem(result.kind)}</span>
+                      {source.configurable && needsSettings(result.error) ? (
+                        <M3Button icon={Settings} label={`Abrir los ajustes de ${spokenName(source)}`} onClick={() => onSettings(source.id)}>
+                          Ajustes
+                        </M3Button>
+                      ) : (
+                        <M3Button icon={RefreshCw} label={`Reintentar en ${spokenName(source)}`} onClick={() => void retry(source.id)}>
+                          Reintentar
+                        </M3Button>
+                      )}
+                    </div>
+                  ) : result.items.length === 0 ? (
+                    <p className="px-4 pb-3 text-[13px] text-(--md-on-surface-variant)">Sin resultados</p>
+                  ) : (
+                    <ul className="k-noscroll flex gap-3 overflow-x-auto px-4 pt-1 pb-3">
+                      {result.items.slice(0, 20).map((item) => (
+                        <li key={item.id} className="w-[108px] shrink-0">
+                          <button type="button" onClick={() => openDetail({ sourceId: item.sourceId, url: item.url, seed: item })} className="flex w-full flex-col gap-1.5 text-left">
+                            <span className="relative block aspect-[2/3] w-full overflow-hidden rounded-lg">
+                              <Cover url={item.thumbnailUrl} headers={item.headers} sourceId={item.sourceId} title={item.title} className={cn('absolute inset-0 h-full w-full', libraryIds.has(item.id) && 'opacity-50')} />
+                              {libraryIds.has(item.id) && (
+                                <span className="absolute top-1 left-1 rounded bg-(--md-primary) px-1.5 py-0.5 text-[10.5px] font-medium text-(--md-on-primary)">En biblioteca</span>
+                              )}
+                            </span>
+                            <span className="line-clamp-2 text-[12.5px] leading-snug text-(--md-on-surface)">{item.title}</span>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </section>
+              );
+            })}
+            {!ended && (
+              <div className="flex justify-center py-4">
+                <Spinner size={20} />
+              </div>
+            )}
+          </>
         )}
       </div>
     </div>

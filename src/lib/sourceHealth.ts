@@ -161,6 +161,21 @@ export function healthLabel(health: ExtensionHealth | undefined, now = Date.now(
   }
 }
 
+/** Why a search got nothing from a source, for the user: the error itself is technical and often in English. */
+export function searchProblem(kind: ErrorKind | undefined, offline = isDeviceOffline()): string {
+  switch (kind) {
+    case 'network':
+      return offline ? 'Sin conexión a internet' : 'La fuente no respondió';
+    case 'server':
+      return 'El sitio de la fuente está fallando';
+    case 'cooldown':
+    case 'blocked':
+      return 'La fuente rechazó la búsqueda. Prueba más tarde';
+    default:
+      return 'No se pudo buscar en esta fuente';
+  }
+}
+
 /** Why Kaniyomi paused a source, in plain words. */
 export function cooldownExplanation(name: string, reason: CooldownReason | undefined): string {
   const why =
