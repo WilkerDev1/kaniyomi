@@ -13,8 +13,9 @@
  */
 import { useSyncExternalStore } from 'react';
 import type { ChapterOrEpisode, ExtensionMeta, LibraryEntry, MediaItem, MediaType, ProgressEntry } from '@shared/types';
-import { api, errorMessage, rawApi, syncAccount } from '@/lib/api';
+import { api, errorMessage, rawApi, sourceContext, syncAccount } from '@/lib/api';
 import { copyChapterBookmarks, getBookmarks, removeChapterBookmarks } from '@/lib/bookmarks';
+import { log } from '@/lib/diagnostics';
 import { hostGate, sourceHealth } from '@/lib/sourceHealth';
 import { queuePendingOp } from '@/lib/syncResolver';
 import { bindingsFor, copyTrackerBindings, removeTrackerBindings } from '@/lib/trackerStore';
@@ -345,7 +346,10 @@ export async function planMigration(subject: MigrationSubject, result: MediaItem
     bookmarked.length
       ? limit(gated(subject.sourceId, () => api().getChaptersOrEpisodes(subject.sourceId, subject.url), signal)).catch(() => [] as ChapterOrEpisode[])
       : Promise.resolve([] as ChapterOrEpisode[]),
-  ]);
+  ]).catch((err: unknown) => {
+    log.error('migration', 'migration.plan_failed', 'No se pudo preparar la migración', { ...sourceContext(result.sourceId), 'media.id': subject.mediaId, 'media.title': subject.title }, err);
+    throw err;
+  });
   if (signal?.aborted) throw new Error('Cancelado');
   const target: MediaItem = {
     ...result,
@@ -455,7 +459,7 @@ export function applyMigration(plan: MigrationPlan, flags: MigrationFlags, mode:
   const key = `${plan.subject.mediaId} → ${plan.target.id}`;
   const pending = applyingPairs.get(key);
   if (pending) return pending;
-  const run = applying.then(() => writeMigration(plan, flags, mode, onStep));
+  const run = applying.then(() => logged(plan, mode, () => writeMigration(plan, flags, mode, onStep)));
   applying = run.catch(() => undefined);
   applyingPairs.set(key, run);
   const done = () => {
@@ -463,6 +467,23 @@ export function applyMigration(plan: MigrationPlan, flags: MigrationFlags, mode:
   };
   run.then(done, done);
   return run;
+}
+
+/** Leaves the migration, its warnings and its totals in the diagnostic log. */
+async function logged({ subject, target }: MigrationPlan, mode: MigrationMode, job: () => Promise<MigrationOutcome>): Promise<MigrationOutcome> {
+  const context = { ...sourceContext(target.sourceId), 'media.id': subject.mediaId, 'media.title': subject.title };
+  const run = log.startRun('migration', mode === 'migrate' ? 'Migración' : 'Copia a otra fuente', context);
+  try {
+    const outcome = await job();
+    for (const warning of outcome.warnings) run.warn('migration.warning', warning, context);
+    const { written, carried, matched, inferred, unmatched, bookmarks, trackers, oldRemoved } = outcome;
+    run.end(hasWarnings(outcome) ? 'partial' : 'ok', { written, carried, matched, inferred, unmatched, bookmarks, trackers, oldRemoved });
+    return outcome;
+  } catch (err) {
+    run.error('migration.failed', 'La migración no se completó', context, err);
+    run.end('failed');
+    throw err;
+  }
 }
 
 async function writeMigration(plan: MigrationPlan, flags: MigrationFlags, mode: MigrationMode, onStep?: (done: number, total: number) => void): Promise<MigrationOutcome> {

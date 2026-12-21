@@ -7,6 +7,7 @@
  */
 import type { AppSettings, ExternalRepoConfig, LibraryEntry, MediaItem, ProgressEntry } from '@shared/types';
 import { rawApi } from './api';
+import { startRunLog, type RunLog } from './runLog';
 import { collectLocalSyncData } from './socialClient';
 import { BACKEND_SETTING_KEYS, getPreferences, importPreferences, pickBackendSettings, type Preferences } from './preferences';
 
@@ -119,6 +120,21 @@ export async function restoreBackup(
   backup: KaniyomiBackup,
   applySettings: (patch: Partial<AppSettings>) => Promise<void>,
 ): Promise<RestoreSummary> {
+  const diary = startRunLog('restore', 'Restauración de un respaldo .json iniciada', {
+    'backup.format': `${backup.format} v${backup.version}`,
+    stats: { library: backup.library.length, progress: backup.progress.length, history: backup.history.length, repositories: backup.externalRepos.length },
+  });
+  try {
+    const summary = await writeBackup(backup, applySettings, diary);
+    diary.end({ ...summary });
+    return summary;
+  } catch (err) {
+    diary.abort('settings', err);
+    throw err;
+  }
+}
+
+async function writeBackup(backup: KaniyomiBackup, applySettings: (patch: Partial<AppSettings>) => Promise<void>, diary: RunLog): Promise<RestoreSummary> {
   const bridge = rawApi();
   const summary: RestoreSummary = { library: 0, progress: 0, repos: 0, preferences: false, settings: false, skipped: 0 };
 
@@ -145,7 +161,8 @@ export async function restoreBackup(
       await bridge.addToLibrary(item, e.category || undefined);
       have.add(e.mediaId);
       summary.library++;
-    } catch {
+    } catch (err) {
+      diary.failed('library-add', e, err);
       summary.skipped++;
     }
   }
@@ -170,8 +187,8 @@ export async function restoreBackup(
     try {
       await bridge.saveProgress(rest);
       summary.progress++;
-    } catch {
-      /* skip rows the local DB refuses */
+    } catch (err) {
+      diary.failed('progress', { ...p, title: p.mediaTitle }, err); // the rest goes on
     }
   }
 
@@ -184,8 +201,8 @@ export async function restoreBackup(
       await bridge.addExternalRepo({ name: r.name, url: r.url, type: r.type });
       urls.add(r.url);
       summary.repos++;
-    } catch {
-      /* ignore */
+    } catch (err) {
+      diary.failed('repository', { itemUrl: r.url }, err);
     }
   }
 

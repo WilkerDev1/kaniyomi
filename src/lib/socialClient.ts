@@ -514,20 +514,28 @@ export function getDeviceId(): string {
 
 const progressKey = (p: Pick<ProgressEntry, 'mediaId' | 'itemUrl'>) => `${p.mediaId}|${p.itemUrl}`;
 
-/** Gathers everything worth syncing from the local bridge. */
-export async function collectLocalSyncData(): Promise<Pick<SyncSnapshot, 'library' | 'progress' | 'externalRepos'>> {
+/** Gathers everything worth syncing from the local bridge. `onError` hears of what could not be read. */
+export async function collectLocalSyncData(
+  onError?: (what: 'history' | 'repositories' | 'progress', err: unknown, mediaId?: string) => void,
+): Promise<Pick<SyncSnapshot, 'library' | 'progress' | 'externalRepos'>> {
   const bridge = rawApi();
+  const orEmpty =
+    <T>(what: 'history' | 'repositories' | 'progress', mediaId?: string) =>
+    (err: unknown): T[] => {
+      onError?.(what, err, mediaId);
+      return [];
+    };
   const [library, history, externalRepos] = await Promise.all([
     bridge.getLibrary(),
-    bridge.getHistory(1000).catch(() => [] as ProgressEntry[]),
-    bridge.listExternalRepos().catch(() => [] as ExternalRepoConfig[]),
+    bridge.getHistory(1000).catch(orEmpty<ProgressEntry>('history')),
+    bridge.listExternalRepos().catch(orEmpty<ExternalRepoConfig>('repositories')),
   ]);
   // getHistory returns only the latest entry per title → expand per media.
   const mediaIds = new Set<string>([...library.map((l) => l.mediaId), ...history.map((h) => h.mediaId)]);
   const progress = new Map<string, ProgressEntry>();
   const ids = [...mediaIds];
   for (let i = 0; i < ids.length; i += 8) {
-    const chunk = await Promise.all(ids.slice(i, i + 8).map((id) => bridge.getProgressForMedia(id).catch(() => [])));
+    const chunk = await Promise.all(ids.slice(i, i + 8).map((id) => bridge.getProgressForMedia(id).catch(orEmpty<ProgressEntry>('progress', id))));
     chunk.flat().forEach((p) => progress.set(progressKey(p), p));
   }
   history.forEach((h) => {

@@ -16,12 +16,13 @@ import {
 } from 'lucide-react';
 import type { MangaPageImage } from '@shared/types';
 import { useApp, useImmersive, type PlaybackSession } from '@/context/AppContext';
-import { api, errorMessage } from '@/lib/api';
+import { api, errorMessage, sourceContext } from '@/lib/api';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { toggleChapterBookmark, useBookmarks } from '@/lib/bookmarks';
 import { isTypingTarget, useStoredState } from '@/lib/hooks';
 import { loadPageImage, pagesAhead, PageQueue, ReadingPace } from '@/lib/pageQueue';
 import { cn } from '@/lib/cn';
+import { hostOf, log } from '@/lib/diagnostics';
 import { formatNumber } from '@/lib/format';
 import { useSystemBars } from '@/lib/systemBars';
 import {
@@ -310,6 +311,20 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
       }),
   );
   const [pace] = useState(() => new ReadingPace());
+  const pageFailed = (src: string, idx: number, index: number, url: string) => {
+    failing.current.add(src);
+    // The status of the answer is in the entry of the proxy (`proxy.refused`) for the same host.
+    log.error('reader', 'reader.page_failed', 'Una página no se pudo mostrar', {
+      ...sourceContext(servedBy),
+      'media.id': media.id,
+      'media.title': media.title,
+      'item.name': items[idx]?.name,
+      'item.url': items[idx]?.url,
+      'url.full': url,
+      'url.host': hostOf(url),
+      step: `página ${index + 1}`,
+    });
+  };
   const pageLoaded = (src: string, size: PageSize) => {
     sizes.current.set(src, size);
     failing.current.delete(src);
@@ -679,7 +694,7 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
                           index={i}
                           size={size}
                           onSize={(loaded) => pageLoaded(src, loaded)}
-                          onError={() => failing.current.add(src)}
+                          onError={() => pageFailed(src, s.chapterIdx, i, s.pages[i].imageUrl)}
                           recoveries={recoveries[src] ?? 0}
                           eager={distance <= preloadCount}
                           className="mx-auto block"
@@ -722,7 +737,7 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
                   index={i}
                   size={sizes.current.get(src)}
                   onSize={(loaded) => pageLoaded(src, loaded)}
-                  onError={() => failing.current.add(src)}
+                  onError={() => pageFailed(src, chapterIdx, i, pages[i].imageUrl)}
                   recoveries={recoveries[src] ?? 0}
                   eager
                   whole

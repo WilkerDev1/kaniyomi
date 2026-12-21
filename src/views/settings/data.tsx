@@ -4,6 +4,7 @@ import { CircleCheck, Download, History, Trash2, TriangleAlert } from 'lucide-re
 import type { StorageStats } from '@shared/types';
 import { api, errorMessage } from '@/lib/api';
 import { buildBackup, downloadBackup, parseBackup, restoreBackup } from '@/lib/backup';
+import { log } from '@/lib/diagnostics';
 import { loadBackupSourceNames } from '@/lib/migration';
 import { formatCount, formatRelative } from '@/lib/format';
 import { formatBytes } from '@/views/DownloadsView';
@@ -279,6 +280,7 @@ function BackupRows({ ctx }: { ctx: SettingsCtx }) {
   const [browsing, setBrowsing] = useState(false);
 
   const create = async () => {
+    log.breadcrumb('user', 'Crear copia');
     setBusy('create');
     try {
       const r = await createBackup('manual');
@@ -291,6 +293,7 @@ function BackupRows({ ctx }: { ctx: SettingsCtx }) {
   };
 
   const restore = async (blob: Blob, name: string) => {
+    log.breadcrumb('user', `Restaurar copia · ${name}`);
     setBusy('restore');
     try {
       setResult(await restoreFile(blob, name, ctx));
