@@ -83,9 +83,10 @@ export function SubjectHeader({ subject, sourceName, children }: { subject: Migr
   );
 }
 
-/** «capítulos» / «episodios». */
 /** A sync or a restore is writing the library: the migration goes after it. */
 export const WAITING = 'Esperando a que se guarden otros cambios…';
+
+/** «capítulos» / «episodios». */
 export const itemsNoun = (type: MediaType, n = 2) => (type === 'anime' ? (n === 1 ? 'episodio' : 'episodios') : n === 1 ? 'capítulo' : 'capítulos');
 
 /** Nouns for a list that may mix manga and anime: «capítulos o episodios» when it does. */
