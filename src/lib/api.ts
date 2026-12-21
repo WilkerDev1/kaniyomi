@@ -11,7 +11,7 @@ import { hostOf, log, traceIdOf, type LogContext } from './diagnostics';
 import { createMockApi } from './mockApi';
 import { getPreferences } from './preferences';
 import { bumpImageCacheGeneration, isOfflineFileUrl } from './proxy';
-import { getSession } from './socialClient';
+import { syncPeer } from './socialClient';
 import { isBackgroundCut, sourceHealth, stripCooldownPrefix } from './sourceHealth';
 import { writeStored } from './storage';
 import { parseSourceId, queuePendingOps, recordTombstone, setSyncAccountSource } from './syncResolver';
@@ -588,10 +588,7 @@ function runtimeAware(base: KaniyomiApi): Partial<KaniyomiApi> {
 }
 
 /** `<server>|<user>`: whose library a deletion belongs to. Undefined without a session. */
-export function syncAccount(): string | undefined {
-  const s = getSession();
-  return s ? `${s.serverUrl}|${s.user.id}` : undefined;
-}
+export const syncAccount = (): string | undefined => syncPeer()?.account;
 setSyncAccountSource(syncAccount);
 
 /**
@@ -608,8 +605,9 @@ function syncAware(base: KaniyomiApi): Partial<KaniyomiApi> {
       if (account) queuePendingOps((type ? [type] : (['manga', 'anime'] as const)).map((t) => ({ kind: 'progress-cleared', type: t, at, account })));
     },
     removeFromLibrary: async (mediaId) => {
+      const account = syncAccount();
       await base.removeFromLibrary(mediaId);
-      recordTombstone(mediaId, syncAccount());
+      recordTombstone(mediaId, account);
     },
     deleteHistoryEntry: async (mediaId, itemUrl) => {
       const account = syncAccount();

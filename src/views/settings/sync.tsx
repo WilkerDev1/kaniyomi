@@ -22,6 +22,7 @@ import { isBackgroundCut, throughCuts } from '@/lib/sourceHealth';
 import { onStorageFailure, writeStored } from '@/lib/storage';
 import { OLD_SERVER_LIMITS, UPLOAD_LIMITS, uploadPlan } from '@/lib/syncUpload';
 import {
+  AccountChangedError,
   DEFAULT_ANIME_BRIDGE_URL,
   DEFAULT_SUWAYOMI_URL,
   DEFAULT_SYNC_SERVER_URL,
@@ -39,11 +40,14 @@ import {
   isOfflineError,
   isSuwayomiBridgeUrl,
   login,
+  mustBeSignedInAs,
   normalizeServerUrl,
   setServerUrl,
   subscribeSocial,
   suwayomiTokenFor,
+  syncPeer,
   useSocial,
+  type SyncPeer,
 } from '@/lib/socialClient';
 import {
   BASELINE_KEY,
@@ -251,22 +255,27 @@ async function attempt<T>(diary: RunLog, step: string, item: Parameters<RunLog['
 
 /**
  * Writes the plan in this device's database. `rawApi()` on purpose: none of this is new reading, so
- * trackers must not hear about it, nor are the deletions new ones.
+ * trackers must not hear about it, nor are the deletions new ones. `still` throws when it must stop: the next
+ * round goes on from what is written.
  */
-async function applyPlan(plan: SyncPlan['local'], before: readonly ProgressEntry[], applied: { ledger: AppliedLedger; dirty: boolean; clockIsSlow: boolean }, diary: RunLog): Promise<Received> {
+async function applyPlan(still: () => void, plan: SyncPlan['local'], before: readonly ProgressEntry[], applied: { ledger: AppliedLedger; dirty: boolean; clockIsSlow: boolean }, diary: RunLog): Promise<Received> {
   const bridge = rawApi();
   const got: Received = { library: 0, moved: 0, progress: 0, removed: 0 };
   const rows: Array<{ saved: ProgressEntry; original: ProgressEntry }> = [];
   const added: Array<{ saved: LibraryEntry; original: LibraryEntry }> = [];
   const stampBefore = new Map(before.map((p) => [progressKey(p), p.updatedAt]));
+  const write = <T,>(step: string, item: Parameters<RunLog['failed']>[1], job: () => Promise<T>) => {
+    still();
+    return attempt(diary, step, item, job);
+  };
   try {
-    for (const category of plan.createCategories) await attempt(diary, 'category', { category: category.name }, () => bridge.createCategory(category));
+    for (const category of plan.createCategories) await write('category', { category: category.name }, () => bridge.createCategory(category));
     // Before adding titles: saving progress also moves the date of the ones already in the library.
     for (const original of plan.saveProgress) {
       const { resetAt: _reset, deviceId: _device, ...entry } = original;
       // The core keeps `updatedAt`, unless the stored row is newer. When that row is the one this
       // plan was made from (a clock that ran ahead), the merged version still has to win.
-      const save = (reset: boolean) => attempt(diary, 'progress', { ...entry, title: entry.mediaTitle }, () => bridge.saveProgress({ ...entry, reset } as Parameters<typeof bridge.saveProgress>[0]));
+      const save = (reset: boolean) => write('progress', { ...entry, title: entry.mediaTitle }, () => bridge.saveProgress({ ...entry, reset } as Parameters<typeof bridge.saveProgress>[0]));
       let saved = (await save(false))?.value;
       const refused = saved && saved.updatedAt > entry.updatedAt && saved.updatedAt === stampBefore.get(progressKey(entry));
       if (refused) saved = (await save(true))?.value;
@@ -274,10 +283,10 @@ async function applyPlan(plan: SyncPlan['local'], before: readonly ProgressEntry
       rows.push({ saved, original });
       got.progress++;
     }
-    for (const { mediaId, itemUrl } of plan.deleteProgress) await attempt(diary, 'progress-delete', { mediaId, itemUrl }, () => bridge.deleteHistoryEntry(mediaId, itemUrl));
+    for (const { mediaId, itemUrl } of plan.deleteProgress) await write('progress-delete', { mediaId, itemUrl }, () => bridge.deleteHistoryEntry(mediaId, itemUrl));
     for (const original of plan.addToLibrary) {
       const { mediaId: id, sourceId, type, url, title, thumbnailUrl, author, status, headers, category } = original;
-      const saved = await attempt(diary, 'library-add', original, () =>
+      const saved = await write('library-add', original, () =>
         bridge.addToLibrary({ id, sourceId, type, url, title, thumbnailUrl, author, status, headers }, category || undefined),
       );
       if (!saved) continue;
@@ -285,10 +294,10 @@ async function applyPlan(plan: SyncPlan['local'], before: readonly ProgressEntry
       got.library++;
     }
     for (const { mediaId, category } of plan.setCategory) {
-      if (await attempt(diary, 'library-category', { mediaId, category }, () => bridge.setLibraryCategory(mediaId, category))) got.moved++;
+      if (await write('library-category', { mediaId, category }, () => bridge.setLibraryCategory(mediaId, category))) got.moved++;
     }
     for (const mediaId of plan.removeFromLibrary) {
-      if (await attempt(diary, 'library-remove', { mediaId }, () => bridge.removeFromLibrary(mediaId))) got.removed++;
+      if (await write('library-remove', { mediaId }, () => bridge.removeFromLibrary(mediaId))) got.removed++;
     }
   } finally {
     // Also after an interruption: rows without their original date would look like new reading.
@@ -330,18 +339,20 @@ type Trigger = 'manual' | 'auto';
 const isOutdated = (err: unknown) => err instanceof SocialApiError && err.outdated;
 
 /** A backup restored while the round was reading makes it start again. */
-async function wholeRound(trigger: Trigger) {
+async function wholeRound(peer: SyncPeer, trigger: Trigger) {
   for (;;) {
-    const done = await syncRound(trigger);
+    const done = await syncRound(peer, trigger);
     if (done) return done;
   }
 }
 
 /** A round, and another one if it found something read in titles that are other ones now. */
 async function syncAll(trigger: Trigger): ReturnType<typeof wholeRound> {
-  const first = await wholeRound(trigger);
-  if (!(await followMigrations({ ...first.follow, manual: trigger === 'manual' }))) return first;
-  const second = await wholeRound(trigger);
+  const peer = syncPeer();
+  if (!peer) throw new Error('Inicia sesión para sincronizar.');
+  const first = await wholeRound(peer, trigger);
+  if (!(await followMigrations({ ...first.follow, manual: trigger === 'manual', peer }))) return first;
+  const second = await wholeRound(peer, trigger);
   const sum = (key: keyof Received) => first[key] + second[key];
   return { ...second, library: sum('library'), moved: sum('moved'), progress: sum('progress'), removed: sum('removed'), remembered: first.remembered && second.remembered };
 }
@@ -349,22 +360,21 @@ async function syncAll(trigger: Trigger): ReturnType<typeof wholeRound> {
 /**
  * One round with the server, in the order of `docs/SYNC_EDGE_CASES.md` §7: read, reconcile, write
  * here, upload, confirm, ask. Any step may fail: the next round starts over with the same result.
- * Null when a backup was restored before it wrote anything: what it had read is old.
+ * Null when a backup was restored before it wrote anything: what it had read is old. It is all for `peer`: if another
+ * account signs in, it stops where it is, with the queue as it was.
  */
-async function syncRound(trigger: Trigger): Promise<Received & { pending: number; remembered: boolean; follow: Omit<FollowInput, 'manual'> } | null> {
-  const account = currentAccount();
+async function syncRound(peer: SyncPeer, trigger: Trigger): Promise<Received & { pending: number; remembered: boolean; follow: Omit<FollowInput, 'manual' | 'peer'> } | null> {
+  const { account } = peer;
   const { library: withLibrary, history: withHistory } = state.prefs;
-  if (!account) throw new Error('Inicia sesión para sincronizar.');
-  const sameAccount = () => {
-    if (currentAccount() !== account) throw new Error('La sesión cambió durante la sincronización.');
-  };
+  const sameAccount = () => mustBeSignedInAs(peer);
+  sameAccount();
 
   const start = () => startRunLog('sync', 'Sincronización iniciada', { reason: trigger });
   // An automatic sync without a connection is tried again every minute: only a line, not a whole run.
   let diary = trigger === 'manual' ? start() : null;
   let snapshot: Awaited<ReturnType<typeof fetchSnapshot>>;
   try {
-    snapshot = await fetchSnapshot();
+    snapshot = await fetchSnapshot(peer);
   } catch (err) {
     if (isOutdated(err)) {
       log.warn('sync', 'sync.outdated', 'El servidor pide una versión más reciente de Kaniyomi: la sincronización queda en pausa', { step: 'download', reason: trigger, 'http.status_code': statusOf(err) });
@@ -394,6 +404,7 @@ async function syncRound(trigger: Trigger): Promise<Received & { pending: number
     // One that is being restored right now is read whole.
     await databaseTurn(async () => undefined);
     const restoresBefore = restoresSoFar();
+    sameAccount();
     // Before the database: a migration writes its record after the new title, so one read here is complete.
     if (withLibrary) claimMigrations(account);
     const migrations = withLibrary ? unsentMigrations(account) : undefined;
@@ -478,7 +489,7 @@ async function syncRound(trigger: Trigger): Promise<Received & { pending: number
 
     step = 'apply';
     const got = await databaseTurn(async () =>
-      restoresSoFar() === restoresBefore ? applyPlan(result.plan.local, data.progress, { ledger, dirty: appliedLedgerSize(ledger) < appliedLedgerSize(known), clockIsSlow }, diary) : null,
+      restoresSoFar() === restoresBefore ? applyPlan(sameAccount, result.plan.local, data.progress, { ledger, dirty: appliedLedgerSize(ledger) < appliedLedgerSize(known), clockIsSlow }, diary) : null,
     );
     if (!got) {
       diary.run.end('partial', { step, reason: 'Se restauró un respaldo mientras tanto: empieza de nuevo' });
@@ -489,6 +500,7 @@ async function syncRound(trigger: Trigger): Promise<Received & { pending: number
       const here = new Set(repos.map((r) => r.url));
       const deleted = new Set((snapshot.deletedRepoIds ?? []).map((r) => r.id));
       for (const { id, name, url, type } of snapshot.externalRepos ?? []) {
+        sameAccount();
         if (!here.has(url) && !deleted.has(id)) await attempt(diary, 'repository', { itemUrl: url }, () => rawApi().addExternalRepo({ name, url, type }));
       }
     }
@@ -501,7 +513,7 @@ async function syncRound(trigger: Trigger): Promise<Received & { pending: number
     const { push } = result.plan;
     step = 'upload';
     if (push.library.length || push.progress.length || push.deletedMediaIds.length || push.migrations.length || externalRepos.length) {
-      await uploadPlan(push, externalRepos, getDeviceId(), snapshot.migrations ? UPLOAD_LIMITS : OLD_SERVER_LIMITS).catch((err: unknown) => {
+      await uploadPlan(peer, push, externalRepos, getDeviceId(), snapshot.migrations ? UPLOAD_LIMITS : OLD_SERVER_LIMITS).catch((err: unknown) => {
         // Too many rows for the server or the connection: how much was sent tells.
         diary.run.warn(
           'sync.upload_failed',
@@ -521,9 +533,10 @@ async function syncRound(trigger: Trigger): Promise<Received & { pending: number
         );
         throw err;
       });
+      sameAccount();
     }
 
-    step = 'confirm';
+    step = 'confirm'; // from here on it does not wait for anything
     const left = ops.flatMap((op) => restoreLeft(op, { library: withLibrary, history: withHistory, unread: damaged }));
     queuePendingOps(left, ops.filter((op) => !waitsForRow(op)));
     if (withLibrary) {
@@ -545,11 +558,8 @@ async function syncRound(trigger: Trigger): Promise<Received & { pending: number
     });
     lastSeen = fingerprint(stored);
 
-    // After the account was closed there is nobody to ask.
-    if (currentAccount() === account) {
-      addToLog(result.autoResolved);
-      publish(result.interventions);
-    }
+    addToLog(result.autoResolved);
+    publish(result.interventions);
     diary.end({
       libraryHere: local.library.length,
       libraryServer: remote.library?.length,
@@ -665,6 +675,7 @@ async function autoSync(): Promise<void> {
     if (got.library || got.moved || got.progress || got.removed) appliedListeners.forEach((l) => l());
   } catch (e) {
     if (isBackgroundCut(e)) return; // nothing failed: it waits for the app to be in view
+    if (e instanceof AccountChangedError) return; // the new session has its own sync
     postpone(isOutdated(e));
     update({ syncError: errorMessage(e), outdated: isOutdated(e) }); // everything stays pending for the next attempt
     if (e instanceof SocialApiError && e.unauthorized) void fetchMe().catch(() => undefined);

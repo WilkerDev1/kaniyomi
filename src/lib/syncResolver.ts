@@ -1625,9 +1625,8 @@ const newest = (list: readonly StoredRecord[], size: number) => (list.length > s
 /** Migrations of `account` that the server does not have yet. */
 export const unsentMigrations = (account: string): MigrationRecord[] => (recordBook()[account] ?? []).filter((r) => !r.sent).map(({ sent: _sent, ...r }) => r);
 
-/** Writes down a migration, with or without a session. Returns whether it was stored for good. */
-export function noteMigration(record: Omit<MigrationRecord, 'after'>): boolean {
-  const account = currentAccount() ?? '';
+/** Writes down a migration of `account`, or of nobody yet. Returns whether it was stored for good. */
+export function noteMigration(record: Omit<MigrationRecord, 'after'>, account = ''): boolean {
   const book = recordBook();
   const mine = book[account] ?? [];
   const after = recordsAbout([...mine, ...(account ? (book[''] ?? []) : [])], [record.from, record.to]);

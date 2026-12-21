@@ -552,9 +552,9 @@ let lastQueued = 0;
 /**
  * What the sync must know of the new title. Its dates are the old ones, so without this a removal, or a
  * «Marcar como no leído», older than the migration would erase it. `already`: chapters it had of its own.
+ * `account`: the one signed in when it started writing, like in the other two.
  */
-export function carriedOps(targetId: string, inLibrary: boolean, moves: readonly { to: { url: string } }[], already: readonly ProgressEntry[]): PendingOp[] {
-  const account = syncAccount();
+export function carriedOps(account: string | undefined, targetId: string, inLibrary: boolean, moves: readonly { to: { url: string } }[], already: readonly ProgressEntry[]): PendingOp[] {
   const removed = readTombstones().reduce((at, t) => (t.mediaId === targetId ? Math.max(at, t.deletedAt) : at), 0);
   // Always after what came before it, even within the same millisecond.
   lastQueued = Math.max(Date.now(), lastQueued + 1, removed + 1);
@@ -576,7 +576,7 @@ const newRecordId = (): string => {
  * The durable record of a migration, for this user's other devices. Written just before the old title is
  * removed and dated after everything known about both, so nothing done until now looks like a later decision.
  */
-export function recordMigration({ subject, target }: { subject: Pick<MigrationPlan['subject'], 'mediaId'>; target: MediaItem }, flags: MigrationFlags, category: string | undefined): { id: string; stored: boolean } {
+export function recordMigration(account: string | undefined, { subject, target }: { subject: Pick<MigrationPlan['subject'], 'mediaId'>; target: MediaItem }, flags: MigrationFlags, category: string | undefined): { id: string; stored: boolean } {
   const known = readAppliedLedger().library;
   lastQueued = Math.max(Date.now(), lastQueued + 1, ...[subject.mediaId, target.id].map((id) => (known[id]?.[1] ?? 0) + 1));
   const { sourceId, type, url, title, thumbnailUrl, author, status, headers } = target;
@@ -594,7 +594,7 @@ export function recordMigration({ subject, target }: { subject: Pick<MigrationPl
     ...(category === undefined ? null : { category }),
     ...(leave.length ? { leave } : null),
     entry,
-  });
+  }, account);
   return { id, stored };
 }
 
@@ -604,6 +604,8 @@ async function writeMigration(plan: MigrationPlan, flags: MigrationFlags, mode: 
   const { subject, target } = plan;
   if (subject.mediaId === target.id) throw new Error('Es el mismo título de la misma fuente');
 
+  // Another account may sign in before it ends: all of it is of this one.
+  const account = syncAccount();
   const library = await api().getLibrary();
   const old = library.find((e) => e.mediaId === subject.mediaId) ?? subject.entry;
   const existing = library.find((e) => e.mediaId === target.id);
@@ -617,7 +619,7 @@ async function writeMigration(plan: MigrationPlan, flags: MigrationFlags, mode: 
   // Queued before writing, so the app closing halfway cannot leave the new title without it. It says
   // nothing of what is not there yet.
   const already = await api().getProgressForMedia(target.id);
-  const announce = () => carriedOps(target.id, Boolean(old || existing), moves, already);
+  const announce = () => carriedOps(account, target.id, Boolean(old || existing), moves, already);
   const announced = announce();
   let queued = queuePendingOps(announced);
 
@@ -684,7 +686,7 @@ async function writeMigration(plan: MigrationPlan, flags: MigrationFlags, mode: 
   let oldRemoved = false;
   if (mode === 'migrate') {
     oldRemoved = !old;
-    const record = recordMigration(plan, flags, old?.category);
+    const record = recordMigration(account, plan, flags, old?.category);
     queued &&= record.stored;
     if (old) {
       try {
@@ -701,7 +703,7 @@ async function writeMigration(plan: MigrationPlan, flags: MigrationFlags, mode: 
       if (movedTrackers.length) attempt('El seguimiento del título anterior no se quitó', undefined, () => removeTrackerBindings(subject.mediaId, movedTrackers));
       if (movedBookmarks.length) attempt('Los marcadores del título anterior no se quitaron', undefined, () => removeChapterBookmarks(subject.mediaId, movedBookmarks));
       if (carried.size) {
-        const { failure, stored } = await clearCarriedHistory(subject.mediaId, progress, carried);
+        const { failure, stored } = await clearCarriedHistory(account, subject.mediaId, progress, carried);
         queued &&= stored;
         if (failure) warnings.push(withReason('El historial del título anterior no se pudo limpiar', failure));
       }
@@ -719,7 +721,7 @@ async function writeMigration(plan: MigrationPlan, flags: MigrationFlags, mode: 
   // They stay with the old title: opening it again, or migrating it again, finds them.
   const leftBookmarks = bookmarked.filter((url) => !movedBookmarks.includes(url));
   if (leftBookmarks.length) warnings.push(...bookmarkWarnings(plan, leftBookmarks, progress));
-  if (!queued && syncAccount()) warnings.push(QUEUE_FULL);
+  if (!queued && account) warnings.push(QUEUE_FULL);
 
   // Two uploads of one chapter share a row in the new title: both are represented by it.
   const represented = new Set(
@@ -776,8 +778,7 @@ const MAX_UNOWNED_QUEUE = 400_000;
  * of each: other devices keep whatever they read past it. Returns the first error, if any, and whether
  * that entry was stored.
  */
-export async function clearCarriedHistory(mediaId: string, planned: readonly ProgressEntry[], carried: ReadonlySet<string>): Promise<{ failure: string | null; stored: boolean }> {
-  const account = syncAccount();
+export async function clearCarriedHistory(account: string | undefined, mediaId: string, planned: readonly ProgressEntry[], carried: ReadonlySet<string>): Promise<{ failure: string | null; stored: boolean }> {
   let failure: string | null = null;
   const items: Array<[string, number, number]> = [];
   for (const row of planned) {

@@ -51,6 +51,7 @@ jobs:
       - run: npx tsx tests/sync-backup.test.mts
       - run: npx tsx tests/sync-migrations.test.mts
       - run: npx tsx tests/sync-upload.test.mts
+      - run: npx tsx tests/sync-races.test.mts
       - run: npx tsx tests/diagnostics.test.mts
       - run: npx tsx tests/logs-coverage.test.mts
       - run: npx tsx tests/restore.test.mts

@@ -8,7 +8,7 @@
 import { useEffect, useId, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { CircleAlert, CircleCheck, Copy, FolderSync, History, LoaderCircle, Puzzle } from 'lucide-react';
 import type { ApkExtensionInstallInput, ExtensionMeta } from '@shared/types';
-import { api, errorMessage, rawApi, sourceContext } from '@/lib/api';
+import { api, errorMessage, rawApi, sourceContext, syncAccount } from '@/lib/api';
 import { useApkInstallStage } from '@/lib/apkInstall';
 import { cn } from '@/lib/cn';
 import { log, type LogContext } from '@/lib/diagnostics';
@@ -223,6 +223,7 @@ export async function applyChoice(item: Exclude<SyncInterventionItem, MissingExt
     trace.step = 'chapters';
     if (dropped.length) targetItems = await api().getChaptersOrEpisodes(item.local.sourceId, item.local.url);
   }
+  if (syncAccount() !== account) throw new Error('La sesión cambió mientras se aplicaba. No se cambió nada.');
   trace.step = 'plan';
   const plan = planInterventionChoice(item, choice, now, { progress, targetItems });
 
@@ -246,7 +247,7 @@ export async function applyChoice(item: Exclude<SyncInterventionItem, MissingExt
   for (const mediaId of plan.removeFromLibrary) {
     // Another device may be asked the same and keep the other one: with both records, one of them stays.
     const target = item.kind === 'duplicate-title' && item.remote.mediaId === mediaId ? { ...item.local, id: item.local.mediaId } : null;
-    const record = target && recordMigration({ subject: { mediaId }, target }, DEFAULT_FLAGS, item.kind === 'duplicate-title' ? item.remote.category : undefined);
+    const record = target && recordMigration(account, { subject: { mediaId }, target }, DEFAULT_FLAGS, item.kind === 'duplicate-title' ? item.remote.category : undefined);
     try {
       await bridge.removeFromLibrary(mediaId);
     } catch (err) {

@@ -192,8 +192,35 @@ export function logout(): void {
   setState({ session: null });
 }
 
-function updateSessionUser(user: UserProfile): void {
-  if (state.session) setState({ session: { ...state.session, user } });
+/** `token`: the session that asked. If another one was opened meanwhile, the answer says nothing about it. */
+function updateSessionUser(user: UserProfile, token: string | undefined): void {
+  if (state.session && state.session.token === token) setState({ session: { ...state.session, user } });
+}
+
+/**
+ * Whose sync it is, read once when it starts: every request and every write of a round is for this account, even if
+ * another one signs in meanwhile.
+ */
+export interface SyncPeer {
+  /** `<server>|<user>` */
+  account: string;
+  serverUrl: string;
+  token: string;
+}
+export function syncPeer(): SyncPeer | null {
+  const s = state.session;
+  return s && { account: `${s.serverUrl}|${s.user.id}`, serverUrl: s.serverUrl, token: s.token };
+}
+export class AccountChangedError extends Error {
+  constructor() {
+    super('La sesión cambió durante la sincronización.');
+    this.name = 'AccountChangedError';
+  }
+}
+export const isSignedInAs = (peer: SyncPeer): boolean => syncPeer()?.account === peer.account;
+/** Stops what was being done for an account that is no longer the one signed in. */
+export function mustBeSignedInAs(peer: SyncPeer): void {
+  if (!isSignedInAs(peer)) throw new AccountChangedError();
 }
 
 /** React hook: live social state (session, server URL, last sync). */
@@ -436,12 +463,13 @@ export async function register(input: RegisterInput, serverUrl = getServerUrl())
 
 /** Refreshes the cached profile; logs out on 401. */
 export async function fetchMe(): Promise<UserProfile> {
+  const token = state.session?.token;
   try {
     const user = await request<UserProfile>('/api/auth/me');
-    updateSessionUser(user);
+    updateSessionUser(user, token);
     return user;
   } catch (err) {
-    if (err instanceof SocialApiError && err.unauthorized) logout();
+    if (err instanceof SocialApiError && err.unauthorized && state.session?.token === token) logout();
     throw err;
   }
 }
@@ -458,8 +486,9 @@ export interface ProfilePatch {
 }
 
 export async function updateProfile(patch: ProfilePatch): Promise<UserProfile> {
+  const token = state.session?.token;
   const user = await request<UserProfile>('/api/profile', { method: 'PATCH', body: patch });
-  updateSessionUser(user);
+  updateSessionUser(user, token);
   return user;
 }
 
@@ -660,11 +689,11 @@ const whole = <T extends object>(answer: T | string | undefined, valid: (answer:
   throw new SocialApiError('La respuesta del servidor llegó incompleta. Inténtalo de nuevo.');
 };
 
-export const fetchSnapshot = async (): Promise<SyncSnapshot> =>
-  whole(await request<SyncSnapshot>(syncPath('snapshot'), { timeoutMs: 60_000 }), (s) => Array.isArray(s.library) && Array.isArray(s.progress));
+export const fetchSnapshot = async ({ serverUrl, token }: SyncPeer): Promise<SyncSnapshot> =>
+  whole(await request<SyncSnapshot>(syncPath('snapshot'), { serverUrl, token, timeoutMs: 60_000 }), (s) => Array.isArray(s.library) && Array.isArray(s.progress));
 /** `reply=stats`: without it (and in older servers) the answer is everything the account has. */
-export const pushSnapshot = async (payload: Partial<SyncSnapshot> & { deviceId?: string }): Promise<void> =>
-  void whole(await request<object>(`${syncPath('push')}&reply=stats`, { method: 'POST', body: payload, timeoutMs: 60_000 }), () => true);
+export const pushSnapshot = async ({ serverUrl, token }: SyncPeer, payload: Partial<SyncSnapshot> & { deviceId?: string }): Promise<void> =>
+  void whole(await request<object>(`${syncPath('push')}&reply=stats`, { serverUrl, token, method: 'POST', body: payload, timeoutMs: 60_000 }), () => true);
 
 /* ───────────────────────── avatars ───────────────────────── */
 

@@ -8,7 +8,7 @@
  */
 import type { SyncPlan } from '@/lib/syncResolver';
 import type { ExternalRepoConfig } from '@shared/types';
-import { SocialApiError, pushSnapshot, type SyncSnapshot } from '@/lib/socialClient';
+import { SocialApiError, mustBeSignedInAs, pushSnapshot, type SyncPeer, type SyncSnapshot } from '@/lib/socialClient';
 
 export interface UploadLimits {
   /** Of the JSON of a piece. */
@@ -50,19 +50,23 @@ function take(rows: readonly Row[], start: number, { chars, rows: most }: Upload
   return end - start;
 }
 
-/** Sends everything, or throws the error of the piece that could not be sent. Returns how many pieces it took. */
-export async function uploadPlan(push: SyncPlan['push'], externalRepos: ExternalRepoConfig[], deviceId: string, limits: UploadLimits = UPLOAD_LIMITS): Promise<number> {
+/**
+ * Sends everything to `peer`, or throws the error of the piece that could not be sent. It stops if another account signs in.
+ * Returns how many pieces it took.
+ */
+export async function uploadPlan(peer: SyncPeer, push: SyncPlan['push'], externalRepos: ExternalRepoConfig[], deviceId: string, limits: UploadLimits = UPLOAD_LIMITS): Promise<number> {
   const rows = inOrder(push, externalRepos);
   const quiet = new Set(push.quietMediaIds);
   let size = limits;
   let pieces = 0;
   for (let start = 0; start < rows.length; ) {
+    mustBeSignedInAs(peer);
     const count = take(rows, start, size);
     const piece: Piece = { library: [], progress: [], deletedMediaIds: [], migrations: [], externalRepos: [] };
     for (const { key, row } of rows.slice(start, start + count)) (piece[key] as unknown[]).push(row);
     try {
       const quietMediaIds = piece.library.flatMap((e) => (quiet.has(e.mediaId) ? [e.mediaId] : []));
-      await pushSnapshot({ ...piece, quietMediaIds, deviceId } as Partial<SyncSnapshot> & { deviceId: string });
+      await pushSnapshot(peer, { ...piece, quietMediaIds, deviceId } as Partial<SyncSnapshot> & { deviceId: string });
     } catch (err) {
       // Too large for the server or a proxy before it, or too slow for this connection: smaller from here on.
       const tooMuch = err instanceof SocialApiError && (err.status === 413 || err.timedOut);

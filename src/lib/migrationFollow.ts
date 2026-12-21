@@ -9,6 +9,7 @@
  */
 import type { ChapterOrEpisode, ExtensionMeta, ProgressEntry } from '@shared/types';
 import { api, rawApi } from '@/lib/api';
+import { isSignedInAs, type SyncPeer } from '@/lib/socialClient';
 import { copyChapterBookmarks, getBookmarks, removeChapterBookmarks } from '@/lib/bookmarks';
 import { log } from '@/lib/diagnostics';
 import { betweenMigrations, carriedOps, carriesProgress, clearCarriedHistory, copyReaderSettings, gated, withDeadline } from '@/lib/migration';
@@ -47,13 +48,15 @@ export interface FollowInput {
   sourceMappings: SyncReconcileResult['sourceMappings'];
   /** The user asked for it: a source that did not answer is asked again now. */
   manual: boolean;
+  /** Whose migrations these are: with another account signed in, nothing more is moved. */
+  peer: SyncPeer;
 }
 
 /** Returns how many chapters moved: with any, there is something new to upload. Never throws. */
-export async function followMigrations({ follow, withProgress, extensions, sourceMappings, manual }: FollowInput): Promise<number> {
+export async function followMigrations({ follow, withProgress, extensions, sourceMappings, manual, peer }: FollowInput): Promise<number> {
   const bookmarks = getBookmarks();
   const pending = follow.filter(({ from }) => withProgress.has(from) || bookmarks[from]?.length || bindingsFor(from).length);
-  if (!pending.length) return 0;
+  if (!pending.length || !isSignedInAs(peer)) return 0;
   const before = readMemo();
   const memo: Memo = {};
   const installed = new Set(extensions.filter((e) => e.enabled !== false).map((e) => e.id));
@@ -102,7 +105,8 @@ export async function followMigrations({ follow, withProgress, extensions, sourc
     const unknown = marks.some((url) => !rows.some((p) => p.itemUrl === url));
     const old = unknown && installed.has(oldSource) ? await list(oldSource, from.slice(cut + 2)).catch((): ChapterOrEpisode[] => []) : [];
 
-    const written = await betweenMigrations(() => carry(item, chapters, old, now));
+    if (!isSignedInAs(peer)) return;
+    const written = await betweenMigrations(() => carry(peer.account, item, chapters, old, now));
     moved += written.moved;
     if (written.left) postpone('left');
     else delete memo[key];
@@ -111,7 +115,7 @@ export async function followMigrations({ follow, withProgress, extensions, sourc
   const line = [...pending];
   await Promise.all(
     Array.from({ length: Math.min(PARALLEL, line.length) }, async () => {
-      for (let item = line.shift(); item; item = line.shift()) {
+      for (let item = line.shift(); item && isSignedInAs(peer); item = line.shift()) {
         const { from, to } = item;
         await one(item).catch((err: unknown) => log.error('migration', 'migration.follow_failed', 'No se pudo pasar al nuevo título lo leído en el anterior', { 'media.id': from, 'media.title': to.title }, err));
       }
@@ -123,7 +127,7 @@ export async function followMigrations({ follow, withProgress, extensions, sourc
 }
 
 /** Writes one title, with everything read again: it may have changed while its source answered. */
-async function carry({ from, to, leave, at }: FollowMigration, chapters: readonly ChapterOrEpisode[], old: readonly ChapterOrEpisode[], plannedAt: number): Promise<{ moved: number; left: number }> {
+async function carry(account: string, { from, to, leave, at }: FollowMigration, chapters: readonly ChapterOrEpisode[], old: readonly ChapterOrEpisode[], plannedAt: number): Promise<{ moved: number; left: number }> {
   const bridge = rawApi();
   const library = await bridge.getLibrary();
   // Added again, or the new one removed, meanwhile.
@@ -138,8 +142,8 @@ async function carry({ from, to, leave, at }: FollowMigration, chapters: readonl
     // Marked as unread in the new title after migrating: it stays so. Whatever a migration took out of it
     // before does not count, since this is where it ends.
     const announce = (): PendingOp[] => {
-      const ops = carriedOps(to.mediaId, false, [], [...already, ...moves.map((m) => ({ itemUrl: m.to.url }) as ProgressEntry)]);
-      return [...ops, ...carriedOps(to.mediaId, false, moves, already).map((op) => ({ ...op, at: Math.min(at, op.at) }))];
+      const ops = carriedOps(account, to.mediaId, false, [], [...already, ...moves.map((m) => ({ itemUrl: m.to.url }) as ProgressEntry)]);
+      return [...ops, ...carriedOps(account, to.mediaId, false, moves, already).map((op) => ({ ...op, at: Math.min(at, op.at) }))];
     };
     const announced = announce();
     queuePendingOps(announced);
@@ -168,7 +172,7 @@ async function carry({ from, to, leave, at }: FollowMigration, chapters: readonl
     }
     queuePendingOps(announce(), announced);
     // Two uploads of one chapter: the one left out is also represented by its row.
-    if (carried.size) await clearCarriedHistory(from, rows, carried);
+    if (carried.size) await clearCarriedHistory(account, from, rows, carried);
     moved = carried.size;
   }
 
