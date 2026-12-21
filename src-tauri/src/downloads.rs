@@ -2001,7 +2001,8 @@ fn tree_bytes(path: &Path) -> u64 {
     0
 }
 
-fn filesystem_space(path: &Path) -> Option<(u64, u64)> {
+/// Available and total bytes of the file system that holds `path`.
+pub(crate) fn filesystem_space(path: &Path) -> Option<(u64, u64)> {
     let path = path
         .ancestors()
         .find_map(|ancestor| fs::canonicalize(ancestor).ok())?;

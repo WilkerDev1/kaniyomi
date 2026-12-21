@@ -11,11 +11,14 @@ import {
   describeError,
   fingerprint,
   fnv1a64,
+  isSensitiveName,
   normalizeMessage,
   redactText,
   redactUrl,
   sanitizeContext,
+  truncate,
 } from '../src/lib/diagnostics.ts';
+import vectors from './diagnostics-vectors.json' with { type: 'json' };
 import { startRunLog } from '../src/lib/runLog.ts';
 import { log } from '../src/lib/diagnostics.ts';
 
@@ -28,31 +31,43 @@ function capture(options: Parameters<typeof createDiagnostics>[0] = {}) {
 
 /* ───────────── redaction ───────────── */
 
-test('URLs keep scheme, host and path; user-info and sensitive parameters go', () => {
-  assert.equal(redactUrl('https://user:pw@a.com/manga/1?page=2&token=abc&api_key=k&Signature=s'), 'https://a.com/manga/1?page=2');
-  assert.equal(redactUrl('https://a.com/cb#access_token=abc&state=1&tab=2'), 'https://a.com/cb#tab=2');
-  assert.equal(redactUrl('https://a.com/x?sessionid=1&auth=2&code=3'), 'https://a.com/x');
-  assert.equal(redactUrl('https://a.com/x?%74oken=abc&q=1'), 'https://a.com/x?q=1', 'an encoded name is still a token');
-  assert.doesNotMatch(redactUrl('data:text/plain,secret'), /secret/);
+/** `[input, expected]`; a second pass changes nothing, because the core redacts again. */
+function sameAs(list: string[][], f: (s: string) => string) {
+  for (const [input, expected] of list) {
+    assert.equal(f(input), expected, input);
+    assert.equal(f(expected), expected, `twice: ${input}`);
+  }
+}
+
+test('secrets in free text and URLs are masked, and what identifies a failure stays', () => {
+  sameAs(vectors.text, redactText);
+  sameAs(vectors.url, redactUrl);
 });
 
-test('free text loses credentials, headers, tokens, URLs with secrets and e-mails', () => {
-  const secrets = [
-    'Authorization: Bearer abcdef1234567890',
-    'authorization: Basic dXNlcjpwYXNz',
-    'Set-Cookie: sid=abcdef1234567890; Path=/',
-    'cookie: cf_clearance=abcdef1234567890',
-    'sent Bearer abcdef1234567890 twice',
-    '{"password":"abcdef1234567890"}',
-    'access_token=abcdef1234567890',
-    'api_key: abcdef1234567890',
-    'failed: https://a.com/x?token=abcdef1234567890',
-    'eyJhbGciOiJI.eyJzdWIiOiIx.abcdef1234567890',
-  ];
-  for (const text of secrets) assert.doesNotMatch(redactText(text), /abcdef1234567890|dXNlcjpwYXNz/, text);
-  assert.equal(redactText('status code: 503, code=4f9a1b, pin: 123'), 'status code: 503, code=***, pin: ***');
-  assert.equal(redactText('hola someone@example.org'), 'hola <email>');
-  assert.equal(redactText('HTTP 503 al abrir «One Piece»'), 'HTTP 503 al abrir «One Piece»');
+test('names are sensitive by word: «signed» is not «sig»', () => {
+  for (const name of vectors.sensitiveNames.yes) assert.equal(isSensitiveName(name), true, name);
+  for (const name of vectors.sensitiveNames.no) assert.equal(isSensitiveName(name), false, name);
+});
+
+test('redacting 8 KB of anything does not block the screen', () => {
+  for (const unit of ['a.', 'a@', '\\', '"', '[', '{"', '://', '=', '%3D', 'token ', 'key «', 'a.a:', 'key:', 'name:"', '/home/', 'eyJ', '«', 'a=[', 'token=\\"', '😀@']) {
+    const text = unit.repeat(8192 / unit.length);
+    redactText(text); // the first one also compiles the code
+    const startedAt = performance.now();
+    redactText(text);
+    redactUrl(text);
+    const elapsed = performance.now() - startedAt;
+    // It takes 1 to 10 ms; the patterns took 50 to 85 for one text, and seconds when nested.
+    assert.ok(elapsed < 100, `${unit}: ${elapsed.toFixed(0)} ms`);
+  }
+});
+
+test('cuts are by character: never half an emoji', () => {
+  for (const [text, max, expected] of vectors.truncate as Array<[string, number, string]>) assert.equal(truncate(text, max), expected);
+  const cut = redactText(`${'a'.repeat(MAX_STR - 2)}😀😀😀`);
+  assert.equal(Array.from(cut).length, MAX_STR);
+  assert.doesNotMatch(cut, /[\ud800-\udfff]…$/u);
+  assert.equal(redactText('mitad \ud83d y \ude00\ude00 fin'), 'mitad \ufffd y \ufffd\ufffd fin');
 });
 
 test('contexts are allow-listed, capped and redacted', () => {
@@ -63,13 +78,13 @@ test('contexts are allow-listed, capped and redacted', () => {
     password: 'abc',
     cookies: 'abc',
     stats: { ok: 1, token: 'abc', bySource: { 'demo.monkeytoon': 4, other: 'abc' }, nested: { failed: 2, apiKey: 'abc' } },
-    samples: [{ 'media.id': 'a', secret: 'abc' }],
+    samples: [{ 'media.id': 'a', secret: 'abc', step: 'chapters', index: 3, reason: 'x' }],
   });
   assert.doesNotMatch(JSON.stringify(context), /abc/);
-  assert.equal(context['item.url'], 'https://a.com/1');
+  assert.equal(context['item.url'], 'https://a.com/1?token=***');
   assert.equal((context['media.title'] as string).length, MAX_CONTEXT_STR);
   assert.deepEqual(context.stats, { ok: 1, bySource: { 'demo.monkeytoon': 4 }, nested: { failed: 2 } });
-  assert.deepEqual(context.samples, [{ 'media.id': 'a' }]);
+  assert.deepEqual(context.samples, [{ 'media.id': 'a', step: 'chapters', index: 3, reason: 'x' }]);
   assert.ok(redactText('y'.repeat(100_000)).length <= MAX_STR);
 });
 
@@ -78,34 +93,14 @@ test('contexts are allow-listed, capped and redacted', () => {
 test('the fingerprint is the one of the core', () => {
   assert.equal(fnv1a64(''), 'cbf29ce484222325');
   assert.equal(fnv1a64('a'), 'af63dc4c8601ec8c');
-  assert.equal(
-    normalizeMessage('Chapter 12 of «One Piece» at https://a.com/x failed: 0badc0ffee12 9f8e7d6c-1a2b-3c4d-5e6f-7a8b9c0d1e2f'),
-    'chapter <n> of <q> at <url> failed: <id> <id>',
-  );
-  assert.equal(fingerprint('source', 'source.details_failed', 'http.5xx', 'HTTP 503 for https://a.com/manga/1 «One Piece»', 's'), 'dd86a963bed46bec');
+  for (const [message, expected] of vectors.normalize) assert.equal(normalizeMessage(message), expected);
+  for (const { message, context, fingerprint: expected } of vectors.fingerprints) {
+    assert.equal(fingerprint('source', 'source.details_failed', 'http.5xx', message, context), expected);
+  }
 });
 
-const CLASSIFY_VECTORS: Array<[string, number | undefined, string]> = [
-  ['[cooldown host=a.com until=1 reason=rate_limited] wait', undefined, 'host.cooldown'],
-  ['AbortError: The operation was aborted', undefined, 'cancelled'],
-  ['HTTP 403: Just a moment... cloudflare', undefined, 'http.cloudflare'],
-  ['Too many requests', undefined, 'http.rate_limited'],
-  ['HTTP 404 Not Found', undefined, 'http.4xx'],
-  ['upstream failed', 502, 'http.5xx'],
-  ['operation timed out', undefined, 'network.timeout'],
-  ['dns error: failed to lookup address', undefined, 'network.dns'],
-  ['error sending request for url', undefined, 'network.connection'],
-  ['invalid certificate', undefined, 'network.tls'],
-  ['Invalid backup file: it is empty', undefined, 'backup.malformed'],
-  ['Unknown source backup:123', undefined, 'extension.missing'],
-  ['TypeError: x is not a function', undefined, 'extension.crash'],
-  ['Unexpected token < in JSON at position 0', undefined, 'parse.json'],
-  ['UNIQUE constraint failed: library.media_id', undefined, 'db.constraint'],
-  ['Permission denied (os error 13)', undefined, 'io.permission'],
-  ['something odd', undefined, 'unknown'],
-];
 test('errors get the same kinds as in the core', () => {
-  for (const [message, status, kind] of CLASSIFY_VECTORS) assert.equal(classifyError(message, status), kind, message);
+  for (const [message, status, kind] of vectors.classify as Array<[string, number | null, string]>) assert.equal(classifyError(message, status ?? undefined), kind, message);
 });
 
 test('an error keeps its cause chain and a capped stack', () => {
@@ -129,6 +124,64 @@ test('identical failures travel as one entry with a count and samples', async ()
   assert.equal(first.count, 300);
   assert.equal((first.context?.samples as unknown[]).length, 10);
   assert.equal(second.context?.['source.id'], 'other');
+});
+
+test('different failures with the same text stay apart, and samples are merged', async () => {
+  const l = capture();
+  const fail = (context: Record<string, unknown>, runId?: string) => l.error('sync', 'sync.entry_failed', 'No se pudo', context, new Error('HTTP 500'), { runId });
+  fail({ 'source.id': 's', step: 'details' }, 'r1');
+  fail({ 'source.id': 's', step: 'chapters' }, 'r1');
+  fail({ 'source.id': 's', step: 'details' }, 'r2');
+  for (let i = 0; i < 3; i++) fail({ 'source.id': 's', step: 'details', 'media.title': `T${i}`, samples: [{ 'media.title': `S${i}`, reason: 'por qué' }] }, 'r1');
+  await l.flush();
+  assert.equal(l.entries().length, 3);
+  assert.deepEqual(l.entries()[0].context?.samples, [
+    { 'media.title': 'S0', reason: 'por qué' },
+    { 'media.title': 'T0', step: 'details' },
+    { 'media.title': 'S1', reason: 'por qué' },
+    { 'media.title': 'T1', step: 'details' },
+    { 'media.title': 'S2', reason: 'por qué' },
+    { 'media.title': 'T2', step: 'details' },
+  ]);
+});
+
+test('a batch the core refuses is sent one by one, and what is lost is told', async () => {
+  const got: DiagnosticsEntryInput[] = [];
+  const l = createDiagnostics({
+    send: async (entries) => {
+      if (entries.some((e) => e.event === 'bad')) throw new Error('invalid args');
+      got.push(...entries);
+    },
+  });
+  for (const event of ['a', 'bad', 'b', 'c']) l.warn('ui', event, event);
+  await l.flush();
+  assert.deepEqual(got.map((e) => e.event), ['a', 'b', 'c']);
+  await l.flush();
+  assert.equal(got.at(-1)?.event, 'logs.renderer_lost');
+  assert.equal(got.at(-1)?.context?.count, 1);
+  assert.equal(l.stats().lost, 1);
+});
+
+test('with the core down there are few calls, and the count of losses survives', async () => {
+  let down = true;
+  let calls = 0;
+  const got: DiagnosticsEntryInput[] = [];
+  const l = createDiagnostics({
+    send: async (entries) => {
+      calls++;
+      if (down) throw new Error('gone');
+      got.push(...entries);
+    },
+  });
+  for (let i = 0; i < 100; i++) l.warn('ui', `e${String.fromCharCode(97 + (i % 26))}${Math.floor(i / 26)}`, 'x');
+  await l.flush();
+  assert.ok(calls <= 6, `${calls} calls`);
+  l.warn('ui', 'more', 'x');
+  await l.flush();
+  down = false;
+  l.warn('ui', 'back', 'x');
+  await l.flush();
+  assert.equal(got.find((e) => e.event === 'logs.renderer_lost')?.context?.count, 101);
 });
 
 test('a batch goes out by itself once it is due, and at once when it is full', async () => {
@@ -171,6 +224,11 @@ test('cancelling is not a failure', async () => {
   l.error('source', 'source.search_failed', 'x', undefined, new DOMException('The operation was aborted', 'AbortError'));
   await l.flush();
   assert.equal(l.entries().length, 0);
+  // The word inside a real failure, or an operation that says it failed, stays.
+  l.error('source', 'source.search_failed', 'x', undefined, new Error('Transaction aborted: disk I/O error'));
+  l.error('restore', 'restore.failed', 'x', undefined, new Error('Cancelado'));
+  await l.flush();
+  assert.deepEqual(l.entries().map((e) => e.level), ['error', 'error']);
 });
 
 test('an error carries the last breadcrumbs, redacted', async () => {
@@ -181,7 +239,7 @@ test('an error carries the last breadcrumbs, redacted', async () => {
   await l.flush();
   const crumbs = l.entries()[0].breadcrumbs ?? [];
   assert.equal(crumbs.length, BREADCRUMBS_ATTACHED);
-  assert.equal(crumbs.at(-1)?.message, 'paso 79 https://a.com/');
+  assert.equal(crumbs.at(-1)?.message, 'paso 79 https://a.com/?token=***');
 });
 
 test('the entries of a run share its id, and it ends once', async () => {

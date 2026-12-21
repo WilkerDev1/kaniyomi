@@ -1,24 +1,30 @@
 //! Privacy and grouping for diagnostic entries. Mirrored by `src/lib/diagnostics.ts`: both sides
-//! must redact, classify and fingerprint the same way, and `tests/diagnostics.test.mts` checks the
-//! same vectors as the tests below.
+//! must redact, classify and fingerprint the same way, and both check the vectors of
+//! `tests/diagnostics-vectors.json`.
 //!
 //! Privacy is by allow-list: a context key that is not in [`CONTEXT_KEYS`] is dropped. Free text
-//! (messages, error chains, stacks) goes through [`redact_text`], URLs through [`redact_url`].
+//! (messages, error chains, stacks) goes through [`redact_text`], URLs through [`redact_url`];
+//! [`super::mask`] does the searching.
 
 use std::sync::OnceLock;
 
 use regex::Regex;
 use serde_json::{Map, Value};
 
-/// Longest string field, in bytes.
+use super::mask;
+pub use super::mask::{is_sensitive_name, is_sensitive_param};
+
+/// Longest string field, in characters.
 pub const MAX_STR: usize = 2048;
 /// Longest string inside `context`.
 pub const MAX_CONTEXT_STR: usize = 512;
+/// Longest string inside a sample.
+const MAX_SAMPLE_STR: usize = 200;
 /// Most keys in `context`, `stats` included.
 pub const MAX_CONTEXT_KEYS: usize = 32;
 /// Serialized `context`, at most.
 pub const MAX_CONTEXT_BYTES: usize = 8 * 1024;
-/// Error chains and stacks.
+/// Stacks.
 pub const MAX_STACK: usize = 4096;
 pub const MAX_CHAIN: usize = 8;
 
@@ -46,6 +52,7 @@ pub const CONTEXT_KEYS: &[&str] = &[
     "code.function",
     "count",
     "total",
+    "index",
     "reason",
     "step",
     "op",
@@ -60,81 +67,28 @@ pub const CONTEXT_KEYS: &[&str] = &[
 ];
 
 /// Keys of a `samples` item.
-const SAMPLE_KEYS: &[&str] = &["media.id", "media.title", "source.id", "item.url", "reason"];
+const SAMPLE_KEYS: &[&str] = &["media.id", "media.title", "source.id", "item.name", "item.url", "index", "step", "reason"];
 pub const MAX_SAMPLES: usize = 10;
 const MAX_STATS: usize = 64;
-
-/// Keys whose value is a URL.
-fn is_url_key(key: &str) -> bool {
-    matches!(key, "item.url" | "url.full")
-}
 
 fn re(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pattern).expect("valid diagnostics regex"))
 }
 
-/// Query or fragment parameter names that carry credentials: token, key, auth, sig, session…
-pub fn is_sensitive_param(name: &str) -> bool {
-    static R: OnceLock<Regex> = OnceLock::new();
-    re(
-        &R,
-        r"(?i)token|key|auth|sig|session|secret|passw|pwd|cookie|jwt|credential|bearer|^code$|_code$|^sid$|^state$|^hash$|ticket|nonce|otp",
-    )
-    .is_match(name)
-}
-
-/// Cuts at a char boundary and marks the cut.
+/// At most `max` characters, the mark of the cut included. Counted in characters, like the renderer.
 pub fn truncate(s: &str, max: usize) -> String {
-    if s.len() <= max {
+    if s.len() <= max || s.chars().count() <= max {
         return s.to_owned();
     }
-    let mut end = max.saturating_sub(3);
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &s[..end])
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
-fn clean_pairs(raw: &str) -> String {
-    raw.split('&')
-        .filter(|pair| !pair.is_empty())
-        .filter(|pair| {
-            let name = pair.split('=').next().unwrap_or_default();
-            let name = urlencoding_decode(name);
-            !is_sensitive_param(&name)
-        })
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
-fn urlencoding_decode(s: &str) -> String {
-    url::form_urlencoded::parse(s.as_bytes())
-        .next()
-        .map(|(k, _)| k.into_owned())
-        .unwrap_or_else(|| s.to_owned())
-}
-
-/// Scheme, host, port and path stay; user-info and sensitive query or fragment parameters go.
-/// Something that does not parse as a URL is treated as text.
+/// Scheme, host, port and path stay. User-info, sensitive parameters and path segments that are a
+/// key are written as `***`, so it shows that they were there.
 pub fn redact_url(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let Ok(mut url) = url::Url::parse(trimmed) else {
-        return redact_text(trimmed);
-    };
-    if url.cannot_be_a_base() {
-        // data:, blob:, mailto: — nothing useful and possibly personal.
-        return format!("{}:…", url.scheme());
-    }
-    let _ = url.set_username("");
-    let _ = url.set_password(None);
-    if let Some(query) = url.query().map(clean_pairs) {
-        url.set_query((!query.is_empty()).then_some(query.as_str()));
-    }
-    // OAuth implicit flows put the token in the fragment (`#access_token=…`).
-    if let Some(fragment) = url.fragment().filter(|f| f.contains('=')).map(clean_pairs) {
-        url.set_fragment((!fragment.is_empty()).then_some(fragment.as_str()));
-    }
-    truncate(url.as_str(), MAX_STR)
+    truncate(&mask::clean_url(raw), MAX_STR)
 }
 
 /// Host of a URL, without `www.`; `None` when it is not one.
@@ -144,44 +98,36 @@ pub fn host_of(raw: &str) -> Option<String> {
     Some(host.strip_prefix("www.").map(str::to_owned).unwrap_or(host))
 }
 
-/// Free text: URLs are redacted, credentials after a sensitive name, bearer tokens, JWTs, cookie
-/// and authorization headers and e-mail addresses are masked, and the result is capped.
+/// Free text without credentials, e-mail addresses or the home folder, capped.
 pub fn redact_text(raw: &str) -> String {
-    static URLS: OnceLock<Regex> = OnceLock::new();
-    static HEADER: OnceLock<Regex> = OnceLock::new();
-    static BEARER: OnceLock<Regex> = OnceLock::new();
-    static PAIR: OnceLock<Regex> = OnceLock::new();
-    static JWT: OnceLock<Regex> = OnceLock::new();
-    static EMAIL: OnceLock<Regex> = OnceLock::new();
-    // Bounded first: a megabyte-long message must not cost a megabyte of regex work.
-    let text = truncate(raw, MAX_STR * 4);
-    let text = re(&URLS, r#"(?i)\b(?:https?|wss?)://[^\s"'<>\\]+"#).replace_all(&text, |c: &regex::Captures| redact_url(&c[0]));
-    let text = re(&HEADER, r"(?im)\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\b(\s*[:=]\s*)[^\r\n]*")
-        .replace_all(&text, "$1$2***");
-    let text = re(&BEARER, r"(?i)\b(bearer|basic|token)\s+[A-Za-z0-9._~+/=-]{8,}").replace_all(&text, "$1 ***");
-    let text = re(
-        &PAIR,
-        r#"(?i)\b((?:[\w.-]*(?:token|secret|passw(?:or)?d|pwd|api[_-]?key|apikey|session_?id|cookie|jwt)|sid|auth|code|pin|key|session)["']?\s*[:=]\s*["']?)([^\s"'&,;}\]]+)"#,
-    )
-    .replace_all(&text, |c: &regex::Captures| {
-        // «status code: 503» is a cause, not an OAuth code.
-        let short = c[2].len() <= 3 && c[2].bytes().all(|b| b.is_ascii_digit());
-        let status = short && c[1].to_ascii_lowercase().starts_with("code");
-        format!("{}{}", &c[1], if status { &c[2] } else { "***" })
-    });
-    let text = re(&JWT, r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*").replace_all(&text, "***");
-    let text = re(&EMAIL, r"\b[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+\.)+[A-Za-z]{2,}\b").replace_all(&text, "<email>");
-    truncate(&text, MAX_STR)
+    truncate(&mask::clean_text(raw), MAX_STR)
 }
 
-fn clean_value(key: &str, value: &Value) -> Option<Value> {
+/// Like [`redact_text`], with the room a stack needs.
+pub fn redact_stack(raw: &str) -> String {
+    truncate(&mask::clean_text(raw), MAX_STACK)
+}
+
+/// `source::url`, the id of a title: its URL is redacted as one.
+fn redact_media_id(id: &str) -> String {
+    match id.split_once("::") {
+        Some((source, url)) => format!("{}::{}", redact_text(source), redact_url(url)),
+        None => redact_text(id),
+    }
+}
+
+fn clean_value(key: &str, value: &Value, max: usize) -> Option<Value> {
     match value {
         Value::Null => None,
         Value::Bool(_) => Some(value.clone()),
         Value::Number(n) => n.as_f64().filter(|f| f.is_finite()).map(|_| value.clone()),
         Value::String(s) => {
-            let s = if is_url_key(key) { redact_url(s) } else { redact_text(s) };
-            Some(Value::String(truncate(&s, MAX_CONTEXT_STR)))
+            let s = match key {
+                "media.id" => redact_media_id(s),
+                "item.url" | "url.full" => redact_url(s),
+                _ => redact_text(s),
+            };
+            Some(Value::String(truncate(&s, max)))
         }
         _ => None,
     }
@@ -190,16 +136,19 @@ fn clean_value(key: &str, value: &Value) -> Option<Value> {
 /// Inside `stats`: failures of each source.
 const BY_SOURCE: &str = "bySource";
 
-fn clean_stats(value: &Value) -> Option<Value> {
+fn clean_stats(value: &Value, depth: usize) -> Option<Value> {
     let Value::Object(map) = value else { return None };
+    if depth > 2 {
+        return None;
+    }
     let mut out: Map<String, Value> = map
         .iter()
         .filter(|(k, _)| k.as_str() != BY_SOURCE && k.len() <= 48 && k.chars().all(|c| c.is_ascii_alphanumeric() || "_.-:".contains(c)))
-        .filter(|(k, _)| !is_sensitive_param(k))
+        .filter(|(k, _)| !is_sensitive_name(k))
         .filter_map(|(k, v)| match v {
             Value::Number(_) | Value::Bool(_) => Some((k.clone(), v.clone())),
             Value::String(s) => Some((k.clone(), Value::String(truncate(&redact_text(s), 120)))),
-            Value::Object(_) => clean_stats(v).map(|v| (k.clone(), v)),
+            Value::Object(_) => clean_stats(v, depth + 1).map(|v| (k.clone(), v)),
             _ => None,
         })
         .take(MAX_STATS)
@@ -219,7 +168,7 @@ fn clean_stats(value: &Value) -> Option<Value> {
     (!out.is_empty()).then_some(Value::Object(out))
 }
 
-fn clean_samples(value: &Value) -> Option<Value> {
+pub fn clean_samples(value: &Value) -> Option<Value> {
     let Value::Array(items) = value else { return None };
     let out: Vec<Value> = items
         .iter()
@@ -227,13 +176,23 @@ fn clean_samples(value: &Value) -> Option<Value> {
             let Value::Object(map) = item else { return None };
             let kept: Map<String, Value> = SAMPLE_KEYS
                 .iter()
-                .filter_map(|k| map.get(*k).and_then(|v| clean_value(k, v)).map(|v| ((*k).to_owned(), v)))
+                .filter_map(|k| map.get(*k).and_then(|v| clean_value(k, v, MAX_SAMPLE_STR)).map(|v| ((*k).to_owned(), v)))
                 .collect();
             (!kept.is_empty()).then_some(Value::Object(kept))
         })
         .take(MAX_SAMPLES)
         .collect();
     (!out.is_empty()).then_some(Value::Array(out))
+}
+
+/// A sample taken from a context that is already clean: only shorter.
+pub fn shorten_sample(sample: Map<String, Value>) -> Option<Value> {
+    let short = sample.into_iter().map(|(k, v)| match v {
+        Value::String(s) => (k, Value::String(truncate(&s, MAX_SAMPLE_STR))),
+        other => (k, other),
+    });
+    let short: Map<String, Value> = short.collect();
+    (!short.is_empty()).then_some(Value::Object(short))
 }
 
 /// Keeps the allow-listed keys of a context, redacted and capped. Never fails.
@@ -245,17 +204,26 @@ pub fn sanitize_context(raw: &Map<String, Value>) -> Map<String, Value> {
         }
         let Some(value) = raw.get(*key) else { continue };
         let cleaned = match *key {
-            "stats" => clean_stats(value),
+            "stats" => clean_stats(value, 0),
             "samples" => clean_samples(value),
-            _ => clean_value(key, value),
+            _ => clean_value(key, value, MAX_CONTEXT_STR),
         };
         if let Some(v) = cleaned {
             out.insert((*key).to_owned(), v);
         }
     }
-    // The size cap drops the bulky parts first.
-    for bulky in ["samples", "stats"] {
-        if serde_json::to_string(&out).map_or(0, |s| s.len()) <= MAX_CONTEXT_BYTES {
+    // The size cap drops samples from the end, then the statistics.
+    let too_big = |out: &Map<String, Value>| serde_json::to_string(out).map_or(0, |s| s.len()) > MAX_CONTEXT_BYTES;
+    while too_big(&out) {
+        match out.get_mut("samples") {
+            Some(Value::Array(samples)) if samples.len() > 1 => {
+                samples.pop();
+            }
+            _ => break,
+        }
+    }
+    for bulky in ["stats", "samples"] {
+        if !too_big(&out) {
             break;
         }
         out.remove(bulky);
@@ -288,7 +256,7 @@ pub fn normalize_message(message: &str) -> String {
     });
     let s = re(&NUMS, r"[0-9]+").replace_all(&s, "<n>");
     let s = re(&SPACE, r"[ \t\r\n]+").replace_all(&s, " ");
-    s.trim().chars().take(200).collect()
+    s.trim_matches(' ').chars().take(200).collect()
 }
 
 /// FNV-1a 64: the same in TS, so both sides group alike.
@@ -301,50 +269,88 @@ pub fn fnv1a64(text: &str) -> u64 {
     hash
 }
 
-/// Stable id of «the same problem»: area + event + error kind + normalized message + source.
-pub fn fingerprint(area: &str, event: &str, kind: &str, message: &str, source_id: &str) -> String {
-    let key = format!("{area}|{event}|{kind}|{}|{source_id}", normalize_message(message));
+/// Stable id of «the same problem», also between launches: area, event, error kind, normalized
+/// message, and what was being done (source, step, operation, function, host and reason).
+pub fn fingerprint(area: &str, event: &str, kind: &str, message: &str, context: &Map<String, Value>) -> String {
+    let of = |key: &str| context.get(key).and_then(Value::as_str).unwrap_or_default();
+    let key = format!(
+        "{area}|{event}|{kind}|{}|{}|{}|{}|{}|{}|{}",
+        normalize_message(message),
+        of("source.id"),
+        of("step"),
+        of("op"),
+        of("code.function"),
+        of("url.host"),
+        normalize_message(of("reason")),
+    );
     format!("{:016x}", fnv1a64(&key))
 }
 
+/// The texts the app itself uses for «the user cancelled»: whole messages, never words inside one.
+const CANCEL_MESSAGES: &[&str] = &["cancelado", "canceled", "download canceled", "la extensión falló: canceled"];
+
 /// Stable error codes. The order of the checks matters and is the same in diagnostics.ts.
+///
+/// URLs and «quoted» titles are left out: a chapter called «Timeout» is not one.
 pub fn classify_error(message: &str, status: Option<u16>) -> &'static str {
+    static QUIET: OnceLock<Regex> = OnceLock::new();
     static HTTP: OnceLock<Regex> = OnceLock::new();
+    static CANCEL: OnceLock<Regex> = OnceLock::new();
+    static CODE: OnceLock<Regex> = OnceLock::new();
+    static MISSING: OnceLock<Regex> = OnceLock::new();
+    static NET: OnceLock<Regex> = OnceLock::new();
     let lower = message.to_lowercase();
+    let lower = re(&QUIET, r#"[a-z][a-z0-9+.-]*://[^ \t\r\n"'<>«»]+|«[^«»]*»"#).replace_all(&lower, " ");
     let has = |words: &[&str]| words.iter().any(|w| lower.contains(w));
     let status = status.or_else(|| {
-        re(&HTTP, r"(?i)\b(?:http(?:/\d(?:\.\d)?)?(?:\s+(?:error|status))?|status(?:\s+code)?)[\s:=]*(\d{3})\b")
-            .captures(message)
+        re(&HTTP, r"(?-u:\b)(?:http(?:/[0-9](?:\.[0-9])?)?(?:[ \t]+(?:error|status))?|status(?:[ \t]+code)?|response(?:[ \t]+(?:code|status))?|respond(?:ed|ió)(?:[ \t]+(?:with|con))?)[ \t\r\n:=]*([1-5][0-9][0-9])(?-u:\b)")
+            .captures(&lower)
             .and_then(|c| c[1].parse().ok())
     });
     if has(&["[cooldown"]) {
         return "host.cooldown";
     }
-    if has(&["aborterror", "aborted", "cancelled", "canceled", "cancelad"]) {
-        return "cancelled";
-    }
+    // The answer of the server says more than the words around it.
     let cloudflare = has(&["cloudflare", "cf-ray", "just a moment", "captcha", "ddos-guard", "challenge"]);
-    if cloudflare && matches!(status, None | Some(403) | Some(503)) {
+    if cloudflare && matches!(status, Some(403) | Some(503)) {
         return "http.cloudflare";
     }
-    if status == Some(429) || has(&["too many requests", "rate limit", "rate-limit", "demasiadas peticiones"]) {
-        return "http.rate_limited";
-    }
     match status {
+        Some(429) => return "http.rate_limited",
         Some(400..=499) => return "http.4xx",
         Some(500..=599) => return "http.5xx",
         _ => {}
     }
+    let whole = lower.trim_matches(|c| " .\t\r\n".contains(c));
+    if CANCEL_MESSAGES.contains(&whole) || re(&CANCEL, r"(?:^|: )aborterror(?::|$)").is_match(whole) {
+        return "cancelled";
+    }
+    if cloudflare && status.is_none() {
+        return "http.cloudflare";
+    }
+    if has(&["too many requests", "rate limit", "rate-limit", "demasiadas peticiones"]) {
+        return "http.rate_limited";
+    }
+    if has(&["quotaexceedederror", "exceeded the quota", "quota has been exceeded", "dom_quota_reached"]) {
+        return "storage.quota";
+    }
+    // A mistake in the code of the app or of a source, whatever name the message mentions.
+    if has(&["is not a function", "is not iterable", "is not a constructor", "cannot read prop", "undefined is not", "null is not", "referenceerror"])
+        || re(&CODE, r"(?:nullpointer|classcast|indexoutofbounds|numberformat|illegalstate|nosuchelement)exception").is_match(&lower)
+    {
+        return "code.error";
+    }
     if has(&["timed out", "timeout", "time out", "tardó demasiado", "no respondió", "a tiempo", "deadline"]) {
         return "network.timeout";
     }
-    if has(&["dns", "enotfound", "eai_again", "failed to lookup", "unable to resolve", "name or service not known", "no se pudo encontrar el sitio"]) {
+    let word = |name: &str| re(&NET, r"(?-u:\b)(dns|tls|ssl)(?-u:\b)").captures_iter(&lower).any(|c| &c[1] == name);
+    if word("dns") || has(&["enotfound", "eai_again", "failed to lookup", "unable to resolve", "name or service not known", "no se pudo encontrar el sitio"]) {
         return "network.dns";
     }
     if has(&["err_internet_disconnected", "sin conexión", "network is unreachable", "enetunreach", "offline"]) {
         return "network.offline";
     }
-    if has(&["certificate", "tls", "ssl", "handshake"]) {
+    if word("tls") || word("ssl") || has(&["certificate", "handshake"]) {
         return "network.tls";
     }
     if has(&[
@@ -363,16 +369,22 @@ pub fn classify_error(message: &str, status: Option<u16>) -> &'static str {
     ]) {
         return "network.connection";
     }
+    if has(&["typeerror"]) {
+        return "code.error";
+    }
     if has(&["invalid backup", "not an aniyomi", "unreadable", "truncated", "malformed varint"]) {
         return "backup.malformed";
     }
-    if has(&["unknown source", "source not found", "no such source", "fuente desconocida", "extension not found", "extensión no instalada", "not installed"]) {
+    if has(&["unknown source", "source not found", "no such source", "fuente desconocida", "extension not found", "extensión no instalada", "not installed"])
+        || re(&MISSING, r#"source (?:file for )?"[^"]*" (?:is disabled|(?:was )?not found)"#).is_match(&lower)
+    {
         return "extension.missing";
     }
-    if has(&["incompatible", "unsupported extension", "unsupported lib", "not compatible", "minsdk"]) {
+    if has(&["incompatible", "unsupported extension", "unsupported lib", "not compatible", "minsdk", "nosuchmethoderror", "abstractmethoderror", "noclassdeffounderror"]) {
         return "extension.incompatible";
     }
-    if has(&["ext-host", "extension host", "process exited", "panicked", "is not a function", "referenceerror", "typeerror", "undefined is not", "cannot read prop"]) {
+    // Only the end of the process that runs the sources; an error inside one is `code.error`.
+    if has(&["extension host stopped", "extension host exited", "extension host closed", "extension process", "process exited", "panicked"]) {
         return "extension.crash";
     }
     if has(&["json", "unexpected token", "expected value", "invalid type", "missing field", "serde"]) {
@@ -381,17 +393,17 @@ pub fn classify_error(message: &str, status: Option<u16>) -> &'static str {
     if has(&["selector", "html", "parse", "no se encontr"]) {
         return "parse.html";
     }
-    if has(&["constraint", "unique", "foreign key"]) {
+    if has(&["constraint", "foreign key"]) {
         return "db.constraint";
+    }
+    if has(&["no space left", "enospc", "disk full", "disk is full"]) {
+        return "io.disk_full";
     }
     if has(&["sqlite", "database is locked", "database"]) {
         return "db.error";
     }
     if has(&["permission denied", "eacces", "eperm", "access is denied", "read-only file system", "operation not permitted"]) {
         return "io.permission";
-    }
-    if has(&["no space left", "enospc", "disk full"]) {
-        return "io.disk_full";
     }
     if has(&["no such file", "enoent", "not found"]) {
         return "io.not_found";
@@ -401,38 +413,55 @@ pub fn classify_error(message: &str, status: Option<u16>) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn urls_keep_scheme_host_and_path_only() {
-        assert_eq!(
-            redact_url("https://user:pass@api.example.com/v1/manga/42?page=2&token=abc&api_key=k&sig=s#access_token=x&tab=1"),
-            "https://api.example.com/v1/manga/42?page=2#tab=1"
-        );
-        assert_eq!(redact_url("https://ex.com/a?SessionId=1&X-Amz-Signature=2"), "https://ex.com/a");
-        assert_eq!(redact_url("https://mangaplus.shueisha.co.jp/#/titles/1"), "https://mangaplus.shueisha.co.jp/#/titles/1");
-        assert_eq!(redact_url("data:image/png;base64,AAAA"), "data:…");
+    fn vectors() -> Value {
+        serde_json::from_str(include_str!("../../../tests/diagnostics-vectors.json")).unwrap()
+    }
+
+    /// Every mismatch of a list of `[input, expected]`, so one run shows them all.
+    fn mismatches(list: &Value, f: impl Fn(&str) -> String) -> Vec<String> {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|pair| {
+                let (input, expected) = (pair[0].as_str().unwrap(), pair[1].as_str().unwrap());
+                let got = f(input);
+                let twice = f(&got);
+                (got != expected || twice != expected).then(|| format!("in:     {input}\nwant:   {expected}\ngot:    {got}\ntwice:  {twice}"))
+            })
+            .collect()
     }
 
     #[test]
-    fn text_masks_credentials_headers_tokens_and_emails() {
-        let text = redact_text(
-            "GET https://a.com/x?auth=1&q=one failed. Authorization: Bearer abcdefghijkl\nCookie: sid=1; cf=2\n\
-             password=hunter2 refresh_token: \"zzz\" user me@mail.com jwt eyJhbGciOi.eyJzdWIiOi.sig123",
-        );
-        assert!(text.contains("https://a.com/x?q=one"), "{text}");
-        for leak in ["auth=1", "abcdefghijkl", "sid=1", "hunter2", "zzz", "me@mail.com", "eyJhbGciOi"] {
-            assert!(!text.contains(leak), "{leak} leaked: {text}");
+    fn secrets_are_masked_like_the_renderer_does() {
+        let v = vectors();
+        let mut wrong = mismatches(&v["text"], redact_text);
+        wrong.extend(mismatches(&v["url"], redact_url));
+        assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n\n"));
+    }
+
+    #[test]
+    fn names_are_sensitive_by_word_not_by_letters() {
+        let v = vectors();
+        for (list, expected) in [("yes", true), ("no", false)] {
+            for name in v["sensitiveNames"][list].as_array().unwrap() {
+                assert_eq!(is_sensitive_name(name.as_str().unwrap()), expected, "{name}");
+            }
         }
-        assert!(text.contains("<email>"));
-        assert_eq!(redact_text("status code: 503, code=4f9a1b, pin: 123"), "status code: 503, code=***, pin: ***");
     }
 
     #[test]
     fn strings_and_contexts_are_capped_and_allow_listed() {
         let long = "x".repeat(10_000);
-        assert!(redact_text(&long).len() <= MAX_STR + 3);
+        assert_eq!(redact_text(&long).chars().count(), MAX_STR);
+        assert_eq!(redact_stack(&long).chars().count(), MAX_STACK);
+        // By character: an emoji is never split.
+        assert_eq!(truncate("a😀😀😀", 3), "a😀…");
+        assert_eq!(truncate("😀😀😀", 3), "😀😀😀");
         let raw = json!({
             "source.id": "mangadex-es",
             "item.url": "https://a.com/c/1?token=t",
@@ -441,53 +470,66 @@ mod tests {
             "media.title": long,
             "http.status_code": 503,
             "stats": {"ok": 1, "failed": 2, "apiKey": 3, "bySource": {"demo.monkeytoon": 4, "x": "secret"}},
-            "samples": [{"media.id": "m", "secret": "s"}],
+            "samples": [{"media.id": "m::/x?token=t", "secret": "s", "step": "chapters", "index": 4}],
         });
         let ctx = sanitize_context(raw.as_object().unwrap());
-        assert_eq!(ctx["item.url"], "https://a.com/c/1");
+        assert_eq!(ctx["item.url"], "https://a.com/c/1?token=***");
         assert!(!ctx.contains_key("password") && !ctx.contains_key("headers"));
-        assert!(ctx["media.title"].as_str().unwrap().len() <= MAX_CONTEXT_STR + 3);
+        assert_eq!(ctx["media.title"].as_str().unwrap().chars().count(), MAX_CONTEXT_STR);
         assert_eq!(ctx["stats"], json!({"ok": 1, "failed": 2, "bySource": {"demo.monkeytoon": 4}}));
-        assert_eq!(ctx["samples"], json!([{"media.id": "m"}]));
+        assert_eq!(ctx["samples"], json!([{"media.id": "m::/x?token=***", "step": "chapters", "index": 4}]));
+        // Too big: fewer samples, not none.
+        let sample = |i: usize| json!({"media.title": format!("{i}{}", "t".repeat(300)), "item.url": format!("/{i}/{}", "u".repeat(300)), "reason": "r".repeat(300), "item.name": "n".repeat(300), "media.id": "i".repeat(300)});
+        let raw = json!({ "samples": (0..10).map(sample).collect::<Vec<_>>(), "stats": {"ok": 1} });
+        let ctx = sanitize_context(raw.as_object().unwrap());
+        assert_eq!(ctx["samples"].as_array().unwrap().len(), 7);
+        assert_eq!(ctx["stats"], json!({"ok": 1}));
     }
 
     #[test]
-    fn fingerprints_ignore_what_changes_between_occurrences() {
-        let a = fingerprint("source", "source.details_failed", "http.5xx", "HTTP 503 for https://a.com/manga/1 «One Piece»", "s");
-        let b = fingerprint("source", "source.details_failed", "http.5xx", "HTTP 502 for https://a.com/manga/2 «Naruto»", "s");
-        let c = fingerprint("source", "source.details_failed", "http.5xx", "HTTP 503 for https://a.com/manga/1", "other");
-        assert_eq!(a, b);
-        assert_ne!(a, c);
-        // The renderer must group the same way: same literal in tests/diagnostics.test.mts.
-        assert_eq!(normalize_message("Chapter 12 of «One Piece» at https://a.com/x failed: 0badc0ffee12 9f8e7d6c-1a2b-3c4d-5e6f-7a8b9c0d1e2f"), "chapter <n> of <q> at <url> failed: <id> <id>");
-        assert_eq!(a, "dd86a963bed46bec");
+    fn fingerprints_ignore_what_changes_and_keep_what_was_being_done() {
+        let v = vectors();
+        for pair in v["normalize"].as_array().unwrap() {
+            assert_eq!(normalize_message(pair[0].as_str().unwrap()), pair[1].as_str().unwrap());
+        }
+        let mut seen = HashMap::new();
+        for case in v["fingerprints"].as_array().unwrap() {
+            let of = |k: &str| case[k].as_str().unwrap();
+            let got = fingerprint("source", "source.details_failed", "http.5xx", of("message"), case["context"].as_object().unwrap());
+            assert_eq!(got, of("fingerprint"), "{case}");
+            seen.entry(got).or_insert_with(Vec::new).push(of("group").to_owned());
+        }
+        // Same fingerprint, same group; and one fingerprint for each group.
+        assert!(seen.values().all(|groups| groups.iter().all(|g| *g == groups[0])), "{seen:?}");
+        assert_eq!(seen.values().map(|g| g[0].clone()).collect::<std::collections::HashSet<_>>().len(), seen.len());
         assert_eq!(fnv1a64(""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(fnv1a64("a"), 0xaf63_dc4c_8601_ec8c);
     }
 
-    /// Same vectors as `CLASSIFY_VECTORS` in tests/diagnostics.test.mts.
     #[test]
     fn errors_get_stable_kinds() {
-        for (message, status, kind) in [
-            ("[cooldown host=a.com until=1 reason=rate_limited] wait", None, "host.cooldown"),
-            ("AbortError: The operation was aborted", None, "cancelled"),
-            ("HTTP 403: Just a moment... cloudflare", None, "http.cloudflare"),
-            ("Too many requests", None, "http.rate_limited"),
-            ("HTTP 404 Not Found", None, "http.4xx"),
-            ("upstream failed", Some(502), "http.5xx"),
-            ("operation timed out", None, "network.timeout"),
-            ("dns error: failed to lookup address", None, "network.dns"),
-            ("error sending request for url", None, "network.connection"),
-            ("invalid certificate", None, "network.tls"),
-            ("Invalid backup file: it is empty", None, "backup.malformed"),
-            ("Unknown source backup:123", None, "extension.missing"),
-            ("TypeError: x is not a function", None, "extension.crash"),
-            ("Unexpected token < in JSON at position 0", None, "parse.json"),
-            ("UNIQUE constraint failed: library.media_id", None, "db.constraint"),
-            ("Permission denied (os error 13)", None, "io.permission"),
-            ("something odd", None, "unknown"),
-        ] {
-            assert_eq!(classify_error(message, status), kind, "{message}");
+        let v = vectors();
+        let wrong: Vec<String> = v["classify"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|case| {
+                let got = classify_error(case[0].as_str().unwrap(), case[1].as_u64().map(|s| s as u16));
+                (got != case[2]).then(|| format!("{case} → {got}"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// 8 KB of what used to make the patterns backtrack.
+    #[test]
+    fn redaction_is_linear() {
+        for unit in ["a.", "a@", "\\", "\"", "[", "{\"", "://", "=", "%3D", "token ", "key «", "a.a:", "key:", "name:\"", "/home/", "eyJ", "«", "a=[", "token=\\\""] {
+            let text = unit.repeat(8192 / unit.len());
+            let started = std::time::Instant::now();
+            let _ = redact_text(&text);
+            let _ = redact_url(&text);
+            assert!(started.elapsed() < std::time::Duration::from_millis(1_500), "{unit}: {:?}", started.elapsed());
         }
     }
 }

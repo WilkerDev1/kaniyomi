@@ -1968,7 +1968,7 @@ async fn download_and_install_update(
 // ============================================================================ Diagnostic logs
 
 #[tauri::command]
-async fn log_diagnostics(entries: Vec<diagnostics::UiEntry>, flush: Option<bool>) -> CmdResult<()> {
+async fn log_diagnostics(entries: Vec<serde_json::Value>, flush: Option<bool>) -> CmdResult<()> {
     let flush = flush.unwrap_or(false);
     if flush {
         tokio::task::spawn_blocking(move || diagnostics::record_ui(entries, true)).await.map_err(|e| e.to_string())
@@ -1993,19 +1993,34 @@ async fn clear_diagnostics() -> CmdResult<diagnostics::Status> {
     tokio::task::spawn_blocking(diagnostics::clear).await.map_err(|e| e.to_string())?
 }
 
+#[cfg(target_os = "android")]
+fn system_property(name: &str) -> String {
+    std::process::Command::new("getprop")
+        .arg(name)
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_default()
+}
+
+/// Android: manufacturer and model.
+fn device_description() -> Option<String> {
+    #[cfg(target_os = "android")]
+    {
+        Some(format!("{} {}", system_property("ro.product.manufacturer"), system_property("ro.product.model")).trim().to_owned())
+            .filter(|d| !d.is_empty())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        None
+    }
+}
+
 /// Name and version of the system, for the export.
 fn os_description() -> String {
     #[cfg(target_os = "android")]
     {
-        let prop = |name: &str| {
-            std::process::Command::new("getprop")
-                .arg(name)
-                .output()
-                .ok()
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-                .unwrap_or_default()
-        };
-        format!("Android {} (SDK {})", prop("ro.build.version.release"), prop("ro.build.version.sdk"))
+        format!("Android {} (SDK {})", system_property("ro.build.version.release"), system_property("ro.build.version.sdk"))
     }
     #[cfg(target_os = "linux")]
     {
@@ -2040,8 +2055,26 @@ fn native_log() -> Option<Vec<String>> {
     }
 }
 
+/// What only the running app can tell the export.
+struct AppFacts {
+    version: String,
+    player: serde_json::Value,
+    host_cooldowns: Vec<serde_json::Value>,
+}
+
+async fn app_facts(app: &tauri::AppHandle) -> AppFacts {
+    // A player plugin that does not answer must not keep the user from exporting why.
+    let player = tokio::time::timeout(Duration::from_secs(3), player::player_capabilities(app)).await;
+    let state = app.state::<AppState>();
+    AppFacts {
+        version: app.package_info().version.to_string(),
+        player: player.map_or(serde_json::Value::Null, |p| serde_json::json!(p)),
+        host_cooldowns: state.guard.cooldowns().iter().map(|c| serde_json::json!(c)).collect(),
+    }
+}
+
 /// The export file, with everything logged until now.
-fn diagnostics_document(version: String, input: &diagnostics::export::ExportInput) -> CmdResult<Vec<u8>> {
+fn diagnostics_document(app: AppFacts, input: &diagnostics::export::ExportInput) -> CmdResult<Vec<u8>> {
     diagnostics::flush();
     let store = diagnostics::store().ok_or("Diagnostic logs are not running")?;
     let files: Vec<PathBuf> = store
@@ -2052,13 +2085,18 @@ fn diagnostics_document(version: String, input: &diagnostics::export::ExportInpu
         return Ok(diagnostics::export::build_ndjson(&files));
     }
     let meta = diagnostics::export::ExportMeta {
-        app_version: version,
+        app_version: app.version,
         session_id: store.session_id.clone(),
         platform: std::env::consts::OS.to_owned(),
         os: os_description(),
         arch: std::env::consts::ARCH.to_owned(),
         now: models::now_ms(),
         native_log: native_log(),
+        device: device_description(),
+        disk: store.dir().and_then(|dir| downloads::filesystem_space(&dir)),
+        player: app.player,
+        host_cooldowns: app.host_cooldowns,
+        health: store.health(),
     };
     Ok(diagnostics::export::build_json(&files, &meta, input))
 }
@@ -2067,8 +2105,8 @@ fn diagnostics_document(version: String, input: &diagnostics::export::ExportInpu
 /// second copy as a JSON string.
 #[tauri::command]
 async fn export_diagnostics(app: tauri::AppHandle, input: diagnostics::export::ExportInput) -> CmdResult<tauri::ipc::Response> {
-    let version = app.package_info().version.to_string();
-    tokio::task::spawn_blocking(move || diagnostics_document(version, &input).map(tauri::ipc::Response::new))
+    let facts = app_facts(&app).await;
+    tokio::task::spawn_blocking(move || diagnostics_document(facts, &input).map(tauri::ipc::Response::new))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -2090,11 +2128,11 @@ async fn share_diagnostics(app: tauri::AppHandle, input: diagnostics::export::Ex
     }
     #[cfg(target_os = "android")]
     {
-        let version = app.package_info().version.to_string();
+        let facts = app_facts(&app).await;
         let cache = app.path().app_cache_dir().map_err(|e| e.to_string())?;
         let authority = android::plugin_fileprovider_authority(&app.config().identifier);
         tokio::task::spawn_blocking(move || {
-            let bytes = diagnostics_document(version, &input)?;
+            let bytes = diagnostics_document(facts, &input)?;
             let dir = cache.join("exports");
             // Only the last export stays: the receiving app copies what it needs.
             let _ = std::fs::remove_dir_all(&dir);

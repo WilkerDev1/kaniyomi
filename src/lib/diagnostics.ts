@@ -4,15 +4,19 @@
  * (`logDiagnostics`), which writes them with its own. Nothing here ever throws.
  *
  * Privacy and grouping mirror `src-tauri/src/diagnostics/redact.rs`: only allow-listed context
- * keys are kept, URLs lose their credentials and sensitive parameters, free text loses tokens,
- * cookies and e-mail addresses. The core checks everything again.
+ * keys are kept, and URLs and free text lose their secrets (`redaction.ts`). The core checks
+ * everything again.
  */
 import type { DiagnosticsArea, DiagnosticsCrumb, DiagnosticsEntryInput, DiagnosticsLevel } from '@shared/types';
+import { cleanText, cleanUrl, isSensitiveName, truncate } from './redaction';
+
+export { isSensitiveName, isSensitiveParam, truncate } from './redaction';
 
 /* ───────────────────────── redaction (same rules as redact.rs) ───────────────────────── */
 
 export const MAX_STR = 2048;
 export const MAX_CONTEXT_STR = 512;
+const MAX_SAMPLE_STR = 200;
 export const MAX_STACK = 4096;
 export const MAX_CHAIN = 8;
 export const MAX_SAMPLES = 10;
@@ -41,6 +45,7 @@ export const CONTEXT_KEYS = [
   'code.function',
   'count',
   'total',
+  'index',
   'reason',
   'step',
   'op',
@@ -56,52 +61,24 @@ export const CONTEXT_KEYS = [
 export type ContextKey = (typeof CONTEXT_KEYS)[number];
 export type LogContext = Partial<Record<ContextKey, unknown>>;
 
-const SAMPLE_KEYS = ['media.id', 'media.title', 'source.id', 'item.url', 'reason'];
-const URL_KEYS = new Set(['item.url', 'url.full']);
+const SUBJECT_KEYS = ['media.id', 'media.title', 'item.url', 'item.name', 'index'];
+const SAMPLE_KEYS = ['media.id', 'media.title', 'source.id', 'item.name', 'item.url', 'index', 'step', 'reason'];
 
-const SENSITIVE_PARAM_RE = /token|key|auth|sig|session|secret|passw|pwd|cookie|jwt|credential|bearer|^code$|_code$|^sid$|^state$|^hash$|ticket|nonce|otp/i;
-export const isSensitiveParam = (name: string): boolean => SENSITIVE_PARAM_RE.test(name);
+const asText = (raw: unknown): string => (typeof raw === 'string' ? raw : String(raw ?? ''));
 
-export function truncate(s: string, max: number): string {
-  return s.length <= max ? s : `${s.slice(0, Math.max(0, max - 1))}…`;
-}
+/** Scheme, host, port and path stay. User-info, sensitive parameters and path segments that are a key become `***`. */
+export const redactUrl = (raw: string): string => truncate(cleanUrl(asText(raw)), MAX_STR);
 
-function cleanPairs(raw: string): string {
-  return raw
-    .split('&')
-    .filter((pair) => {
-      if (!pair) return false;
-      let name = pair.split('=')[0];
-      try {
-        name = decodeURIComponent(name.replace(/\+/g, ' '));
-      } catch {
-        /* keep it encoded */
-      }
-      return !isSensitiveParam(name);
-    })
-    .join('&');
-}
+/** Free text without credentials, e-mail addresses or the home folder, capped. */
+export const redactText = (raw: unknown): string => truncate(cleanText(asText(raw)), MAX_STR);
 
-/** Scheme, host, port and path stay; user-info and sensitive query or fragment parameters go. */
-export function redactUrl(raw: string): string {
-  const text = String(raw ?? '').trim();
-  let url: URL;
-  try {
-    url = new URL(text);
-  } catch {
-    return redactText(text);
-  }
-  if (!/^(https?|wss?|ftp|file):$/.test(url.protocol)) return `${url.protocol}…`;
-  url.username = '';
-  url.password = '';
-  const query = cleanPairs(url.search.replace(/^\?/, ''));
-  url.search = query ? `?${query}` : '';
-  const fragment = url.hash.replace(/^#/, '');
-  if (fragment.includes('=')) {
-    const kept = cleanPairs(fragment);
-    url.hash = kept ? `#${kept}` : '';
-  }
-  return truncate(url.href, MAX_STR);
+/** Like `redactText`, with the room a stack needs. */
+export const redactStack = (raw: unknown): string => truncate(cleanText(asText(raw)), MAX_STACK);
+
+/** `source::url`, the id of a title: its URL is redacted as one. */
+function redactMediaId(id: string): string {
+  const at = id.indexOf('::');
+  return at < 0 ? redactText(id) : `${redactText(id.slice(0, at))}::${redactUrl(id.slice(at + 2))}`;
 }
 
 export function hostOf(raw: string | undefined | null): string | undefined {
@@ -113,35 +90,11 @@ export function hostOf(raw: string | undefined | null): string | undefined {
   }
 }
 
-const TEXT_URL_RE = /\b(?:https?|wss?):\/\/[^\s"'<>\\]+/gi;
-const HEADER_RE = /\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\b(\s*[:=]\s*)[^\r\n]*/gim;
-const BEARER_RE = /\b(bearer|basic|token)\s+[A-Za-z0-9._~+/=-]{8,}/gi;
-const PAIR_RE =
-  /\b((?:[\w.-]*(?:token|secret|passw(?:or)?d|pwd|api[_-]?key|apikey|session_?id|cookie|jwt)|sid|auth|code|pin|key|session)["']?\s*[:=]\s*["']?)([^\s"'&,;}\]]+)/gi;
-const JWT_RE = /\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*/g;
-const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}\b/g;
-
-/** Free text: URLs redacted; credentials, bearer tokens, JWTs, cookie headers and e-mails masked; capped. */
-export function redactText(raw: unknown): string {
-  const text = truncate(typeof raw === 'string' ? raw : String(raw ?? ''), MAX_STR * 4);
-  return truncate(
-    text
-      .replace(TEXT_URL_RE, (u) => redactUrl(u))
-      .replace(HEADER_RE, '$1$2***')
-      .replace(BEARER_RE, '$1 ***')
-      // «status code: 503» is a cause, not an OAuth code.
-      .replace(PAIR_RE, (all, name: string, value: string) => (/^code/i.test(name) && /^\d{1,3}$/.test(value) ? all : `${name}***`))
-      .replace(JWT_RE, '***')
-      .replace(EMAIL_RE, '<email>'),
-    MAX_STR,
-  );
-}
-
-function cleanValue(key: string, value: unknown): unknown {
+function cleanValue(key: string, value: unknown, max: number): unknown {
   if (value === null || value === undefined) return undefined;
   if (typeof value === 'boolean') return value;
   if (typeof value === 'number') return Number.isFinite(value) ? value : undefined;
-  if (typeof value === 'string') return truncate(URL_KEYS.has(key) ? redactUrl(value) : redactText(value), MAX_CONTEXT_STR);
+  if (typeof value === 'string') return truncate(key === 'media.id' ? redactMediaId(value) : key === 'item.url' || key === 'url.full' ? redactUrl(value) : redactText(value), max);
   return undefined;
 }
 
@@ -163,7 +116,7 @@ function cleanStats(value: unknown, depth = 0): Record<string, unknown> | undefi
       }
       continue;
     }
-    if (k.length > 48 || !/^[A-Za-z0-9_.:-]+$/.test(k) || isSensitiveParam(k)) continue;
+    if (k.length > 48 || !/^[A-Za-z0-9_.:-]+$/.test(k) || isSensitiveName(k)) continue;
     let kept: unknown;
     if (typeof v === 'number' || typeof v === 'boolean') kept = typeof v === 'number' && !Number.isFinite(v) ? undefined : v;
     else if (typeof v === 'string') kept = truncate(redactText(v), 120);
@@ -184,7 +137,7 @@ function cleanSamples(value: unknown): unknown[] | undefined {
     if (!item || typeof item !== 'object') continue;
     const kept: Record<string, unknown> = {};
     for (const k of SAMPLE_KEYS) {
-      const v = cleanValue(k, (item as Record<string, unknown>)[k]);
+      const v = cleanValue(k, (item as Record<string, unknown>)[k], MAX_SAMPLE_STR);
       if (v !== undefined) kept[k] = v;
     }
     if (Object.keys(kept).length) out.push(kept);
@@ -199,11 +152,15 @@ export function sanitizeContext(raw: unknown): Record<string, unknown> {
   const src = raw as Record<string, unknown>;
   for (const key of CONTEXT_KEYS) {
     if (!(key in src)) continue;
-    const v = key === 'stats' ? cleanStats(src[key]) : key === 'samples' ? cleanSamples(src[key]) : cleanValue(key, src[key]);
+    const v = key === 'stats' ? cleanStats(src[key]) : key === 'samples' ? cleanSamples(src[key]) : cleanValue(key, src[key], MAX_CONTEXT_STR);
     if (v !== undefined) out[key] = v;
   }
-  for (const bulky of ['samples', 'stats']) {
-    if (JSON.stringify(out).length <= MAX_CONTEXT_BYTES) break;
+  // The size cap drops samples from the end, then the statistics.
+  const tooBig = () => utf8Length(JSON.stringify(out)) > MAX_CONTEXT_BYTES;
+  const samples = out.samples as unknown[] | undefined;
+  while (samples && samples.length > 1 && tooBig()) samples.pop();
+  for (const bulky of ['stats', 'samples']) {
+    if (!tooBig()) break;
     delete out[bulky];
   }
   return out;
@@ -219,9 +176,8 @@ const N_NUM_RE = /[0-9]+/g;
 const N_SPACE_RE = /[ \t\r\n]+/g;
 
 export function normalizeMessage(message: string): string {
-  return Array.from(String(message ?? ''))
-    .slice(0, 1024)
-    .join('')
+  const raw = String(message ?? '');
+  const s = (raw.length <= 1024 ? raw : Array.from(raw.slice(0, 2048)).slice(0, 1024).join(''))
     .toLowerCase()
     .replace(N_URL_RE, '<url>')
     .replace(N_QUOTED_RE, '<q>')
@@ -229,17 +185,17 @@ export function normalizeMessage(message: string): string {
     .replace(N_HEX_RE, (m) => (/[0-9]/.test(m) ? '<id>' : m))
     .replace(N_NUM_RE, '<n>')
     .replace(N_SPACE_RE, ' ')
-    .trim()
-    .split('')
-    .slice(0, 200)
-    .join('');
+    .replace(/^ +| +$/g, '');
+  return s.length <= 200 ? s : Array.from(s).slice(0, 200).join('');
 }
 
-const encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+const encoder = new TextEncoder();
+/** Bytes in UTF-8, only counted when it could matter. */
+const utf8Length = (s: string): number => (s.length * 3 <= MAX_CONTEXT_BYTES ? s.length : encoder.encode(s).length);
 
 /** FNV-1a 64 on UTF-8, with two 32-bit halves (no BigInt on the hot path). */
 export function fnv1a64(text: string): string {
-  const bytes = encoder ? encoder.encode(text) : Uint8Array.from(text, (c) => c.charCodeAt(0) & 0xff);
+  const bytes = encoder.encode(text);
   let hi = 0xcbf29ce4;
   let lo = 0x84222325;
   for (let i = 0; i < bytes.length; i++) {
@@ -254,30 +210,52 @@ export function fnv1a64(text: string): string {
   return hi.toString(16).padStart(8, '0') + lo.toString(16).padStart(8, '0');
 }
 
-export const fingerprint = (area: string, event: string, kind: string, message: string, sourceId: string): string =>
-  fnv1a64(`${area}|${event}|${kind}|${normalizeMessage(message)}|${sourceId}`);
+/** Stable id of «the same problem»: what failed, how, and what was being done. */
+export function fingerprint(area: string, event: string, kind: string, message: string, context: Record<string, unknown>): string {
+  const of = (key: ContextKey): string => (typeof context[key] === 'string' ? (context[key] as string) : '');
+  return fnv1a64(
+    [area, event, kind, normalizeMessage(message), of('source.id'), of('step'), of('op'), of('code.function'), of('url.host'), normalizeMessage(of('reason'))].join('|'),
+  );
+}
 
-const HTTP_RE = /\b(?:http(?:\/\d(?:\.\d)?)?(?:\s+(?:error|status))?|status(?:\s+code)?)[\s:=]*(\d{3})\b/i;
-const has = (lower: string, words: readonly string[]) => words.some((w) => lower.includes(w));
+const QUIET_RE = /[a-z][a-z0-9+.-]*:\/\/[^ \t\r\n"'<>«»]+|«[^«»]*»/g;
+const HTTP_RE =
+  /\b(?:http(?:\/[0-9](?:\.[0-9])?)?(?:[ \t]+(?:error|status))?|status(?:[ \t]+code)?|response(?:[ \t]+(?:code|status))?|respond(?:ed|ió)(?:[ \t]+(?:with|con))?)[ \t\r\n:=]*([1-5][0-9][0-9])\b/;
+const CODE_RE = /(?:nullpointer|classcast|indexoutofbounds|numberformat|illegalstate|nosuchelement)exception/;
+const MISSING_RE = /source (?:file for )?"[^"]*" (?:is disabled|(?:was )?not found)/;
+/** The texts the app itself uses for «the user cancelled»: whole messages, never words inside one. */
+const CANCEL_MESSAGES = new Set(['cancelado', 'canceled', 'download canceled', 'la extensión falló: canceled']);
 
-/** Stable error codes; the order of the checks is the one of `classify_error` in redact.rs. */
+/** Stable error codes; the order of the checks and the reasons are those of `classify_error` in redact.rs. */
 export function classifyError(message: string, status?: number): string {
-  const lower = String(message ?? '').toLowerCase();
-  const code = status ?? (Number(HTTP_RE.exec(message)?.[1]) || undefined);
-  if (has(lower, ['[cooldown'])) return 'host.cooldown';
-  if (has(lower, ['aborterror', 'aborted', 'cancelled', 'canceled', 'cancelad'])) return 'cancelled';
-  const cloudflare = has(lower, ['cloudflare', 'cf-ray', 'just a moment', 'captcha', 'ddos-guard', 'challenge']);
-  if (cloudflare && (code === undefined || code === 403 || code === 503)) return 'http.cloudflare';
-  if (code === 429 || has(lower, ['too many requests', 'rate limit', 'rate-limit', 'demasiadas peticiones'])) return 'http.rate_limited';
+  const lower = String(message ?? '')
+    .toLowerCase()
+    .replace(QUIET_RE, ' ');
+  const has = (...list: string[]): boolean => list.some((w) => lower.includes(w));
+  const code = status ?? (Number(HTTP_RE.exec(lower)?.[1]) || undefined);
+  if (has('[cooldown')) return 'host.cooldown';
+  const cloudflare = has('cloudflare', 'cf-ray', 'just a moment', 'captcha', 'ddos-guard', 'challenge');
+  if (cloudflare && (code === 403 || code === 503)) return 'http.cloudflare';
+  if (code === 429) return 'http.rate_limited';
   if (code !== undefined && code >= 400 && code <= 499) return 'http.4xx';
   if (code !== undefined && code >= 500 && code <= 599) return 'http.5xx';
-  if (has(lower, ['timed out', 'timeout', 'time out', 'tardó demasiado', 'no respondió', 'a tiempo', 'deadline'])) return 'network.timeout';
-  if (has(lower, ['dns', 'enotfound', 'eai_again', 'failed to lookup', 'unable to resolve', 'name or service not known', 'no se pudo encontrar el sitio']))
-    return 'network.dns';
-  if (has(lower, ['err_internet_disconnected', 'sin conexión', 'network is unreachable', 'enetunreach', 'offline'])) return 'network.offline';
-  if (has(lower, ['certificate', 'tls', 'ssl', 'handshake'])) return 'network.tls';
+  const whole = lower.replace(/^[ .\t\r\n]+|[ .\t\r\n]+$/g, '');
+  if (CANCEL_MESSAGES.has(whole) || /(?:^|: )aborterror(?::|$)/.test(whole)) return 'cancelled';
+  if (cloudflare && code === undefined) return 'http.cloudflare';
+  if (has('too many requests', 'rate limit', 'rate-limit', 'demasiadas peticiones')) return 'http.rate_limited';
+  if (has('quotaexceedederror', 'exceeded the quota', 'quota has been exceeded', 'dom_quota_reached')) return 'storage.quota';
   if (
-    has(lower, [
+    has('is not a function', 'is not iterable', 'is not a constructor', 'cannot read prop', 'undefined is not', 'null is not', 'referenceerror') ||
+    CODE_RE.test(lower)
+  )
+    return 'code.error';
+  if (has('timed out', 'timeout', 'time out', 'tardó demasiado', 'no respondió', 'a tiempo', 'deadline')) return 'network.timeout';
+  if (/\bdns\b/.test(lower) || has('enotfound', 'eai_again', 'failed to lookup', 'unable to resolve', 'name or service not known', 'no se pudo encontrar el sitio'))
+    return 'network.dns';
+  if (has('err_internet_disconnected', 'sin conexión', 'network is unreachable', 'enetunreach', 'offline')) return 'network.offline';
+  if (/\b(?:tls|ssl)\b/.test(lower) || has('certificate', 'handshake')) return 'network.tls';
+  if (
+    has(
       'connection refused',
       'connection reset',
       'connection closed',
@@ -290,22 +268,26 @@ export function classifyError(message: string, status?: number): string {
       'failed to fetch',
       'load failed',
       'no se pudo conectar',
-    ])
+    )
   )
     return 'network.connection';
-  if (has(lower, ['invalid backup', 'not an aniyomi', 'unreadable', 'truncated', 'malformed varint'])) return 'backup.malformed';
-  if (has(lower, ['unknown source', 'source not found', 'no such source', 'fuente desconocida', 'extension not found', 'extensión no instalada', 'not installed']))
+  if (has('typeerror')) return 'code.error';
+  if (has('invalid backup', 'not an aniyomi', 'unreadable', 'truncated', 'malformed varint')) return 'backup.malformed';
+  if (
+    has('unknown source', 'source not found', 'no such source', 'fuente desconocida', 'extension not found', 'extensión no instalada', 'not installed') ||
+    MISSING_RE.test(lower)
+  )
     return 'extension.missing';
-  if (has(lower, ['incompatible', 'unsupported extension', 'unsupported lib', 'not compatible', 'minsdk'])) return 'extension.incompatible';
-  if (has(lower, ['ext-host', 'extension host', 'process exited', 'panicked', 'is not a function', 'referenceerror', 'typeerror', 'undefined is not', 'cannot read prop']))
-    return 'extension.crash';
-  if (has(lower, ['json', 'unexpected token', 'expected value', 'invalid type', 'missing field', 'serde'])) return 'parse.json';
-  if (has(lower, ['selector', 'html', 'parse', 'no se encontr'])) return 'parse.html';
-  if (has(lower, ['constraint', 'unique', 'foreign key'])) return 'db.constraint';
-  if (has(lower, ['sqlite', 'database is locked', 'database'])) return 'db.error';
-  if (has(lower, ['permission denied', 'eacces', 'eperm', 'access is denied', 'read-only file system', 'operation not permitted'])) return 'io.permission';
-  if (has(lower, ['no space left', 'enospc', 'disk full'])) return 'io.disk_full';
-  if (has(lower, ['no such file', 'enoent', 'not found'])) return 'io.not_found';
+  if (has('incompatible', 'unsupported extension', 'unsupported lib', 'not compatible', 'minsdk', 'nosuchmethoderror', 'abstractmethoderror', 'noclassdeffounderror'))
+    return 'extension.incompatible';
+  if (has('extension host stopped', 'extension host exited', 'extension host closed', 'extension process', 'process exited', 'panicked')) return 'extension.crash';
+  if (has('json', 'unexpected token', 'expected value', 'invalid type', 'missing field', 'serde')) return 'parse.json';
+  if (has('selector', 'html', 'parse', 'no se encontr')) return 'parse.html';
+  if (has('constraint', 'foreign key')) return 'db.constraint';
+  if (has('no space left', 'enospc', 'disk full', 'disk is full')) return 'io.disk_full';
+  if (has('sqlite', 'database is locked', 'database')) return 'db.error';
+  if (has('permission denied', 'eacces', 'eperm', 'access is denied', 'read-only file system', 'operation not permitted')) return 'io.permission';
+  if (has('no such file', 'enoent', 'not found')) return 'io.not_found';
   return 'unknown';
 }
 
@@ -338,7 +320,7 @@ export function describeError(err: unknown, status?: number): ErrorInfo {
     chain.push(redactText(messageOf(cause)));
     cause = cause instanceof Error ? (cause as { cause?: unknown }).cause : undefined;
   }
-  const stack = err instanceof Error && err.stack ? truncate(redactText(err.stack.slice(0, MAX_STACK * 2)), MAX_STACK) : undefined;
+  const stack = err instanceof Error && err.stack ? redactStack(err.stack) : undefined;
   const info: ErrorInfo = { kind: classifyError(messageOf(err), status), message };
   if (chain.length) info.chain = chain;
   if (stack) info.stack = stack;
@@ -386,6 +368,10 @@ interface Group {
 
 export const BREADCRUMBS_KEPT = 50;
 export const BREADCRUMBS_ATTACHED = 20;
+/** Entries of a run that carry their breadcrumbs: after so many, they repeat. */
+const RUN_CRUMBS = 50;
+const LOST_EVENT = 'logs.renderer_lost';
+const MAX_MISSES = 5;
 
 export interface Run {
   id: string;
@@ -435,7 +421,11 @@ export function createDiagnostics(options: DiagnosticsOptions = {}) {
   const crumbs: DiagnosticsCrumb[] = [];
   let timer: unknown = null;
   let sending: Promise<void> = Promise.resolve();
-  const counters = { logged: 0, grouped: 0, sent: 0, dropped: 0, failedSends: 0 };
+  const counters = { logged: 0, grouped: 0, sent: 0, dropped: 0, failedSends: 0, lost: 0 };
+  /** Entries the core refused, not told to it yet. */
+  let lostUntold = 0;
+  /** Entries of each run, to stop repeating the breadcrumbs after the first ones. */
+  const inRun = new Map<string, number>();
 
   const pushCrumb = (crumb: DiagnosticsCrumb) => {
     crumbs.push(crumb);
@@ -460,7 +450,47 @@ export function createDiagnostics(options: DiagnosticsOptions = {}) {
       out.push({ ts: now(), level: 'warn', area: 'ui', event: 'logs.renderer_dropped', message: `${counters.dropped} entradas omitidas en la interfaz`, context: { count: counters.dropped } });
       counters.dropped = 0;
     }
+    if (lostUntold) {
+      out.push({ ts: now(), level: 'warn', area: 'ui', event: LOST_EVENT, message: `${lostUntold} entradas de la interfaz no se pudieron guardar`, context: { count: lostUntold } });
+      lostUntold = 0;
+    }
     return out;
+  };
+
+  /** Sends a batch; when the core refuses it, entry by entry, so that a bad one is lost alone. */
+  const deliver = async (target: Sender, part: DiagnosticsEntryInput[], urgent: boolean): Promise<void> => {
+    try {
+      await target(part, urgent);
+      counters.sent += part.length;
+      return;
+    } catch {
+      counters.failedSends++;
+    }
+    let sent = 0;
+    let missesInARow = 0;
+    const lose = (entry: DiagnosticsEntryInput) => {
+      const told = entry.event === LOST_EVENT;
+      if (!told) counters.lost++;
+      lostUntold += told ? Number(entry.context?.count) || 0 : 1;
+    };
+    for (const entry of part) {
+      // The core is not answering at all: no point in one call for each entry.
+      if (missesInARow >= MAX_MISSES) {
+        lose(entry);
+        continue;
+      }
+      try {
+        await target([entry], false);
+        sent++;
+        missesInARow = 0;
+      } catch {
+        missesInARow++;
+        lose(entry);
+      }
+    }
+    counters.sent += sent;
+    if (sent && urgent) await target([], true);
+    if (sent && lostUntold) schedule();
   };
 
   /** Sends what is waiting. `urgent`: the core writes it to disk before answering. */
@@ -479,8 +509,7 @@ export function createDiagnostics(options: DiagnosticsOptions = {}) {
           for (let i = 0; i < batch.length || (urgent && i === 0); i += maxBatch) {
             const part = batch.slice(i, i + maxBatch);
             const last = i + maxBatch >= batch.length;
-            await target(part, urgent && last);
-            counters.sent += part.length;
+            await deliver(target, part, urgent && last);
           }
         })
         .catch(() => {
@@ -496,12 +525,12 @@ export function createDiagnostics(options: DiagnosticsOptions = {}) {
     counters.logged++;
     const ts = now();
     const ctx = (context ?? {}) as Record<string, unknown>;
-    const sourceId = typeof ctx['source.id'] === 'string' ? (ctx['source.id'] as string) : '';
     const status = typeof ctx['http.status_code'] === 'number' ? (ctx['http.status_code'] as number) : undefined;
     const raw = error === undefined ? undefined : messageOf(error);
     const kind = raw === undefined ? '' : classifyError(raw, status);
     let lvl = level;
-    if (kind === 'cancelled') lvl = 'debug'; // not a failure
+    // Not a failure; but an operation that says it failed did fail.
+    if (kind === 'cancelled' && !event.endsWith('.failed') && !extra.crash) lvl = 'debug';
 
     if (lvl === 'info' || lvl === 'debug') {
       const data: Record<string, string | number | boolean> = {};
@@ -515,18 +544,18 @@ export function createDiagnostics(options: DiagnosticsOptions = {}) {
     if (!kept) return;
 
     const runMarker = event.startsWith('run.');
-    const fp = runMarker || extra.crash ? `${event}|${extra.runId ?? ''}|${ts}|${counters.logged}` : fingerprint(area, event, kind, raw ?? message, sourceId);
-    const group = pending.get(fp);
+    // The same problem in two runs is two entries: each run has to be complete by itself.
+    const groupKey = runMarker || extra.crash ? `${event}|${counters.logged}` : `${extra.runId ?? ''}|${fingerprint(area, event, kind, raw ?? message, ctx)}`;
+    const group = pending.get(groupKey);
     if (group) {
       // Same problem again: one more occurrence, and which title it was about.
       group.count++;
       group.lastTs = ts;
       counters.grouped++;
       const samples = group.entry.context?.samples as unknown[] | undefined;
-      if (samples && samples.length < MAX_SAMPLES) {
-        const sample = cleanSamples([sampleOf(ctx)])?.[0];
-        const key = JSON.stringify(sample);
-        if (sample && !samples.some((s) => JSON.stringify(s) === key)) samples.push(sample);
+      if ((lvl === 'error' || lvl === 'warn') && (samples?.length ?? 0) < MAX_SAMPLES) {
+        const merged = mergeSamples(samples, samplesOf(ctx));
+        if (merged) group.entry.context = { ...group.entry.context, samples: merged };
       }
       return;
     }
@@ -536,8 +565,10 @@ export function createDiagnostics(options: DiagnosticsOptions = {}) {
     }
     const entry: DiagnosticsEntryInput = { ts, level: lvl, area, event: truncate(event, 64), message: redactText(message) };
     const clean = sanitizeContext(ctx);
-    const seed = lvl === 'error' || lvl === 'warn' ? cleanSamples([sampleOf(ctx)]) : undefined;
-    if (seed && !clean.samples) clean.samples = seed;
+    if (lvl === 'error' || lvl === 'warn') {
+      const seed = mergeSamples(undefined, samplesOf(ctx));
+      if (seed) clean.samples = seed;
+    }
     if (Object.keys(clean).length) entry.context = clean;
     if (error !== undefined) entry.error = describeError(error, status);
     const traceId = extra.traceId ?? traceIdOf(error);
@@ -545,8 +576,11 @@ export function createDiagnostics(options: DiagnosticsOptions = {}) {
     if (extra.runId) entry.runId = extra.runId;
     if (extra.key || runMarker) entry.key = true;
     if (extra.crash) entry.crash = true;
-    if (lvl === 'error' && crumbs.length) entry.breadcrumbs = crumbs.slice(-BREADCRUMBS_ATTACHED);
-    pending.set(fp, { entry, count: 1, lastTs: ts });
+    const nth = extra.runId ? (inRun.get(extra.runId) ?? 0) + 1 : 0;
+    if (extra.runId) inRun.set(extra.runId, nth);
+    if (lvl === 'error' && crumbs.length && nth <= RUN_CRUMBS) entry.breadcrumbs = crumbs.slice(-BREADCRUMBS_ATTACHED);
+    if (event === 'run.end' && extra.runId) inRun.delete(extra.runId);
+    pending.set(groupKey, { entry, count: 1, lastTs: ts });
     if (pending.size >= flushAt || extra.crash) void flush(Boolean(extra.crash));
     else schedule();
   }
@@ -568,7 +602,7 @@ export function createDiagnostics(options: DiagnosticsOptions = {}) {
     debug: at('debug'),
     /** A screen, a tap, a request: attached to the next error, never written by itself at Normal. */
     breadcrumb: safe((category: string, message: string, data?: Record<string, string | number | boolean>) => {
-      pushCrumb({ ts: now(), category: truncate(category, 32), message: truncate(redactText(message), 200), ...(data ? { data } : {}) });
+      pushCrumb({ ts: now(), category: truncate(category, 32), message: truncate(redactText(message), 200), ...(data ? { data: cleanCrumb(data) } : {}) });
     }, undefined),
     /** A sync, restore or migration: its entries carry `runId`, and it ends with a summary. */
     startRun: (area: DiagnosticsArea, message: string, context?: LogContext): Run => {
@@ -610,11 +644,35 @@ export function createDiagnostics(options: DiagnosticsOptions = {}) {
   return api;
 }
 
-function sampleOf(ctx: Record<string, unknown>): Record<string, unknown> | undefined {
-  // Only titles make a sample; the rest of the context is the same for the whole group.
-  const sample: Record<string, unknown> = {};
-  for (const k of ['media.id', 'media.title', 'item.url']) if (ctx[k] !== undefined) sample[k] = ctx[k];
-  return Object.keys(sample).length ? sample : undefined;
+/** Breadcrumb data of this module's callers: free keys, but never free text. */
+const cleanCrumb = (data: Record<string, string | number | boolean>): Record<string, string | number | boolean> =>
+  Object.fromEntries(Object.entries(data).map(([k, v]) => [k, isSensitiveName(k) ? '***' : typeof v === 'string' ? truncate(redactText(v), 120) : v]));
+
+/** The titles or items an entry is about: the samples it came with, and then itself. */
+function samplesOf(ctx: Record<string, unknown>): unknown[] {
+  const all = Array.isArray(ctx.samples) ? ctx.samples.slice(0, MAX_SAMPLES) : [];
+  if (SUBJECT_KEYS.some((k) => ctx[k] !== undefined)) {
+    all.push(Object.fromEntries([...SUBJECT_KEYS, 'step', 'reason'].filter((k) => ctx[k] !== undefined).map((k) => [k, ctx[k]])));
+  }
+  return all;
+}
+
+/** Up to `MAX_SAMPLES` different ones; undefined when there are none. */
+function mergeSamples(samples: unknown[] | undefined, more: unknown[]): unknown[] | undefined {
+  const out = samples ? [...samples] : [];
+  const seen = new Set(out.map((s) => JSON.stringify(s)));
+  let size = [...seen].reduce((n, s) => n + utf8Length(s), 0);
+  for (const raw of more) {
+    if (out.length >= MAX_SAMPLES) break;
+    const sample = cleanSamples([raw])?.[0];
+    if (!sample) continue;
+    const key = JSON.stringify(sample);
+    if (seen.has(key) || (out.length && size + utf8Length(key) > MAX_CONTEXT_BYTES)) continue;
+    seen.add(key);
+    size += utf8Length(key);
+    out.push(sample);
+  }
+  return out.length ? out : undefined;
 }
 
 export type Diagnostics = ReturnType<typeof createDiagnostics>;

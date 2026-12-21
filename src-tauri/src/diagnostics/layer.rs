@@ -20,8 +20,8 @@ use tracing_subscriber::layer::Context;
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::Layer;
 
-use super::redact::{self, MAX_CHAIN, MAX_STACK};
-use super::store::{clean_code, Entry, ErrorInfo, Level, AREAS};
+use super::redact::{self, MAX_CHAIN};
+use super::store::{clean_code, Entry, ErrorInfo, Level, Now, AREAS};
 
 /// Fields collected from an event or a span.
 #[derive(Default, Clone)]
@@ -31,6 +31,8 @@ pub struct Fields {
     pub event: Option<String>,
     pub error_kind: Option<String>,
     pub error: Option<(String, Vec<String>)>,
+    /// `error.stack`: a stack, or the last lines another process wrote.
+    pub stack: Option<String>,
     pub key: bool,
     pub run_id: Option<String>,
     pub trace_id: Option<String>,
@@ -51,12 +53,13 @@ impl Fields {
             "run.id" => self.run_id = Some(redact::truncate(&text(), 64)),
             "trace.id" => self.trace_id = Some(redact::truncate(&text(), 64)).filter(|t| !t.is_empty()),
             "error.kind" => self.error_kind = Some(text()),
+            "error.stack" => self.stack = Some(redact::redact_stack(&text())).filter(|s| !s.is_empty()),
             "error" | "error.message" => {
                 if self.error.is_none() {
                     self.error = Some((text(), Vec::new()));
                 }
             }
-            "stats" => {
+            "stats" | "samples" => {
                 let value = match value {
                     Value::String(s) => serde_json::from_str(&s).unwrap_or(Value::Null),
                     other => other,
@@ -213,13 +216,13 @@ where
         if let Some((text, chain)) = fields.error {
             let status = entry.context.get("http.status_code").and_then(Value::as_u64).map(|s| s as u16);
             let kind = fields.error_kind.unwrap_or_else(|| redact::classify_error(&text, status).to_owned());
-            entry.error = Some(ErrorInfo { kind, message: redact::redact_text(&text), chain, stack: None });
+            entry.error = Some(ErrorInfo { kind, message: redact::redact_text(&text), chain, stack: fields.stack });
         } else if level <= Level::Warn {
             let status = entry.context.get("http.status_code").and_then(Value::as_u64).map(|s| s as u16);
             let kind = fields.error_kind.unwrap_or_else(|| redact::classify_error(&message, status).to_owned());
-            entry.error = Some(ErrorInfo { kind, message: entry.message.clone(), chain: Vec::new(), stack: None });
+            entry.error = Some(ErrorInfo { kind, message: entry.message.clone(), chain: Vec::new(), stack: fields.stack });
         }
-        store.record(entry, crate::models::now_ms());
+        store.record(entry, Now::now());
     }
 }
 
@@ -235,7 +238,7 @@ pub fn install_panic_hook() {
             .unwrap_or_else(|| "panic".to_owned());
         let location = info.location().map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()));
         if let Some(store) = super::store() {
-            store.record_crash(panic_entry(&message, location), crate::models::now_ms());
+            store.record_crash(panic_entry(&message, location), Now::now());
         }
         previous(info);
     }));
@@ -243,6 +246,8 @@ pub fn install_panic_hook() {
 
 pub fn panic_entry(message: &str, location: Option<String>) -> Entry {
     let thread = std::thread::current().name().unwrap_or("unnamed").to_owned();
+    // The path of the source file is that of the machine that built the app.
+    let location = location.map(|l| redact::redact_text(&l));
     let backtrace = std::backtrace::Backtrace::force_capture().to_string();
     let mut entry = Entry::new(Level::Error, "app", "panic", &format!("Panic en el hilo «{thread}»: {message}"));
     entry.crash = true;
@@ -254,7 +259,7 @@ pub fn panic_entry(message: &str, location: Option<String>) -> Entry {
         kind: "panic".into(),
         message: redact::redact_text(message),
         chain: location.into_iter().collect(),
-        stack: Some(redact::truncate(&redact::redact_text(&redact::truncate(&backtrace, MAX_STACK * 4)), MAX_STACK)),
+        stack: Some(redact::redact_stack(&backtrace)),
     });
     if let Some(store) = super::store() {
         let crumbs = store.breadcrumbs();

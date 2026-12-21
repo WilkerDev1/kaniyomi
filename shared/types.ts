@@ -535,6 +535,10 @@ export interface DiagnosticsStatus {
   oldestTs: number | null;
   newestTs: number | null;
   sessionId: string;
+  /** Why the log cannot be written now (disk full, no permission); null when all is well. */
+  writeError: string | null;
+  /** Entries of this launch that were lost because of it. */
+  lostEntries: number;
 }
 
 export type DiagnosticsConfigPatch = Partial<Pick<DiagnosticsStatus, 'enabled' | 'level' | 'retentionDays'>>;
@@ -547,6 +551,10 @@ export interface DiagnosticsExportInput {
   settingsSummary: Record<string, unknown>;
   extensions: Array<{ id: string; name: string; pkg?: string; version?: string; lang?: string; type?: MediaType; enabled?: boolean; sources?: number; origin?: string }>;
   library: { manga: number; anime: number; categories: number; unknownSources: Record<string, number> };
+  /** State, latency, last error and pause of each source, as the renderer knows them. */
+  sourceHealth?: ExtensionHealth[];
+  /** Which halves are synced and when; never the account or the token. */
+  sync?: { auto: boolean; library: boolean; history: boolean; lastSyncAt: number | null };
 }
 
 export interface KaniyomiApi {

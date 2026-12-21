@@ -3,13 +3,13 @@
 //!
 //! ```text
 //!  tracing / log:: macros ─┐                       ┌─ every 1 s ─┐
-//!                          ├─ DiagLayer ─► Store ──┤             ├─► tracing-appender (non-blocking)
-//!  renderer (log_diagnostics) ┘   redact, group,   └─ flush_sync ┘    └─► logs/kaniyomi.<UTC hour>.ndjson
+//!                          ├─ DiagLayer ─► Store ──┤             ├─► logs/kaniyomi.<UTC hour>[.part].ndjson
+//!  renderer (log_diagnostics) ┘   redact, group,   └─ flush_sync ┘
 //!                                 rate-limit, cap
 //! ```
 //!
-//! * [`redact`]: allow-listed context, URL and text redaction, error kinds, fingerprints.
-//! * [`store`]: grouping window, token bucket per fingerprint, per-run cap, breadcrumbs,
+//! * [`redact`]: allow-listed context, error kinds, fingerprints; [`mask`] finds the secrets.
+//! * [`store`]: grouping window, token bucket per group, per-run cap, breadcrumbs, files,
 //!   retention (1 or 2 days) and a 20 MB cap.
 //! * [`layer`]: the `tracing` layer (span fields are inherited) and the panic hook.
 //! * [`export`]: the `kaniyomi-diagnostics` document, streamed from the files.
@@ -17,6 +17,7 @@
 
 pub mod export;
 pub mod layer;
+pub mod mask;
 pub mod redact;
 pub mod restore;
 pub mod store;
@@ -34,7 +35,7 @@ use tracing_subscriber::layer::{Context, Filter, SubscriberExt};
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::Layer;
 
-pub use store::{Config, Detail, Entry, ErrorInfo, Level, Store};
+pub use store::{Config, Detail, Entry, ErrorInfo, Level, Now, Store};
 
 static STORE: OnceLock<Store> = OnceLock::new();
 
@@ -95,10 +96,10 @@ pub fn init() {
         loop {
             std::thread::sleep(Duration::from_secs(1));
             let Some(store) = store() else { continue };
-            store.tick(now());
+            store.tick(Now::now());
             ticks += 1;
             if ticks % 600 == 0 {
-                store.prune(now());
+                store.prune(Now::now());
             }
         }
     });
@@ -107,7 +108,7 @@ pub fn init() {
 /// Gives the log its folder (`<app data>/logs`). Logging works without it, in memory.
 pub fn attach(data_dir: &Path) {
     if let Some(store) = store() {
-        if let Err(e) = store.attach(&data_dir.join("logs"), now()) {
+        if let Err(e) = store.attach(&data_dir.join("logs"), Now::now()) {
             tracing::warn!(area = "app", event = "logs.unavailable", error = %e, "Diagnostic logs cannot be written");
         }
     }
@@ -116,14 +117,14 @@ pub fn attach(data_dir: &Path) {
 /// Everything pending on disk, and waits for it: exit, background, before an export.
 pub fn flush() {
     if let Some(store) = store() {
-        store.flush_sync(now());
+        store.flush_sync(Now::now());
     }
 }
 
 /// Exit: flushes and stops writing.
 pub fn shutdown() {
     if let Some(store) = store() {
-        store.close(now());
+        store.close(Now::now());
     }
 }
 
@@ -201,23 +202,30 @@ fn ui_entry(raw: UiEntry, received: i64) -> Option<Entry> {
             kind,
             message,
             chain: error.chain.iter().take(redact::MAX_CHAIN).map(|c| redact::redact_text(c)).collect(),
-            stack: error.stack.map(|s| redact::truncate(&redact::redact_text(&s), redact::MAX_STACK)),
+            stack: error.stack.map(|s| redact::redact_stack(&s)),
         });
     }
     Some(entry)
 }
 
 /// `log_diagnostics`: entries from the renderer. `flush` when the app goes to the background.
-pub fn record_ui(entries: Vec<UiEntry>, flush_now: bool) {
+///
+/// Each one is read by itself: a malformed entry is counted, and the others stay.
+pub fn record_ui(entries: Vec<Value>, flush_now: bool) {
     let Some(store) = store() else { return };
-    let received = now();
+    let at = Now::now();
+    let mut refused = entries.len().saturating_sub(UI_BATCH_MAX);
     for raw in entries.into_iter().take(UI_BATCH_MAX) {
-        if let Some(entry) = ui_entry(raw, received) {
-            store.record(entry, received);
+        match serde_json::from_value::<UiEntry>(raw).ok().and_then(|raw| ui_entry(raw, at.wall)) {
+            Some(entry) => store.record(entry, at),
+            None => refused += 1,
         }
     }
+    if refused > 0 {
+        tracing::warn!(area = "ui", event = "logs.renderer_refused", count = refused as u64, "Entradas de la interfaz que no se pudieron leer");
+    }
     if flush_now {
-        store.flush_sync(now());
+        store.flush_sync(Now::now());
     }
 }
 
@@ -236,6 +244,10 @@ pub struct Status {
     pub oldest_ts: Option<i64>,
     pub newest_ts: Option<i64>,
     pub session_id: String,
+    /// Why the log cannot be written now (disk full, no permission); `null` when all is well.
+    pub write_error: Option<String>,
+    /// Entries of this launch that were lost because of it.
+    pub lost_entries: u64,
 }
 
 fn first_ts(line: &[u8]) -> Option<i64> {
@@ -255,9 +267,12 @@ pub fn status() -> Status {
             oldest_ts: None,
             newest_ts: None,
             session_id: String::new(),
+            write_error: None,
+            lost_entries: 0,
         };
     };
-    store.tick(now());
+    store.tick(Now::now());
+    let health = store.health();
     let config = store.config();
     let files = store.dir().map(|d| store::log_files(&d)).unwrap_or_default();
     let mut entries = 0;
@@ -288,6 +303,8 @@ pub fn status() -> Status {
         oldest_ts: oldest,
         newest_ts: newest,
         session_id: store.session_id.clone(),
+        write_error: health.error,
+        lost_entries: health.lost,
     }
 }
 
@@ -309,14 +326,14 @@ pub fn set_config(patch: ConfigPatch) -> Result<Status, String> {
     };
     store.set_config(next).map_err(|e| format!("Could not save the log settings: {e}"))?;
     if next.retention_days < current.retention_days {
-        store.prune(now());
+        store.prune(Now::now());
     }
     Ok(status())
 }
 
 pub fn clear() -> Result<Status, String> {
     let store = store().ok_or("Diagnostic logs are not running")?;
-    store.clear(now()).map_err(|e| format!("Could not delete the logs: {e}"))?;
+    store.clear(Now::now()).map_err(|e| format!("Could not delete the logs: {e}"))?;
     Ok(status())
 }
 
@@ -346,12 +363,11 @@ mod tests {
         });
         log::warn!("[ext-host] the extension host stopped");
         record_ui(
-            vec![serde_json::from_value(serde_json::json!({
+            vec![serde_json::json!(["not an entry"]), serde_json::json!({
                 "level": "error", "area": "sync", "event": "sync.entry_failed", "message": "HTTP 500",
                 "context": { "media.id": "m1", "cookie": "x" }, "count": 7, "traceId": "t-ui",
                 "error": { "kind": "http.5xx", "message": "HTTP 500 Authorization: Bearer abcdefghijk" }
-            }))
-            .unwrap()],
+            })],
             false,
         );
         let _ = std::panic::catch_unwind(|| panic!("diag-smoke-panic"));
@@ -376,6 +392,9 @@ mod tests {
         assert_eq!(ui["error"]["kind"], "http.5xx");
         assert!(ui["context"].get("cookie").is_none());
         assert!(!ui.to_string().contains("abcdefghijk"));
+
+        // R1: one malformed entry does not take the batch with it.
+        assert_eq!(got.iter().find(|l| l["event"] == "logs.renderer_refused").expect("refused")["context"]["count"], 1);
 
         let panic = got.iter().find(|l| l["event"] == "panic").expect("panic entry");
         assert!(panic["message"].as_str().unwrap().contains("diag-smoke-panic"));

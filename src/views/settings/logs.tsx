@@ -75,6 +75,10 @@ function useDialog() {
   return [open, setOpen] as const;
 }
 
+/** Why nothing is being saved, without the technical text of the system. */
+export const writeProblem = (error: string): string =>
+  /no space|disk full|not enough space|os error (?:28|112)/i.test(error) ? 'No se están guardando: no queda espacio en el dispositivo' : 'No se están guardando: no se puede escribir en su carpeta';
+
 function EnabledRow({ ctx }: { ctx: SettingsCtx }) {
   const s = useStatus();
   const failed = useUnknown();
@@ -105,7 +109,7 @@ function EnabledRow({ ctx }: { ctx: SettingsCtx }) {
   return (
     <SwitchRow
       title={ENABLED.title}
-      subtitle={enabled ? ENABLED.subtitle : 'Solo se guardan los cierres inesperados'}
+      subtitle={s?.writeError ? writeProblem(s.writeError) : enabled ? ENABLED.subtitle : 'Solo se guardan los cierres inesperados'}
       checked={enabled}
       disabled={!s}
       onChange={(v) => void change(ctx, { enabled: v })}

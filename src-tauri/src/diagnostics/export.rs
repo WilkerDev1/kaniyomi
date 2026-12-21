@@ -2,7 +2,9 @@
 //!
 //! ```json
 //! { "format": "kaniyomi-diagnostics", "version": 1, "exportedAt": 0,
-//!   "app": { "version", "platform", "os", "arch", "webview", "sessionId" },
+//!   "app": { "version", "platform", "os", "arch", "device", "webview", "sessionId" },
+//!   "log": { "writeError", "lostEntries" }, "disk": { "availableBytes", "totalBytes" },
+//!   "player": {}, "hostCooldowns": [], "sourceHealth": [], "sync": {},
 //!   "settingsSummary": {}, "extensions": [], "library": {},
 //!   "summary": { "entries", "occurrences", "range", "byLevel", "byArea", "topEvents",
 //!                "topFailingSources", "topErrorsByFingerprint", "runs", "invalidLines" },
@@ -13,7 +15,7 @@
 //! Entries are read twice from the files, never held together in memory: once for the summary,
 //! once to copy the lines as they are (they were redacted when written).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 
@@ -21,6 +23,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use super::redact;
+use super::store::Health;
 
 pub const FORMAT: &str = "kaniyomi-diagnostics";
 pub const VERSION: u32 = 1;
@@ -39,8 +42,13 @@ pub struct ExportInput {
     pub settings_summary: Value,
     pub extensions: Vec<Value>,
     pub library: Value,
+    /// What the renderer knows about each source: state, latency, last error, pause.
+    pub source_health: Vec<Value>,
+    /// Which halves are synced and when; never the account or the token.
+    pub sync: Value,
 }
 
+#[derive(Default)]
 pub struct ExportMeta {
     pub app_version: String,
     pub session_id: String,
@@ -49,14 +57,29 @@ pub struct ExportMeta {
     pub arch: String,
     pub now: i64,
     pub native_log: Option<Vec<String>>,
+    /// Android: manufacturer and model.
+    pub device: Option<String>,
+    /// Available and total bytes where the app keeps its data.
+    pub disk: Option<(u64, u64)>,
+    /// `NativePlayerCapabilities`.
+    pub player: Value,
+    /// Paused hosts, as `HostCooldown`.
+    pub host_cooldowns: Vec<Value>,
+    pub health: Health,
 }
 
 fn lines(files: &[PathBuf], mut each: impl FnMut(&str)) {
     for path in files {
         let Ok(file) = std::fs::File::open(path) else { continue };
-        for line in BufReader::new(file).lines().map_while(Result::ok) {
-            if !line.trim().is_empty() {
-                each(&line);
+        let mut reader = BufReader::new(file);
+        let mut raw = Vec::new();
+        // By bytes: one that is not UTF-8 costs its line, not the rest of the file.
+        while reader.read_until(b'\n', &mut raw).is_ok_and(|n| n > 0) {
+            let line = String::from_utf8_lossy(&raw).into_owned();
+            raw.clear();
+            let line = line.trim();
+            if !line.is_empty() {
+                each(line);
             }
         }
     }
@@ -84,6 +107,9 @@ struct ErrorGroup {
     kind: String,
     message: String,
     sample: Option<Value>,
+    /// Launches and runs it appeared in: something that comes back is not a bad moment of a server.
+    sessions: HashSet<String>,
+    runs: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -145,7 +171,15 @@ impl Summary {
                     kind: v.pointer("/error/kind").and_then(Value::as_str).unwrap_or_default().to_owned(),
                     message: text(&v, "message"),
                     sample: keep_sample.then(|| v.clone()),
+                    sessions: HashSet::new(),
+                    runs: HashSet::new(),
                 });
+                if keep_sample || group.sample.is_some() {
+                    group.sessions.insert(text(&v, "sessionId"));
+                    if let Some(run) = v.get("runId").and_then(Value::as_str) {
+                        group.runs.insert(run.to_owned());
+                    }
+                }
                 group.count += count;
                 group.first_ts = group.first_ts.min(v.get("firstTs").and_then(Value::as_i64).unwrap_or(ts));
                 group.last_ts = group.last_ts.max(last);
@@ -203,6 +237,8 @@ impl Summary {
             "topErrorsByFingerprint": errors.into_iter().take(TOP_ERRORS).map(|(fp, g)| json!({
                 "fingerprint": fp,
                 "count": g.count,
+                "sessions": g.sessions.len(),
+                "runs": g.runs.len(),
                 "firstTs": g.first_ts,
                 "lastTs": g.last_ts,
                 "level": g.level,
@@ -234,7 +270,7 @@ fn sanitize_settings(value: &Value, depth: usize, budget: &mut usize) -> Option<
         }
         Value::Object(map) if depth < 3 => Some(Value::Object(
             map.iter()
-                .filter(|(k, _)| !redact::is_sensitive_param(k) && !k.to_ascii_lowercase().contains("pin"))
+                .filter(|(k, _)| !redact::is_sensitive_name(k))
                 .filter_map(|(k, v)| sanitize_settings(v, depth + 1, budget).map(|v| (redact::truncate(k, 64), v)))
                 .collect(),
         )),
@@ -243,10 +279,15 @@ fn sanitize_settings(value: &Value, depth: usize, budget: &mut usize) -> Option<
 }
 
 const EXTENSION_KEYS: &[&str] = &["id", "name", "pkg", "version", "lang", "type", "enabled", "sources", "origin", "nsfw"];
+const HEALTH_KEYS: &[&str] =
+    &["id", "status", "latencyMs", "httpStatus", "message", "checkedAt", "cooldownUntil", "cooldownReason", "host", "source"];
+const COOLDOWN_KEYS: &[&str] = &["host", "until", "reason", "strikes", "httpStatus", "message"];
+const PLAYER_KEYS: &[&str] = &["available", "backend", "version"];
 
-fn sanitize_extension(value: &Value) -> Option<Value> {
+/// The given fields of an object, redacted. Nested values are dropped.
+fn pick(value: &Value, keys: &[&str]) -> Option<Value> {
     let map = value.as_object()?;
-    let kept: Map<String, Value> = EXTENSION_KEYS
+    let kept: Map<String, Value> = keys
         .iter()
         .filter_map(|k| {
             let v = map.get(*k)?;
@@ -303,13 +344,21 @@ pub fn build_json(files: &[PathBuf], meta: &ExportMeta, input: &ExportInput) -> 
             "platform": meta.platform,
             "os": meta.os,
             "arch": meta.arch,
+            "device": meta.device.as_deref().map(|d| redact::truncate(&redact::redact_text(d), 120)),
             "webview": webview,
             "sessionId": meta.session_id,
         }),
     );
+    push_json(&mut out, "log", &json!({ "writeError": meta.health.error, "lostEntries": meta.health.lost }));
+    push_json(&mut out, "disk", &meta.disk.map_or(Value::Null, |(available, total)| json!({ "availableBytes": available, "totalBytes": total })));
+    push_json(&mut out, "player", &pick(&meta.player, PLAYER_KEYS).unwrap_or(Value::Null));
+    let list = |items: &[Value], keys: &[&str]| Value::Array(items.iter().take(1_000).filter_map(|v| pick(v, keys)).collect());
+    push_json(&mut out, "hostCooldowns", &list(&meta.host_cooldowns, COOLDOWN_KEYS));
+    push_json(&mut out, "sourceHealth", &list(&input.source_health, HEALTH_KEYS));
+    push_json(&mut out, "sync", &sanitize_settings(&input.sync, 0, &mut 50).unwrap_or(Value::Null));
     let mut budget = 300;
     push_json(&mut out, "settingsSummary", &sanitize_settings(&input.settings_summary, 0, &mut budget).unwrap_or(json!({})));
-    let extensions: Vec<Value> = input.extensions.iter().take(1_000).filter_map(sanitize_extension).collect();
+    let extensions: Vec<Value> = input.extensions.iter().take(1_000).filter_map(|e| pick(e, EXTENSION_KEYS)).collect();
     push_json(&mut out, "extensions", &Value::Array(extensions));
     push_json(&mut out, "library", &sanitize_library(&input.library));
     push_json(&mut out, "summary", &summary.into_value());
@@ -375,9 +424,11 @@ mod tests {
 
         let input = ExportInput {
             webview: Some("Mozilla/5.0 (X11; Linux x86_64)".into()),
-            settings_summary: json!({ "nsfw": false, "languages": ["es"], "syncToken": "secret", "server": "https://u:p@h.com/x?key=1", "appLockPin": "1234" }),
+            settings_summary: json!({ "nsfw": false, "languages": ["es"], "syncToken": "secret", "syncSignedIn": true, "spinner": 1, "server": "https://u:p@h.com/x?key=1", "appLockPin": "1234" }),
             extensions: vec![json!({ "name": "MangaDex", "pkg": "eu.kanade", "version": "1.4.2", "lang": "es", "type": "manga", "enabled": true, "sources": 2, "code": "…" })],
             library: json!({ "manga": 10, "anime": 2, "categories": 3, "unknownSources": { "backup:1": 4 } }),
+            source_health: vec![json!({ "id": "dead-ext", "status": "offline", "message": "HTTP 500 https://a.com/?token=t", "extra": {} })],
+            sync: json!({ "auto": true, "library": true, "history": false, "lastSyncAt": 7, "suwayomiToken": "secret" }),
             ..Default::default()
         };
         let meta = ExportMeta {
@@ -387,13 +438,27 @@ mod tests {
             os: "linux".into(),
             arch: "x86_64".into(),
             now: T0 + 70_000,
-            native_log: None,
+            native_log: Some(vec!["D/x: {\"Cookie\":\"a=1; b=2\"}".into(), "open /home/ana/x".into()]),
+            device: Some("Google Pixel 8".into()),
+            disk: Some((5, 10)),
+            player: json!({ "available": true, "backend": "mpv", "version": "0.39" }),
+            host_cooldowns: vec![json!({ "host": "a.com", "until": 9, "reason": "blocked", "secret": 1 })],
+            health: Health { error: Some("disk full".into()), lost: 4 },
         };
         let doc: Value = serde_json::from_slice(&build_json(&files, &meta, &input)).unwrap();
         assert_eq!(doc["format"], FORMAT);
         assert_eq!(doc["version"], 1);
         assert_eq!(doc["app"]["version"], "0.4.2");
-        assert_eq!(doc["settingsSummary"], json!({ "nsfw": false, "languages": ["es"], "server": "https://h.com/x" }));
+        assert_eq!(doc["settingsSummary"], json!({ "nsfw": false, "languages": ["es"], "syncSignedIn": true, "spinner": 1, "server": "https://***@h.com/x?key=***" }));
+        assert_eq!(doc["app"]["device"], "Google Pixel 8");
+        assert_eq!(doc["disk"], json!({ "availableBytes": 5, "totalBytes": 10 }));
+        assert_eq!(doc["player"], json!({ "available": true, "backend": "mpv", "version": "0.39" }));
+        assert_eq!(doc["hostCooldowns"], json!([{ "host": "a.com", "until": 9, "reason": "blocked" }]));
+        assert_eq!(doc["sourceHealth"], json!([{ "id": "dead-ext", "status": "offline", "message": "HTTP 500 https://a.com/?token=***" }]));
+        assert_eq!(doc["sync"], json!({ "auto": true, "library": true, "history": false, "lastSyncAt": 7 }));
+        assert_eq!(doc["log"], json!({ "writeError": "disk full", "lostEntries": 4 }));
+        // L3: logcat goes through the same redaction.
+        assert_eq!(doc["nativeLog"], json!(["D/x: {\"Cookie\":\"***\"}", "open ~/x"]));
         assert_eq!(doc["extensions"][0], json!({ "name": "MangaDex", "pkg": "eu.kanade", "version": "1.4.2", "lang": "es", "type": "manga", "enabled": true, "sources": 2 }));
         assert_eq!(doc["library"]["unknownSources"]["backup:1"], 4);
         let summary = &doc["summary"];
@@ -405,6 +470,7 @@ mod tests {
         assert_eq!(summary["topFailingSources"][0], json!({ "sourceId": "dead-ext", "name": "Dead", "count": 3 }));
         let top = &summary["topErrorsByFingerprint"][0];
         assert_eq!(top["count"], 3);
+        assert_eq!((&top["runs"], &top["sessions"]), (&json!(1), &json!(1)));
         assert_eq!(top["firstTs"], T0);
         assert_eq!(top["lastTs"], T0 + 2);
         assert_eq!(top["sample"]["context"]["source.id"], "dead-ext");
@@ -414,5 +480,21 @@ mod tests {
         assert!(!serde_json::to_string(&doc).unwrap().contains("token=t"));
         // The raw format is the lines themselves.
         assert_eq!(String::from_utf8(build_ndjson(&files)).unwrap().lines().count(), 4);
+    }
+
+    /// M1: a byte that is not UTF-8 used to hide the rest of the file.
+    #[test]
+    fn an_invalid_byte_costs_one_line_at_most() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kaniyomi.2026-12-20-14.ndjson");
+        let mut raw = br#"{"ts":1,"level":"warn","area":"app","event":"a","message":"x"}"#.to_vec();
+        raw.extend_from_slice(b"\n{\"ts\":2,\"message\":\"\xff\xfe\n");
+        raw.extend_from_slice(br#"{"ts":3,"level":"warn","area":"app","event":"b","message":"y"}"#);
+        std::fs::write(&path, raw).unwrap();
+        let files = [path];
+        let doc: Value = serde_json::from_slice(&build_json(&files, &ExportMeta::default(), &ExportInput::default())).unwrap();
+        assert_eq!(doc["entries"].as_array().unwrap().len(), 2);
+        assert_eq!(doc["summary"]["invalidLines"], 1);
+        assert_eq!(build_ndjson(&files).iter().filter(|b| **b == b'\n').count(), 2);
     }
 }

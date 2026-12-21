@@ -20,7 +20,7 @@ export function createMockDiagnostics(appVersion: string): DiagnosticsApi {
     entries.push({
       ...rest,
       ...(context && Object.keys(context).length ? { context } : { context: undefined }),
-      fingerprint: fingerprint(e.area, e.event, e.error?.kind ?? '', e.error?.message ?? e.message, String(context?.['source.id'] ?? '')),
+      fingerprint: fingerprint(e.area, e.event, e.error?.kind ?? '', e.error?.message ?? e.message, context ?? {}),
       origin,
       appVersion,
       sessionId,
@@ -48,6 +48,8 @@ export function createMockDiagnostics(appVersion: string): DiagnosticsApi {
     oldestTs: entries.length ? Math.min(...entries.map((e) => e.ts)) : null,
     newestTs: entries.length ? Math.max(...entries.map((e) => e.lastTs ?? e.ts)) : null,
     sessionId,
+    writeError: null,
+    lostEntries: 0,
   });
   const prune = () => {
     const from = Date.now() - config.retentionDays * 24 * HOUR;
@@ -95,7 +97,13 @@ export function createMockDiagnostics(appVersion: string): DiagnosticsApi {
         format: 'kaniyomi-diagnostics',
         version: 1,
         exportedAt: Date.now(),
-        app: { version: appVersion, platform: 'web', os: 'web', arch: 'web', webview: input.webview ?? null, sessionId },
+        app: { version: appVersion, platform: 'web', os: 'web', arch: 'web', device: null, webview: input.webview ?? null, sessionId },
+        log: { writeError: null, lostEntries: 0 },
+        disk: null,
+        player: { available: false, backend: 'webview' },
+        hostCooldowns: [],
+        sourceHealth: input.sourceHealth ?? [],
+        sync: input.sync ?? null,
         settingsSummary: input.settingsSummary,
         extensions: input.extensions,
         library: input.library,

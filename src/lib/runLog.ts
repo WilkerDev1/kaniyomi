@@ -1,9 +1,10 @@
 /**
- * Diagnostic log of one sync or restore: every row this device refused (which title, which source
+ * Diagnostic log of one sync, restore, backup…: every row this device refused (which title, which source
  * and why) without stopping the rest, and the totals at the end, by step, kind and source.
  */
 import { sourceContext } from './api';
 import { classifyError, log, type LogContext, type Run } from './diagnostics';
+import type { DiagnosticsArea } from '@shared/types';
 import type { SyncInterventionItem, SyncReconcileResult } from './syncResolver';
 
 /** What failed. Without `sourceId`, it is read from `mediaId` (`${sourceId}::${url}`). */
@@ -27,7 +28,7 @@ export const statusOf = (err: unknown): number | undefined => {
   return typeof status === 'number' ? status : undefined;
 };
 
-export function startRunLog(area: 'sync' | 'restore', message: string, context?: LogContext) {
+export function startRunLog(area: DiagnosticsArea, message: string, context?: LogContext) {
   const run: Run = log.startRun(area, message, context);
   const startedAt = Date.now();
   const byStep: Record<string, number> = {};
