@@ -29,7 +29,7 @@ import { DownloadsView } from '@/views/DownloadsView';
 import { CategoriesView } from '@/views/CategoriesView';
 import { StatisticsView } from '@/views/StatisticsView';
 import { SettingsView } from '@/views/SettingsView';
-import { runFullSync, useSyncState } from '@/views/settings/sync';
+import { runFullSync, setToldOutdated, useSyncState } from '@/views/settings/sync';
 import { SocialView } from '@/views/SocialView';
 import { MoreMobileView, useMoreFlags, type MoreDestination } from '@/views/MoreMobileView';
 
@@ -352,17 +352,16 @@ function RecoveredNotice() {
   );
 }
 
-/** The sync server asks for a newer app. Said once per run, never over a chapter; Ajustes → Sincronización keeps saying it. */
+/** The sync server asks for a newer app. Said once per run, never over a chapter, nor when Ajustes → Sincronización is already saying it. */
 function OutdatedNotice({ hidden, onUpdate }: { hidden: boolean; onUpdate: () => void }) {
-  const { outdated } = useSyncState();
-  const [seen, setSeen] = useState(false);
+  const { outdated, toldOutdated } = useSyncState();
   return (
     <M3Snackbar
-      open={outdated && !seen && !hidden}
+      open={outdated && !toldOutdated && !hidden}
       message="Actualiza Kaniyomi para seguir sincronizando"
       duration={12_000}
       action={{ label: 'Actualizar', onClick: onUpdate }}
-      onClose={() => setSeen(true)}
+      onClose={setToldOutdated}
     />
   );
 }

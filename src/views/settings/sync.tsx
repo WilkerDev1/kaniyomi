@@ -4,7 +4,7 @@
  * what to sync, the round with the server (rules in `@/lib/syncResolver`) and the automatic sync
  * (`startAutoSync`, started by `SettingsView.tsx`).
  */
-import { useEffect, useState, useSyncExternalStore, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from 'react';
 import { CircleCheck, RefreshCw } from 'lucide-react';
 import type { AnimeBridgeStatus, ExtensionMeta, ExternalRepoExtension, LibraryEntry, ProgressEntry, SourceOrigin } from '@shared/types';
 import { clearSyncInterventions, openSyncInterventions, publishSyncInterventions, useSyncInterventions } from '@/components/SyncInterventionModal';
@@ -113,6 +113,8 @@ interface SyncState {
   syncError: string | null;
   /** The server no longer syncs with this version: nothing is lost, it goes on after updating. */
   outdated: boolean;
+  /** The user has been told, here or in the notice of `App`: once per run is enough. */
+  toldOutdated: boolean;
   /** What was decided without asking, newest first. */
   log: AutoResolution[];
 }
@@ -131,6 +133,7 @@ let state: SyncState = {
   lastSyncAt: 0,
   syncError: null,
   outdated: false,
+  toldOutdated: false,
   log: read<AutoResolution[]>(LOG_KEY) ?? [],
 };
 const listeners = new Set<() => void>();
@@ -145,6 +148,8 @@ const subscribe = (l: () => void) => {
 const getState = () => state;
 
 export const useSyncState = () => useSyncExternalStore(subscribe, getState, getState);
+
+export const setToldOutdated = (): void => void (state.toldOutdated || update({ toldOutdated: true }));
 
 function setSyncPrefs(patch: Partial<SyncPrefs>): void {
   const prefs = { ...state.prefs, ...patch };
@@ -962,20 +967,29 @@ export function useLastSync(): { lastSyncAt: number; lastError: string | null } 
 /** Signing out lives in «Mi perfil», one row above. */
 function SyncAction({ onUpdate }: { onUpdate: () => void }) {
   const { prefs, syncing, outcome, outdated } = useSyncState();
+  const box = useRef<HTMLDivElement>(null);
+  // Ajustes stays mounted behind the other screens: only once this is on view has it been read.
+  useEffect(() => {
+    if (!outdated || !box.current) return;
+    const seen = new IntersectionObserver((entries) => entries.some((e) => e.isIntersecting) && setToldOutdated());
+    seen.observe(box.current);
+    return () => seen.disconnect();
+  }, [outdated]);
   const nothing = !prefs.library && !prefs.history;
   const { lastSyncAt: last } = useLastSync();
   const when = last ? `Última sincronización: ${formatRelative(last)}` : 'Todavía no has sincronizado este dispositivo';
 
   return (
-    <div className="flex flex-col gap-2 px-4 py-2 sm:flex-row sm:items-center sm:gap-4">
-      <M3Button icon={syncing ? SpinningSync : RefreshCw} disabled={nothing || syncing} aria-busy={syncing} onClick={() => void runFullSync()} className="w-full sm:w-auto">
-        Sincronizar ahora
-      </M3Button>
-      {outdated && !syncing && (
-        <M3Button variant="tonal" onClick={onUpdate} className="w-full sm:w-auto">
+    <div ref={box} className="flex flex-col gap-2 px-4 py-2 sm:flex-row sm:items-center sm:gap-4">
+      {/* Until then a sync only gets the same answer: it is still there, for after the server changes. */}
+      {outdated && (
+        <M3Button onClick={onUpdate} className="w-full sm:w-auto">
           Actualizar
         </M3Button>
       )}
+      <M3Button variant={outdated ? 'outlined' : 'filled'} icon={syncing ? SpinningSync : RefreshCw} disabled={nothing || syncing} aria-busy={syncing} onClick={() => void runFullSync()} className="w-full sm:w-auto">
+        Sincronizar ahora
+      </M3Button>
       <p role="status" className={cn('min-w-0 text-[13px] leading-[18px] break-words', outcome?.ok === false && !outdated ? 'text-[var(--md-error)]' : 'text-[var(--md-on-surface-variant)]')}>
         {syncing
           ? 'Sincronizando…'
@@ -986,7 +1000,7 @@ function SyncAction({ onUpdate }: { onUpdate: () => void }) {
               : outcome
                 ? outcome.ok
                   ? `${when} · ${outcome.text}`
-                  : `No se pudo sincronizar: ${outcome.text}`
+                  : `No se pudo sincronizar. ${outcome.text}`
                 : when}
       </p>
     </div>
