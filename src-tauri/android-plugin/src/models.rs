@@ -159,6 +159,9 @@ pub struct ApkSourceMeta {
     /// cannot be used in [`ApkSourceCallRequest`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The exception behind `error`, for the log only.
+    #[serde(default, skip_serializing)]
+    pub error_stack: Option<String>,
 }
 
 /// Result of installing an extension. A failed install is an error, not `installed: false`.
@@ -298,6 +301,58 @@ pub struct HostCooldownInfo {
 pub(crate) struct HostCooldownList {
     #[serde(default)]
     pub cooldowns: Vec<HostCooldownInfo>,
+}
+
+/// How the app ended once, from `ActivityManager.getHistoricalProcessExitReasons`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessExit {
+    /// `crash`, `native-crash`, `anr`, `low-memory`, `signal`, `init-failure`, `excessive-resources`,
+    /// `dependency-died` or `other`.
+    pub reason: String,
+    /// Milliseconds since 1970.
+    pub at: i64,
+    /// The app was on screen, or playing or downloading something.
+    pub foreground: bool,
+    /// Exit code or signal.
+    pub status: i32,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Memory it was using.
+    #[serde(default)]
+    pub pss_kb: i64,
+    /// The main thread when it stopped answering, if Android kept it.
+    #[serde(default)]
+    pub trace: Option<String>,
+}
+
+/// Wrapper returned by Kotlin `processExits`.
+#[cfg(target_os = "android")]
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct ProcessExitList {
+    #[serde(default)]
+    pub exits: Vec<ProcessExit>,
+}
+
+/// The process that draws the page ended while the app lives on (`PageProcess.kt`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageDeath {
+    /// It failed. Otherwise Android ended it, to get its memory back.
+    pub crashed: bool,
+    pub foreground: bool,
+    /// Those in view within the last minutes, this one included.
+    pub deaths: u32,
+    /// What was done: `reopened`, `waiting` (until the app is in view), `stopped` (too many in a row)
+    /// or `nothing` (the app was being closed).
+    pub action: String,
+}
+
+/// Payload sent to Kotlin `watchPageProcess`.
+#[cfg(target_os = "android")]
+#[derive(Serialize)]
+pub(crate) struct WatchPageProcessRequest {
+    pub channel: tauri::ipc::Channel,
 }
 
 /// Payload sent to Kotlin `clearHostCooldown`.

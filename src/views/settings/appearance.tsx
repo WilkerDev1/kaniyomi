@@ -98,7 +98,7 @@ export const appearanceScreen: ScreenDef = {
           keywords: `color paleta ${THEMES.map((t) => t.label).join(' ')}`,
           render: () => <ThemePicker ctx={ctx} />,
         },
-        toggle(ctx, 'amoledBlack', 'Modo oscuro puro (AMOLED)', isDarkTheme(prefs) ? undefined : 'Se aplica cuando el tema es oscuro.', { keywords: 'negro puro' }),
+        toggle(ctx, 'amoledBlack', 'Modo oscuro puro (AMOLED)', isDarkTheme(prefs) ? undefined : 'Se aplica cuando el tema es oscuro', { keywords: 'negro puro' }),
       ]),
       group('Visualización', [
         choice(ctx, 'dateFormat', 'Formato de fecha', [
@@ -109,7 +109,7 @@ export const appearanceScreen: ScreenDef = {
         ]),
         toggle(ctx, 'relativeTimestamps', 'Marcas de tiempo relativas', `«Hoy» en vez de «${sample(prefs.dateFormat)}»`),
         toggle(ctx, 'showCoverBadges', 'Insignias de tipo y fuente en las portadas'),
-        toggle(ctx, 'reducedMotion', 'Reducir animaciones', 'Desactiva las transiciones de la interfaz.'),
+        toggle(ctx, 'reducedMotion', 'Reducir animaciones', 'Desactiva las transiciones de la interfaz'),
       ]),
     ];
   },

@@ -1,0 +1,11 @@
+# Read by cargo in every build started anywhere in the repository. It has to be here and not in `src-tauri`:
+# `tauri android build` compiles from there, but the Gradle step after it does so from this folder.
+[env]
+# wry writes `RustWebViewClient.kt` while it is compiled, into the Android project that is made anew by
+# each clean build (`src-tauri/gen/android`), and puts this inside the class. Without it Android closes
+# the app whenever it ends the process of the page. See `PageProcess.kt`.
+WRY_RUSTWEBVIEWCLIENT_CLASS_EXTENSION = """
+
+    override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean =
+        com.ishiroart.kaniyomi.installer.PageProcess.gone(view, detail)
+"""

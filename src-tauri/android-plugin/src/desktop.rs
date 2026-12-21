@@ -115,6 +115,16 @@ impl<R: Runtime> AndroidInstaller<R> {
         Ok(Vec::new())
     }
 
+    /// Graceful fallback: only Android keeps a record of them.
+    pub async fn process_exits(&self) -> crate::Result<Vec<ProcessExit>> {
+        Ok(Vec::new())
+    }
+
+    /// Graceful fallback: elsewhere the system answers for the page.
+    pub async fn watch_page_process(&self, _on_death: impl Fn(PageDeath) + Send + Sync + 'static) -> crate::Result<()> {
+        Ok(())
+    }
+
     /// Graceful fallback: no-op outside Android.
     pub async fn clear_host_cooldown(
         &self,

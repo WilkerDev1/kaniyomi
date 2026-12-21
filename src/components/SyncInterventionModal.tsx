@@ -8,17 +8,21 @@
 import { useEffect, useId, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { CircleAlert, CircleCheck, Copy, FolderSync, History, LoaderCircle, Puzzle } from 'lucide-react';
 import type { ApkExtensionInstallInput, ExtensionMeta } from '@shared/types';
-import { api, errorMessage, rawApi } from '@/lib/api';
+import { api, errorMessage, rawApi, sourceContext, syncAccount } from '@/lib/api';
 import { useApkInstallStage } from '@/lib/apkInstall';
 import { cn } from '@/lib/cn';
+import { log, type LogContext } from '@/lib/diagnostics';
 import { formatCount, formatRelative, formatTime } from '@/lib/format';
+import { DEFAULT_FLAGS, recordMigration } from '@/lib/migration';
 import {
   SYNC_STORAGE_KEYS,
   apkInstallInput,
   categoryName,
+  changeTurn,
+  forgetMigration,
   parseSourceId,
   planInterventionChoice,
-  queuePendingOp,
+  queuePendingOps,
   readAppliedLedger,
   readSyncStorage,
   recordAppliedProgress,
@@ -26,6 +30,7 @@ import {
   saveAppliedLedger,
   snoozeIntervention,
   writeSyncStorage,
+  type InterventionChoicePlan,
   type MissingExtensionIntervention,
   type SyncActionKind,
   type SyncInterventionAction,
@@ -197,8 +202,15 @@ async function install(item: MissingExtensionIntervention, action: SyncIntervent
   return `${item.extensionName} instalada. Su fuente aparecerá en unos segundos.`;
 }
 
+/** How far a choice got, for the log: one that stops halfway leaves this device between both answers. */
+interface ChoiceTrace {
+  step: string;
+  done?: number;
+  total?: number;
+}
+
 /** Writes a conflict or duplicate choice here and queues it for the server. */
-async function applyChoice(item: Exclude<SyncInterventionItem, MissingExtensionIntervention>, choice: SyncActionKind, account?: string): Promise<string> {
+export async function applyChoice(item: Exclude<SyncInterventionItem, MissingExtensionIntervention>, choice: SyncActionKind, account: string | undefined, trace: ChoiceTrace): Promise<string> {
   if (choice === 'keep-both') return 'Se conservan las dos';
   // rawApi: none of this is new reading, so trackers must not hear about it.
   const bridge = rawApi();
@@ -206,14 +218,31 @@ async function applyChoice(item: Exclude<SyncInterventionItem, MissingExtensionI
   let progress: SyncProgressEntry[] = [];
   let targetItems: Awaited<ReturnType<typeof bridge.getChaptersOrEpisodes>> = [];
   if (item.kind === 'duplicate-title') {
+    trace.step = 'read-progress';
     const [kept, dropped] = await Promise.all([bridge.getProgressForMedia(item.local.mediaId), bridge.getProgressForMedia(item.remote.mediaId)]);
     progress = [...kept, ...dropped];
     // Without the chapter list progress could not follow, so a source that fails stops the merge.
+    trace.step = 'chapters';
     if (dropped.length) targetItems = await api().getChaptersOrEpisodes(item.local.sourceId, item.local.url);
   }
+  trace.step = 'plan';
   const plan = planInterventionChoice(item, choice, now, { progress, targetItems });
+  // Not in the middle of what a sync or a migration is writing.
+  await changeTurn(async () => {
+    if (syncAccount() !== account) throw new Error('La sesión cambió mientras se aplicaba. No se cambió nada.');
+    await writeChoice(item, plan, account, now, trace);
+  });
 
+  if (item.kind === 'category-conflict') return `Queda en «${categoryLabel(plan.setCategory?.category ?? '')}»`;
+  if (item.kind === 'progress-conflict') return 'Avance guardado';
+  if (!plan.unmatched.length) return 'Obras combinadas';
+  return `Obras combinadas. ${plan.unmatched.length === 1 ? '1 avance sin equivalente sigue' : `${formatCount(plan.unmatched.length)} avances sin equivalente siguen`} en el historial.`;
+}
+
+async function writeChoice(item: Exclude<SyncInterventionItem, MissingExtensionIntervention>, plan: InterventionChoicePlan, account: string | undefined, now: number, trace: ChoiceTrace): Promise<void> {
+  const bridge = rawApi();
   if (plan.setCategory) {
+    trace.step = 'category';
     const { mediaId, category } = plan.setCategory;
     const name = categoryName(category);
     const known = await bridge.listCategories(item.type);
@@ -221,21 +250,40 @@ async function applyChoice(item: Exclude<SyncInterventionItem, MissingExtensionI
     await bridge.setLibraryCategory(mediaId, category);
   }
   const rows: Array<{ saved: SyncProgressEntry; original: SyncProgressEntry }> = [];
+  if (plan.saveProgress.length) Object.assign(trace, { step: 'progress', total: plan.saveProgress.length });
   for (const original of plan.saveProgress) {
+    trace.done = rows.length;
     const { updatedAt: _stamped, resetAt: _reset, deviceId: _device, ...entry } = original;
     rows.push({ saved: await bridge.saveProgress(entry), original });
   }
   if (rows.length) saveAppliedLedger(recordAppliedProgress(readAppliedLedger(), rows));
+  if (plan.removeFromLibrary.length) trace.step = 'library-remove';
   for (const mediaId of plan.removeFromLibrary) {
-    await bridge.removeFromLibrary(mediaId);
+    // Another device may be asked the same and keep the other one: with both records, one of them stays.
+    const target = item.kind === 'duplicate-title' && item.remote.mediaId === mediaId ? { ...item.local, id: item.local.mediaId } : null;
+    const record = target && recordMigration(account, { subject: { mediaId }, target }, DEFAULT_FLAGS, item.kind === 'duplicate-title' ? item.remote.category : undefined);
+    try {
+      await bridge.removeFromLibrary(mediaId);
+    } catch (err) {
+      if (record) forgetMigration(record.id);
+      throw err;
+    }
     recordTombstone(mediaId, account, now);
   }
-  plan.ops.forEach((op) => queuePendingOp({ ...op, account }));
+  queuePendingOps(plan.ops.map((op) => ({ ...op, account })));
+}
 
-  if (item.kind === 'category-conflict') return `Queda en «${categoryLabel(plan.setCategory?.category ?? '')}»`;
-  if (item.kind === 'progress-conflict') return 'Avance guardado';
-  if (!plan.unmatched.length) return 'Obras combinadas';
-  return `Obras combinadas. ${plan.unmatched.length === 1 ? '1 avance sin equivalente sigue' : `${formatCount(plan.unmatched.length)} avances sin equivalente siguen`} en el historial.`;
+/** The title and source an answer was about, never both versions of the data. */
+function choiceContext(item: SyncInterventionItem, action: SyncInterventionAction, { step, done, total }: ChoiceTrace): LogContext {
+  const about: LogContext =
+    item.kind === 'missing-extension'
+      ? { ...sourceContext(item.sourceId), 'source.name': item.extensionName, 'extension.pkg': action.pkg ?? item.pkg, count: item.mediaIds.length }
+      : item.kind === 'duplicate-title'
+        ? { ...sourceContext(item.local.sourceId), 'media.id': item.local.mediaId, reason: `se combinaba con ${item.remote.mediaId}` }
+        : item.kind === 'progress-conflict'
+          ? { 'media.id': item.mediaId, 'item.name': item.itemName, 'item.url': item.local.itemUrl }
+          : { 'media.id': item.mediaId };
+  return { 'intervention.kind': item.kind, op: action.kind, step, 'media.title': item.title, count: done, total, ...about };
 }
 
 async function run(item: SyncInterventionItem, action: SyncInterventionAction, props: SyncInterventionModalProps): Promise<void> {
@@ -246,12 +294,15 @@ async function run(item: SyncInterventionItem, action: SyncInterventionAction, p
     return;
   }
   setJob(item.id, { status: 'working', action: action.kind });
+  log.breadcrumb('user', `Conflicto de sincronización · ${item.kind} → ${action.kind}`);
+  const trace: ChoiceTrace = { step: item.kind === 'missing-extension' ? 'install' : 'start' };
   try {
-    const message = item.kind === 'missing-extension' ? await install(item, action, props) : await applyChoice(item, action.kind, props.account);
+    const message = item.kind === 'missing-extension' ? await install(item, action, props) : await applyChoice(item, action.kind, props.account, trace);
     setJob(item.id, { status: 'done', message });
     // Finished in the background: there is no checkmark left to show.
     if (!state.open) closeSyncInterventions();
   } catch (err) {
+    log.error('sync', 'sync.choice_failed', `No se pudo aplicar la elección (${item.kind}, ${trace.step})`, choiceContext(item, action, trace), err);
     setJob(item.id, { status: 'error', action: action.kind, message: errorMessage(err) });
     return;
   }
@@ -286,6 +337,7 @@ const ORIGIN: Record<MissingExtensionIntervention['origin'], string> = {
   android: 'Viene de un dispositivo Android',
   desktop: 'Viene de un dispositivo con Anime Bridge',
   suwayomi: 'Viene de un dispositivo con Suwayomi',
+  backup: 'Viene de una copia de seguridad',
   unknown: 'Viene de otro dispositivo',
 };
 
@@ -293,14 +345,19 @@ const categoryLabel = (name: string) => (categoryName(name) === 'Default' ? 'Por
 
 function usedBy(titles: readonly string[]): string {
   if (titles.length === 1) return `«${titles[0]}» usa esta extensión`;
-  const shown = titles.slice(0, 2).map((t) => `«${t}»`);
-  const rest = titles.length - shown.length;
-  return `${formatCount(titles.length)} títulos usan esta extensión: ${rest ? `${shown.join(', ')} y ${formatCount(rest)} más` : shown.join(' y ')}`;
+  return `${formatCount(titles.length)} títulos usan esta extensión: ${someOf(titles.map((t) => `«${t}»`))}`;
 }
 
-function describe(item: SyncInterventionItem): string {
+/** «A, B y 3 más». `unnamed`: how many others there are without a name to say. */
+function someOf(names: readonly string[], unnamed = 0): string {
+  const rest = Math.max(0, names.length - 2) + unnamed;
+  return rest > 0 ? `${names.slice(0, 2).join(', ')} y ${formatCount(rest)} más` : names.join(' y ');
+}
+
+export function describe(item: SyncInterventionItem): string {
   switch (item.kind) {
     case 'missing-extension':
+      if (item.sources) return `${formatCount(item.titles.length)} títulos de tu copia de seguridad las usan${item.sources.length ? `: ${someOf(item.sources, item.unnamed)}` : ''}.`;
       return `${usedBy(item.titles)}. ${ORIGIN[item.origin]}.`;
     case 'category-conflict':
       return 'La cambiaste de categoría en dos dispositivos.';
@@ -420,7 +477,7 @@ function InterventionRow({ item, job, ...props }: { item: SyncInterventionItem; 
   );
   return (
     <section aria-label={item.title} aria-busy={working}>
-      <M3ListItem icon={ICONS[item.kind]} title={item.kind === 'missing-extension' ? `Falta ${item.extensionName}` : item.title} subtitle={describe(item)} className="px-2" />
+      <M3ListItem icon={ICONS[item.kind]} title={item.kind === 'missing-extension' ? `${item.sources ? 'Faltan' : 'Falta'} ${item.extensionName}` : item.title} subtitle={describe(item)} className="px-2" />
       <div className="flex flex-col gap-3 px-6 pb-4">
         {choices && <Comparison label={describe(item)} choices={choices} value={picked} disabled={working} onChange={setPicked} />}
         {item.kind === 'missing-extension' && item.hint && <p className="text-body-medium text-md-on-surface-variant">{item.hint}</p>}

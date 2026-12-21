@@ -124,6 +124,25 @@ export interface ProgressEntry {
   headers?: Record<string, string>;
 }
 
+/** See `KaniyomiApi.carryProgress`. */
+export interface CarryProgressGuard {
+  /** When the migration was planned: rows changed after it are never touched. */
+  notAfter: number;
+  /** `updatedAt` of the progress carried; absent for a chapter inferred as read. */
+  sourceUpdatedAt?: number;
+  /**
+   * Date given to the row written: when the old title was really read, so History keeps it. Absent,
+   * zero or in the future: now. It plays no part in deciding whether to write.
+   */
+  at?: number;
+}
+
+export interface CarriedProgress {
+  written: boolean;
+  /** The row of the new title as it stands after the call. */
+  entry: ProgressEntry;
+}
+
 export interface ExternalRepoConfig {
   id: string;
   name: string;
@@ -275,6 +294,56 @@ export interface BackupRestoreSummary {
   progressCount: number;
   sourcesMapped: number;
   warnings: string[];
+  /** Titles of the backup that are damaged and were left out. */
+  skippedTitles: number;
+  /** Chapters, episodes, history rows and links to trackers left out of titles that were restored. */
+  skippedItems: number;
+  /** How many of `skippedItems` are chapters or episodes. */
+  skippedChapters: number;
+  /**
+   * Titles left out, then those that lost rows, one line each. The first 100. `source` is empty
+   * when the backup does not name it.
+   */
+  skipped: Array<{ title: string; source: string; reason: string }>;
+  /** Lines that do not fit in `skipped`. */
+  skippedUnlisted: number;
+  /** Repositories of extensions added. */
+  reposCount: number;
+  /** Media id of every title written, or already here and in the copy. */
+  restoredIds: string[];
+  /** Whether the library had nothing before starting. */
+  libraryWasEmpty: boolean;
+  /** Bookmarked chapters by title, those of the library first. The database has no place for them. */
+  bookmarks: Array<[mediaId: string, urls: string[]]>;
+  /** Links to AniList and MyAnimeList, with the fields of `TrackerBinding`. Nor for these. */
+  tracking: Array<{ localMediaId: string; provider: string; remoteId: number; type: MediaType; title: string; totalCount?: number; lastProgress: number; status?: string; score?: number }>;
+}
+
+/** An extension of this device that can serve the titles of a copy. */
+export interface InstalledSource {
+  type: MediaType;
+  /** Id of the Android source: 64 bits, so it is text. */
+  id: string;
+  /** The one Kaniyomi uses. */
+  sourceId: string;
+}
+
+/** How `saveProgress` treats the row that is already there. */
+export interface SaveProgressOptions {
+  /** When it was read; now if it is missing. A row of an older date than the stored one is ignored. */
+  updatedAt?: number;
+  /** Allows taking `completed` away. */
+  reset?: boolean;
+  /** A row of a copy: it joins the one that is here and never takes anything away (`joinProgress`). */
+  merge?: boolean;
+}
+
+export interface ProgressPage {
+  entries: ProgressEntry[];
+  /** `after` of the next page; null on the last one. */
+  next: number | null;
+  /** Rows of this page that are damaged in the database. */
+  unreadable: Array<{ mediaId: string; error: string }>;
 }
 
 export interface BackupCreateResult {
@@ -283,6 +352,8 @@ export interface BackupCreateResult {
   mangaCount: number;
   animeCount: number;
   categoriesCount: number;
+  /** Bookmarks that are not in the copy: their title is not known here. */
+  bookmarksLeftOut: number;
 }
 
 export interface DownloadTask {
@@ -331,6 +402,11 @@ export interface NativePlayRequest {
   preferredAudioLang?: string;
   preferredSubtitleLang?: string;
   playbackSpeed?: number;
+  /**
+   * Android may end the process of the page while the native player is open: then the core saves the
+   * progress in its place. Left out in incognito.
+   */
+  ifPageDies?: { entry: Omit<ProgressEntry, 'updatedAt' | 'position' | 'total' | 'completed'>; watchedPercent: number };
 }
 
 export interface NativePlayResult {
@@ -456,6 +532,95 @@ export interface SourcePreferenceChange {
   preferences: SourcePreference[];
 }
 
+/* ───────────── Diagnostic logs (Ajustes → Avanzado) ───────────── */
+
+export type DiagnosticsLevel = 'error' | 'warn' | 'info' | 'debug';
+export type DiagnosticsArea =
+  | 'sync'
+  | 'backup'
+  | 'restore'
+  | 'source'
+  | 'extension'
+  | 'download'
+  | 'reader'
+  | 'player'
+  | 'tracker'
+  | 'migration'
+  | 'network'
+  | 'ui'
+  | 'app';
+
+/** Something that happened before an error: a screen, a tap, a request. */
+export interface DiagnosticsCrumb {
+  ts: number;
+  category: string;
+  message: string;
+  data?: Record<string, string | number | boolean>;
+}
+
+/** One entry as the renderer sends it. The core redacts and checks it again. */
+export interface DiagnosticsEntryInput {
+  ts: number;
+  level: DiagnosticsLevel;
+  area: DiagnosticsArea;
+  /** Short stable code: `sync.entry_failed`, `source.details_failed`… */
+  event: string;
+  message: string;
+  /** Allow-listed keys only (`source.id`, `media.id`, `http.status_code`…): the rest is dropped. */
+  context?: Record<string, unknown>;
+  error?: { kind?: string; message: string; chain?: string[]; stack?: string };
+  runId?: string;
+  traceId?: string;
+  breadcrumbs?: DiagnosticsCrumb[];
+  /** Occurrences grouped in the renderer, and the last one. */
+  count?: number;
+  lastTs?: number;
+  /** Kept at the Normal level although it is `info`. */
+  key?: boolean;
+  /** Kept even with «Guardar registros» off. */
+  crash?: boolean;
+}
+
+export interface DiagnosticsStatus {
+  /** Off: only crashes are kept. */
+  enabled: boolean;
+  level: 'normal' | 'detailed';
+  retentionDays: 1 | 2;
+  bytes: number;
+  entries: number;
+  files: number;
+  oldestTs: number | null;
+  newestTs: number | null;
+  sessionId: string;
+  /** Why the log cannot be written now (disk full, no permission); null when all is well. */
+  writeError: string | null;
+  /** Entries of this launch that were lost because of it. */
+  lostEntries: number;
+}
+
+export type DiagnosticsConfigPatch = Partial<Pick<DiagnosticsStatus, 'enabled' | 'level' | 'retentionDays'>>;
+
+export interface DiagnosticsExportInput {
+  /** `json` (default): the `kaniyomi-diagnostics` document. `ndjson`: the raw lines. */
+  format?: 'json' | 'ndjson';
+  webview?: string;
+  /** Non-secret settings only. The core drops secret-looking keys again. */
+  settingsSummary: Record<string, unknown>;
+  extensions: Array<{ id: string; name: string; pkg?: string; version?: string; lang?: string; type?: MediaType; enabled?: boolean; sources?: number; origin?: string }>;
+  library: { manga: number; anime: number; categories: number; unknownSources: Record<string, number> };
+  /** State, latency, last error and pause of each source, as the renderer knows them. */
+  sourceHealth?: ExtensionHealth[];
+  /** Which halves are synced and when; never the account or the token. */
+  sync?: { auto: boolean; library: boolean; history: boolean; lastSyncAt: number | null };
+}
+
+/** A write to localStorage: `value` null for a removed key; `stamp` always grows. */
+export interface JournalEntry {
+  key: string;
+  value: string | null;
+  stamp: number;
+}
+
 export interface KaniyomiApi {
   // App & environment
   getAppInfo(): Promise<{
@@ -465,6 +630,8 @@ export interface KaniyomiApi {
     proxyBaseUrl: string;
     apkImageToken?: string;
     userExtensionsDir: string;
+    /** Android ended the process of the page before this one and the app opened it again. */
+    pageRecovered?: boolean;
   }>;
   getSettings(): Promise<AppSettings>;
   updateSettings(patch: Partial<AppSettings>): Promise<AppSettings>;
@@ -498,15 +665,36 @@ export interface KaniyomiApi {
 
   // Library & History & Progress & Categories
   getLibrary(): Promise<LibraryEntry[]>;
-  addToLibrary(item: MediaItem, category?: string): Promise<LibraryEntry>;
+  /** `addedAt`: date of a new row (a migrated title keeps the one of the title it replaces). `lastUpdatedAt`: the same, now if it is missing. */
+  addToLibrary(item: MediaItem, category?: string, addedAt?: number, lastUpdatedAt?: number): Promise<LibraryEntry>;
+  /** Names that restored backups gave the sources without an extension here: `backup:<id>` → name. */
+  getBackupSourceNames(): Promise<Record<string, string>>;
   removeFromLibrary(mediaId: string): Promise<void>;
   isInLibrary(mediaId: string): Promise<boolean>;
   setLibraryCategory(mediaId: string, category: string): Promise<LibraryEntry>;
-  getHistory(limit?: number): Promise<ProgressEntry[]>;
+  /**
+   * Latest entry of each title, newest first: up to 1,000 titles. To read everything: `getProgressPage`.
+   * `limit` counts only those of `type`, when given: ask for it whenever only one type is shown.
+   */
+  getHistory(limit?: number, type?: MediaType): Promise<ProgressEntry[]>;
+  /** Every progress row, in pages of up to 2,000 (1,000 by default). `after` is the `next` of the page before. */
+  getProgressPage(after?: number, limit?: number): Promise<ProgressPage>;
   getProgressForMedia(mediaId: string): Promise<ProgressEntry[]>;
   /** An item already `completed` stays so, even when saved as not completed. To undo it: `deleteHistoryEntry`. */
-  saveProgress(entry: Omit<ProgressEntry, 'updatedAt'>): Promise<ProgressEntry>;
+  saveProgress(entry: Omit<ProgressEntry, 'updatedAt'> & SaveProgressOptions): Promise<ProgressEntry>;
   deleteHistoryEntry(mediaId: string, itemUrl?: string): Promise<void>;
+  /**
+   * Migration: carries one progress row to the new title, deciding and writing atomically. It is
+   * written only if the new title has no row for that chapter, or has one that is not finished,
+   * was not changed after `guard.notAfter` (the plan) and is older than `guard.sourceUpdatedAt`
+   * (a finished chapter wins regardless of age). Without `sourceUpdatedAt` (inferred progress) an
+   * existing row is never touched. Returns the row as it now stands and whether this call wrote it.
+   */
+  carryProgress(entry: Omit<ProgressEntry, 'updatedAt'>, guard: CarryProgressGuard): Promise<CarriedProgress>;
+  /** Deletes one progress row only if it is still the one saved at `updatedAt`. True if it deleted it. */
+  deleteProgressIfUnchanged(mediaId: string, itemUrl: string, updatedAt: number): Promise<boolean>;
+  /** The same for many rows at once. Returns how many it deleted. */
+  deleteProgressRows(rows: ReadonlyArray<readonly [mediaId: string, itemUrl: string, updatedAt: number]>): Promise<number>;
   clearHistory(type?: MediaType): Promise<void>;
 
   // Categories (Anime & Manga)
@@ -517,8 +705,10 @@ export interface KaniyomiApi {
   reorderCategories(type: MediaType, orderedIds: number[]): Promise<CategoryEntry[]>;
 
   // Backups (Aniyomi & Mihon .tachibk / .proto.gz compatible)
-  restoreBackup(input: { dataBase64: string; fileName?: string }): Promise<BackupRestoreSummary>;
-  createBackup(): Promise<BackupCreateResult>;
+  /** `installedSources`: titles of a source that Kaniyomi does not have by itself go straight to its extension. */
+  restoreBackup(input: { dataBase64: string; fileName?: string; installedSources?: InstalledSource[] }): Promise<BackupRestoreSummary>;
+  /** `bookmarks`: chapters by media id (the renderer keeps them). */
+  createBackup(input?: { bookmarks?: Readonly<Record<string, readonly string[]>> }): Promise<BackupCreateResult>;
 
   // Offline Downloads & Storage
   listDownloads(): Promise<DownloadTask[]>;
@@ -535,7 +725,8 @@ export interface KaniyomiApi {
     headers?: Record<string, string>;
   }): Promise<DownloadTask>;
   cancelDownload(id: string): Promise<void>;
-  clearDownloads(status?: 'completed' | 'failed' | 'all'): Promise<void>;
+  /** With `mediaId`, only the downloads of that title; with `ids`, only those tasks (an empty list clears nothing). */
+  clearDownloads(status?: 'completed' | 'failed' | 'all', mediaId?: string, ids?: string[]): Promise<void>;
   getStorageStats(): Promise<StorageStats>;
   clearChapterCache(): Promise<{ freedBytes: number }>;
 
@@ -591,6 +782,22 @@ export interface KaniyomiApi {
     expectedSha256?: string;
     signature?: string;
   }): Promise<UpdateInstallResult>;
+
+  // Durable copy of localStorage, which the webview writes to disk late (`src/lib/storage.ts`)
+  journalWrite(entries: JournalEntry[]): Promise<void>;
+  /** What was written after `after`, oldest first. */
+  journalRead(after: number): Promise<JournalEntry[]>;
+
+  // Diagnostic logs: entries from the renderer, settings and the export (Ajustes → Avanzado)
+  /** `flush`: written to disk before it resolves (the app goes to the background). */
+  logDiagnostics(entries: DiagnosticsEntryInput[], flush?: boolean): Promise<void>;
+  getDiagnosticsStatus(): Promise<DiagnosticsStatus>;
+  setDiagnosticsConfig(patch: DiagnosticsConfigPatch): Promise<DiagnosticsStatus>;
+  /** The file's bytes (UTF-8 JSON or NDJSON). */
+  exportDiagnostics(input: DiagnosticsExportInput): Promise<ArrayBuffer>;
+  /** Android: writes the export and opens the share sheet (its webview cannot save files). */
+  shareDiagnostics(input: DiagnosticsExportInput, fileName: string): Promise<void>;
+  clearDiagnostics(): Promise<DiagnosticsStatus>;
 }
 
 declare global {

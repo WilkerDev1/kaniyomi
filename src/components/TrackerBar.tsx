@@ -167,9 +167,9 @@ function BoundRow({
           {binding.title || `#${binding.remoteId}`}
         </button>
         <Pill mono tone={binding.status === 'COMPLETED' ? 'jade' : 'neutral'}>
-          {progress}/{binding.totalCount ?? '?'}
+          {progress} de {binding.totalCount ?? '?'}
         </Pill>
-        {logged && <IconButton icon={RefreshCw} label="Actualizar desde el tracker" size={13} className={cn('size-7', busy === `${p}:refresh` && 'animate-spin')} onClick={onRefresh} />}
+        {logged && <IconButton icon={RefreshCw} label="Actualizar desde el servicio" size={13} className={cn('size-7', busy === `${p}:refresh` && 'animate-spin')} onClick={onRefresh} />}
         <IconButton icon={Link2Off} label="Desvincular" size={13} className="size-7" onClick={onUnbind} />
       </div>
       <div className="flex items-center gap-2">
@@ -259,7 +259,7 @@ function TrackerSearchModal({
   };
 
   return (
-    <Modal open={open} onClose={onClose} title="Vincular con tracker" subtitle={media.title} width="max-w-2xl">
+    <Modal open={open} onClose={onClose} title="Vincular seguimiento" subtitle={media.title} width="max-w-2xl">
       <div className="flex flex-col gap-4">
         <div className="flex flex-wrap items-center gap-2">
           <Segmented<TrackerProviderId>

@@ -25,7 +25,9 @@ export function M3Button({ variant = 'filled', icon: Icon, danger, className, ch
       type={type}
       onPointerDown={m3Ripple}
       className={cn(
-        'm3-state-layer inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded-full whitespace-nowrap text-label-large disabled:opacity-38',
+        'm3-state-layer inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded-full whitespace-nowrap text-label-large',
+        // Its own colour fading away left white on pale in the light theme. The grey says it is off and the text still reads.
+        variant === 'filled' || variant === 'tonal' ? 'disabled:bg-md-on-surface/12 disabled:text-md-on-surface/65' : 'disabled:opacity-38',
         variant === 'text' ? 'px-3' : Icon ? 'pr-6 pl-4' : 'px-6',
         tone,
         className,

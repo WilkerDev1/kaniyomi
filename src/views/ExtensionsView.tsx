@@ -52,10 +52,12 @@ import { useApkInstallStage } from '@/lib/apkInstall';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { useAsync, useDismiss } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
+import { fold, matchesFolded } from '@/lib/text';
 import { useSwipeTabs } from '@/lib/swipeTabs';
 import { formatCount, hashHue, hostOf } from '@/lib/format';
 import { usePreference, usePreferences } from '@/lib/preferences';
 import { cooldownExplanation, formatPause, healthLabel, stripCooldownPrefix } from '@/lib/sourceHealth';
+import { writeRaw } from '@/lib/storage';
 import { parseSourceId } from '@/lib/syncResolver';
 import { customSuwayomiToken } from '@/views/settings/sync';
 import { SourceSettingsScreen } from '@/views/SourceSettingsScreen';
@@ -88,13 +90,7 @@ function createStore<T>(initial: T, key?: string): Store<T> {
     get: () => value,
     set: (v) => {
       value = v;
-      if (key) {
-        try {
-          localStorage.setItem(`kaniyomi:${key}`, JSON.stringify(v));
-        } catch {
-          /* storage blocked */
-        }
-      }
+      if (key) writeRaw(`kaniyomi:${key}`, JSON.stringify(v));
       listeners.forEach((l) => l());
     },
     subscribe: (l) => {
@@ -164,7 +160,6 @@ export function langName(lang: string | undefined): string {
   if (baseLang(l) === 'all') return 'Multi';
   if (l === 'es') return 'Español';
   if (langKey(l) === 'es-419') return 'Español (Latinoamérica)';
-  if (l === 'en') return 'English';
   if (l === 'other' || l === 'localsourcelang') return 'Otro';
   try {
     const n = langNames?.of(l.replace('_', '-')) ?? l.toUpperCase();
@@ -185,6 +180,7 @@ export function M3IconButton({
   spinning,
   size = 22,
   className,
+  menu,
 }: {
   icon: LucideIcon | ((p: { size?: number; className?: string }) => ReactNode);
   label: string;
@@ -194,6 +190,8 @@ export function M3IconButton({
   spinning?: boolean;
   size?: number;
   className?: string;
+  /** It opens a menu: whether it is open and its id (`aria-haspopup` / `aria-expanded` / `aria-controls`). */
+  menu?: { open: boolean; id: string };
 }) {
   return (
     <button
@@ -201,10 +199,13 @@ export function M3IconButton({
       aria-label={label}
       title={label}
       aria-pressed={active}
+      aria-haspopup={menu ? 'menu' : undefined}
+      aria-expanded={menu ? menu.open : undefined}
+      aria-controls={menu?.open ? menu.id : undefined}
       disabled={disabled}
       onClick={onClick}
       className={cn(
-        'inline-flex size-11 shrink-0 items-center justify-center rounded-full transition-colors hover:bg-(--md-on-surface)/8 active:bg-(--md-on-surface)/12 disabled:opacity-40',
+        'inline-flex size-12 shrink-0 items-center justify-center rounded-full transition-colors hover:bg-(--md-on-surface)/8 active:bg-(--md-on-surface)/12 disabled:opacity-40',
         active ? 'text-(--md-primary)' : 'text-(--md-on-surface-variant)',
         className,
       )}
@@ -242,11 +243,13 @@ export function M3Button({
       onClick={onClick}
       className={cn(
         // `after` stretches the 40px pill to a 48px touch target.
-        'relative inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded-full after:absolute after:inset-x-0 after:-inset-y-1 text-[14px] font-medium whitespace-nowrap transition-colors disabled:opacity-40',
+        'relative inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded-full after:absolute after:inset-x-0 after:-inset-y-1 text-[14px] font-medium whitespace-nowrap transition-colors',
+        // Disabled: neutral instead of faded, so what it says can still be read.
+        'disabled:pointer-events-none disabled:text-(--md-on-surface)/65',
         variant === 'text' && 'px-3 text-(--md-primary) hover:bg-(--md-primary)/8 active:bg-(--md-primary)/12',
         variant === 'danger' && 'px-3 text-(--md-error) hover:bg-(--md-error)/8',
-        variant === 'filled' && 'bg-(--md-primary) px-5 text-(--md-on-primary) hover:opacity-90',
-        variant === 'tonal' && 'bg-(--md-primary)/14 px-4 text-(--md-primary) hover:bg-(--md-primary)/20',
+        variant === 'filled' && 'bg-(--md-primary) px-5 text-(--md-on-primary) hover:opacity-90 disabled:bg-(--md-on-surface)/10',
+        variant === 'tonal' && 'bg-(--md-primary)/14 px-4 text-(--md-primary) hover:bg-(--md-primary)/20 disabled:bg-(--md-on-surface)/8',
         className,
       )}
     >
@@ -256,14 +259,28 @@ export function M3Button({
   );
 }
 
-export function M3Chip({ selected, onClick, children }: { selected: boolean; onClick: () => void; children: ReactNode }) {
+export function M3Chip({
+  selected,
+  onClick,
+  children,
+  checkbox,
+}: {
+  selected: boolean;
+  onClick: () => void;
+  children: ReactNode;
+  /** A filter chip that turns something on or off: a checkbox to assistive tech, not a toggle button. */
+  checkbox?: boolean;
+}) {
   return (
     <button
       type="button"
-      aria-pressed={selected}
+      role={checkbox ? 'checkbox' : undefined}
+      aria-checked={checkbox ? selected : undefined}
+      aria-pressed={checkbox ? undefined : selected}
       onClick={onClick}
       className={cn(
-        'inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-3 text-[13px] font-medium whitespace-nowrap transition-colors',
+        // `after` stretches the 32px chip to a 48px touch target.
+        'relative inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-3 text-[13px] font-medium whitespace-nowrap transition-colors after:absolute after:-inset-x-px after:-inset-y-[9px]',
         selected
           ? 'border-transparent bg-(--md-primary)/18 text-(--md-primary)'
           : 'border-(--md-outline-variant) text-(--md-on-surface-variant) hover:bg-(--md-on-surface)/8',
@@ -287,13 +304,16 @@ export function M3TopBar({ title, subtitle, onBack, children }: { title: ReactNo
   const ref = useRef<HTMLElement>(null);
   useHeaderBack(ref, onBack);
   return (
-    <header ref={ref} className={cn('flex h-16 shrink-0 items-center gap-1 bg-(--md-surface) pr-1.5', onBack ? 'pl-1.5' : 'pl-4')}>
-      {onBack && <M3IconButton icon={ArrowLeft} label="Volver" onClick={onBack} className="text-(--md-on-surface)" />}
-      <div className="flex min-w-0 flex-1 flex-col">
-        <h1 className="truncate text-[21px] leading-tight font-normal tracking-normal text-(--md-on-surface)">{title}</h1>
-        {subtitle && <span className="truncate text-[12.5px] text-(--md-on-surface-variant)">{subtitle}</span>}
+    <header ref={ref} className="flex min-h-16 shrink-0 flex-wrap items-center gap-x-1 bg-(--md-surface) py-1 pr-1.5">
+      {/* Large text: two lines, and the buttons go under the title rather than break a word of it. */}
+      <div className={cn('flex max-w-full min-w-min flex-1 items-center gap-1', onBack ? 'pl-1.5' : 'pl-4')}>
+        {onBack && <M3IconButton icon={ArrowLeft} label="Volver" onClick={onBack} className="text-(--md-on-surface)" />}
+        <div className="flex min-w-0 flex-1 flex-col">
+          <h1 className="line-clamp-2 text-[21px] leading-tight font-normal tracking-normal break-words text-(--md-on-surface)">{title}</h1>
+          {subtitle && <span className="line-clamp-2 text-[12.5px] text-(--md-on-surface-variant)">{subtitle}</span>}
+        </div>
       </div>
-      {children}
+      {children && <div className="ml-auto flex shrink-0 items-center gap-1">{children}</div>}
     </header>
   );
 }
@@ -341,7 +361,7 @@ export function M3SearchBar({
         enterKeyHint="search"
         aria-label={placeholder}
         placeholder={placeholder}
-        className="h-11 min-w-0 flex-1 bg-transparent px-1 text-[17px] text-(--md-on-surface) placeholder:text-(--md-on-surface-variant) focus:outline-none"
+        className="h-12 min-w-0 flex-1 bg-transparent px-1 text-[17px] text-(--md-on-surface) placeholder:text-(--md-on-surface-variant) focus:outline-none"
       />
       {value && (
         <M3IconButton
@@ -652,6 +672,17 @@ export function CooldownCard({ source, onRetry, className }: { source: Pick<Exte
   );
 }
 
+/** Two letters that tell sources apart: «MangaKatana» → MK, «MANGA Plus (Español)» → MP, «Mangapill» → MA. */
+function glyphLetters(name: string): string {
+  const words = name
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2')
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter(Boolean);
+  const letters = words.length > 1 ? words[0][0] + words[1][0] : (words[0] ?? name).slice(0, 2);
+  return letters.toUpperCase();
+}
+
 function GlyphImage({ src, name, className }: { src: string; name: string; className: string }) {
   const [failed, setFailed] = useState(false);
   const [prevSrc, setPrevSrc] = useState(src);
@@ -669,7 +700,7 @@ function GlyphImage({ src, name, className }: { src: string; name: string; class
       className={cn('flex shrink-0 items-center justify-center font-semibold', className)}
       style={{ background: `hsl(${hue} 42% 30%)`, color: `hsl(${hue} 80% 88%)` }}
     >
-      {name.replace(/[^\p{L}\p{N}]/gu, '').slice(0, 2).toUpperCase()}
+      {glyphLetters(name)}
     </span>
   );
 }
@@ -1566,13 +1597,13 @@ export function ExtensionsPanel({
   const [limit, setLimit] = useState(PAGE);
   const [infoId, setInfoId] = useState<string | null>(null);
 
-  const q = query.trim().toLowerCase();
+  const q = fold(query.trim());
   useEffect(() => setLimit(PAGE), [q, enabledLangs, mediaType]);
 
   const own = useMemo(
     () =>
       extensions
-        .filter((e) => e.type === mediaType && (!q || e.name.toLowerCase().includes(q) || e.id.toLowerCase().includes(q) || e.baseUrl.toLowerCase().includes(q)))
+        .filter((e) => e.type === mediaType && matchesFolded(q, e.name, e.id, e.baseUrl))
         .sort(byName),
     [extensions, mediaType, q],
   );
@@ -1583,7 +1614,7 @@ export function ExtensionsPanel({
 
   const pending = useMemo(() => notInstalled(catalog.entries, extensions, nativeMatcher(extensions)), [catalog.entries, extensions]);
   const found = useMemo(
-    () => pending.filter((e) => !q || e.name.toLowerCase().includes(q) || e.pkg.toLowerCase().includes(q) || e.sources.some((s) => s.baseUrl.toLowerCase().includes(q))),
+    () => pending.filter((e) => matchesFolded(q, e.name, e.pkg, ...e.sources.map((s) => s.baseUrl))),
     [pending, q],
   );
 

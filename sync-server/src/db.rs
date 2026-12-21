@@ -15,11 +15,13 @@
 //! their schema and queries are in `social.rs`.
 
 use std::collections::HashSet;
+use std::io::Write;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
+use flate2::{write::GzEncoder, Compression};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use crate::models::*;
@@ -36,7 +38,18 @@ pub const LEGACY_USER_ID: &str = "legacy-default";
 /// v1: single-user tables. v2: `user_id` scoping + social tables.
 /// v3: profile customisation/privacy columns on `users`, `shared_extensions`
 /// and `direct_media_shares` (added idempotently by `social::migrate`).
-const SCHEMA_VERSION: i64 = 3;
+/// v4: `title_migrations`. Only adds a table, so the v3 server still opens the database.
+const SCHEMA_VERSION: i64 = 4;
+
+/// Limits of a migration record, the same as `RECORD_LIMITS` in `src/lib/migrationRecords.ts`.
+const RECORD_ID_LEN: usize = 64;
+const RECORD_MEDIA_ID_LEN: usize = 2_048;
+const RECORD_AFTER_LEN: usize = 64;
+const RECORD_LEN: usize = 8_192;
+/// What each user can keep. Past any of the two the oldest go: their titles are long removed everywhere,
+/// only what a device offline since then had read in them would stay with the old one.
+const RECORDS_PER_USER: usize = 5_000;
+const RECORD_BYTES_PER_USER: usize = 4 * 1024 * 1024;
 
 const SYNC_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS library (
@@ -70,6 +83,14 @@ CREATE TABLE IF NOT EXISTS external_repos (
     PRIMARY KEY (user_id, id)
 );
 CREATE INDEX IF NOT EXISTS external_repos_user_rev ON external_repos(user_id, rev);
+CREATE TABLE IF NOT EXISTS title_migrations (
+    seq     INTEGER PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    id      TEXT NOT NULL,
+    rev     INTEGER NOT NULL,
+    data    TEXT NOT NULL,
+    UNIQUE (user_id, id)
+);
 ";
 
 /// v1 → v2, step 1: move the single-user tables out of the way.
@@ -125,6 +146,54 @@ impl Inner {
 
 pub struct Db {
     inner: Mutex<Inner>,
+}
+
+/// A JSON object, ready to be sent.
+pub struct JsonBody {
+    pub bytes: Vec<u8>,
+    pub gzip: bool,
+}
+
+/// Collects a JSON object, compressed as it is written.
+enum JsonWriter {
+    Plain(Vec<u8>),
+    Gzip(GzEncoder<Vec<u8>>),
+}
+
+impl JsonWriter {
+    fn new(gzip: bool) -> Self {
+        if gzip { Self::Gzip(GzEncoder::new(Vec::new(), Compression::fast())) } else { Self::Plain(Vec::new()) }
+    }
+
+    fn put(&mut self, text: &str) -> Result<()> {
+        match self {
+            Self::Plain(out) => out.extend_from_slice(text.as_bytes()),
+            Self::Gzip(out) => out.write_all(text.as_bytes())?,
+        }
+        Ok(())
+    }
+
+    /// `"key":[…],` with one element per row of the query, whose columns `element` turns into JSON.
+    fn list(&mut self, conn: &Connection, key: &str, sql: &str, user: &str, since: i64, element: impl Fn(&rusqlite::Row<'_>) -> Result<String>) -> Result<()> {
+        self.put(&format!("\"{key}\":["))?;
+        let mut stmt = conn.prepare_cached(sql)?;
+        let mut rows = stmt.query(params![user, since])?;
+        let mut first = true;
+        while let Some(r) = rows.next()? {
+            if !std::mem::take(&mut first) {
+                self.put(",")?;
+            }
+            self.put(&element(r)?)?;
+        }
+        self.put("],")
+    }
+
+    fn finish(self) -> Result<JsonBody> {
+        Ok(match self {
+            Self::Plain(bytes) => JsonBody { bytes, gzip: false },
+            Self::Gzip(out) => JsonBody { bytes: out.finish()?, gzip: true },
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,7 +297,8 @@ impl Db {
             "SELECT MAX(r) FROM (
                  SELECT COALESCE(MAX(rev), 0) AS r FROM library
                  UNION ALL SELECT COALESCE(MAX(rev), 0) FROM progress
-                 UNION ALL SELECT COALESCE(MAX(rev), 0) FROM external_repos)",
+                 UNION ALL SELECT COALESCE(MAX(rev), 0) FROM external_repos
+                 UNION ALL SELECT COALESCE(MAX(rev), 0) FROM title_migrations)",
             [],
             |r| r.get(0),
         )?;
@@ -248,6 +318,22 @@ impl Db {
 
     // ── Reads ────────────────────────────────────────────────────────────
 
+    /// `Snapshot` as JSON.
+    pub fn snapshot_json(&self, user: &str, gzip: bool) -> Result<JsonBody> {
+        let mut g = self.lock();
+        let server_time = g.cursor(now_ms());
+        json_since(&g.conn, user, None, server_time, "", gzip)
+    }
+
+    /// `Changes` as JSON: everything of `user` whose server revision is newer than `since` (tombstones included).
+    pub fn changes_json(&self, user: &str, since: i64, gzip: bool) -> Result<JsonBody> {
+        let since = since.max(0);
+        let mut g = self.lock();
+        let server_time = g.cursor(now_ms());
+        let head = format!("\"since\":{since},\"full\":{},", since == 0);
+        json_since(&g.conn, user, (since > 0).then_some(since), server_time, &head, gzip)
+    }
+
     pub fn snapshot(&self, user: &str) -> Result<Snapshot> {
         self.snapshot_at(user, now_ms())
     }
@@ -260,11 +346,7 @@ impl Db {
         Ok(s)
     }
 
-    /// Everything of `user` whose server revision is newer than `since` (tombstones included).
-    pub fn changes_since(&self, user: &str, since: i64) -> Result<Changes> {
-        self.changes_since_at(user, since, now_ms())
-    }
-
+    #[cfg(test)]
     pub fn changes_since_at(&self, user: &str, since: i64, now: i64) -> Result<Changes> {
         let since = since.max(0);
         let mut g = self.lock();
@@ -284,6 +366,7 @@ impl Db {
             library: s.library,
             progress: s.progress,
             external_repos: s.external_repos,
+            migrations: s.migrations,
         })
     }
 
@@ -300,24 +383,31 @@ impl Db {
 
     // ── Writes ───────────────────────────────────────────────────────────
 
-    pub fn push(&self, user: &str, payload: &SyncPush) -> Result<PushResult> {
-        self.push_at(user, payload, now_ms())
-    }
-
     /// LWW merge of a device push. Newly added titles / started or completed
     /// chapters & episodes are also recorded in the user's activity feed.
+    /// The answer is `PushResult` as JSON, or only `PushSummary` with `brief`: a large library
+    /// arrives in many pushes.
+    pub fn push(&self, user: &str, payload: &SyncPush, brief: bool, gzip: bool) -> Result<(MergeStats, JsonBody)> {
+        let mut g = self.lock();
+        let summary = write_push(&mut g, user, payload, now_ms())?;
+        let answer = if brief {
+            JsonBody { bytes: serde_json::to_vec(&summary)?, gzip: false }
+        } else {
+            let head = format!("\"stats\":{},", serde_json::to_string(&summary.stats)?);
+            json_since(&g.conn, user, None, summary.server_time, &head, gzip)?
+        };
+        Ok((summary.stats, answer))
+    }
+
+    #[cfg(test)]
     pub fn push_at(&self, user: &str, payload: &SyncPush, now: i64) -> Result<PushResult> {
         let mut g = self.lock();
-        let rev = g.next_rev(now);
-        let tx = g.conn.transaction()?;
-        let (stats, activity) = merge(&tx, user, payload, now, rev)?;
-        social::record_sync_activity(&tx, user, activity, now)?;
-        tx.commit()?;
-        let server_time = g.cursor(now);
+        let summary = write_push(&mut g, user, payload, now)?;
         let mut snapshot = read_since(&g.conn, user, None)?;
-        snapshot.server_time = server_time;
-        Ok(PushResult { snapshot, stats })
+        snapshot.server_time = summary.server_time;
+        Ok(PushResult { snapshot, stats: summary.stats })
     }
+
 
     pub fn import_backup(&self, user: &str, backup: &Backup, mode: ImportMode) -> Result<PushResult> {
         self.import_backup_at(user, backup, mode, now_ms())
@@ -329,6 +419,7 @@ impl Db {
             library: backup.library.clone(),
             progress: backup.progress.clone(),
             external_repos: backup.external_repos.clone(),
+            migrations: backup.migrations.clone(),
             ..Default::default()
         };
         let mut g = self.lock();
@@ -345,12 +436,12 @@ impl Db {
                 payload.deleted_media_ids = live_media
                     .into_iter()
                     .filter(|id| !keep_media.contains(id.as_str()))
-                    .map(|id| TombstoneInput::Full { id, deleted_at: Some(now) })
+                    .map(|id| TombstoneInput::Full { id, deleted_at: Some(now), removed_at: None })
                     .collect();
                 payload.deleted_repo_ids = live_repos
                     .into_iter()
                     .filter(|id| !keep_repos.contains(id.as_str()))
-                    .map(|id| TombstoneInput::Full { id, deleted_at: Some(now) })
+                    .map(|id| TombstoneInput::Full { id, deleted_at: Some(now), removed_at: None })
                     .collect();
                 // The backup is authoritative: wipe the rows it covers so LWW cannot
                 // reject older backup entries, then merge normally.
@@ -365,6 +456,8 @@ impl Db {
                     }
                 }
                 tx.execute("DELETE FROM progress WHERE user_id = ?1", [user])?;
+                // A migration made after the copy would take away again the titles it brings back.
+                tx.execute("DELETE FROM title_migrations WHERE user_id = ?1", [user])?;
                 merge(&tx, user, &payload, now, rev)?.0
             }
         };
@@ -374,6 +467,15 @@ impl Db {
         snapshot.server_time = server_time;
         Ok(PushResult { snapshot, stats })
     }
+}
+
+fn write_push(g: &mut Inner, user: &str, payload: &SyncPush, now: i64) -> Result<PushSummary> {
+    let rev = g.next_rev(now);
+    let tx = g.conn.transaction()?;
+    let (stats, activity) = merge(&tx, user, payload, now, rev)?;
+    social::record_sync_activity(&tx, user, activity, now)?;
+    tx.commit()?;
+    Ok(PushSummary { stats, server_time: g.cursor(now) })
 }
 
 fn live_ids(tx: &Transaction<'_>, sql: &str, user: &str) -> Result<Vec<String>> {
@@ -414,6 +516,8 @@ fn merge(
 ) -> Result<(MergeStats, Vec<ActivityCandidate>)> {
     let mut st = MergeStats::default();
     let mut activity = Vec::new();
+    merge_migrations(tx, user, &p.migrations, now, rev, &mut st)?;
+    let quiet: HashSet<&str> = p.quiet_media_ids.iter().map(String::as_str).collect();
 
     // Library entries.
     {
@@ -435,7 +539,7 @@ fn merge(
             if matches!(d, Decision::Insert | Decision::Update) {
                 put.execute(params![user, e.media_id, e.last_updated_at, rev, data])?;
             }
-            if matches!(d, Decision::Insert) {
+            if matches!(d, Decision::Insert) && !quiet.contains(e.media_id.as_str()) {
                 activity.push(ActivityCandidate {
                     kind: "added_library",
                     media_type: e.media_type,
@@ -453,29 +557,31 @@ fn merge(
     // Library tombstones (applied after entries; LWW decides between the two).
     {
         let mut get = tx.prepare_cached("SELECT updated_at, deleted FROM library WHERE user_id = ?1 AND media_id = ?2")?;
+        // `data` of a deleted title is its true removal date. A server without it writes NULL there.
         let mut kill = tx.prepare_cached(
-            "INSERT INTO library (user_id, media_id, updated_at, deleted, rev, data) VALUES (?1, ?2, ?3, 1, ?4, NULL)
-             ON CONFLICT(user_id, media_id) DO UPDATE SET updated_at = ?3, deleted = 1, rev = ?4, data = NULL",
+            "INSERT INTO library (user_id, media_id, updated_at, deleted, rev, data) VALUES (?1, ?2, ?3, 1, ?4, ?5)
+             ON CONFLICT(user_id, media_id) DO UPDATE SET updated_at = ?3, deleted = 1, rev = ?4, data = ?5",
         )?;
         for t in &p.deleted_media_ids {
             let (id, ts) = t.resolve(now);
             let ts = clamp(ts, now, &mut st.clamped_timestamps);
+            let removed_at = t.removed_at().map(|at| at.min(ts).to_string());
             let existing: Option<(i64, bool)> =
                 get.query_row(params![user, id], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0))).optional()?;
             match existing {
                 None => {
                     // Remember the deletion so an older copy elsewhere can't resurrect it.
-                    kill.execute(params![user, id, ts, rev])?;
+                    kill.execute(params![user, id, ts, rev, removed_at])?;
                     st.library.deleted += 1;
                 }
                 Some((cur, false)) if ts >= cur => {
-                    kill.execute(params![user, id, ts, rev])?;
+                    kill.execute(params![user, id, ts, rev, removed_at])?;
                     st.library.deleted += 1;
                 }
                 Some((_, false)) => st.library.stale += 1,
                 Some((cur, true)) => {
                     if ts > cur {
-                        kill.execute(params![user, id, ts, rev])?;
+                        kill.execute(params![user, id, ts, rev, removed_at])?;
                     }
                     st.library.unchanged += 1;
                 }
@@ -512,7 +618,11 @@ fn merge(
                 .unwrap_or(false);
             let d = decide(existing, e.updated_at, &data);
             if matches!(d, Decision::Insert | Decision::Update) {
-                let kind = if e.completed && !was_completed {
+                // Read before a migration or a restore brought it here: friends already know, or it is old.
+                let carried = e.extra.get("carriedAt").and_then(serde_json::Value::as_i64).is_some_and(|at| at >= e.updated_at);
+                let kind = if carried {
+                    None
+                } else if e.completed && !was_completed {
                     Some("completed_item")
                 } else if matches!(d, Decision::Insert)
                     && !e.completed
@@ -604,6 +714,105 @@ fn merge(
     Ok((st, activity))
 }
 
+/// A record that can be stored, with its date never in the future, or `None`. Its unknown fields stay.
+fn valid_migration(record: &serde_json::Value, now: i64, clamped: &mut u64) -> Option<(String, String)> {
+    // As JavaScript counts them, so both sides agree on what fits.
+    let len = |s: &str| s.encode_utf16().count();
+    let text = |v: Option<&serde_json::Value>, max: usize| v?.as_str().filter(|s| !s.is_empty() && len(s) <= max).map(str::to_owned);
+    let id = text(record.get("id"), RECORD_ID_LEN)?;
+    let from = text(record.get("from"), RECORD_MEDIA_ID_LEN)?;
+    let to = text(record.get("to"), RECORD_MEDIA_ID_LEN)?;
+    let at = record.get("at")?.as_f64().filter(|at| *at >= 1.0)? as i64;
+    if from == to {
+        return None;
+    }
+    if let Some(after) = record.get("after") {
+        let after = after.as_array().filter(|a| a.len() <= RECORD_AFTER_LEN)?;
+        if after.iter().any(|a| text(Some(a), RECORD_ID_LEN).is_none()) {
+            return None;
+        }
+    }
+    let mut record = record.clone();
+    record["at"] = clamp(at, now, clamped).into();
+    let data = record.to_string();
+    (len(&data) <= RECORD_LEN).then_some((id, data))
+}
+
+/// Migration records are only added: the first one with an id stays as it is, so sending it again, or from
+/// two devices, changes nothing. What they mean together is decided by the apps.
+fn merge_migrations(tx: &Transaction<'_>, user: &str, records: &[serde_json::Value], now: i64, rev: i64, st: &mut MergeStats) -> Result<()> {
+    let mut put = tx.prepare_cached("INSERT INTO title_migrations (user_id, id, rev, data) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(user_id, id) DO NOTHING")?;
+    for record in records {
+        st.migrations.received += 1;
+        match valid_migration(record, now, &mut st.clamped_timestamps) {
+            None => st.migrations.stale += 1,
+            Some((id, data)) if put.execute(params![user, id, rev, data])? > 0 => st.migrations.inserted += 1,
+            Some(_) => st.migrations.unchanged += 1,
+        }
+    }
+    if st.migrations.inserted > 0 {
+        st.migrations.deleted += tx.execute(
+            "DELETE FROM title_migrations WHERE seq IN (
+                 SELECT seq FROM (
+                     SELECT seq, ROW_NUMBER() OVER newest AS n, SUM(LENGTH(CAST(data AS BLOB))) OVER newest AS bytes
+                     FROM title_migrations WHERE user_id = ?1 WINDOW newest AS (ORDER BY seq DESC))
+                 WHERE n > ?2 OR bytes > ?3)",
+            params![user, RECORDS_PER_USER as i64, RECORD_BYTES_PER_USER as i64],
+        )? as u64;
+    }
+    Ok(())
+}
+
+/// The same as `read_since` in JSON, after `head` (more members of the object). The stored rows are already
+/// JSON and go out as they are, one by one: 100,000 chapters are 50 MB, which must never be in memory at once.
+fn json_since(conn: &Connection, user: &str, since: Option<i64>, server_time: i64, head: &str, gzip: bool) -> Result<JsonBody> {
+    let since = since.unwrap_or(i64::MIN);
+    let mut out = JsonWriter::new(gzip);
+    out.put("{")?;
+    out.put(head)?;
+    let data = |r: &rusqlite::Row<'_>| Ok(r.get::<_, String>(0)?);
+    out.list(
+        conn,
+        "library",
+        "SELECT data FROM library WHERE user_id = ?1 AND rev > ?2 AND deleted = 0 AND data IS NOT NULL ORDER BY updated_at DESC, media_id",
+        user,
+        since,
+        data,
+    )?;
+    out.list(conn, "progress", "SELECT data FROM progress WHERE user_id = ?1 AND rev > ?2 ORDER BY updated_at DESC, media_id, item_url", user, since, data)?;
+    out.list(
+        conn,
+        "externalRepos",
+        "SELECT data FROM external_repos WHERE user_id = ?1 AND rev > ?2 AND deleted = 0 AND data IS NOT NULL ORDER BY id",
+        user,
+        since,
+        data,
+    )?;
+    out.list(
+        conn,
+        "deletedMediaIds",
+        "SELECT media_id, updated_at, data FROM library WHERE user_id = ?1 AND rev > ?2 AND deleted <> 0 ORDER BY updated_at DESC, media_id",
+        user,
+        since,
+        |r| Ok(serde_json::to_string(&media_tombstone(r.get(0)?, r.get(1)?, r.get(2)?))?),
+    )?;
+    out.list(
+        conn,
+        "deletedRepoIds",
+        "SELECT id, updated_at FROM external_repos WHERE user_id = ?1 AND rev > ?2 AND deleted <> 0 ORDER BY id",
+        user,
+        since,
+        |r| Ok(serde_json::to_string(&RepoTombstone { id: r.get(0)?, deleted_at: r.get(1)? })?),
+    )?;
+    out.list(conn, "migrations", "SELECT data FROM title_migrations WHERE user_id = ?1 AND rev > ?2 ORDER BY seq", user, since, data)?;
+    out.put(&format!("\"serverTime\":{server_time}}}"))?;
+    out.finish()
+}
+
+fn media_tombstone(media_id: String, deleted_at: i64, data: Option<String>) -> MediaTombstone {
+    MediaTombstone { media_id, deleted_at, removed_at: data.and_then(|at| at.parse().ok()) }
+}
+
 /// Reads `user`'s rows (optionally only `rev > since`). `None` = full state.
 fn read_since(conn: &Connection, user: &str, since: Option<i64>) -> Result<Snapshot> {
     let since = since.unwrap_or(i64::MIN);
@@ -618,7 +827,7 @@ fn read_since(conn: &Connection, user: &str, since: Option<i64>) -> Result<Snaps
         let id: String = r.get(0)?;
         let ts: i64 = r.get(1)?;
         if r.get::<_, i64>(2)? != 0 {
-            s.deleted_media_ids.push(MediaTombstone { media_id: id, deleted_at: ts });
+            s.deleted_media_ids.push(media_tombstone(id, ts, r.get(3)?));
         } else if let Some(data) = r.get::<_, Option<String>>(3)? {
             s.library.push(serde_json::from_str(&data).with_context(|| format!("library row {id}"))?);
         }
@@ -645,6 +854,12 @@ fn read_since(conn: &Connection, user: &str, since: Option<i64>) -> Result<Snaps
         } else if let Some(data) = r.get::<_, Option<String>>(3)? {
             s.external_repos.push(serde_json::from_str(&data)?);
         }
+    }
+
+    let mut stmt = conn.prepare_cached("SELECT data FROM title_migrations WHERE user_id = ?1 AND rev > ?2 ORDER BY seq")?;
+    let mut rows = stmt.query(params![user, since])?;
+    while let Some(r) = rows.next()? {
+        s.migrations.push(serde_json::from_str(&r.get::<_, String>(0)?)?);
     }
     Ok(s)
 }
@@ -782,7 +997,7 @@ pub mod tests {
             .push_at(
                 U,
                 &SyncPush {
-                    deleted_media_ids: vec![TombstoneInput::Full { id: "a".into(), deleted_at: Some(200) }],
+                    deleted_media_ids: vec![TombstoneInput::Full { id: "a".into(), deleted_at: Some(200), removed_at: None }],
                     ..Default::default()
                 },
                 NOW + 1,
@@ -790,7 +1005,7 @@ pub mod tests {
             .unwrap();
         assert_eq!(r.stats.library.deleted, 1);
         assert_eq!(r.snapshot.library.len(), 1);
-        assert_eq!(r.snapshot.deleted_media_ids, vec![MediaTombstone { media_id: "a".into(), deleted_at: 200 }]);
+        assert_eq!(r.snapshot.deleted_media_ids, vec![MediaTombstone { media_id: "a".into(), deleted_at: 200, removed_at: None }]);
 
         // An offline device still has the old copy → must not come back.
         let r = db
@@ -811,7 +1026,7 @@ pub mod tests {
             .push_at(
                 U,
                 &SyncPush {
-                    deleted_media_ids: vec![TombstoneInput::Full { id: "a".into(), deleted_at: Some(250) }],
+                    deleted_media_ids: vec![TombstoneInput::Full { id: "a".into(), deleted_at: Some(250), removed_at: None }],
                     ..Default::default()
                 },
                 NOW + 4,
@@ -891,7 +1106,7 @@ pub mod tests {
                 library: vec![lib("b", "y2", 200)],
                 // An *old* client timestamp pushed late is still a server-side change.
                 progress: vec![prog("c", "/9", 4.0, 5)],
-                deleted_media_ids: vec![TombstoneInput::Full { id: "a".into(), deleted_at: Some(300) }],
+                deleted_media_ids: vec![TombstoneInput::Full { id: "a".into(), deleted_at: Some(300), removed_at: None }],
                 ..Default::default()
             },
             NOW,
@@ -1126,5 +1341,271 @@ pub mod tests {
         done.updated_at = 300;
         let (_, acts) = merge(&tx, U, &SyncPush { progress: vec![done], ..Default::default() }, NOW, 2).unwrap();
         assert!(acts.is_empty());
+    }
+
+    fn migration(id: &str, from: &str, to: &str, at: i64) -> serde_json::Value {
+        serde_json::json!({ "id": id, "from": from, "to": to, "at": at })
+    }
+    fn push_migrations(db: &Db, user: &str, migrations: Vec<serde_json::Value>, now: i64) -> PushResult {
+        db.push_at(user, &SyncPush { migrations, ..Default::default() }, now).unwrap()
+    }
+    fn ids(s: &Snapshot) -> Vec<&str> {
+        s.migrations.iter().map(|m| m["id"].as_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn migration_records_are_added_once_and_never_change() {
+        let db = Db::open_in_memory().unwrap();
+        let mut first = migration("m1", "a::/1", "b::/1", 500);
+        first["future"] = serde_json::json!({ "kept": true });
+        let r = push_migrations(&db, U, vec![first.clone(), migration("m2", "b::/1", "c::/1", NOW + 10 * MAX_FUTURE_SKEW_MS)], NOW);
+        assert_eq!((r.stats.migrations.received, r.stats.migrations.inserted), (2, 2));
+        assert_eq!(r.snapshot.migrations[0], first, "fields it does not know survive");
+        assert_eq!(r.snapshot.migrations[1]["at"], NOW + MAX_FUTURE_SKEW_MS, "a date in the future is brought back");
+
+        // Sent again, or another one with the same id: the first stays.
+        let r = push_migrations(&db, U, vec![first.clone(), migration("m1", "a::/1", "z::/1", 900)], NOW + 1);
+        assert_eq!((r.stats.migrations.unchanged, r.stats.migrations.inserted), (2, 0));
+        assert_eq!(r.snapshot.migrations[0], first);
+
+        // Only what is new since the cursor.
+        let cursor = r.snapshot.server_time;
+        push_migrations(&db, U, vec![migration("m3", "x::/1", "y::/1", 5)], NOW + 1);
+        assert_eq!(ids(&db.changes_since_at(U, cursor, NOW + 2).unwrap().snapshot), ["m3"]);
+    }
+
+    #[test]
+    fn a_damaged_record_is_left_out_and_the_rest_of_the_push_goes_on() {
+        let db = Db::open_in_memory().unwrap();
+        let long = "x".repeat(3_000);
+        let mut huge = migration("huge", "a", "b", 1);
+        huge["entry"] = serde_json::json!({ "title": "x".repeat(9_000) });
+        let mut after = migration("after", "a", "b", 1);
+        after["after"] = serde_json::json!(vec!["m"; 65]);
+        let mut odd = migration("odd", "a", "b", 1);
+        odd["after"] = serde_json::json!([7]);
+        let bad = vec![
+            serde_json::json!(null),
+            serde_json::json!("m"),
+            serde_json::json!([]),
+            serde_json::json!({ "id": "m", "from": "a", "to": "b" }),
+            serde_json::json!({ "id": 7, "from": "a", "to": "b", "at": 1 }),
+            migration("", "a", "b", 1),
+            migration("same", "a", "a", 1),
+            migration("negative", "a", "b", -1),
+            migration(&long, "a", "b", 1),
+            migration("from", &long, "b", 1),
+            huge,
+            after,
+            odd,
+        ];
+        let n = bad.len() as u64;
+        let mut migrations = bad;
+        migrations.push(migration("good", "a", "b", 1));
+        let r = db.push_at(U, &SyncPush { migrations, library: vec![lib("a", "x", 100)], ..Default::default() }, NOW).unwrap();
+        assert_eq!((r.stats.migrations.stale, r.stats.migrations.inserted, r.stats.conflicts), (n, 1, 0));
+        assert_eq!(ids(&r.snapshot), ["good"]);
+        assert_eq!(r.snapshot.library.len(), 1);
+    }
+
+    #[test]
+    fn each_user_keeps_a_bounded_number_of_records() {
+        let db = Db::open_in_memory().unwrap();
+        push_migrations(&db, "other", vec![migration("theirs", "a", "b", 1)], NOW);
+        let many = |from: usize, n: usize| (from..from + n).map(|i| migration(&format!("m{i}"), "a", "b", 1)).collect::<Vec<_>>();
+        push_migrations(&db, U, many(0, RECORDS_PER_USER), NOW);
+        let r = push_migrations(&db, U, many(RECORDS_PER_USER, 10), NOW + 1);
+        assert_eq!((r.snapshot.migrations.len(), r.stats.migrations.deleted), (RECORDS_PER_USER, 10));
+        assert_eq!(ids(&r.snapshot)[0], "m10", "the oldest go first");
+
+        let large = |i: usize| {
+            let mut m = migration(&format!("large{i}"), "a", "b", 1);
+            m["category"] = "ñ".repeat(4_000).into();
+            m
+        };
+        let r = push_migrations(&db, U, (0..1_000).map(large).collect(), NOW + 2);
+        let bytes: usize = r.snapshot.migrations.iter().map(|m| m.to_string().len()).sum();
+        assert!(bytes <= RECORD_BYTES_PER_USER && r.snapshot.migrations.len() > 400, "{bytes}");
+        assert_eq!(ids(&db.snapshot_at("other", NOW + 3).unwrap()), ["theirs"], "nobody else loses any");
+    }
+
+    #[test]
+    fn migration_records_are_isolated_by_user() {
+        let db = Db::open_in_memory().unwrap();
+        push_migrations(&db, "alice", vec![migration("m", "a", "b", 1)], NOW);
+        // The same id is another record for another user.
+        let r = push_migrations(&db, "bob", vec![migration("m", "x", "y", 2)], NOW + 1);
+        assert_eq!((r.stats.migrations.inserted, r.snapshot.migrations.len()), (1, 1));
+        assert_eq!(r.snapshot.migrations[0]["from"], "x");
+        db.import_backup_at("bob", &Backup { migrations: vec![], ..db.export_backup("bob").unwrap() }, ImportMode::Replace, NOW + 2).unwrap();
+        assert!(db.snapshot_at("bob", NOW + 3).unwrap().migrations.is_empty());
+        assert_eq!(db.snapshot_at("alice", NOW + 3).unwrap().migrations[0]["from"], "a");
+        assert_eq!(db.changes_since_at("alice", NOW, NOW + 3).unwrap().snapshot.migrations.len(), 0);
+        assert!(db.export_backup("carol").unwrap().migrations.is_empty());
+    }
+
+    #[test]
+    fn a_backup_carries_the_migration_records() {
+        let (db, other) = (Db::open_in_memory().unwrap(), Db::open_in_memory().unwrap());
+        push_migrations(&db, U, vec![migration("m", "a", "b", 1)], NOW);
+        let copy: Backup = serde_json::from_str(&serde_json::to_string(&db.export_backup(U).unwrap()).unwrap()).unwrap();
+        for _ in 0..2 {
+            let r = other.import_backup_at(U, &copy, ImportMode::Merge, NOW).unwrap();
+            assert_eq!(ids(&r.snapshot), ["m"]);
+        }
+        // One of a server without them still loads.
+        let old: Backup = serde_json::from_str(r#"{"format":"kaniyomi-sync-backup","version":1,"library":[]}"#).unwrap();
+        assert!(old.migrations.is_empty());
+    }
+
+    #[test]
+    fn a_deletion_keeps_the_date_the_user_made_it() {
+        let db = Db::open_in_memory().unwrap();
+        let gone = |id: &str, at: i64, removed_at| SyncPush { deleted_media_ids: vec![TombstoneInput::Full { id: id.into(), deleted_at: Some(at), removed_at }], ..Default::default() };
+        let of = |s: &Snapshot| s.deleted_media_ids.iter().map(|t| (t.deleted_at, t.removed_at)).collect::<Vec<_>>();
+        db.push_at(U, &SyncPush { library: vec![lib("a", "x", 500)], ..Default::default() }, NOW).unwrap();
+        // It was removed at 300 and read elsewhere at 500: the stamp has to be the last of both.
+        let r = db.push_at(U, &gone("a", 500, Some(300)), NOW + 1).unwrap();
+        assert_eq!(of(&r.snapshot), [(500, Some(300))]);
+        // An older or equal one, or one from an app that does not say it, never leaves a wrong date.
+        assert_eq!(of(&db.push_at(U, &gone("a", 500, Some(100)), NOW + 2).unwrap().snapshot), [(500, Some(300))]);
+        assert_eq!(of(&db.push_at(U, &gone("a", 600, None), NOW + 3).unwrap().snapshot), [(600, None)]);
+        // Never later than the deletion itself. Added again and removed again: the date is the new one.
+        db.push_at(U, &SyncPush { library: vec![lib("a", "x", 700)], ..Default::default() }, NOW + 4).unwrap();
+        assert_eq!(of(&db.push_at(U, &gone("a", 800, Some(9_000)), NOW + 5).unwrap().snapshot), [(800, Some(800))]);
+    }
+
+    #[test]
+    fn a_push_can_answer_without_reading_everything_back() {
+        let db = Db::open_in_memory().unwrap();
+        let (stats, body) = db.push(U, &SyncPush { library: vec![lib("a", "x", 100)], ..Default::default() }, true, true).unwrap();
+        assert_eq!((stats.library.inserted, body.gzip), (1, false));
+        let json: serde_json::Value = serde_json::from_slice(&body.bytes).unwrap();
+        assert!(json.get("library").is_none() && json["serverTime"].as_i64().unwrap() > 0);
+        assert_eq!(db.snapshot(U).unwrap().library.len(), 1);
+    }
+
+    #[test]
+    fn what_is_sent_is_what_is_read() {
+        let db = Db::open_in_memory().unwrap();
+        let read = |body: JsonBody| -> serde_json::Value {
+            let mut text = String::new();
+            if body.gzip {
+                std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(&body.bytes[..]), &mut text).unwrap();
+            } else {
+                text = String::from_utf8(body.bytes).unwrap();
+            }
+            serde_json::from_str(&text).unwrap()
+        };
+        let same = |sent: serde_json::Value, mut expected: serde_json::Value| {
+            expected["serverTime"] = sent["serverTime"].clone();
+            assert_eq!(sent, expected);
+        };
+        same(read(db.snapshot_json(U, false).unwrap()), serde_json::to_value(db.snapshot(U).unwrap()).unwrap());
+        let mut odd = lib("ñ\"\\", "Comillas \" y \n saltos 漫画", 100);
+        odd.extra.insert("future".into(), serde_json::json!({ "a": [1, null] }));
+        let push = SyncPush {
+            library: vec![odd, lib("b", "y", 200)],
+            progress: vec![prog("b", "/1", 1.5, 100), prog("b", "/2", 2.0, 300)],
+            external_repos: vec![repo("k", true, 1, None), repo("z", true, 1, None)],
+            deleted_media_ids: vec![TombstoneInput::Full { id: "gone".into(), deleted_at: Some(9), removed_at: Some(5) }, TombstoneInput::Full { id: "old \"".into(), deleted_at: Some(9), removed_at: None }],
+            deleted_repo_ids: vec![TombstoneInput::Id("z".into())],
+            migrations: vec![migration("m", "a", "b", 1)],
+            ..Default::default()
+        };
+        let (_, answer) = db.push(U, &push, false, true).unwrap();
+        db.push("other", &SyncPush { library: vec![lib("theirs", "x", 1)], ..Default::default() }, true, false).unwrap();
+        let mut answer = read(answer);
+        assert_eq!(answer["stats"]["library"]["inserted"], 2);
+        answer.as_object_mut().unwrap().remove("stats");
+        let expected = serde_json::to_value(db.snapshot(U).unwrap()).unwrap();
+        assert_eq!((expected["library"].as_array().unwrap().len(), expected["deletedMediaIds"].as_array().unwrap().len()), (2, 2));
+        same(answer, expected.clone());
+        for gzip in [false, true] {
+            same(read(db.snapshot_json(U, gzip).unwrap()), expected.clone());
+            let since = expected["serverTime"].as_i64().unwrap();
+            db.push(U, &SyncPush { library: vec![lib("new", "y", 200)], ..Default::default() }, true, gzip).unwrap();
+            for since in [0, since] {
+                same(read(db.changes_json(U, since, gzip).unwrap()), serde_json::to_value(db.changes_since_at(U, since, now_ms()).unwrap()).unwrap());
+            }
+            db.push(U, &SyncPush { deleted_media_ids: vec![TombstoneInput::Id("new".into())], ..Default::default() }, true, gzip).unwrap();
+            with_no_trace_of(&db, "new");
+        }
+    }
+
+    fn with_no_trace_of(db: &Db, media_id: &str) {
+        db.with_conn(|c| Ok(c.execute("DELETE FROM library WHERE media_id = ?1", [media_id])?)).unwrap();
+    }
+
+    /// The database of the server in production (v3), with one user's data.
+    fn v3_database(path: &Path) {
+        let c = Connection::open(path).unwrap();
+        c.execute_batch(SYNC_SCHEMA).unwrap();
+        c.execute_batch("DROP TABLE title_migrations;").unwrap();
+        c.execute_batch(social::SCHEMA).unwrap();
+        c.pragma_update(None, "user_version", 3).unwrap();
+        let e = serde_json::to_string(&lib("a", "Berserk", 100)).unwrap();
+        let p = serde_json::to_string(&prog("a", "/1", 2.0, 100)).unwrap();
+        c.execute("INSERT INTO library VALUES ('u1', 'a', 100, 0, ?1, ?2)", params![NOW, e]).unwrap();
+        c.execute("INSERT INTO library VALUES ('u1', 'gone', 90, 1, ?1, NULL)", params![NOW]).unwrap();
+        c.execute("INSERT INTO progress VALUES ('u1', 'a', '/1', 100, ?1, ?2)", params![NOW, p]).unwrap();
+    }
+
+    #[test]
+    fn migrates_v3_db_adding_the_records_and_goes_back_to_v3_and_forward_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v3.db");
+        v3_database(&path);
+        let check = |db: &Db, records: usize| {
+            let s = db.snapshot_at(U, NOW + 100).unwrap();
+            assert_eq!((s.library[0].title.as_str(), s.progress.len(), s.migrations.len()), ("Berserk", 1, records));
+            assert!(s.deleted_media_ids.iter().any(|t| t.media_id == "gone" && t.deleted_at == 90 && t.removed_at.is_none()));
+        };
+        for _ in 0..2 {
+            check(&Db::open(&path).unwrap(), 0);
+        }
+        {
+            let db = Db::open(&path).unwrap();
+            push_migrations(&db, U, vec![migration("m", "x", "a", 50)], NOW + 200);
+            let gone = SyncPush { deleted_media_ids: vec![TombstoneInput::Full { id: "x".into(), deleted_at: Some(60), removed_at: Some(50) }], ..Default::default() };
+            db.push_at(U, &gone, NOW + 201).unwrap();
+        }
+        {
+            // The v3 server: it writes a deletion its way and sets its version.
+            let c = Connection::open(&path).unwrap();
+            c.execute(
+                "INSERT INTO library (user_id, media_id, updated_at, deleted, rev, data) VALUES ('u1', 'x', 70, 1, ?1, NULL)
+                 ON CONFLICT(user_id, media_id) DO UPDATE SET updated_at = 70, deleted = 1, rev = ?1, data = NULL",
+                params![NOW + 300],
+            )
+            .unwrap();
+            c.pragma_update(None, "user_version", 3).unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        check(&db, 1);
+        let s = db.snapshot_at(U, NOW + 400).unwrap();
+        assert!(s.deleted_media_ids.iter().any(|t| t.media_id == "x" && (t.deleted_at, t.removed_at) == (70, None)));
+        assert!(db.lock().last_rev >= NOW + 300);
+        let v: i64 = db.lock().conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn migrated_and_restored_titles_are_no_news_for_friends() {
+        let db = Db::open_in_memory().unwrap();
+        let mut g = db.lock();
+        let tx = g.conn.transaction().unwrap();
+        let mut carried = prog("b", "/1", 20.0, 200);
+        carried.completed = true;
+        carried.extra.insert("carriedAt".into(), 300.into());
+        let push = SyncPush { library: vec![lib("b", "x", 100), lib("c", "y", 100)], progress: vec![carried.clone()], quiet_media_ids: vec!["b".into()], ..Default::default() };
+        let (_, acts) = merge(&tx, U, &push, NOW, 1).unwrap();
+        assert_eq!(acts.iter().map(|a| (a.kind, a.media_id.as_str())).collect::<Vec<_>>(), [("added_library", "c")]);
+        // What is read after the migration is news again.
+        let mut read = prog("b", "/2", 20.0, 400);
+        read.completed = true;
+        read.extra.insert("carriedAt".into(), 300.into());
+        let (_, acts) = merge(&tx, U, &SyncPush { progress: vec![read], ..Default::default() }, NOW, 2).unwrap();
+        assert_eq!(acts.iter().map(|a| a.kind).collect::<Vec<_>>(), ["completed_item"]);
     }
 }

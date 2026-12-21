@@ -11,6 +11,8 @@
  * The core enforces cooldowns. Nothing here sends requests or blocks the ones the user asks for.
  */
 import type { CooldownReason, ExtensionHealth, ExtensionMeta, HostCooldown, HostHealthEvent } from '@shared/types';
+import { connection } from './connection';
+import { log } from './diagnostics';
 
 const MINUTE = 60_000;
 /** Older observations say nothing about the source now. */
@@ -58,9 +60,10 @@ function hostKeyOf({ id, baseUrl }: SourceInfo): string {
 /* ───────────────────────── errors ───────────────────────── */
 
 const REASONS: readonly CooldownReason[] = ['rate_limited', 'challenge', 'blocked'];
-const COOLDOWN_RE = /\[cooldown host=(\S+) until=(\d+) reason=(\w+)\]\s*/;
+// Bounded: an error can carry a whole page, and an open bracket would be looked for again from each one.
+const COOLDOWN_RE = /\[cooldown host=(\S{1,255}) until=(\d{1,20}) reason=(\w{1,32})\]\s*/;
 /** Also removes a malformed prefix: whatever is inside is never meant for the user. */
-const COOLDOWN_PREFIX_RE = /\[cooldown host=\S+ until=\d+ reason=\w+\]\s*|\[cooldown\b[^\]]*\]\s*/g;
+const COOLDOWN_PREFIX_RE = /\[cooldown host=\S{1,255} until=\d{1,20} reason=\w{1,32}\]\s*|\[cooldown\b[^\]]{0,400}\]\s*/g;
 
 const textOf = (err: unknown): string => (err instanceof Error ? err.message : typeof err === 'string' ? err : (JSON.stringify(err) ?? ''));
 
@@ -113,7 +116,7 @@ const HTTP_RE = /\b(?:HTTP(?:\/\d(?:\.\d)?)?(?:\s+(?:error|status))?|status(?:\s
 const CHALLENGE_RE = /cloudflare|captcha|just a moment|browser verification|verificación del navegador|ddos-guard|\bchallenge\b/i;
 const RATE_RE = /too many requests|rate.?limit|demasiadas peticiones/i;
 const NETWORK_RE =
-  /no se pudo (?:conectar|encontrar el sitio)|falló la conexión|request to \S+ failed|proxy error|unable to connect|typo in the url|network request failed|operation was aborted|tardó demasiado|no responde|did not respond|timed? ?out|unable to resolve|failed to (?:connect|fetch|lookup)|fetch failed|load failed|networkerror|network (?:error|is unreachable)|error sending request|dns error|connection (?:refused|reset|closed|aborted)|sin conexión|\b(?:ECONN\w+|ENOTFOUND|ENETUNREACH|EHOSTUNREACH|EAI_AGAIN|ETIMEDOUT|ERR_INTERNET_DISCONNECTED)\b/i;
+  /no se pudo (?:conectar|encontrar el sitio)|falló la conexión|request to \S+ failed|proxy error|unable to connect|typo in the url|network request failed|operation was aborted|tardó demasiado|no respond(?:e|ió)|did not respond|timed? ?out|unable to resolve|failed to (?:connect|fetch|lookup)|fetch failed|load failed|networkerror|network (?:error|is unreachable)|error sending request|dns error|connection (?:refused|reset|closed|aborted)|sin conexión|\b(?:ECONN\w+|ENOTFOUND|ENETUNREACH|EHOSTUNREACH|EAI_AGAIN|ETIMEDOUT|ERR_INTERNET_DISCONNECTED)\b/i;
 
 /** The local `/fetch` proxy uses these when the site never answered. */
 const BRIDGE_DOWN_RE = /fetch bridge returned HTTP 50[24]\b/i;
@@ -133,7 +136,23 @@ export function classifyError(err: unknown): ClassifiedError {
   return { kind: NETWORK_RE.test(text) ? 'network' : 'other' };
 }
 
-export const isDeviceOffline = (): boolean => typeof navigator !== 'undefined' && navigator.onLine === false;
+/** Also when Android cut the network because the app is in the background (`connection.ts`). */
+export const isDeviceOffline = (): boolean => connection.isCut() || (typeof navigator !== 'undefined' && navigator.onLine === false);
+
+/** Whether `err` is Android's cut and not the source. The first one that fails is how it is known. */
+export const isBackgroundCut = (err: unknown): boolean => classifyError(err).kind === 'network' && connection.unanswered();
+
+/** Runs `job` once there is a network, and again if Android cuts it half way. Only for what can be repeated. */
+export async function throughCuts<T>(job: () => Promise<T>, stopped: () => boolean = () => false): Promise<T> {
+  for (;;) {
+    await connection.whenBack();
+    try {
+      return await job();
+    } catch (err) {
+      if (stopped() || !isBackgroundCut(err)) throw err;
+    }
+  }
+}
 
 /* ───────────────────────── text ───────────────────────── */
 
@@ -158,6 +177,21 @@ export function healthLabel(health: ExtensionHealth | undefined, now = Date.now(
       return 'Sin conexión';
     default:
       return 'Sin datos todavía';
+  }
+}
+
+/** Why a search got nothing from a source, for the user: the error itself is technical and often in English. */
+export function searchProblem(kind: ErrorKind | undefined, offline = isDeviceOffline()): string {
+  switch (kind) {
+    case 'network':
+      return offline ? 'Sin conexión a internet' : 'La fuente no respondió';
+    case 'server':
+      return 'El sitio de la fuente está fallando';
+    case 'cooldown':
+    case 'blocked':
+      return 'La fuente rechazó la búsqueda. Prueba más tarde';
+    default:
+      return 'No se pudo buscar en esta fuente';
   }
 }
 
@@ -198,9 +232,11 @@ export interface ProbePlan {
 interface EngineOptions {
   now?: () => number;
   isOffline?: () => boolean;
+  /** Told of every request nobody answered; true when that was not the site's fault. */
+  unanswered?: () => boolean;
 }
 
-export function createSourceHealth({ now = Date.now, isOffline = isDeviceOffline }: EngineOptions = {}) {
+export function createSourceHealth({ now = Date.now, isOffline = isDeviceOffline, unanswered = connection.unanswered }: EngineOptions = {}) {
   const sources = new Map<string, { name: string; host: string }>();
   const observations = new Map<string, ExtensionHealth>();
   const cooldowns = new Map<string, ActiveCooldown>();
@@ -305,6 +341,9 @@ export function createSourceHealth({ now = Date.now, isOffline = isDeviceOffline
     const current = cooldownForHost(c.host);
     const same = current?.until === c.until && current.reason === c.reason;
     const message = c.message ? stripCooldownPrefix(c.message) : current?.message;
+    if (!current) {
+      log.warn('network', 'host.cooldown', `${c.host} en pausa: ${c.reason}`, { 'url.host': c.host, reason: c.reason, 'http.status_code': c.httpStatus, duration_ms: c.until - now(), count: sourcesUnder(c.host).length });
+    }
     cooldowns.set(c.host, { ...current, ...c, message, since: same ? current.since : now() });
     // What was known before the pause is no longer true when it ends.
     for (const id of sourcesUnder(c.host)) observations.delete(id);
@@ -381,6 +420,7 @@ export function createSourceHealth({ now = Date.now, isOffline = isDeviceOffline
       const { sourceId: id, startedAt, thirdParty } = token;
       const host = hostOfSource(id);
       const message = stripCooldownPrefix(err);
+      if (found.kind === 'network' && unanswered()) return found;
       if (found.kind !== 'network' && found.kind !== 'other' && found.kind !== 'cooldown') netFailures = [];
 
       if (found.cooldown) {
@@ -418,6 +458,7 @@ export function createSourceHealth({ now = Date.now, isOffline = isDeviceOffline
       const ids = [...sources].filter(([, s]) => s.host === host).map(([id]) => id);
       const message = event.message && stripCooldownPrefix(event.message);
       if (status === 'offline') {
+        if (unanswered()) return;
         networkFailure(host, ids, message);
         return;
       }
@@ -560,7 +601,9 @@ export function createHostGate({ gap = jitter, stuckMs = 120_000 }: { gap?: () =
         const start = async () => {
           try {
             guard?.();
-            const wait = l.endedAt ? l.endedAt + gap() - Date.now() : 0;
+            const pause = gap();
+            // Never longer than the pause: a clock set back must not leave the source waiting for hours.
+            const wait = l.endedAt ? Math.min(pause, l.endedAt + pause - Date.now()) : 0;
             if (wait > 0) {
               await sleep(wait);
               guard?.();
@@ -574,6 +617,7 @@ export function createHostGate({ gap = jitter, stuckMs = 120_000 }: { gap?: () =
           const soft = timeoutMs ? setTimeout(() => reject(new Error('La fuente tardó demasiado en responder')), timeoutMs) : undefined;
           const hard = setTimeout(() => {
             l.stuck = true;
+            log.error('network', 'host.stuck', `${host} no responde y bloquea su cola`, { 'url.host': host, duration_ms: stuckMs, count: l.queue.length });
             l.queue.splice(0).forEach((q) => q.reject(busy()));
             settle(l);
           }, stuckMs);

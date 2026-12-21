@@ -305,6 +305,13 @@ impl DownloadManager {
     }
 
     pub fn clear(&self, status: Option<&str>) -> Result<(), String> {
+        self.clear_matching(status, None, None)
+    }
+
+    /// [`Self::clear`] limited to the downloads of one title when `media_id` is given.
+    /// Removes the tasks (and their files) of `status`; with `media_id` only those of that title, and
+    /// with `ids` only those tasks, so a task queued after the list was read is never touched.
+    pub fn clear_matching(&self, status: Option<&str>, media_id: Option<&str>, ids: Option<&[String]>) -> Result<(), String> {
         let status = status.unwrap_or("all");
         if !matches!(status, "completed" | "failed" | "all") {
             return Err("Invalid download status filter".into());
@@ -315,7 +322,11 @@ impl DownloadManager {
             .entries
             .iter()
             .cloned()
-            .partition(|entry| status == "all" || entry.task.status == status);
+            .partition(|entry| {
+                (status == "all" || entry.task.status == status)
+                    && media_id.map_or(true, |id| entry.task.media_id == id)
+                    && ids.map_or(true, |ids| ids.contains(&entry.task.id))
+            });
         if removed.is_empty() {
             return Ok(());
         }
@@ -630,6 +641,7 @@ impl Manager {
     }
 
     /// Runs a queued task until it ends, or until its site needs a pause.
+    #[tracing::instrument(name = "download", skip_all, fields(area = "download"))]
     async fn attempt(
         &self,
         id: &str,
@@ -718,6 +730,7 @@ impl Manager {
                 let waiting = entry.task.clone();
                 self.save_progress(&state);
                 self.emit(&waiting);
+                log_download(&waiting, "download.paused");
                 return Some(Pause { cooldown, elsewhere, progressed, asked });
             }
             result => result.map_err(Failure::into_message).and_then(|manifest| {
@@ -739,6 +752,7 @@ impl Manager {
         self.save_progress(&state);
         self.emit(&terminal);
         drop(state);
+        log_download(&terminal, if terminal.status == "failed" { "download.failed" } else { "download.completed" });
         if terminal.status == "failed" {
             if let Err(error) = remove_unfinished(&staging) {
                 log::warn!("Could not clean a partial download: {error}");
@@ -808,6 +822,39 @@ fn site_of(guard: &HostGuard, input: &EnqueueDownloadInput) -> String {
         Some(host) if host.ends_with(".mangadex.network") => "mangadex.org".into(),
         Some(host) => host,
         None => format!("source:{}", input.source_id),
+    }
+}
+
+/// How a download ended, with the title and the source it belongs to.
+fn log_download(task: &DownloadTask, event: &'static str) {
+    let (source, media, title) = (task.source_id.as_str(), task.media_id.as_str(), task.media_title.as_str());
+    let (url, name) = (task.item_url.as_str(), task.item_name.as_str());
+    match &task.error {
+        Some(error) if event == "download.failed" => tracing::error!(
+            area = "download",
+            event,
+            source.id = source,
+            media.id = media,
+            media.title = title,
+            item.url = url,
+            item.name = name,
+            count = task.progress,
+            total = task.total,
+            error = error.as_str(),
+            "Una descarga falló"
+        ),
+        error => tracing::debug!(
+            area = "download",
+            event,
+            source.id = source,
+            media.id = media,
+            item.name = name,
+            count = task.progress,
+            total = task.total,
+            reason = error.as_deref(),
+            "Descarga: {}",
+            task.status
+        ),
     }
 }
 
@@ -1954,7 +2001,8 @@ fn tree_bytes(path: &Path) -> u64 {
     0
 }
 
-fn filesystem_space(path: &Path) -> Option<(u64, u64)> {
+/// Available and total bytes of the file system that holds `path`.
+pub(crate) fn filesystem_space(path: &Path) -> Option<(u64, u64)> {
     let path = path
         .ancestors()
         .find_map(|ancestor| fs::canonicalize(ancestor).ok())?;
@@ -2466,6 +2514,32 @@ mod tests {
         manager.clear(Some("failed")).unwrap();
         assert!(manager.list().is_empty());
         assert!(!staging.exists());
+        http.abort();
+    }
+
+    #[tokio::test]
+    async fn clearing_by_id_spares_tasks_queued_later() {
+        let (base, http) =
+            server(Router::new().route("/error", get(|| async { StatusCode::FORBIDDEN }))).await;
+        let storage = tempdir().unwrap();
+        let manager = Arc::new(DownloadManager::new(
+            storage.path().into(),
+            Client::new(),
+            HostGuard::new(None),
+            None,
+        ));
+        let planned = manager.enqueue(manga("planned", &base, "/error")).unwrap();
+        status(&manager, &planned.id, "failed").await;
+        // Queued for the same title after the migration read the list.
+        let later = manager.enqueue(manga("later", &base, "/error")).unwrap();
+        status(&manager, &later.id, "failed").await;
+        let media_id = planned.media_id.clone();
+        manager.clear_matching(None, Some(&media_id), Some(std::slice::from_ref(&planned.id))).unwrap();
+        let left: Vec<String> = manager.list().into_iter().map(|t| t.id).collect();
+        assert_eq!(left, vec![later.id.clone()]);
+        // An empty list clears nothing.
+        manager.clear_matching(None, Some(&media_id), Some(&[])).unwrap();
+        assert_eq!(manager.list().len(), 1);
         http.abort();
     }
 

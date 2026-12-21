@@ -25,6 +25,7 @@ import { useApp } from '@/context/AppContext';
 import { api, errorMessage } from '@/lib/api';
 import { useAsync, useStoredState } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
+import { fold, matchesFolded } from '@/lib/text';
 import { CodeViewer, type CodeViewerHandle } from '@/components/CodeViewer';
 import { JsonTree } from '@/components/JsonTree';
 import {
@@ -78,8 +79,8 @@ export function ExtensionStudioView({ active }: { active: boolean }) {
   const selected = native.find((e) => e.id === selectedId) ?? native[0];
 
   const listed = useMemo(() => {
-    const q = filter.trim().toLowerCase();
-    return native.filter((e) => !q || e.name.toLowerCase().includes(q) || e.id.toLowerCase().includes(q));
+    const q = fold(filter.trim());
+    return native.filter((e) => matchesFolded(q, e.name, e.id));
   }, [native, filter]);
 
   return (

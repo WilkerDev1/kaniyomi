@@ -1,15 +1,18 @@
-import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { ArrowLeft, Heart, Search, Trash, X, type LucideIcon } from 'lucide-react';
 import type { MediaType, ProgressEntry } from '@shared/types';
 import { useApp } from '@/context/AppContext';
-import { api, errorMessage } from '@/lib/api';
+import { api, errorMessage, syncAccount } from '@/lib/api';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
+import { recentHistory } from '@/lib/history';
 import { useAsync } from '@/lib/hooks';
-import { HIDDEN_NSFW_HINT, formatPreferredDate, usePreferences, type Preferences } from '@/lib/preferences';
+import { HIDDEN_NSFW_HINT, formatPreferredDate, usePreferences } from '@/lib/preferences';
 import { cn } from '@/lib/cn';
-import { formatNumber, itemShort, normalizeTs } from '@/lib/format';
+import { formatClock, formatNumber, itemShort } from '@/lib/format';
+import { fold, matchesFolded } from '@/lib/text';
 import { Cover } from '@/components/Cover';
+import { VirtualList } from '@/components/VirtualList';
 
 /* ───────────── Material 3 pieces shared by the «Más» sub-screens ───────────── */
 
@@ -279,24 +282,10 @@ export function M3Dialog({
 
 /* ───────────── Historial ───────────── */
 
-const HISTORY_LIMIT = 500;
-const clockFmt = new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit' });
-
-/** «Hoy», «Ayer», then dd/MM/yy — or the format picked in Ajustes → Apariencia. */
-function dayLabel(ts: number, { dateFormat, relativeTimestamps }: Pick<Preferences, 'dateFormat' | 'relativeTimestamps'>): string {
-  if (relativeTimestamps) {
-    const day = new Date(normalizeTs(ts)).toDateString();
-    const now = new Date();
-    if (day === now.toDateString()) return 'Hoy';
-    if (day === new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).toDateString()) return 'Ayer';
-  }
-  return formatPreferredDate(ts, { relativeTimestamps: false, dateFormat: dateFormat === 'relative' ? 'dd/MM/yy' : dateFormat });
-}
-
 function entrySubtitle(entry: ProgressEntry): string {
-  const time = clockFmt.format(new Date(normalizeTs(entry.updatedAt)));
+  const time = formatClock(entry.updatedAt);
   const hasNumber = Number.isFinite(entry.itemNumber) && entry.itemNumber >= 0;
-  return hasNumber ? `${itemShort(entry.type)} ${formatNumber(entry.itemNumber)} - ${time}` : time;
+  return hasNumber ? `${itemShort(entry.type)} ${formatNumber(entry.itemNumber)} · ${time}` : time;
 }
 
 export function HistoryView({ active = true, onBack }: SubScreenProps) {
@@ -306,23 +295,31 @@ export function HistoryView({ active = true, onBack }: SubScreenProps) {
   const [query, setQuery] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const [adding, setAdding] = useState<ReadonlySet<string>>(() => new Set());
-  const history = useAsync(async () => api().getHistory(HISTORY_LIMIT), [dataVersion], active);
+  const history = useAsync(recentHistory, [dataVersion], active);
   const library = useAsync(async () => new Set((await api().getLibrary()).map((e) => e.mediaId)), [dataVersion], active);
 
-  const inTab = useMemo(() => (history.data ?? []).filter((h) => h.type === tab), [history.data, tab]);
-  const q = (query ?? '').trim().toLowerCase();
-  // Recomputed on every render so «Hoy» / «Ayer» stay right in a view that remains mounted.
-  const groups: Array<{ day: string; items: ProgressEntry[] }> = [];
-  for (const h of inTab) {
-    if (q && !h.mediaTitle.toLowerCase().includes(q) && !h.itemName.toLowerCase().includes(q)) continue;
-    const day = dayLabel(h.updatedAt, prefs);
-    const last = groups[groups.length - 1];
-    if (last?.day === day) last.items.push(h);
-    else groups.push({ day, items: [h] });
-  }
+  const inTab = useMemo(() => history.data?.[tab] ?? [], [history.data, tab]);
+  const q = useMemo(() => fold((query ?? '').trim()), [query]);
+  // «Hoy» and «Ayer» change with the date, in a view that remains mounted.
+  const today = new Date().toDateString();
+  /** Day headings and entries, in one list. */
+  const rows = useMemo(() => {
+    const out: Array<string | ProgressEntry> = [];
+    let shown: string | undefined;
+    for (const h of inTab) {
+      if (!matchesFolded(q, h.mediaTitle, h.itemName)) continue;
+      const day = formatPreferredDate(h.updatedAt, prefs);
+      if (day !== shown) out.push((shown = day));
+      out.push(h);
+    }
+    return out;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [inTab, q, prefs, today]);
+  const kindOf = useCallback((i: number) => (typeof rows[i] === 'string' ? 'day' : 'entry'), [rows]);
 
   const remove = async (entry: ProgressEntry) => {
-    history.setData((prev) => (prev ?? []).filter((h) => h.mediaId !== entry.mediaId || h.itemUrl !== entry.itemUrl));
+    const others = (list: ProgressEntry[] = []) => list.filter((h) => h.mediaId !== entry.mediaId || h.itemUrl !== entry.itemUrl);
+    history.setData((prev) => ({ anime: others(prev?.anime), manga: others(prev?.manga) }));
     try {
       await api().deleteHistoryEntry(entry.mediaId, entry.itemUrl);
     } catch (err) {
@@ -418,7 +415,7 @@ export function HistoryView({ active = true, onBack }: SubScreenProps) {
         <M3Error message={history.error} onRetry={history.reload} />
       ) : !history.data ? (
         <M3Loading />
-      ) : groups.length === 0 ? (
+      ) : rows.length === 0 ? (
         q ? (
           <M3Empty face="(>_<)" message="No se encontraron resultados" />
         ) : (
@@ -426,12 +423,23 @@ export function HistoryView({ active = true, onBack }: SubScreenProps) {
         )
       ) : (
         <div className="pb-6">
-          {groups.map((g) => (
-            <section key={g.day}>
-              <h2 className="px-4 pt-4 pb-2 font-sans text-[14px] leading-5 font-bold tracking-normal text-[var(--md-on-surface-variant)]">{g.day}</h2>
-              {g.items.map((h) => (
+          <VirtualList
+            label="Historial"
+            count={rows.length}
+            estimate={84}
+            resetKey={`${tab}|${q}`}
+            kindOf={kindOf}
+            keyOf={(i) => {
+              const row = rows[i];
+              return typeof row === 'string' ? row : `${row.mediaId}|${row.itemUrl}`;
+            }}
+            renderItem={(i) => {
+              const h = rows[i];
+              if (typeof h === 'string') {
+                return <h2 className="px-4 pt-4 pb-2 font-sans text-[14px] leading-5 font-bold tracking-normal text-[var(--md-on-surface-variant)]">{h}</h2>;
+              }
+              return (
                 <HistoryRow
-                  key={`${h.mediaId}|${h.itemUrl}`}
                   entry={h}
                   canAdd={library.data !== undefined && !library.data.has(h.mediaId)}
                   adding={adding.has(h.mediaId)}
@@ -445,15 +453,16 @@ export function HistoryView({ active = true, onBack }: SubScreenProps) {
                   onAdd={() => void addToLibrary(h)}
                   onRemove={() => void remove(h)}
                 />
-              ))}
-            </section>
-          ))}
+              );
+            }}
+          />
         </div>
       )}
 
       {confirmClear && (
         <M3Dialog title="Borrar historial" confirmLabel="Borrar" focusCancel onConfirm={() => void clear()} onClose={() => setConfirmClear(false)}>
-          ¿Seguro? Se perderá todo el historial de {tab}.
+          ¿Seguro? Se perderá todo el historial de {tab} y sus {tab === 'anime' ? 'episodios quedarán sin ver' : 'capítulos quedarán sin leer'}
+          {syncAccount() ? ', también en tus otros dispositivos' : ''}.
         </M3Dialog>
       )}
     </M3Screen>

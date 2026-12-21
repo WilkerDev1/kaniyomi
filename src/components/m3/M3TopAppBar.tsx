@@ -57,10 +57,10 @@ export function M3TopAppBar({
       {search?.open ? (
         <SearchRow search={search} />
       ) : (
-        <div className="flex h-16 items-center gap-1 pr-1 pl-1">
+        <div className="flex min-h-16 items-center gap-1 px-1 py-1">
           {onBack && <M3IconButton icon={backIcon} label={backLabel} onClick={onBack} className="text-md-on-surface" />}
           <div className={cn('flex min-w-0 flex-1 flex-col', onBack ? 'pl-1' : 'pl-3')}>
-            <h1 className="truncate text-title-large">{title}</h1>
+            <h1 className="line-clamp-2 text-title-large break-words">{title}</h1>
             {subtitle && <span className="truncate text-body-small text-md-on-surface-variant">{subtitle}</span>}
           </div>
           <div className="flex shrink-0 items-center">

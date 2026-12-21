@@ -9,6 +9,7 @@ pub mod android;
 pub mod aniyomi;
 pub mod backup;
 pub mod db;
+pub mod diagnostics;
 pub mod downloads;
 // Desktop: persistent bun/node child process. Android: no child processes — a lightweight stub
 // with the same API (native extensions run in the WebView runtime + the Rust `/fetch` proxy).
@@ -22,8 +23,10 @@ pub mod ext_host;
 #[path = "ext_host_android.rs"]
 mod ext_host_android;
 pub mod host_guard;
+pub mod journal;
 pub mod models;
 pub mod native_sources;
+pub mod page;
 pub mod player;
 pub mod proxy;
 pub mod repo_parsers;
@@ -46,12 +49,12 @@ use tauri::{Emitter, Manager, RunEvent};
 use tokio::io::AsyncWriteExt;
 
 use crate::aniyomi::{is_aniyomi_bridge_source_id, AniyomiClient};
-use crate::db::{Database, SaveProgressInput};
+use crate::db::{CarriedProgress, CarryGuard, Database, SaveProgressInput};
 use crate::ext_host::{EventSink, ExtHost, DEFAULT_TIMEOUT};
 use crate::host_guard::{ClearMode, Cooldown, CooldownReason, HostGuard, TrafficClass};
 use crate::models::{
     AnimeBridgeStatus, AppSettings, BackupCreateResult, BackupRestoreSummary, CategoryEntry, CustomExtensionRecord, ExternalRepoConfig,
-    ExternalRepoExtension, LibraryEntry, PingTarget, ProgressEntry, SuwayomiStatus,
+    ExternalRepoExtension, LibraryEntry, PingTarget, ProgressEntry, ProgressInput, ProgressPage, SuwayomiStatus,
 };
 use crate::suwayomi::{is_suwayomi_source_id, SuwayomiClient};
 
@@ -73,6 +76,7 @@ pub struct AppState {
     pub proxy_base_url: String,
     pub default_user_dir: PathBuf,
     pub proxy: Mutex<Option<proxy::ProxyHandle>>,
+    pub page: Arc<page::PageLife>,
     apk_source_errors: Mutex<HashMap<String, String>>,
 }
 
@@ -168,6 +172,7 @@ async fn get_app_info(app: tauri::AppHandle, state: tauri::State<'_, AppState>) 
         "arch": std::env::consts::ARCH,
         "proxyBaseUrl": state.proxy_base_url,
         "userExtensionsDir": state.user_dir(&settings).to_string_lossy(),
+        "pageRecovered": state.page.recovered(),
     });
     #[cfg(target_os = "android")]
     let info = {
@@ -546,10 +551,26 @@ async fn apk_extension_metas(
         .list_apk_extensions()
         .await
         .map_err(|e| e.to_string())?;
-    *state.apk_source_errors.lock().unwrap_or_else(|e| e.into_inner()) = sources
+    let mut known = state.apk_source_errors.lock().unwrap_or_else(|e| e.into_inner());
+    for source in sources.iter().filter(|s| s.error.is_some() && known.get(&s.id) != s.error.as_ref()) {
+        tracing::warn!(
+            area = "extension",
+            event = "extension.load_failed",
+            source.id = %source.id,
+            extension.name = %source.name,
+            extension.pkg = %source.apk_pkg,
+            extension.version = %source.version,
+            extension.type = %source.media_type,
+            error = source.error.as_deref().unwrap_or(""),
+            error.stack = source.error_stack.as_deref(),
+            "Una extensión instalada no se puede cargar"
+        );
+    }
+    *known = sources
         .iter()
         .filter_map(|source| Some((source.id.clone(), source.error.clone()?)))
         .collect();
+    drop(known);
     sources.into_iter()
         .map(|source| apk_meta(source, states))
         .collect()
@@ -760,7 +781,8 @@ async fn apk_source_call(
 }
 
 #[tauri::command]
-async fn get_popular(app: tauri::AppHandle, state: tauri::State<'_, AppState>, source_id: String, page: Option<f64>) -> CmdResult<Value> {
+#[tracing::instrument(level = "debug", skip_all, fields(area = "source", code.function = "get_popular", source.id = %source_id, trace.id = trace_id.as_deref().unwrap_or("")))]
+async fn get_popular(app: tauri::AppHandle, state: tauri::State<'_, AppState>, source_id: String, page: Option<f64>, trace_id: Option<String>) -> CmdResult<Value> {
     let page = page_or_default(page);
     if is_apk_source_id(&source_id) {
         let params = ApkSourceCallParams { page: Some(page), ..Default::default() };
@@ -787,7 +809,8 @@ async fn get_popular(app: tauri::AppHandle, state: tauri::State<'_, AppState>, s
 }
 
 #[tauri::command]
-async fn get_latest(app: tauri::AppHandle, state: tauri::State<'_, AppState>, source_id: String, page: Option<f64>) -> CmdResult<Value> {
+#[tracing::instrument(level = "debug", skip_all, fields(area = "source", code.function = "get_latest", source.id = %source_id, trace.id = trace_id.as_deref().unwrap_or("")))]
+async fn get_latest(app: tauri::AppHandle, state: tauri::State<'_, AppState>, source_id: String, page: Option<f64>, trace_id: Option<String>) -> CmdResult<Value> {
     let page = page_or_default(page);
     if is_apk_source_id(&source_id) {
         let params = ApkSourceCallParams { page: Some(page), ..Default::default() };
@@ -814,12 +837,14 @@ async fn get_latest(app: tauri::AppHandle, state: tauri::State<'_, AppState>, so
 }
 
 #[tauri::command]
+#[tracing::instrument(level = "debug", skip_all, fields(area = "source", code.function = "search", source.id = %source_id, trace.id = trace_id.as_deref().unwrap_or("")))]
 async fn search(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     source_id: String,
     query: Option<String>,
     page: Option<f64>,
+    trace_id: Option<String>,
 ) -> CmdResult<Value> {
     let page = page_or_default(page);
     let query = query.unwrap_or_default();
@@ -845,7 +870,8 @@ async fn search(
 }
 
 #[tauri::command]
-async fn get_details(app: tauri::AppHandle, state: tauri::State<'_, AppState>, source_id: String, media_url: String) -> CmdResult<Value> {
+#[tracing::instrument(level = "debug", skip_all, fields(area = "source", code.function = "get_details", source.id = %source_id, trace.id = trace_id.as_deref().unwrap_or("")))]
+async fn get_details(app: tauri::AppHandle, state: tauri::State<'_, AppState>, source_id: String, media_url: String, trace_id: Option<String>) -> CmdResult<Value> {
     if is_apk_source_id(&source_id) {
         let params = ApkSourceCallParams { media_url: Some(media_url), ..Default::default() };
         return apk_source_call(&app, &state, source_id, "details", params).await;
@@ -865,11 +891,13 @@ async fn get_details(app: tauri::AppHandle, state: tauri::State<'_, AppState>, s
 }
 
 #[tauri::command]
+#[tracing::instrument(level = "debug", skip_all, fields(area = "source", code.function = "get_chapters_or_episodes", source.id = %source_id, trace.id = trace_id.as_deref().unwrap_or("")))]
 async fn get_chapters_or_episodes(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     source_id: String,
     media_url: String,
+    trace_id: Option<String>,
 ) -> CmdResult<Value> {
     if is_apk_source_id(&source_id) {
         let params = ApkSourceCallParams { media_url: Some(media_url), ..Default::default() };
@@ -952,7 +980,8 @@ async fn apk_manga_pages(
 }
 
 #[tauri::command]
-async fn get_manga_pages(app: tauri::AppHandle, state: tauri::State<'_, AppState>, source_id: String, chapter_url: String) -> CmdResult<Value> {
+#[tracing::instrument(level = "debug", skip_all, fields(area = "source", code.function = "get_manga_pages", source.id = %source_id, trace.id = trace_id.as_deref().unwrap_or("")))]
+async fn get_manga_pages(app: tauri::AppHandle, state: tauri::State<'_, AppState>, source_id: String, chapter_url: String, trace_id: Option<String>) -> CmdResult<Value> {
     for task in matching_downloads(&state, &source_id, &chapter_url) {
         if let Some(pages) = state.downloads.get_local_pages(&task.media_id, &chapter_url) {
             let pages: Option<Vec<_>> = pages
@@ -986,7 +1015,8 @@ async fn get_manga_pages(app: tauri::AppHandle, state: tauri::State<'_, AppState
 }
 
 #[tauri::command]
-async fn get_anime_videos(app: tauri::AppHandle, state: tauri::State<'_, AppState>, source_id: String, episode_url: String) -> CmdResult<Value> {
+#[tracing::instrument(level = "debug", skip_all, fields(area = "source", code.function = "get_anime_videos", source.id = %source_id, trace.id = trace_id.as_deref().unwrap_or("")))]
+async fn get_anime_videos(app: tauri::AppHandle, state: tauri::State<'_, AppState>, source_id: String, episode_url: String, trace_id: Option<String>) -> CmdResult<Value> {
     for task in matching_downloads(&state, &source_id, &episode_url) {
         if let Some(path) = state.downloads.get_local_video(&task.media_id, &episode_url) {
             if let Some(url) = offline_url(&state, &path) {
@@ -1026,7 +1056,7 @@ async fn backend_source_test(app: tauri::AppHandle, state: tauri::State<'_, AppS
     let started = Instant::now();
     let source_id = &p.source_id;
     let first_media = || async {
-        let page = get_popular(app.clone(), state.clone(), source_id.clone(), Some(1.0)).await?;
+        let page = get_popular(app.clone(), state.clone(), source_id.clone(), Some(1.0), None).await?;
         page["items"][0]["url"]
             .as_str()
             .map(String::from)
@@ -1035,11 +1065,11 @@ async fn backend_source_test(app: tauri::AppHandle, state: tauri::State<'_, AppS
     let target = p.target_url.clone().filter(|url| !url.trim().is_empty());
     let result: CmdResult<(Value, Instant)> = async {
         let data = match p.step.as_str() {
-            "popular" => get_popular(app.clone(), state.clone(), source_id.clone(), Some(1.0)).await?,
-            "latest" => get_latest(app.clone(), state.clone(), source_id.clone(), Some(1.0)).await?,
+            "popular" => get_popular(app.clone(), state.clone(), source_id.clone(), Some(1.0), None).await?,
+            "latest" => get_latest(app.clone(), state.clone(), source_id.clone(), Some(1.0), None).await?,
             "search" => {
                 let query = p.query.clone().filter(|query| !query.trim().is_empty());
-                search(app.clone(), state.clone(), source_id.clone(), query.or_else(|| Some("one piece".into())), Some(1.0)).await?
+                search(app.clone(), state.clone(), source_id.clone(), query.or_else(|| Some("one piece".into())), Some(1.0), None).await?
             }
             "details" | "chapters" => {
                 let url = match target {
@@ -1048,9 +1078,9 @@ async fn backend_source_test(app: tauri::AppHandle, state: tauri::State<'_, AppS
                 };
                 let started = Instant::now();
                 let data = if p.step == "details" {
-                    get_details(app.clone(), state.clone(), source_id.clone(), url).await?
+                    get_details(app.clone(), state.clone(), source_id.clone(), url, None).await?
                 } else {
-                    get_chapters_or_episodes(app.clone(), state.clone(), source_id.clone(), url).await?
+                    get_chapters_or_episodes(app.clone(), state.clone(), source_id.clone(), url, None).await?
                 };
                 return Ok((data, started));
             }
@@ -1058,15 +1088,15 @@ async fn backend_source_test(app: tauri::AppHandle, state: tauri::State<'_, AppS
                 let url = match target {
                     Some(url) => url,
                     None => {
-                        let chapters = get_chapters_or_episodes(app.clone(), state.clone(), source_id.clone(), first_media().await?).await?;
+                        let chapters = get_chapters_or_episodes(app.clone(), state.clone(), source_id.clone(), first_media().await?, None).await?;
                         chapters[0]["url"].as_str().map(String::from).ok_or("No chapters found — provide a targetUrl")?
                     }
                 };
                 let started = Instant::now();
                 let content = if source_id.starts_with("apk-anime::") || is_aniyomi_bridge_source_id(source_id) {
-                    get_anime_videos(app.clone(), state.clone(), source_id.clone(), url).await?
+                    get_anime_videos(app.clone(), state.clone(), source_id.clone(), url, None).await?
                 } else {
-                    get_manga_pages(app.clone(), state.clone(), source_id.clone(), url).await?
+                    get_manga_pages(app.clone(), state.clone(), source_id.clone(), url, None).await?
                 };
                 return Ok((content, started));
             }
@@ -1110,8 +1140,15 @@ async fn add_to_library(
     state: tauri::State<'_, AppState>,
     item: Value,
     category: Option<String>,
+    added_at: Option<i64>,
+    last_updated_at: Option<i64>,
 ) -> CmdResult<LibraryEntry> {
-    state.db.add_to_library(&item, category.as_deref())
+    state.db.add_to_library_at(&item, category.as_deref(), added_at, last_updated_at)
+}
+
+#[tauri::command]
+async fn get_backup_source_names(state: tauri::State<'_, AppState>) -> CmdResult<std::collections::BTreeMap<String, String>> {
+    state.db.get_backup_source_names()
 }
 
 #[tauri::command]
@@ -1125,8 +1162,13 @@ async fn is_in_library(state: tauri::State<'_, AppState>, media_id: String) -> C
 }
 
 #[tauri::command]
-async fn get_history(state: tauri::State<'_, AppState>, limit: Option<f64>) -> CmdResult<Vec<ProgressEntry>> {
-    state.db.get_history(limit.filter(|l| l.is_finite()).map(|l| l as i64))
+async fn get_history(state: tauri::State<'_, AppState>, limit: Option<f64>, r#type: Option<String>) -> CmdResult<Vec<ProgressEntry>> {
+    state.db.get_history(limit.filter(|l| l.is_finite()).map(|l| l as i64), r#type.as_deref())
+}
+
+#[tauri::command]
+async fn get_progress_page(state: tauri::State<'_, AppState>, after: Option<i64>, limit: Option<i64>) -> CmdResult<ProgressPage> {
+    state.db.get_progress_page(after.unwrap_or(0), limit)
 }
 
 #[tauri::command]
@@ -1137,6 +1179,36 @@ async fn get_progress_for_media(state: tauri::State<'_, AppState>, media_id: Str
 #[tauri::command]
 async fn save_progress(state: tauri::State<'_, AppState>, entry: SaveProgressInput) -> CmdResult<ProgressEntry> {
     state.db.save_progress(entry)
+}
+
+#[tauri::command]
+async fn carry_progress(state: tauri::State<'_, AppState>, entry: ProgressInput, guard: CarryGuard) -> CmdResult<CarriedProgress> {
+    state.db.carry_progress(entry, guard)
+}
+
+#[tauri::command]
+async fn delete_progress_if_unchanged(
+    state: tauri::State<'_, AppState>,
+    media_id: String,
+    item_url: String,
+    updated_at: i64,
+) -> CmdResult<bool> {
+    state.db.delete_progress_if_unchanged(&media_id, &item_url, updated_at)
+}
+
+#[tauri::command]
+async fn delete_progress_rows(state: tauri::State<'_, AppState>, rows: Vec<(String, String, i64)>) -> CmdResult<usize> {
+    state.db.delete_progress_rows(&rows)
+}
+
+#[tauri::command]
+async fn journal_write(state: tauri::State<'_, AppState>, entries: Vec<journal::JournalEntry>) -> CmdResult<()> {
+    state.db.journal_write(&entries)
+}
+
+#[tauri::command]
+async fn journal_read(state: tauri::State<'_, AppState>, after: i64) -> CmdResult<Vec<journal::JournalEntry>> {
+    state.db.journal_read(after)
 }
 
 #[tauri::command]
@@ -1213,28 +1285,117 @@ async fn reorder_categories(
 #[serde(rename_all = "camelCase")]
 struct RestoreBackupInput {
     data_base64: String,
+    /// Extensions of this device that can serve the titles of a copy.
+    #[serde(default)]
+    installed_sources: Vec<InstalledSource>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InstalledSource {
+    #[serde(rename = "type")]
+    media_type: String,
+    /// Id of the Android source: a 64-bit number, as text.
+    id: String,
+    source_id: String,
+}
+
+/// Bookmarks are kept by the renderer: chapters by media id.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct CreateBackupInput {
+    bookmarks: std::collections::HashMap<String, Vec<String>>,
+}
+
+/// Why a copy could not be restored: what the log keeps and what the user reads.
+struct RestoreFailure {
+    error: String,
+    message: String,
 }
 
 #[tauri::command]
-async fn restore_backup(app: tauri::AppHandle, input: RestoreBackupInput) -> CmdResult<BackupRestoreSummary> {
+async fn restore_backup(app: tauri::AppHandle, input: RestoreBackupInput, trace_id: Option<String>) -> CmdResult<BackupRestoreSummary> {
+    let run_id = diagnostics::new_id(10);
+    let span = tracing::info_span!("restore", area = "restore", run.id = %run_id, trace.id = trace_id.as_deref().unwrap_or(""));
     tokio::task::spawn_blocking(move || {
-        let parsed = backup::decode_backup_base64(&input.data_base64)?;
-        app.state::<AppState>().db.restore_parsed_backup(&parsed)
+        let _entered = span.enter();
+        let started = Instant::now();
+        let bytes = input.data_base64.len() as u64 * 3 / 4;
+        tracing::info!(area = "restore", event = "run.start", stats = %json!({ "bytes": bytes }), "Restauración iniciada");
+        let installed: db::InstalledSources = input
+            .installed_sources
+            .into_iter()
+            .filter_map(|s| Some(((s.media_type == "anime", s.id.parse().ok()?), s.source_id)))
+            .collect();
+        let decoded = backup::decode_backup_base64(&input.data_base64)
+            .map_err(|error| RestoreFailure { message: backup::user_message(&error), error });
+        let restored = decoded.and_then(|parsed| {
+            let audit = diagnostics::restore::audit(&parsed, &installed);
+            diagnostics::restore::log_audit(&parsed, &audit);
+            let restored = app.state::<AppState>().db.restore_backup_with(&parsed, &installed);
+            let summary = restored.map_err(|error| RestoreFailure { message: error.clone(), error })?;
+            Ok((summary, audit))
+        });
+        let duration_ms = started.elapsed().as_millis() as u64;
+        match &restored {
+            Ok((summary, audit)) => tracing::info!(
+                area = "restore",
+                event = "run.end",
+                outcome = if summary.skipped_titles + summary.skipped_items + summary.warnings.len() + audit.unknown_sources.len() == 0 { "ok" } else { "partial" },
+                backup.format = %summary.format,
+                duration_ms,
+                stats = %json!({
+                    "manga": summary.manga_count,
+                    "anime": summary.anime_count,
+                    "categories": summary.categories_count,
+                    "progress": summary.progress_count,
+                    "sourcesMapped": summary.sources_mapped,
+                    "unknownSources": audit.unknown_sources.len(),
+                    "unknownSourceTitles": audit.unknown_sources.values().map(|s| s.titles).sum::<u64>(),
+                    "skippedTitles": summary.skipped_titles,
+                    "skippedItems": summary.skipped_items,
+                    "skippedChapters": summary.skipped_chapters,
+                    "warnings": summary.warnings.len(),
+                    "itemsWithoutUrl": audit.items_without_url.count,
+                    "historyMismatch": audit.orphan_history.count,
+                    "categoryMismatch": audit.missing_category_refs.count,
+                    "trackers": audit.tracking_entries,
+                    "trackersImported": summary.tracking.len(),
+                    "bookmarks": summary.bookmarks.iter().map(|(_, urls)| urls.len()).sum::<usize>(),
+                    "repositories": summary.repos_count,
+                    "libraryWasEmpty": summary.library_was_empty,
+                    "notInLibrary": audit.not_in_library,
+                    "durationMs": duration_ms,
+                }),
+                "Restauración terminada"
+            ),
+            Err(RestoreFailure { error, .. }) => {
+                tracing::error!(area = "restore", event = "restore.failed", error = %error, duration_ms, "La restauración falló");
+                tracing::info!(area = "restore", event = "run.end", outcome = "failed", duration_ms, stats = %json!({ "durationMs": duration_ms }), "Restauración terminada con error");
+            }
+        }
+        restored.map(|(summary, _)| summary).map_err(|failure| failure.message)
     })
     .await
-    .map_err(|error| error.to_string())?
+    .map_err(|error| {
+        tracing::error!(area = "restore", event = "restore.failed", error = %error, "La restauración se interrumpió");
+        "La restauración se interrumpió por un error de Kaniyomi. No se restauró nada".to_owned()
+    })?
 }
 
 #[tauri::command]
-async fn create_backup(app: tauri::AppHandle) -> CmdResult<BackupCreateResult> {
+#[tracing::instrument(level = "debug", skip_all, fields(area = "backup", code.function = "create_backup"))]
+async fn create_backup(app: tauri::AppHandle, input: Option<CreateBackupInput>) -> CmdResult<BackupCreateResult> {
     tokio::task::spawn_blocking(move || {
-        let parsed = app.state::<AppState>().db.export_to_parsed_backup()?;
+        let bookmarks = input.unwrap_or_default().bookmarks;
+        let (parsed, bookmarks_left_out) = app.state::<AppState>().db.export_to_parsed_backup(&bookmarks)?;
         Ok(BackupCreateResult {
             file_name: format!("kaniyomi-{}.tachibk", models::now_ms()),
             data_base64: backup::encode_backup_base64(&parsed)?,
             manga_count: parsed.manga.iter().filter(|entry| entry.favorite).count(),
             anime_count: parsed.anime.iter().filter(|entry| entry.favorite).count(),
             categories_count: parsed.manga_categories.len() + parsed.anime_categories.len(),
+            bookmarks_left_out,
         })
     })
     .await
@@ -1274,8 +1435,13 @@ async fn cancel_download(state: tauri::State<'_, AppState>, id: String) -> CmdRe
 }
 
 #[tauri::command]
-async fn clear_downloads(state: tauri::State<'_, AppState>, status: Option<String>) -> CmdResult<()> {
-    state.downloads.clear(status.as_deref())
+async fn clear_downloads(
+    state: tauri::State<'_, AppState>,
+    status: Option<String>,
+    media_id: Option<String>,
+    ids: Option<Vec<String>>,
+) -> CmdResult<()> {
+    state.downloads.clear_matching(status.as_deref(), media_id.as_deref(), ids.as_deref())
 }
 
 #[tauri::command]
@@ -1303,9 +1469,19 @@ async fn get_player_capabilities(app: tauri::AppHandle) -> CmdResult<player::Nat
 #[tauri::command]
 async fn play_native_video(
     app: tauri::AppHandle,
-    input: player::NativePlayRequest,
+    state: tauri::State<'_, AppState>,
+    mut input: player::NativePlayRequest,
 ) -> CmdResult<player::NativePlayResult> {
-    player::play_native(&app, input).await
+    let (keep, deaths) = (input.if_page_dies.take(), state.page.deaths());
+    let result = player::play_native(&app, input).await?;
+    // The page saves the progress, unless Android ended its process meanwhile: a film gives it hours.
+    if state.page.deaths() != deaths {
+        if let Some(entry) = keep.and_then(|keep| keep.progress(&result)) {
+            log::info!("[player] the page is gone: its progress is saved here");
+            state.db.save_progress(entry)?;
+        }
+    }
+    Ok(result)
 }
 
 // ============================================================================ External repositories
@@ -1871,35 +2047,188 @@ async fn download_and_install_update(
     updater::download_and_install(app, updater::build_client(), input).await
 }
 
+// ============================================================================ Diagnostic logs
+
+#[tauri::command]
+async fn log_diagnostics(entries: Vec<serde_json::Value>, flush: Option<bool>) -> CmdResult<()> {
+    let flush = flush.unwrap_or(false);
+    if flush {
+        tokio::task::spawn_blocking(move || diagnostics::record_ui(entries, true)).await.map_err(|e| e.to_string())
+    } else {
+        diagnostics::record_ui(entries, false);
+        Ok(())
+    }
+}
+
+#[tauri::command]
+async fn get_diagnostics_status() -> CmdResult<diagnostics::Status> {
+    tokio::task::spawn_blocking(diagnostics::status).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_diagnostics_config(patch: diagnostics::ConfigPatch) -> CmdResult<diagnostics::Status> {
+    tokio::task::spawn_blocking(move || diagnostics::set_config(patch)).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn clear_diagnostics() -> CmdResult<diagnostics::Status> {
+    tokio::task::spawn_blocking(diagnostics::clear).await.map_err(|e| e.to_string())?
+}
+
+#[cfg(target_os = "android")]
+fn system_property(name: &str) -> String {
+    std::process::Command::new("getprop")
+        .arg(name)
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_default()
+}
+
+/// Android: manufacturer and model.
+fn device_description() -> Option<String> {
+    #[cfg(target_os = "android")]
+    {
+        Some(format!("{} {}", system_property("ro.product.manufacturer"), system_property("ro.product.model")).trim().to_owned())
+            .filter(|d| !d.is_empty())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        None
+    }
+}
+
+/// Name and version of the system, for the export.
+fn os_description() -> String {
+    #[cfg(target_os = "android")]
+    {
+        format!("Android {} (SDK {})", system_property("ro.build.version.release"), system_property("ro.build.version.sdk"))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/etc/os-release")
+            .ok()
+            .and_then(|text| {
+                text.lines()
+                    .find_map(|l| l.strip_prefix("PRETTY_NAME="))
+                    .map(|v| v.trim_matches('"').to_owned())
+            })
+            .unwrap_or_else(|| "Linux".to_owned())
+    }
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    {
+        std::env::consts::OS.to_owned()
+    }
+}
+
+/// Android: the last lines this process wrote to logcat (its own pid needs no permission).
+fn native_log() -> Option<Vec<String>> {
+    #[cfg(target_os = "android")]
+    {
+        let out = std::process::Command::new("logcat")
+            .args(["-d", "-t", "500", "--pid", &std::process::id().to_string()])
+            .output()
+            .ok()?;
+        Some(String::from_utf8_lossy(&out.stdout).lines().map(str::to_owned).collect())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        None
+    }
+}
+
+/// What only the running app can tell the export.
+struct AppFacts {
+    version: String,
+    player: serde_json::Value,
+    host_cooldowns: Vec<serde_json::Value>,
+}
+
+async fn app_facts(app: &tauri::AppHandle) -> AppFacts {
+    // A player plugin that does not answer must not keep the user from exporting why.
+    let player = tokio::time::timeout(Duration::from_secs(3), player::player_capabilities(app)).await;
+    let state = app.state::<AppState>();
+    AppFacts {
+        version: app.package_info().version.to_string(),
+        player: player.map_or(serde_json::Value::Null, |p| serde_json::json!(p)),
+        host_cooldowns: state.guard.cooldowns().iter().map(|c| serde_json::json!(c)).collect(),
+    }
+}
+
+/// The export file, with everything logged until now.
+fn diagnostics_document(app: AppFacts, input: &diagnostics::export::ExportInput) -> CmdResult<Vec<u8>> {
+    diagnostics::flush();
+    let store = diagnostics::store().ok_or("Diagnostic logs are not running")?;
+    let files: Vec<PathBuf> = store
+        .dir()
+        .map(|dir| diagnostics::store::log_files(&dir).into_iter().map(|(path, _)| path).collect())
+        .unwrap_or_default();
+    if input.format.as_deref() == Some("ndjson") {
+        return Ok(diagnostics::export::build_ndjson(&files));
+    }
+    let meta = diagnostics::export::ExportMeta {
+        app_version: app.version,
+        session_id: store.session_id.clone(),
+        platform: std::env::consts::OS.to_owned(),
+        os: os_description(),
+        arch: std::env::consts::ARCH.to_owned(),
+        now: models::now_ms(),
+        native_log: native_log(),
+        device: device_description(),
+        disk: store.dir().and_then(|dir| downloads::filesystem_space(&dir)),
+        player: app.player,
+        host_cooldowns: app.host_cooldowns,
+        health: store.health(),
+    };
+    Ok(diagnostics::export::build_json(&files, &meta, input))
+}
+
+/// The export as raw bytes (an `ArrayBuffer` in the renderer, which saves it like a backup): no
+/// second copy as a JSON string.
+#[tauri::command]
+async fn export_diagnostics(app: tauri::AppHandle, input: diagnostics::export::ExportInput) -> CmdResult<tauri::ipc::Response> {
+    let facts = app_facts(&app).await;
+    tokio::task::spawn_blocking(move || diagnostics_document(facts, &input).map(tauri::ipc::Response::new))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Android: writes the export to `<cacheDir>/exports/` and opens the share sheet, since its
+/// webview cannot save files. The user keeps it in Archivos, Drive… or sends it.
+#[tauri::command]
+async fn share_diagnostics(app: tauri::AppHandle, input: diagnostics::export::ExportInput, file_name: String) -> CmdResult<()> {
+    let valid = file_name.starts_with("kaniyomi-logs-")
+        && file_name.len() <= 80
+        && file_name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    if !valid {
+        return Err("Invalid export file name".into());
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, input);
+        Err("Android only".into())
+    }
+    #[cfg(target_os = "android")]
+    {
+        let facts = app_facts(&app).await;
+        let cache = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+        let authority = android::plugin_fileprovider_authority(&app.config().identifier);
+        tokio::task::spawn_blocking(move || {
+            let bytes = diagnostics_document(facts, &input)?;
+            let dir = cache.join("exports");
+            // Only the last export stays: the receiving app copies what it needs.
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create the export folder: {e}"))?;
+            let path = dir.join(&file_name);
+            std::fs::write(&path, bytes).map_err(|e| format!("Could not write the export: {e}"))?;
+            android::share_file(&path, &authority, "application/json", "Exportar registros de Kaniyomi")
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+}
+
 // ============================================================================ bootstrap
-
-struct StderrLogger;
-
-impl log::Log for StderrLogger {
-    fn enabled(&self, metadata: &log::Metadata) -> bool {
-        metadata.level() <= log::max_level()
-    }
-    fn log(&self, record: &log::Record) {
-        if self.enabled(record.metadata()) {
-            eprintln!("[{}] {}", record.level(), record.args());
-        }
-    }
-    fn flush(&self) {}
-}
-
-static LOGGER: StderrLogger = StderrLogger;
-
-fn init_logging() {
-    if log::set_logger(&LOGGER).is_ok() {
-        let level = match std::env::var("KANIYOMI_LOG").as_deref() {
-            Ok("debug") => log::LevelFilter::Debug,
-            Ok("warn") => log::LevelFilter::Warn,
-            Ok("error") => log::LevelFilter::Error,
-            _ => log::LevelFilter::Info,
-        };
-        log::set_max_level(level);
-    }
-}
 
 /// Directory containing `runtime/`, `extensions/`, `packages/`: the repo in dev, the bundled
 /// resources in packaged builds. `KANIYOMI_ROOT` overrides both.
@@ -1949,6 +2278,36 @@ fn resolve_root(app: &tauri::App) -> PathBuf {
 fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let data_dir = app.path().app_data_dir()?;
     std::fs::create_dir_all(&data_dir)?;
+    diagnostics::attach(&data_dir);
+    tracing::info!(
+        area = "app",
+        event = "app.start",
+        key = true,
+        "Kaniyomi {} ({} {})",
+        app.package_info().version,
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    #[cfg(target_os = "android")]
+    {
+        let handle = app.handle().clone();
+        tauri::async_runtime::spawn(async move {
+            match handle.android_installer().process_exits().await {
+                Ok(exits) => diagnostics::exits::log(&exits),
+                Err(error) => log::warn!("[kaniyomi] cannot read how the app ended: {error}"),
+            }
+        });
+    }
+    let page = Arc::new(page::PageLife::default());
+    #[cfg(target_os = "android")]
+    {
+        let (handle, page) = (app.handle().clone(), page.clone());
+        tauri::async_runtime::spawn(async move {
+            if let Err(error) = handle.android_installer().watch_page_process(move |death| page.died(&death)).await {
+                log::warn!("[kaniyomi] the process of the page is not watched: {error}");
+            }
+        });
+    }
     let default_user_dir = data_dir.join("extensions");
     let db = Database::open(
         &data_dir.join("kaniyomi.db"),
@@ -2039,6 +2398,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         proxy_base_url,
         default_user_dir,
         proxy: Mutex::new(Some(proxy_handle)),
+        page: page.clone(),
         apk_source_errors: Mutex::new(HashMap::new()),
     });
 
@@ -2064,7 +2424,10 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_default();
     tauri::WebviewWindowBuilder::from_config(app.handle(), &window_cfg)?
         .initialization_script(BRIDGE_JS)
-        .on_page_load(|_webview, payload| {
+        .on_page_load(move |_webview, payload| {
+            if payload.event() == tauri::webview::PageLoadEvent::Started {
+                page.opened();
+            }
             log::debug!("[webview] {:?} {}", payload.event(), payload.url());
         })
         .build()?;
@@ -2082,7 +2445,7 @@ fn shutdown(app: &tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    init_logging();
+    diagnostics::init();
     let app = tauri::Builder::default()
         .plugin(kaniyomi_android_installer::init())
         .setup(setup)
@@ -2111,10 +2474,16 @@ pub fn run() {
             remove_from_library,
             is_in_library,
             get_history,
+            get_progress_page,
             get_progress_for_media,
             save_progress,
+            carry_progress,
             set_library_category,
             delete_history_entry,
+            delete_progress_if_unchanged,
+            delete_progress_rows,
+            journal_write,
+            journal_read,
             clear_history,
             list_categories,
             create_category,
@@ -2127,6 +2496,7 @@ pub fn run() {
             enqueue_download,
             cancel_download,
             clear_downloads,
+            get_backup_source_names,
             get_storage_stats,
             clear_chapter_cache,
             get_player_capabilities,
@@ -2154,6 +2524,12 @@ pub fn run() {
             clear_host_cooldown,
             check_for_updates,
             download_and_install_update,
+            log_diagnostics,
+            get_diagnostics_status,
+            set_diagnostics_config,
+            export_diagnostics,
+            share_diagnostics,
+            clear_diagnostics,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Kaniyomi");
@@ -2161,6 +2537,7 @@ pub fn run() {
     app.run(|handle, event| {
         if let RunEvent::Exit = event {
             shutdown(handle);
+            diagnostics::shutdown();
         }
     });
 }

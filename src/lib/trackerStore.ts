@@ -32,7 +32,10 @@ import {
   type TrackerUser,
 } from '../../packages/trackers';
 import { getProxyBaseUrl, hasDesktopBridge } from './api';
+import { log } from './diagnostics';
 import { stripCooldownPrefix } from './sourceHealth';
+import { plainSentence } from './plainErrors';
+import { writeLargest, writeStored } from './storage';
 
 const STORE_KEY = 'kaniyomi:trackers.v1';
 
@@ -84,14 +87,79 @@ const DEFAULT_STATE: TrackerState = {
   autoSync: true,
 };
 
+const PROVIDERS: readonly TrackerProviderId[] = ['anilist', 'mal'];
+const LIST_STATUSES: readonly string[] = ['CURRENT', 'COMPLETED', 'PLANNING', 'PAUSED', 'DROPPED'];
+
+const isRecord = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+const finite = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+const text = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
+
+/** A stored binding, or null when it is not one. Fields of the wrong type are dropped. */
+function parseBinding(v: unknown): TrackerBinding | null {
+  if (!isRecord(v) || !PROVIDERS.includes(v.provider as TrackerProviderId) || finite(v.remoteId) === undefined) return null;
+  if (v.type !== 'manga' && v.type !== 'anime') return null;
+  const binding: TrackerBinding = { provider: v.provider as TrackerProviderId, remoteId: v.remoteId as number, type: v.type };
+  if (text(v.localMediaId) !== undefined) binding.localMediaId = v.localMediaId as string;
+  if (text(v.title) !== undefined) binding.title = v.title as string;
+  if (finite(v.totalCount) !== undefined) binding.totalCount = v.totalCount as number;
+  if (finite(v.lastProgress) !== undefined) binding.lastProgress = v.lastProgress as number;
+  if (finite(v.score) !== undefined) binding.score = v.score as number;
+  if (typeof v.status === 'string' && LIST_STATUSES.includes(v.status)) binding.status = v.status as TrackerListStatus;
+  return binding;
+}
+
+/** Only the providers it knows, each with an object (credentials need their token). */
+function parseByProvider<T>(v: unknown, valid: (x: Record<string, unknown>) => boolean): Partial<Record<TrackerProviderId, T>> {
+  const out: Partial<Record<TrackerProviderId, T>> = {};
+  if (!isRecord(v)) return out;
+  for (const p of PROVIDERS) {
+    const x = v[p];
+    if (isRecord(x) && valid(x)) out[p] = x as T;
+  }
+  return out;
+}
+
+/**
+ * Reads the stored state field by field: whatever is missing or of the wrong type (a hand-edited
+ * or corrupted store) falls back to its default instead of breaking the app.
+ */
+export function parseTrackerState(raw: string | null): TrackerState {
+  let stored: unknown;
+  try {
+    stored = raw ? JSON.parse(raw) : null;
+  } catch {
+    return DEFAULT_STATE;
+  }
+  if (!isRecord(stored)) return DEFAULT_STATE;
+  const bindings: Record<string, TrackerBinding[]> = {};
+  if (isRecord(stored.bindings)) {
+    for (const [mediaId, list] of Object.entries(stored.bindings)) {
+      if (!Array.isArray(list)) continue;
+      const valid = list.map(parseBinding).filter((b): b is TrackerBinding => b !== null);
+      if (valid.length) bindings[mediaId] = valid;
+    }
+  }
+  const str = (key: 'anilistClientId' | 'malClientId' | 'malRedirectUri' | 'malProxyPrefix') => text(stored[key]) ?? DEFAULT_STATE[key];
+  return {
+    credentials: parseByProvider<TrackerCredentials>(stored.credentials, (c) => typeof c.accessToken === 'string'),
+    viewers: parseByProvider<TrackerUser>(stored.viewers, () => true),
+    bindings,
+    anilistClientId: str('anilistClientId'),
+    malClientId: str('malClientId'),
+    malRedirectUri: str('malRedirectUri'),
+    malProxyPrefix: str('malProxyPrefix'),
+    ...(text(stored.malPkceVerifier) ? { malPkceVerifier: stored.malPkceVerifier as string } : {}),
+    autoSync: typeof stored.autoSync === 'boolean' ? stored.autoSync : DEFAULT_STATE.autoSync,
+  };
+}
+
 function load(): TrackerState {
   try {
-    const raw = localStorage.getItem(STORE_KEY);
-    if (raw) return { ...DEFAULT_STATE, ...(JSON.parse(raw) as Partial<TrackerState>) };
+    return parseTrackerState(localStorage.getItem(STORE_KEY));
   } catch {
-    /* ignore */
+    /* storage blocked */
+    return DEFAULT_STATE;
   }
-  return DEFAULT_STATE;
 }
 
 let state: TrackerState = load();
@@ -99,11 +167,7 @@ const listeners = new Set<() => void>();
 
 function setState(patch: Partial<TrackerState>): void {
   state = { ...state, ...patch };
-  try {
-    localStorage.setItem(STORE_KEY, JSON.stringify(state));
-  } catch {
-    /* storage blocked */
-  }
+  writeStored(STORE_KEY, state); // logged when it does not fit: links and sessions would be lost
   listeners.forEach((l) => l());
 }
 
@@ -155,7 +219,7 @@ async function fetchThroughCore(proxyBaseUrl: string, url: string, init?: Reques
     signal: init?.signal,
   });
   const reply = (await res.json().catch(() => null)) as ProxyFetchReply | null;
-  if (!reply?.status) throw new Error(`Sin conexión con MyAnimeList: ${reply?.error ?? `el proxy local respondió ${res.status}`}`);
+  if (!reply?.status) throw new Error(`Sin conexión con MyAnimeList. (${reply?.error ?? `el proxy local respondió ${res.status}`})`);
   const body =
     reply.bodyEncoding === 'base64' ? Uint8Array.from(atob(reply.body ?? ''), (c) => c.charCodeAt(0)) : (reply.body ?? '');
   // The body arrives decoded, so the upstream's transfer headers no longer describe it.
@@ -195,16 +259,33 @@ export function trackerClient(provider: TrackerProviderId): TrackerClient {
   return clients()[provider];
 }
 
-/** Human-friendly error text, with the MAL/CORS hint when relevant. */
-export function trackerErrorMessage(err: unknown, provider?: TrackerProviderId): string {
+/** The error in plain words; the technical one is in the logs (see `logFailure`). `otherwise`: when nothing more is known. */
+export function trackerErrorMessage(err: unknown, provider?: TrackerProviderId, otherwise?: string): string {
   const msg = stripCooldownPrefix(err);
-  if (err instanceof TrackerError && err.isAuthError) {
-    return `${PROVIDER_LABEL[err.provider]}: sesión caducada o token inválido. Vuelve a conectar la cuenta en Ajustes.`;
+  // While connecting there is no session yet: `otherwise` says what to check.
+  if (!otherwise && err instanceof TrackerError && err.isAuthError) {
+    return `${PROVIDER_LABEL[err.provider]}: la sesión ha caducado o la clave no es válida. Vuelve a conectar la cuenta en Ajustes → Seguimiento.`;
   }
   if ((provider === 'mal' || (err instanceof TrackerError && err.provider === 'mal')) && !hasDesktopBridge() && /fetch|network|cors/i.test(msg)) {
-    return 'MyAnimeList bloquea CORS desde el navegador. Usa la app de escritorio o Android, o configura un proxy MAL en Ajustes → Trackers.';
+    return 'MyAnimeList no funciona desde un navegador. Usa la app de escritorio o de Android, o pon un proxy en Ajustes → Seguimiento → Opciones avanzadas.';
   }
-  return msg;
+  const from = provider ?? (err instanceof TrackerError ? err.provider : undefined);
+  return plainSentence(err, otherwise ?? `${from ? PROVIDER_LABEL[from] : 'el servicio'} no aceptó la petición. Vuelve a intentarlo más tarde`);
+}
+
+/** A failed request to a tracker: which one, what for and which title. Never the credentials. */
+function logFailure(op: string, provider: TrackerProviderId, err: unknown, mediaId?: string, title?: string): void {
+  const status = err instanceof TrackerError ? err.status : undefined;
+  log.error('tracker', 'tracker.request_failed', `${PROVIDER_LABEL[provider]}: ${op}`, { op: `${provider}.${op}`, 'http.status_code': status, 'media.id': mediaId, 'media.title': title }, err);
+}
+
+async function logged<T>(op: string, provider: TrackerProviderId, request: Promise<T>, mediaId?: string, title?: string): Promise<T> {
+  try {
+    return await request;
+  } catch (err) {
+    logFailure(op, provider, err, mediaId, title);
+    throw err;
+  }
 }
 
 /* ───────────────────────── auth flows ───────────────────────── */
@@ -224,9 +305,9 @@ export const ANILIST_PIN_REDIRECT = ANILIST_PIN_REDIRECT_URI;
 /** Accepts a raw token or the full redirect URL (`…#access_token=…`). */
 export async function connectAniList(tokenOrUrl: string): Promise<TrackerUser> {
   const input = tokenOrUrl.trim();
-  if (!input) throw new Error('Pega tu token de AniList.');
+  if (!input) throw new Error('Pega la clave que te dio AniList.');
   const creds = input.includes('access_token=') ? AniListTracker.parseImplicitRedirect(input) : AniListTracker.fromToken(input);
-  const viewer = await clients().anilist.getViewer(creds);
+  const viewer = await logged('connect', 'anilist', clients().anilist.getViewer(creds));
   setState({
     credentials: { ...state.credentials, anilist: { ...creds, userId: viewer.id, username: viewer.name } },
     viewers: { ...state.viewers, anilist: viewer },
@@ -237,7 +318,7 @@ export async function connectAniList(tokenOrUrl: string): Promise<TrackerUser> {
 /** Starts MAL PKCE: stores the verifier and returns the authorize URL. */
 export function startMalAuth(): string {
   const clientId = state.malClientId.trim();
-  if (!clientId) throw new Error('Introduce primero el Client ID de tu app MAL.');
+  if (!clientId) throw new Error('Escribe primero el «Client ID» de MyAnimeList.');
   const pkce = generatePkcePair();
   setState({ malPkceVerifier: pkce.codeVerifier });
   return clients().mal.getAuthUrl({
@@ -251,19 +332,20 @@ export function startMalAuth(): string {
 /** Accepts the bare `code` or the full redirect URL (`…?code=…&state=…`). */
 export async function finishMalAuth(codeOrUrl: string): Promise<TrackerUser> {
   const input = codeOrUrl.trim();
-  if (!input) throw new Error('Pega el código de autorización de MAL.');
-  if (!state.malPkceVerifier) throw new Error('Pulsa primero «Abrir autorización MAL» para generar el PKCE.');
+  if (!input) throw new Error('Pega la dirección que se abrió al dar permiso.');
+  if (!state.malPkceVerifier) throw new Error('Pulsa primero «Dar permiso en MyAnimeList».');
   let code = input;
   const m = /[?&]code=([^&#]+)/.exec(input);
   if (m) code = decodeURIComponent(m[1]);
   const mal = clients().mal;
-  const creds = await mal.exchangeCode({
+  const exchange = mal.exchangeCode({
     code,
     codeVerifier: state.malPkceVerifier,
     clientId: state.malClientId.trim(),
     redirectUri: state.malRedirectUri.trim() || undefined,
   });
-  const viewer = await mal.getViewer(creds);
+  const creds = await logged('connect', 'mal', exchange);
+  const viewer = await logged('connect', 'mal', mal.getViewer(creds));
   setState({
     credentials: { ...state.credentials, mal: { ...creds, userId: viewer.id, username: viewer.name } },
     viewers: { ...state.viewers, mal: viewer },
@@ -275,7 +357,7 @@ export async function finishMalAuth(codeOrUrl: string): Promise<TrackerUser> {
 export async function refreshViewer(provider: TrackerProviderId): Promise<TrackerUser> {
   const creds = state.credentials[provider];
   if (!creds) throw new Error(`${PROVIDER_LABEL[provider]} no está conectado.`);
-  const viewer = await trackerClient(provider).getViewer(creds);
+  const viewer = await logged('viewer', provider, trackerClient(provider).getViewer(creds));
   setState({ viewers: { ...state.viewers, [provider]: viewer } });
   return viewer;
 }
@@ -296,15 +378,16 @@ export async function searchTracker(provider: TrackerProviderId, query: string, 
   if (provider === 'mal') {
     const creds = state.credentials.mal;
     if (!creds && !state.malClientId.trim()) {
-      throw new Error('Para buscar en MAL necesitas un Client ID o conectar tu cuenta (Ajustes → Trackers).');
+      throw new Error('Para buscar en MyAnimeList, conecta antes tu cuenta en Ajustes → Seguimiento.');
     }
-    return clients().mal.search(q.slice(0, 64), type, {
+    const search = clients().mal.search(q.slice(0, 64), type, {
       accessToken: creds?.accessToken,
       clientId: state.malClientId.trim() || creds?.clientId,
       limit: 12,
     });
+    return logged('search', 'mal', search);
   }
-  return clients().anilist.search(q, type, { accessToken: state.credentials.anilist?.accessToken, limit: 12 });
+  return logged('search', 'anilist', clients().anilist.search(q, type, { accessToken: state.credentials.anilist?.accessToken, limit: 12 }));
 }
 
 export function bindingsFor(mediaId: string): TrackerBinding[] {
@@ -316,12 +399,112 @@ function saveBinding(mediaId: string, binding: TrackerBinding): void {
   setState({ bindings: { ...state.bindings, [mediaId]: [...list, binding] } });
 }
 
+/** Same remote entry: what identifies a binding, whatever its progress or status. */
+export function sameTrackerEntry(a: Pick<TrackerBinding, 'provider' | 'remoteId' | 'type'>, b: Pick<TrackerBinding, 'provider' | 'remoteId' | 'type'>): boolean {
+  return a.provider === b.provider && a.remoteId === b.remoteId && a.type === b.type;
+}
+
+/**
+ * Saves the answer of a remote call made for `sent`, only if the title is still linked to that
+ * same entry: a link removed (a migration, «Desvincular») or changed meanwhile is not brought back.
+ */
+function saveBindingIfStill(mediaId: string, sent: TrackerBinding, next: TrackerBinding): boolean {
+  const now = (state.bindings[mediaId] ?? []).find((b) => b.provider === sent.provider);
+  if (!now || !sameTrackerEntry(now, sent)) return false;
+  saveBinding(mediaId, next);
+  return true;
+}
+
 export function unbindTracker(mediaId: string, provider: TrackerProviderId): void {
   const list = (state.bindings[mediaId] ?? []).filter((b) => b.provider !== provider);
   const bindings = { ...state.bindings };
   if (list.length) bindings[mediaId] = list;
   else delete bindings[mediaId];
   setState({ bindings });
+}
+
+/** Two bindings of the same entry, as one: the furthest progress and the newest list state. */
+function mergeSameEntry(mine: TrackerBinding, theirs: TrackerBinding): TrackerBinding {
+  const ahead = (theirs.lastProgress ?? -1) > (mine.lastProgress ?? -1) ? theirs : mine;
+  return {
+    ...theirs,
+    ...mine,
+    lastProgress: ahead.lastProgress,
+    // The state that goes with the furthest progress is the most recent one we know.
+    status: ahead.status ?? mine.status ?? theirs.status,
+    score: ahead.score ?? mine.score ?? theirs.score,
+    totalCount: mine.totalCount ?? theirs.totalCount,
+    title: mine.title || theirs.title,
+  };
+}
+
+/**
+ * Gives `toMediaId` the tracker links of `fromMediaId`, with no network call.
+ * - A provider the new title already links to another entry keeps that link (nothing copied).
+ * - Both linked to the same entry: the new title keeps its link, merged with the furthest progress.
+ * Returns the links of the old title that the new one now has, as they were (pass them to
+ * `removeTrackerBindings`).
+ */
+export function copyTrackerBindings(fromMediaId: string, toMediaId: string): TrackerBinding[] {
+  if (fromMediaId === toMediaId) return [];
+  const mine = state.bindings[toMediaId] ?? [];
+  const copied = (state.bindings[fromMediaId] ?? []).filter((b) => {
+    const here = mine.find((m) => m.provider === b.provider);
+    return !here || sameTrackerEntry(here, b);
+  });
+  if (!copied.length) return [];
+  const next = [
+    ...mine.filter((m) => !copied.some((b) => b.provider === m.provider)),
+    ...copied.map((b) => {
+      const here = mine.find((m) => m.provider === b.provider);
+      return here ? mergeSameEntry(here, b) : { ...b, localMediaId: toMediaId };
+    }),
+  ];
+  setState({ bindings: { ...state.bindings, [toMediaId]: next } });
+  return copied.map((b) => ({ ...b }));
+}
+
+/**
+ * Unlinks from a title the `copied` links (see `copyTrackerBindings`), only those still linking
+ * the same entry: a link changed meanwhile to another entry stays.
+ */
+export function removeTrackerBindings(mediaId: string, copied: readonly TrackerBinding[]): void {
+  const list = state.bindings[mediaId] ?? [];
+  const left = list.filter((b) => !copied.some((c) => sameTrackerEntry(c, b)));
+  if (left.length === list.length) return;
+  const bindings = { ...state.bindings };
+  if (left.length) bindings[mediaId] = left;
+  else delete bindings[mediaId];
+  setState({ bindings });
+}
+
+/**
+ * Adds the links of a copy, each one for its `localMediaId`, in order while they fit and with no
+ * network call. A title already linked to another entry of that provider keeps its link; the same
+ * entry keeps the furthest progress. `kept`: links of the copy that are here now.
+ */
+export function importTrackerBindings(copy: readonly unknown[]): { kept: number; leftOut: number } {
+  const links = copy.map(parseBinding).filter((b): b is TrackerBinding => Boolean(b?.localMediaId));
+  const changes: Array<[mediaId: string, binding: TrackerBinding]> = [];
+  let already = 0;
+  for (const link of links) {
+    const here = (state.bindings[link.localMediaId!] ?? []).find((b) => b.provider === link.provider);
+    if (here && !sameTrackerEntry(here, link)) continue;
+    const next = here ? mergeSameEntry(here, link) : link;
+    if (here && JSON.stringify(parseBinding(next)) === JSON.stringify(parseBinding(here))) already++;
+    else changes.push([link.localMediaId!, next]);
+  }
+  const withFirst = (n: number): TrackerState => {
+    const bindings = { ...state.bindings };
+    for (const [id, link] of changes.slice(0, n)) bindings[id] = [...(bindings[id] ?? []).filter((b) => b.provider !== link.provider), link];
+    return { ...state, bindings };
+  };
+  const stored = writeLargest(STORE_KEY, changes.length, (n) => JSON.stringify(withFirst(n)));
+  if (stored) {
+    state = withFirst(stored);
+    listeners.forEach((l) => l());
+  }
+  return { kept: already + stored, leftOut: changes.length - stored };
 }
 
 /** Binds a local title to a remote entry and pulls the remote list state if logged in. */
@@ -339,8 +522,8 @@ export async function bindTracker(mediaId: string, result: TrackerSearchResult):
     try {
       const entry = await trackerClient(result.provider).getEntry(creds, result.type, result.remoteId);
       if (entry) binding = mergeItem(binding, entry);
-    } catch {
-      /* keep the local binding even if the lookup fails */
+    } catch (err) {
+      logFailure('entry', result.provider, err, mediaId, result.title); // the local binding stays
     }
   }
   saveBinding(mediaId, binding);
@@ -363,9 +546,10 @@ export async function refreshBinding(mediaId: string, provider: TrackerProviderI
   const binding = bindingsFor(mediaId).find((b) => b.provider === provider);
   const creds = state.credentials[provider];
   if (!binding || !creds) return binding;
-  const entry = await trackerClient(provider).getEntry(creds, binding.type, binding.remoteId);
+  const entry = await logged('entry', provider, trackerClient(provider).getEntry(creds, binding.type, binding.remoteId), mediaId, binding.title);
   const next = entry ? mergeItem(binding, entry) : binding;
-  saveBinding(mediaId, next);
+  // Unlinked or moved to another entry while it was asking: the answer is stale.
+  if (!saveBindingIfStill(mediaId, binding, next)) return bindingsFor(mediaId).find((b) => b.provider === provider);
   return next;
 }
 
@@ -380,14 +564,18 @@ export async function updateBindingEntry(
   const creds = state.credentials[provider];
   let next: TrackerBinding = { ...binding, ...patch };
   if (creds) {
-    const item = await trackerClient(provider).updateProgress(creds, {
+    const update = trackerClient(provider).updateProgress(creds, {
       mediaId: binding.remoteId,
       type: binding.type,
       status: patch.status,
       score: patch.score,
       progress: patch.status === 'COMPLETED' && binding.totalCount ? binding.totalCount : undefined,
     });
+    const item = await logged('update', provider, update, mediaId, binding.title);
     next = mergeItem(next, item);
+    // The remote list has it; the local link is only saved if nothing unlinked it meanwhile.
+    saveBindingIfStill(mediaId, binding, next);
+    return next;
   }
   saveBinding(mediaId, next);
   return next;
@@ -416,7 +604,13 @@ export async function syncMediaProgress(mediaId: string, progress: number, force
       clients: { anilist: clients().anilist, mal: clients().mal },
       onCredentialsRefreshed: (creds) => setState({ credentials: { ...state.credentials, [creds.provider]: creds } }),
     });
-    results.forEach((r) => saveBinding(mediaId, r.updatedBinding));
+    const sent = new Map(bindings.map((b) => [b.provider, b]));
+    // Only links still as they were sent: a migration or «Desvincular» meanwhile must not be undone.
+    results.forEach((r) => {
+      if (r.outcome === 'error') logFailure('progress', r.binding.provider, r.error ?? r.reason, mediaId, r.binding.title);
+      const was = sent.get(r.updatedBinding.provider);
+      if (was) saveBindingIfStill(mediaId, was, r.updatedBinding);
+    });
     return results;
   } finally {
     inFlight.delete(key);

@@ -117,7 +117,7 @@ export const securityScreen: ScreenDef = {
   build: (ctx) => [
     group('Seguridad', [
       { kind: 'custom', title: 'Bloqueo de la aplicación con PIN', subtitle: 'Cambiar PIN, bloquear ahora', keywords: 'contraseña código desbloqueo', render: () => <LockRows ctx={ctx} /> },
-      toggle(ctx, 'secureScreen', 'Pantalla segura', 'Oculta el contenido de la ventana cuando cambias de aplicación. No bloquea las capturas de pantalla.'),
+      toggle(ctx, 'secureScreen', 'Pantalla segura', 'Oculta el contenido de la ventana cuando cambias de aplicación. No bloquea las capturas de pantalla'),
       { kind: 'info', text: 'El bloqueo evita miradas ajenas, pero no cifra tus datos: quien pueda abrir los archivos de tu usuario podrá leerlos.' },
     ]),
     group('Privacidad', [toggle(ctx, 'incognitoMode', 'Modo incógnito', 'Pausa el historial')]),

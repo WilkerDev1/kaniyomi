@@ -49,7 +49,7 @@ test('tombstones',()=>{
 });
 test('restamp ledger: pulled title deleted elsewhere is not a re-add',()=>{
   const orig=lib('a'); const saved=lib('a',{addedAt:NOW-1*H,lastUpdatedAt:NOW-1*H});
-  const applied=S.recordAppliedLibrary(S.emptyAppliedLedger(),saved,orig);
+  const applied=S.recordAppliedLibrary(S.emptyAppliedLedger(),[{saved,original:orig}]);
   const del={deletedMediaIds:[{mediaId:'a',deletedAt:NOW-2*H}]};
   assert.equal(run(L([saved]),del).mergedLibrary.length,1);
   assert.equal(run(L([saved]),del,{applied}).mergedLibrary.length,0);
@@ -62,7 +62,8 @@ test('wipe protection',()=>{
   let r=run(L([],[],{tombstones:rl.map(e=>({mediaId:e.mediaId,deletedAt:NOW-1}))}),{library:rl},{lastSyncAt:undefined,baseline});
   assert.equal(r.mergedLibrary.length,3); assert.equal(r.plan.push.deletedMediaIds.length,0); assert.equal(r.tombstones.length,0);
   for(const local of [[],[lib('new')]]){ r=run(L(local),{library:rl},{baseline}); assert.equal(r.plan.push.deletedMediaIds.length,0); assert.equal(r.plan.local.addToLibrary.length,3);}
-  r=run(L([lib('a'),lib('b')]),{library:rl},{baseline}); assert.deepEqual(r.plan.push.deletedMediaIds.map(d=>d.mediaId),['c']);
+  // only some are missing, and nothing says the user removed them: lost, never deleted
+  r=run(L([lib('a'),lib('b')]),{library:rl},{baseline}); assert.equal(r.plan.push.deletedMediaIds.length,0); assert.deepEqual(r.plan.local.addToLibrary.map(e=>e.mediaId),['c']);
   // explicit removal of all
   r=run(L([],[],{tombstones:rl.map(e=>({mediaId:e.mediaId,deletedAt:NOW-1}))}),{library:rl},{baseline}); assert.equal(r.plan.push.deletedMediaIds.length,3);
 });
@@ -101,6 +102,21 @@ test('sources',()=>{
   const r=run(L([]),{library:['a','b','c'].map(i=>lib(i,{sourceId:'apk-manga::x.es.tm::9'}))},{installedExtensions:[ext('mangadex-es')],context:ctx()});
   assert.equal(r.interventions.length,1); assert.equal((r.interventions[0] as any).titles.length,3);
   assert.equal(run(L([]),{library:[lib('a',{sourceId:'apk-manga::x.es.tm::9'})]},{installedExtensions:[ext('mangadex-es')],context:ctx(),snoozed:[r.interventions[0].id]}).interventions.length,0);
+});
+test('sources of a restored backup: found by their number, and one notice for all that are missing',()=>{
+  const R=S.resolveCrossDeviceSource as any;
+  assert.deepEqual(S.parseSourceId('backup:77'),{family:'backup',numericId:'77'});
+  assert.equal(R(ent('backup:77'),[ext('apk-manga::x.es.foo::77')],ctx({isAndroid:true})).resolvedSourceId,'apk-manga::x.es.foo::77');
+  assert.equal(R(ent('backup:77'),[ext('suwayomi:77')],ctx()).lookup,'title');
+  assert.equal(R(ent('backup:4938773340256184018'),[ext('mangadex-es')],ctx()).resolvedSourceId,'mangadex-es');
+  assert.equal(R(ent('backup:77'),[ext('mangadex-es')],ctx({suwayomiOnline:false})).status,'deferred');
+  const library=[lib('a',{sourceId:'backup:1'}),lib('b',{sourceId:'backup:2'}),lib('c',{sourceId:'backup:2'}),lib('d',{sourceId:'backup:3'})];
+  const meta={installedExtensions:[ext('mangadex-es')],context:ctx({backupNames:{'backup:1':'Lector Manga','backup:2':'TuMangaOnline'}})};
+  const {interventions}=run(L([]),{library},meta); const [one]=interventions as any[];
+  assert.equal(interventions.length,1); assert.deepEqual(one.mediaIds.sort(),['a','b','c','d']); assert.deepEqual(one.sources.sort(),['Lector Manga','TuMangaOnline']);
+  assert.doesNotMatch(JSON.stringify(one),/propia|impórtala/);
+  const single=run(L([]),{library:[lib('a',{sourceId:'backup:1'})]},meta).interventions as any[];
+  assert.equal(single.length,1); assert.equal(single[0].extensionName,'Lector Manga'); assert.match(single[0].hint,/Instala su extensión/);
 });
 test('anime bridge',()=>{
   const R=S.resolveCrossDeviceSource as any;
@@ -204,7 +220,7 @@ test('fuzz: two devices converge and are idempotent',()=>{
     const sync=(d:any)=>{t+=1000; const res=S.reconcileSyncState({library:[...d.lib.values()],progress:[...d.pr.values()],tombstones:d.tomb},{library:[...srv.lib.values()],progress:[...srv.pr.values()],deletedMediaIds:[...srv.del].map(([mediaId,deletedAt])=>({mediaId,deletedAt})),serverTime:t},{now:t,lastSyncAt:d.last||undefined,baseline:d.base,applied:d.applied,deviceId:d.id});
       const p=res.plan; t+=10;
       for(const id of p.local.removeFromLibrary)d.lib.delete(id);
-      for(const e of p.local.addToLibrary){const s={...e,addedAt:t,lastUpdatedAt:t};d.lib.set(e.mediaId,s);d.applied=S.recordAppliedLibrary(d.applied,s,e)}
+      for(const e of p.local.addToLibrary){const s={...e,addedAt:t,lastUpdatedAt:t};d.lib.set(e.mediaId,s);d.applied=S.recordAppliedLibrary(d.applied,[{saved:s,original:e}])}
       for(const c of p.local.setCategory)d.lib.get(c.mediaId).category=c.category;
       for(const e of p.local.saveProgress){const s={...e,updatedAt:t};d.pr.set(S.progressKey(e),s);d.applied=S.recordAppliedProgress(d.applied,[{saved:s,original:e}])}
       for(const e of p.push.library){const c=srv.lib.get(e.mediaId),x=srv.del.get(e.mediaId); if(x!==undefined?e.lastUpdatedAt>x:(!c||e.lastUpdatedAt>=c.lastUpdatedAt)){srv.lib.set(e.mediaId,e);srv.del.delete(e.mediaId)}else assert.fail('stale lib push')}

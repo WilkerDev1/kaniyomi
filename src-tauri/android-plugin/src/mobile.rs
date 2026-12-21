@@ -84,10 +84,7 @@ impl<R: Runtime> AndroidInstaller<R> {
         req: InstallApkExtensionRequest,
     ) -> crate::Result<InstallApkExtensionResponse> {
         req.validate()?;
-        self.0
-            .run_mobile_plugin_async("installApkExtension", req)
-            .await
-            .map_err(Into::into)
+        self.call("installApkExtension", "install", None, req).await
     }
 
     /// Deletes an extension added with [`Self::install_apk_extension`]. Fails for one that is only
@@ -96,21 +93,15 @@ impl<R: Runtime> AndroidInstaller<R> {
         if pkg.trim().is_empty() {
             return Err(crate::Error::EmptyPackage);
         }
-        self.0
-            .run_mobile_plugin_async::<serde_json::Value>(
-                "uninstallApkExtension",
-                UninstallApkExtensionRequest { pkg },
-            )
+        let _: serde_json::Value = self
+            .call("uninstallApkExtension", "uninstall", None, UninstallApkExtensionRequest { pkg })
             .await?;
         Ok(())
     }
 
     /// Sources of every extension added to Kaniyomi, and of the trusted ones installed as Android apps.
     pub async fn list_apk_extensions(&self) -> crate::Result<Vec<ApkSourceMeta>> {
-        let list: ApkSourceList = self
-            .0
-            .run_mobile_plugin_async("listApkExtensions", ())
-            .await?;
+        let list: ApkSourceList = self.call("listApkExtensions", "list", None, ()).await?;
         Ok(list.sources)
     }
 
@@ -121,10 +112,8 @@ impl<R: Runtime> AndroidInstaller<R> {
         req: ApkSourceCallRequest,
     ) -> crate::Result<serde_json::Value> {
         req.validate()?;
-        let res: ApkSourceCallResponse = self
-            .0
-            .run_mobile_plugin_async("apkSourceCall", req)
-            .await?;
+        let (source_id, action) = (req.source_id.clone(), req.action.clone());
+        let res: ApkSourceCallResponse = self.call("apkSourceCall", &action, Some(&source_id), req).await?;
         Ok(res.result)
     }
 
@@ -140,10 +129,8 @@ impl<R: Runtime> AndroidInstaller<R> {
         struct ImageResult {
             found: bool,
         }
-        let result: ImageResult = self.0.run_mobile_plugin_async(
-            "writeApkImage",
-            serde_json::json!({ "sourceId": source_id, "kind": kind, "key": key, "fileName": file_name }),
-        ).await?;
+        let args = serde_json::json!({ "sourceId": source_id, "kind": kind, "key": key, "fileName": file_name });
+        let result: ImageResult = self.call("writeApkImage", "image", Some(source_id), args).await?;
         Ok(result.found)
     }
 
@@ -158,12 +145,9 @@ impl<R: Runtime> AndroidInstaller<R> {
         if source_id.trim().is_empty() {
             return Err(crate::Error::EmptySourceCall);
         }
+        let id = source_id.clone();
         let res: ApkSourcePreferences = self
-            .0
-            .run_mobile_plugin_async(
-                "getApkSourcePreferences",
-                GetApkSourcePreferencesRequest { source_id, refresh },
-            )
+            .call("getApkSourcePreferences", "preferences", Some(&id), GetApkSourcePreferencesRequest { source_id, refresh })
             .await?;
         Ok(res.preferences)
     }
@@ -174,18 +158,13 @@ impl<R: Runtime> AndroidInstaller<R> {
         req: SetApkSourcePreferenceRequest,
     ) -> crate::Result<ApkSourcePreferenceChange> {
         req.validate()?;
-        self.0
-            .run_mobile_plugin_async("setApkSourcePreference", req)
-            .await
-            .map_err(Into::into)
+        let source_id = req.source_id.clone();
+        self.call("setApkSourcePreference", "set-preference", Some(&source_id), req).await
     }
 
     /// Active per-host cooldowns tracked by the Android OkHttp HostGuard.
     pub async fn host_cooldowns(&self) -> crate::Result<Vec<HostCooldownInfo>> {
-        let res: HostCooldownList = self
-            .0
-            .run_mobile_plugin_async("hostCooldowns", ())
-            .await?;
+        let res: HostCooldownList = self.call("hostCooldowns", "cooldowns", None, ()).await?;
         Ok(res.cooldowns)
     }
 
@@ -195,12 +174,38 @@ impl<R: Runtime> AndroidInstaller<R> {
         host: Option<String>,
         mode: Option<String>,
     ) -> crate::Result<()> {
-        self.0
-            .run_mobile_plugin_async::<serde_json::Value>(
-                "clearHostCooldown",
-                ClearHostCooldownRequest { host, mode },
-            )
+        let _: serde_json::Value = self
+            .call("clearHostCooldown", "clear-cooldown", None, ClearHostCooldownRequest { host, mode })
             .await?;
         Ok(())
+    }
+
+    /// How the app ended the last times, since this was last asked. Empty before Android 11.
+    pub async fn process_exits(&self) -> crate::Result<Vec<ProcessExit>> {
+        let res: ProcessExitList = self.0.run_mobile_plugin_async("processExits", ()).await?;
+        Ok(res.exits)
+    }
+
+    /// `on_death` hears of every page whose process ended, also of those from before this call.
+    pub async fn watch_page_process(&self, on_death: impl Fn(PageDeath) + Send + Sync + 'static) -> crate::Result<()> {
+        let channel = tauri::ipc::Channel::new(move |body| {
+            on_death(body.deserialize()?);
+            Ok(())
+        });
+        self.0.run_mobile_plugin_async::<serde::de::IgnoredAny>("watchPageProcess", WatchPageProcessRequest { channel }).await?;
+        Ok(())
+    }
+
+    /// A command that runs third-party code: what that code threw goes to the log, not to the user.
+    async fn call<T: DeserializeOwned>(
+        &self,
+        command: &str,
+        op: &str,
+        source_id: Option<&str>,
+        payload: impl serde::Serialize,
+    ) -> crate::Result<T> {
+        self.0.run_mobile_plugin_async(command, payload).await.map_err(|e| {
+            crate::Error::Extension(crate::failure::report(&e.to_string(), op, source_id))
+        })
     }
 }

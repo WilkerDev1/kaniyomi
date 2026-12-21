@@ -46,13 +46,19 @@ import type {
 } from '@shared/types';
 import { useApp } from '@/context/AppContext';
 import { api, errorMessage } from '@/lib/api';
+import type { M3Icon } from '@/components/m3';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { useAsync } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
+import { connection } from '@/lib/connection';
 import { formatNumber, formatRelative, formatTime, itemShort, normalizeTs, sortItemsAsc } from '@/lib/format';
 import { FREQUENCY_MS, formatPreferredDate, getPreferences, usePreference } from '@/lib/preferences';
-import { classifyError, hostGate, isDeviceOffline, sourceHealth, stripCooldownPrefix } from '@/lib/sourceHealth';
+import { classifyError, hostGate, isDeviceOffline, sourceHealth, stripCooldownPrefix, throughCuts } from '@/lib/sourceHealth';
+import { writeRaw } from '@/lib/storage';
+import { startUpdateLog, type UpdateLog } from '@/lib/updateLog';
 import { Cover } from '@/components/Cover';
+import { VirtualList } from '@/components/VirtualList';
+import { reuseEntries } from '@/lib/libraryQuery';
 
 /* ═════════════════════════ Material 3 tokens ═════════════════════════ */
 
@@ -122,11 +128,7 @@ export function createStoredStore<T>(key: string, initial: T): Store<T> {
     /* storage blocked or corrupt → defaults */
   }
   return createStore(start, (value) => {
-    try {
-      localStorage.setItem(storageKey, JSON.stringify(value));
-    } catch {
-      /* quota or blocked storage → keep it in memory */
-    }
+    writeRaw(storageKey, JSON.stringify(value)); // when it does not fit, it stays in memory
   });
 }
 
@@ -514,7 +516,7 @@ interface UpdateRun {
  * Asks for the chapters of every title, 5 sites at once and one title at a time in each, with a random
  * pause in between. A site that starts refusing is left alone for the rest of the run.
  */
-async function checkTitles(targets: LibraryEntry[], now: number, onProgress: (checked: number) => void): Promise<UpdateRun> {
+async function checkTitles(targets: LibraryEntry[], now: number, diary: UpdateLog, onProgress: (checked: number) => void): Promise<UpdateRun> {
   const run: UpdateRun = { learned: {}, found: [], checked: 0, reached: 0, silent: 0, failed: 0, deferred: 0, offline: false };
   const byHost = new Map<string, LibraryEntry[]>();
   for (const e of targets) {
@@ -528,15 +530,19 @@ async function checkTitles(targets: LibraryEntry[], now: number, onProgress: (ch
     let silentInARow = 0;
     for (const [i, entry] of entries.entries()) {
       const left = entries.length - i;
+      await connection.whenBack(); // in the background: it goes on when the app is in view again
       if (run.offline || isDeviceOffline()) {
         run.offline = true;
+        diary.failed(entries.slice(i), 'Sin conexión: el dispositivo se quedó sin red');
         return;
       }
       try {
-        const items = await hostGate.run(host, () => api().getChaptersOrEpisodes(entry.sourceId, entry.url), {
-          timeoutMs: SOURCE_TIMEOUT,
-          guard: () => sourceHealth.assertNotPaused(entry.sourceId),
-        });
+        const items = await throughCuts(() =>
+          hostGate.run(host, () => api().getChaptersOrEpisodes(entry.sourceId, entry.url), {
+            timeoutMs: SOURCE_TIMEOUT,
+            guard: () => sourceHealth.assertNotPaused(entry.sourceId),
+          }),
+        );
         run.checked += 1;
         run.reached += 1;
         silentInARow = 0;
@@ -544,20 +550,24 @@ async function checkTitles(targets: LibraryEntry[], now: number, onProgress: (ch
           const { known, fresh } = diffItems(entry, items, knownStore.get()[entry.mediaId], now);
           run.learned[entry.mediaId] = known;
           run.found.push(...fresh);
-        }
+        } else diary.empty(entry);
       } catch (err) {
         const { kind } = classifyError(err);
         if (kind === 'cooldown' || kind === 'blocked') {
+          diary.failed(entries.slice(i), err);
           // A pause that began during this run: the site did answer.
           if (kind === 'blocked' || (sourceHealth.cooldownForSource(entry.sourceId)?.since ?? 0) >= now) run.reached += 1;
           run.deferred += left;
           onProgress(left);
           return;
         }
+        // Also an answer that came too late: the request may still end well, but this update did not see it.
+        diary.failed([entry], err);
         if (kind === 'network') {
           run.silent += 1;
           silentInARow += 1;
           if (silentInARow >= MAX_SILENT) {
+            if (left > 1) diary.failed(entries.slice(i + 1), err);
             run.silent += left - 1;
             onProgress(left);
             return;
@@ -594,22 +604,24 @@ function slowNotice(targets: LibraryEntry[]): string | null {
 }
 
 /** Checks every library title of `type` for new chapters / episodes. One run at a time, app-wide. */
-export async function refreshLibrary(type: MediaType | 'all', hasSource: (sourceId: string) => boolean): Promise<void> {
+export async function refreshLibrary(type: MediaType | 'all', hasSource: (sourceId: string) => boolean, trigger: 'manual' | 'auto' = 'manual'): Promise<void> {
   if (refreshStore.get().running) return;
   refreshStore.set({ running: true, done: 0, total: 0, notice: null, message: null });
   let message: string;
+  const diary = startUpdateLog(trigger, type);
   try {
     const library = await api().getLibrary();
     const ofType = library.filter((e) => type === 'all' || e.type === type);
     const before = knownStore.get();
     const reachable = ofType.filter((e) => hasSource(e.sourceId));
+    for (const e of ofType) if (!hasSource(e.sourceId)) diary.withoutSource(e);
     // Like Aniyomi, finished titles are only read once.
     const targets = reachable.filter((e) => !(before[e.mediaId] && (e.status === 'COMPLETED' || e.status === 'CANCELLED')));
     const missing = ofType.length - reachable.length;
     refreshStore.set({ ...refreshStore.get(), total: targets.length, notice: slowNotice(targets) });
 
     const now = Date.now();
-    const { learned, found, checked, reached, silent, failed, deferred, offline } = await checkTitles(targets, now, (n) => {
+    const { learned, found, checked, reached, silent, failed, deferred, offline } = await checkTitles(targets, now, diary, (n) => {
       const s = refreshStore.get();
       refreshStore.set({ ...s, done: s.done + n });
     });
@@ -626,6 +638,7 @@ export async function refreshLibrary(type: MediaType | 'all', hasSource: (source
       feedStore.set({ ...feedStore.get(), last });
     }
 
+    diary.end({ library: ofType.length, total: targets.length, finished: reachable.length - targets.length, checked, found: found.length, silent, failed, deferred, offline });
     const nothing = targets.length > 0 && checked === 0;
     message = [
       !ofType.length
@@ -650,6 +663,7 @@ export async function refreshLibrary(type: MediaType | 'all', hasSource: (source
       .filter(Boolean)
       .join(' · ');
   } catch (err) {
+    diary.abort(err);
     message = `No se pudo actualizar: ${errorMessage(err)}`;
   }
   refreshStore.set({ running: false, done: 0, total: 0, notice: null, message });
@@ -672,7 +686,7 @@ export function useScheduledLibraryRefresh(): void {
     const check = () => {
       if (isDeviceOffline()) return;
       const { anime = 0, manga = 0 } = feedStore.get().last;
-      if (Date.now() - Math.min(anime, manga) >= every) void refreshLibrary('all', (id) => Boolean(extensionById(id)));
+      if (Date.now() - Math.min(anime, manga) >= every) void refreshLibrary('all', (id) => Boolean(extensionById(id)), 'auto');
     };
     const first = window.setTimeout(check, 15_000);
     const timer = window.setInterval(check, 15 * 60_000);
@@ -691,10 +705,25 @@ function nextRelease(known: KnownItems | undefined, now: number): number | undef
   return known.l + (Math.floor(since / known.i) + 1) * known.i * DAY;
 }
 
+/** From how many titles on their progress is read whole, in pages: a call for each one would be thousands. */
+const ALL_PROGRESS_FROM = 60;
+
+async function readAllProgress(mediaIds: string[]): Promise<Map<string, ProgressEntry[]>> {
+  const out = new Map<string, ProgressEntry[]>(mediaIds.map((id) => [id, []]));
+  let after: number | undefined;
+  do {
+    const page = await api().getProgressPage(after, 2000);
+    for (const entry of page.entries) out.get(entry.mediaId)?.push(entry);
+    after = page.next ?? undefined;
+  } while (after !== undefined);
+  return out;
+}
+
 /** All saved progress per title (the history endpoint only returns the latest row of each one). */
 export function useProgressMap(mediaIds: string[], version: number, enabled: boolean): Map<string, ProgressEntry[]> | undefined {
   return useAsync(
     async () => {
+      if (mediaIds.length >= ALL_PROGRESS_FROM) return readAllProgress(mediaIds);
       const out = new Map<string, ProgressEntry[]>();
       await runPool(mediaIds, 8, async (id) => {
         try {
@@ -719,7 +748,7 @@ export function BarButton({
   spin,
   ...rest
 }: {
-  icon: LucideIcon;
+  icon: LucideIcon | M3Icon;
   label: string;
   active?: boolean;
   spin?: boolean;
@@ -738,7 +767,7 @@ export function BarButton({
       )}
       {...rest}
     >
-      <Icon size={23} strokeWidth={2} className={spin ? 'animate-spin' : undefined} />
+      <Icon size={23} className={spin ? 'animate-spin' : undefined} />
     </button>
   );
 }
@@ -871,7 +900,7 @@ export function Snackbar({
     <div
       role="status"
       className={cn(
-        'absolute inset-x-3 bottom-3 z-30 mx-auto flex min-h-12 max-w-[600px] animate-fade-up items-center gap-3 rounded-[4px] bg-(--m-inverse) py-1 pr-2 pl-4 text-[14px] text-(--m-on-inverse) shadow-lg',
+        'm3-view-snackbar absolute inset-x-3 bottom-3 z-30 mx-auto flex min-h-12 max-w-[600px] animate-fade-up items-center gap-3 rounded-[4px] bg-(--m-inverse) py-1 pr-2 pl-4 text-[14px] text-(--m-on-inverse) shadow-lg',
         className,
       )}
     >
@@ -880,7 +909,7 @@ export function Snackbar({
         <button
           type="button"
           onClick={action.onClick}
-          className="h-10 shrink-0 rounded-full px-3 font-medium text-(--m-inverse-primary) hover:bg-(--m-on-inverse)/8"
+          className="min-h-12 shrink-0 rounded-full px-3 font-medium text-(--m-inverse-primary) hover:bg-(--m-on-inverse)/8"
         >
           {action.label}
         </button>
@@ -900,7 +929,7 @@ export function RefreshSnackbar() {
               Actualizando biblioteca…
               {refresh.total > 0 && (
                 <span className="pr-2 tabular-nums opacity-70">
-                  {refresh.done}/{refresh.total}
+                  {refresh.done} de {refresh.total}
                 </span>
               )}
             </span>
@@ -1299,7 +1328,7 @@ export function UpdatesView({ active, onBack }: UpdatesViewProps) {
   const [scheduleOpen, setScheduleOpen] = useState(false);
   const [opening, setOpening] = useState<string | null>(null);
 
-  const library = useAsync(async () => api().getLibrary(), [dataVersion], active);
+  const library = useAsync(async () => api().getLibrary(), [dataVersion], active, reuseEntries);
   const { byItem, resolving } = useDownloads(active);
 
   const entries = useMemo(
@@ -1316,16 +1345,18 @@ export function UpdatesView({ active, onBack }: UpdatesViewProps) {
   );
   const progress = useProgressMap(useMemo(() => [...new Set(rows.map((r) => r.entry.mediaId))], [rows]), dataVersion, active);
 
-  const groups = useMemo(() => {
-    const out: Array<{ day: string; rows: typeof rows }> = [];
+  /** Day headings and items, in one list. */
+  const lines = useMemo(() => {
+    const out: Array<string | (typeof rows)[number]> = [];
+    let shown: string | undefined;
     rows.forEach((row) => {
       const day = formatPreferredDate(row.item.at);
-      const last = out[out.length - 1];
-      if (last?.day === day) last.rows.push(row);
-      else out.push({ day, rows: [row] });
+      if (day !== shown) out.push((shown = day));
+      out.push(row);
     });
     return out;
   }, [rows]);
+  const kindOf = useCallback((i: number) => (typeof lines[i] === 'string' ? 'day' : 'item'), [lines]);
 
   const toDetail = (e: LibraryEntry) => openDetail({ sourceId: e.sourceId, url: e.url, seed: seedOf(e) });
 
@@ -1352,9 +1383,9 @@ export function UpdatesView({ active, onBack }: UpdatesViewProps) {
 
   return (
     <div style={M3_VARS} className="relative flex h-full flex-col bg-(--m-surface) font-sans text-(--m-on-surface)">
-      <header className={cn('flex h-16 shrink-0 items-center pr-1', onBack ? 'pl-1' : 'pl-4')}>
+      <header className={cn('flex min-h-16 shrink-0 items-center py-1 pr-1', onBack ? 'pl-1' : 'pl-4')}>
         {onBack && <BarButton icon={ArrowLeft} label="Volver" onClick={onBack} />}
-        <h1 className={cn('min-w-0 flex-1 truncate font-sans text-[22px] font-normal tracking-normal', onBack && 'pl-1')}>Novedades</h1>
+        <h1 className={cn('line-clamp-2 min-w-0 flex-1 font-sans text-[22px] leading-7 break-words font-normal tracking-normal', onBack && 'pl-1')}>Novedades</h1>
         <BarButton icon={CalendarDays} label="Calendario de estrenos" onClick={() => setScheduleOpen(true)} />
         <BarButton
           icon={RotateCw}
@@ -1386,39 +1417,47 @@ export function UpdatesView({ active, onBack }: UpdatesViewProps) {
         ) : (
           <div className="mx-auto max-w-[960px] pb-24">
             {last && <p className="px-4 pt-3 text-[12px] text-(--m-on-variant) italic">La biblioteca se actualizó {formatRelative(last)}</p>}
-            {groups.map((g) => (
-              <section key={g.day}>
-                <h2 className="px-4 pt-4 pb-2 font-sans text-[14px] font-semibold tracking-normal text-(--m-on-variant) first-letter:uppercase">{g.day}</h2>
-                <ul>
-                  {g.rows.map(({ item, entry }) => {
-                    const key = downloadKey(entry.mediaId, item.url);
-                    const saved = progress?.get(entry.mediaId)?.find((p) => p.itemUrl === item.url);
-                    return (
-                      <UpdateRow
-                        key={key}
-                        item={item}
-                        entry={entry}
-                        saved={saved}
-                        busy={opening === key}
-                        onOpen={() => void play(entry, item, saved)}
-                        onCover={() => toDetail(entry)}
-                        download={
-                          <DownloadButton
-                            task={byItem.get(key)}
-                            resolving={resolving.has(key)}
-                            onClick={() =>
-                              void toggleDownload({ ...seedOf(entry), sourceId: entry.sourceId, url: entry.url }, item).catch((err) =>
-                                toast(`No se pudo descargar: ${errorMessage(err)}`, 'error'),
-                              )
-                            }
-                          />
+            <VirtualList
+              label="Novedades"
+              count={lines.length}
+              estimate={64}
+              resetKey={tab}
+              kindOf={kindOf}
+              keyOf={(i) => {
+                const line = lines[i];
+                return typeof line === 'string' ? line : downloadKey(line.entry.mediaId, line.item.url);
+              }}
+              renderItem={(i) => {
+                const line = lines[i];
+                if (typeof line === 'string') {
+                  return <h2 className="px-4 pt-4 pb-2 font-sans text-[14px] font-semibold tracking-normal text-(--m-on-variant) first-letter:uppercase">{line}</h2>;
+                }
+                const { item, entry } = line;
+                const key = downloadKey(entry.mediaId, item.url);
+                const saved = progress?.get(entry.mediaId)?.find((p) => p.itemUrl === item.url);
+                return (
+                  <UpdateRow
+                    item={item}
+                    entry={entry}
+                    saved={saved}
+                    busy={opening === key}
+                    onOpen={() => void play(entry, item, saved)}
+                    onCover={() => toDetail(entry)}
+                    download={
+                      <DownloadButton
+                        task={byItem.get(key)}
+                        resolving={resolving.has(key)}
+                        onClick={() =>
+                          void toggleDownload({ ...seedOf(entry), sourceId: entry.sourceId, url: entry.url }, item).catch((err) =>
+                            toast(`No se pudo descargar: ${errorMessage(err)}`, 'error'),
+                          )
                         }
                       />
-                    );
-                  })}
-                </ul>
-              </section>
-            ))}
+                    }
+                  />
+                );
+              }}
+            />
           </div>
         )}
       </div>
@@ -1477,7 +1516,7 @@ function UpdateRow({
   const done = Boolean(saved?.completed);
   const resume = progressText(saved);
   return (
-    <li className={cn('flex h-16 items-center pr-1 pl-4', STATE_LAYER)}>
+    <div className={cn('flex h-16 items-center pr-1 pl-4', STATE_LAYER)}>
       <button type="button" onClick={onCover} aria-label={`Ver ${entry.title}`} className="shrink-0">
         <Cover url={entry.thumbnailUrl} headers={entry.headers} sourceId={entry.sourceId} title={entry.title} className="relative size-12 rounded-[4px]" />
       </button>
@@ -1496,7 +1535,7 @@ function UpdateRow({
       ) : (
         download
       )}
-    </li>
+    </div>
   );
 }
 
@@ -1553,7 +1592,7 @@ export function ExtendedFab({ icon: Icon = Plus, label, onClick, className }: { 
       type="button"
       onClick={onClick}
       className={cn(
-        'absolute z-20 flex items-center gap-3 rounded-2xl bg-(--m-primary-container) px-5 py-3.5 text-[14px] leading-7 font-medium text-(--m-on-primary-container) shadow-lg transition-[filter] hover:brightness-110',
+        'm3-fab absolute z-20 flex items-center gap-3 rounded-2xl bg-(--m-primary-container) px-5 py-3.5 text-[14px] leading-7 font-medium text-(--m-on-primary-container) shadow-lg transition-[filter] hover:brightness-110',
         className,
       )}
     >

@@ -21,8 +21,8 @@ function LanguageChips({ ctx }: { ctx: SettingsCtx }) {
     else void ctx.save({ preferredLangs: next });
   };
   return (
-    <Row title="Idiomas preferidos" subtitle="Ordenan las fuentes de Explorar. El orden en que los eliges marca la prioridad.">
-      <span role="group" aria-label="Idiomas preferidos" className="flex flex-wrap gap-2 pt-2.5">
+    <Row title="Idiomas preferidos" subtitle="Ordenan las fuentes de Explorar. El orden en que los eliges marca la prioridad">
+      <span role="group" aria-label="Idiomas preferidos" className="flex flex-wrap gap-x-2 gap-y-3 pt-2.5">
         {LANGS.map((l) => {
           const at = langs.indexOf(l.code);
           const on = at >= 0;
@@ -34,7 +34,8 @@ function LanguageChips({ ctx }: { ctx: SettingsCtx }) {
               disabled={!ctx.settings}
               onClick={() => flip(l.code)}
               className={cn(
-                'inline-flex h-10 items-center gap-2 rounded-lg border px-3.5 text-[14px] font-medium focus-visible:outline-2 focus-visible:outline-[var(--md-primary)] disabled:opacity-40',
+                // `after` stretches the 40px chip to a 48px touch target.
+                'relative inline-flex min-h-10 items-center gap-2 rounded-lg border px-3.5 after:absolute after:-inset-x-px after:-inset-y-[5px] text-[14px] font-medium focus-visible:outline-2 focus-visible:outline-[var(--md-primary)] disabled:opacity-40',
                 on
                   ? 'border-transparent bg-[var(--md-secondary-container)] text-[var(--md-on-secondary-container)]'
                   : 'border-[var(--md-outline)] text-[var(--md-on-surface-variant)] hover:bg-[var(--md-surface-container)]',
@@ -69,12 +70,19 @@ export const browseScreen: ScreenDef = {
         {
           kind: 'slider',
           title: 'Búsqueda global: fuentes a la vez',
-          subtitle: 'Más fuentes a la vez, resultados más rápidos y más carga de red.',
+          subtitle: 'Más fuentes a la vez, resultados más rápidos y más carga de red',
           value: prefs.globalSearchConcurrent,
           min: 1,
           max: 15,
           format: String,
           onChange: (v) => set({ globalSearchConcurrent: v }),
+        },
+        {
+          kind: 'action',
+          title: 'Migración',
+          subtitle: 'Datos que se llevan, búsqueda y prioridad de fuentes',
+          keywords: 'migrar fuente cambiar copiar',
+          onClick: () => ctx.open('migration'),
         },
       ]),
       group('Extensiones', [
@@ -89,13 +97,13 @@ export const browseScreen: ScreenDef = {
         { kind: 'action', icon: Cloud, title: 'Anime Bridge', subtitle: `${settings?.animeBridgeEnabled ? 'Activado' : 'Desactivado'} · En Ajustes → Sincronización`, keywords: 'apk servidor puente anime aniyomi', onClick: () => ctx.open('sync') },
         toggle(ctx, 'checkExtensionUpdates', 'Buscar actualizaciones de las extensiones'),
         numberChoice(ctx, 'healthProbeMinutes', 'Comprobar el estado de las fuentes', [0, 30, 60, 180], (n) => (n === 0 ? 'Solo manual (recomendado)' : n < 60 ? `Cada ${n} min` : n === 60 ? 'Cada hora' : `Cada ${n / 60} h`), {
-          subtitle: 'Kaniyomi ya conoce el estado de cada fuente por tu uso normal, sin enviarle nada extra. Las comprobaciones automáticas añaden peticiones y solo se hacen con la ventana visible.',
+          subtitle: 'Kaniyomi ya conoce el estado de cada fuente por tu uso normal, sin enviarle nada extra. Las comprobaciones automáticas añaden peticiones y solo se hacen con la ventana visible',
           keywords: 'ping salud pausa',
         }),
         {
           kind: 'action',
           title: 'Comprobar ahora',
-          subtitle: `${lastSeen ? `Último dato: ${formatRelative(lastSeen)}` : 'Sin datos todavía'}. Omite las fuentes en pausa y las vistas hace menos de 5 min.`,
+          subtitle: `${lastSeen ? `Último dato: ${formatRelative(lastSeen)}` : 'Sin datos todavía'}. Omite las fuentes en pausa y las vistas hace menos de 5 min`,
           keywords: 'ping estado fuentes probar conexión',
           busy: app.pingingHealth,
           onClick: () => void app.pingAllExtensions(),

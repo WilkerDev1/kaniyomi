@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { useApp } from '@/context/AppContext';
 import { cn } from '@/lib/cn';
 import { hashHue } from '@/lib/format';
+import { initialOf } from '@/lib/text';
 import { jitter, normalizeHost, sourceHealth } from '@/lib/sourceHealth';
 
 interface CoverProps {
@@ -106,7 +107,7 @@ export function CoverFallback({ title, loading }: { title: string; loading?: boo
       style={{ background: `hsl(${hue} 22% 26%)`, color: `hsl(${hue} 40% 78%)` }}
     >
       <span aria-hidden="true" className="text-[42cqw] leading-none font-medium opacity-70 select-none">
-        {(title || '?').trim().charAt(0).toUpperCase()}
+        {initialOf(title)}
       </span>
     </div>
   );

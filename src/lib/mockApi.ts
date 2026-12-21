@@ -22,6 +22,8 @@ import type {
   UpdateInfo,
   UpdateProgressEvent,
 } from '@shared/types';
+import { copyTime, joinProgress } from './joinProgress';
+import { createMockDiagnostics } from './mockDiagnostics';
 import { assertMockConfigured, getMockPreferences, mockConfigurableSource, setMockPreference } from './mockSourcePreferences';
 import { DEFAULT_ANIME_BRIDGE_URL, DEFAULT_SUWAYOMI_URL } from './socialClient';
 
@@ -215,6 +217,7 @@ export default class TintaRoja extends KaniyomiMangaSource {
 `;
 
 export function createMockApi(): KaniyomiApi {
+  const diagnostics = createMockDiagnostics('0.5.0');
   let settings: AppSettings = {
     preferredLangs: ['es', 'en'],
     readerMode: 'vertical',
@@ -232,6 +235,9 @@ export function createMockApi(): KaniyomiApi {
 
   const library = new Map<string, LibraryEntry>();
   const progress = new Map<string, ProgressEntry>(); // key: mediaId|itemUrl
+
+  /** Like Rust: a row of a copy joins the one that is here. */
+  const joinRow = (here: ProgressEntry | undefined, copy: ProgressEntry): ProgressEntry => (here ? { ...copy, ...here, ...joinProgress(here, copy) } : copy);
 
   // seed a cosy preview
   [makeItem('demo.manga.tintaroja', 1), makeItem('demo.manga.tintaroja', 4), makeItem('demo.anime.cinekani', 2), makeItem('demo.manga.inkharbor', 7)].forEach((it, i) => {
@@ -337,7 +343,7 @@ export function createMockApi(): KaniyomiApi {
 
   const api: KaniyomiApi = {
     async getAppInfo() {
-      return { name: 'Kaniyomi', version: '0.4.2', platform: 'web-preview', proxyBaseUrl: '', userExtensionsDir: settings.userExtensionsDir };
+      return { name: 'Kaniyomi', version: '0.5.0', platform: 'web-preview', proxyBaseUrl: '', userExtensionsDir: settings.userExtensionsDir };
     },
     async getSettings() { return settings; },
     async updateSettings(patch) { settings = { ...settings, ...patch }; return settings; },
@@ -444,8 +450,29 @@ export function createMockApi(): KaniyomiApi {
     },
 
     async getLibrary() { await wait(150); return [...library.values()].sort((a, b) => b.lastUpdatedAt - a.lastUpdatedAt); },
-    async addToLibrary(item, category = 'Default') {
-      const entry: LibraryEntry = { mediaId: item.id, sourceId: item.sourceId, type: item.type, url: item.url, title: item.title, thumbnailUrl: item.thumbnailUrl, author: item.author, status: item.status, category, addedAt: Date.now(), lastUpdatedAt: Date.now(), ...(item.headers ? { headers: item.headers } : {}) };
+    async addToLibrary(item, category = 'Default', addedAt, lastUpdatedAt) {
+      const now = Date.now();
+      const old = library.get(item.id);
+      // Like Rust: a date only counts when it is a real one in the past; an existing row keeps its own.
+      const past = (at?: number) => (at && at > 0 && at <= now ? at : now);
+      const kept = old?.addedAt ?? past(addedAt);
+      // Like Rust: an update without some detail (the source failed) keeps the one saved.
+      const keep = <T,>(next: T | undefined, prev: T | undefined): T | undefined => (next === undefined || next === null || (next as unknown) === '' ? prev : next);
+      const headers = item.headers && Object.keys(item.headers).length ? item.headers : old?.headers;
+      const entry: LibraryEntry = {
+        mediaId: item.id,
+        sourceId: item.sourceId,
+        type: item.type,
+        url: item.url,
+        title: item.title,
+        thumbnailUrl: keep(item.thumbnailUrl, old?.thumbnailUrl),
+        author: keep(item.author, old?.author),
+        status: keep(item.status, old?.status),
+        category: category || 'Default',
+        addedAt: kept,
+        lastUpdatedAt: old ? now : past(lastUpdatedAt),
+        ...(headers ? { headers } : {}),
+      };
       library.set(item.id, entry);
       return entry;
     },
@@ -457,21 +484,59 @@ export function createMockApi(): KaniyomiApi {
       entry.category = category.trim() || 'Default';
       return { ...entry };
     },
-    async getHistory(limit = 50) {
+    async getHistory(limit = 50, type) {
       await wait(120);
-      return [...progress.values()].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, limit);
+      return [...progress.values()].filter((p) => !type || p.type === type).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, limit);
+    },
+    async getProgressPage(after = 0, limit = 1000) {
+      const all = [...progress.values()];
+      const end = after + limit;
+      return { entries: all.slice(after, end), next: end < all.length ? end : null, unreadable: [] };
     },
     async getProgressForMedia(mediaId) { return [...progress.values()].filter((p) => p.mediaId === mediaId); },
-    async saveProgress(entry) {
+    async saveProgress({ updatedAt, reset, merge, ...entry }) {
       const key = `${entry.mediaId}|${entry.itemUrl}`;
-      const full: ProgressEntry = { ...entry, completed: entry.completed || Boolean(progress.get(key)?.completed), updatedAt: Date.now() };
+      const here = progress.get(key);
+      const dated = updatedAt !== undefined && updatedAt > 0;
+      let full: ProgressEntry;
+      if (merge) full = joinRow(here, { ...entry, updatedAt: copyTime(updatedAt) });
+      else {
+        full = { ...entry, completed: entry.completed || (!dated && !reset && Boolean(here?.completed)), updatedAt: dated ? updatedAt : Date.now() };
+        if (here && here.updatedAt > full.updatedAt && !reset) return { ...here };
+      }
       progress.set(key, full);
       const lib = library.get(entry.mediaId);
-      if (lib) lib.lastUpdatedAt = Date.now();
-      return full;
+      if (lib) lib.lastUpdatedAt = Math.max(lib.lastUpdatedAt, full.updatedAt);
+      return { ...full };
     },
     async deleteHistoryEntry(mediaId, itemUrl) {
       for (const [key, p] of progress) if (p.mediaId === mediaId && (!itemUrl || p.itemUrl === itemUrl)) progress.delete(key);
+    },
+    async carryProgress(entry, guard) {
+      const key = `${entry.mediaId}|${entry.itemUrl}`;
+      const here = progress.get(key);
+      const written =
+        !here ||
+        (!here.completed && here.updatedAt <= guard.notAfter && guard.sourceUpdatedAt !== undefined && (entry.completed || here.updatedAt < guard.sourceUpdatedAt));
+      if (written) {
+        const now = Date.now();
+        const at = guard.at !== undefined && Number.isFinite(guard.at) && guard.at > 0 ? Math.min(guard.at, now) : now;
+        progress.set(key, { ...entry, updatedAt: at });
+        const lib = library.get(entry.mediaId);
+        if (lib) lib.lastUpdatedAt = Date.now();
+      }
+      return { written, entry: { ...progress.get(key)! } };
+    },
+    async deleteProgressIfUnchanged(mediaId, itemUrl, updatedAt) {
+      const key = `${mediaId}|${itemUrl}`;
+      if (progress.get(key)?.updatedAt !== updatedAt) return false;
+      progress.delete(key);
+      return true;
+    },
+    async deleteProgressRows(rows) {
+      const unchanged = rows.filter(([mediaId, itemUrl, updatedAt]) => progress.get(`${mediaId}|${itemUrl}`)?.updatedAt === updatedAt);
+      for (const [mediaId, itemUrl] of unchanged) progress.delete(`${mediaId}|${itemUrl}`);
+      return unchanged.length;
     },
     async clearHistory(type) {
       for (const [key, p] of progress) if (!type || p.type === type) progress.delete(key);
@@ -505,9 +570,9 @@ export function createMockApi(): KaniyomiApi {
     },
 
     // The preview's copies are JSON: real .tachibk files (gzip + protobuf) need the Rust core.
-    async createBackup(): Promise<BackupCreateResult> {
+    async createBackup({ bookmarks = {} } = {}): Promise<BackupCreateResult> {
       await wait(400);
-      const json = JSON.stringify({ kaniyomiPreview: 1, library: [...library.values()], progress: [...progress.values()], categories });
+      const json = JSON.stringify({ kaniyomiPreview: 1, library: [...library.values()], progress: [...progress.values()], categories, bookmarks: Object.entries(bookmarks) });
       const bytes = new TextEncoder().encode(json);
       const count = (type: MediaType) => [...library.values()].filter((e) => e.type === type).length;
       return {
@@ -516,19 +581,27 @@ export function createMockApi(): KaniyomiApi {
         mangaCount: count('manga'),
         animeCount: count('anime'),
         categoriesCount: categories.length,
+        bookmarksLeftOut: 0,
       };
     },
     async restoreBackup({ dataBase64 }) {
       await wait(600);
-      let data: { kaniyomiPreview?: number; library: LibraryEntry[]; progress: ProgressEntry[]; categories: CategoryEntry[] };
+      let data: { kaniyomiPreview?: number; library: LibraryEntry[]; progress: ProgressEntry[]; categories: CategoryEntry[]; bookmarks?: Array<[string, string[]]> };
       try {
         data = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(dataBase64), (c) => c.charCodeAt(0))));
         if (data.kaniyomiPreview !== 1) throw new Error('unknown format');
       } catch {
         throw new Error('La vista previa web solo restaura sus propias copias. Abre los .tachibk de Aniyomi o Mihon en la app.');
       }
-      data.library.forEach((e) => library.set(e.mediaId, e));
-      data.progress.forEach((p) => progress.set(`${p.mediaId}|${p.itemUrl}`, p));
+      const libraryWasEmpty = library.size === 0;
+      for (const e of data.library) {
+        const here = library.get(e.mediaId);
+        library.set(e.mediaId, here ? { ...e, ...here, category: here.category === 'Default' ? e.category : here.category } : e);
+      }
+      for (const p of data.progress) {
+        const key = `${p.mediaId}|${p.itemUrl}`;
+        progress.set(key, joinRow(progress.get(key), p));
+      }
       const missing = data.categories.filter((c) => !categories.some((x) => x.type === c.type && x.name === c.name));
       missing.forEach((c) => categories.push(makeCategory(c.name, c.type, c.sortOrder)));
       return {
@@ -539,6 +612,16 @@ export function createMockApi(): KaniyomiApi {
         progressCount: data.progress.length,
         sourcesMapped: new Set(data.library.map((e) => e.sourceId)).size,
         warnings: [],
+        skippedTitles: 0,
+        skippedItems: 0,
+        skippedChapters: 0,
+        skipped: [],
+        skippedUnlisted: 0,
+        reposCount: 0,
+        restoredIds: [...new Set([...data.library, ...data.progress].map((e) => e.mediaId))],
+        libraryWasEmpty,
+        bookmarks: data.bookmarks ?? [],
+        tracking: [],
       };
     },
 
@@ -554,9 +637,10 @@ export function createMockApi(): KaniyomiApi {
       return { ...task };
     },
     async cancelDownload(id) { downloads.delete(id); },
-    async clearDownloads(status = 'all') {
-      for (const [id, t] of downloads) if (status === 'all' || t.status === status) downloads.delete(id);
+    async clearDownloads(status = 'all', mediaId, ids) {
+      for (const [id, t] of downloads) if ((status === 'all' || t.status === status) && (!mediaId || t.mediaId === mediaId) && (!ids || ids.includes(id))) downloads.delete(id);
     },
+    async getBackupSourceNames() { return {}; },
     async getStorageStats() {
       await wait(120);
       return {
@@ -715,7 +799,7 @@ export function createMockApi(): KaniyomiApi {
       const narrow = typeof window !== 'undefined' && window.matchMedia?.('(max-width: 839px)').matches;
       return {
         available: true,
-        currentVersion: '0.4.2',
+        currentVersion: '0.5.0',
         latestVersion: '0.5.0',
         releaseName: 'Kaniyomi v0.5.0 — Marea alta',
         publishedAt: new Date(Date.now() - 2 * 86_400_000).toISOString(),
@@ -763,6 +847,15 @@ export function createMockApi(): KaniyomiApi {
         message: 'Vista previa web: la descarga es simulada, no se instaló nada.',
       };
     },
+    // The browser's own storage is enough here.
+    journalWrite: async () => undefined,
+    journalRead: async () => [],
+    logDiagnostics: diagnostics.logDiagnostics,
+    getDiagnosticsStatus: diagnostics.getDiagnosticsStatus,
+    setDiagnosticsConfig: diagnostics.setDiagnosticsConfig,
+    exportDiagnostics: diagnostics.exportDiagnostics,
+    shareDiagnostics: diagnostics.shareDiagnostics,
+    clearDiagnostics: diagnostics.clearDiagnostics,
   };
   return api;
 }

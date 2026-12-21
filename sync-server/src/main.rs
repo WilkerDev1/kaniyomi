@@ -49,6 +49,22 @@ fn env_u64(key: &str, default: u64) -> u64 {
     env_str(key).and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
+/// Oldest sync protocol accepted; by default, all. Never one newer than this server speaks: it would refuse every app.
+fn min_sync_protocol(setting: Option<&str>) -> u64 {
+    let Some(value) = setting else { return 0 };
+    match value.parse::<u64>() {
+        Ok(min) if min <= api::SYNC_PROTOCOL => min,
+        Ok(min) => {
+            eprintln!("warning: KANIYOMI_MIN_SYNC_PROTOCOL={min} is newer than this server ({}), using {}", api::SYNC_PROTOCOL, api::SYNC_PROTOCOL);
+            api::SYNC_PROTOCOL
+        }
+        Err(_) => {
+            eprintln!("warning: KANIYOMI_MIN_SYNC_PROTOCOL={value} is not a number, accepting every version");
+            0
+        }
+    }
+}
+
 fn listen_addr() -> Result<SocketAddr> {
     env_str("KANIYOMI_LISTEN")
         .unwrap_or_else(|| "0.0.0.0:8787".into())
@@ -218,7 +234,12 @@ async fn run() -> Result<()> {
         Some(p) => tracing::info!(upstream = p.upstream(), "anime APK bridge enabled at /aniyomi (requires a Kaniyomi login)"),
         None => tracing::info!("anime APK bridge disabled (set ANIYOMI_BRIDGE_URL to enable /aniyomi)"),
     }
-    let state = api::AppState { db, mirror, started: Instant::now(), invite_code: invite_code.into() };
+    let min_sync_protocol = min_sync_protocol(env_str("KANIYOMI_MIN_SYNC_PROTOCOL").as_deref());
+    match min_sync_protocol {
+        0 | 1 => tracing::info!("sync: every version of Kaniyomi is accepted (KANIYOMI_MIN_SYNC_PROTOCOL={min_sync_protocol})"),
+        min => tracing::warn!("sync: apps with a protocol older than {min} are asked to update (KANIYOMI_MIN_SYNC_PROTOCOL)"),
+    }
+    let state = api::AppState { db, mirror, started: Instant::now(), invite_code: invite_code.into(), min_sync_protocol };
     let app = api::router(
         state,
         api::RouterOptions {
@@ -254,4 +275,15 @@ async fn shutdown_signal() {
         _ = term => {},
     }
     tracing::info!("shutdown signal received, finishing in-flight requests…");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wrong_minimum_never_locks_everyone_out() {
+        let read = |v| min_sync_protocol(v);
+        assert_eq!([read(None), read(Some("0")), read(Some("2")), read(Some("99")), read(Some("dos"))], [0, 0, 2, api::SYNC_PROTOCOL, 0]);
+    }
 }

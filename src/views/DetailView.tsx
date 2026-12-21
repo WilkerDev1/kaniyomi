@@ -2,6 +2,7 @@
 import { memo, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import {
   ArrowLeft,
+  ArrowLeftRight,
   Ban,
   Bookmark,
   Brush,
@@ -28,23 +29,30 @@ import {
   X,
   type LucideIcon,
 } from 'lucide-react';
-import type { ChapterOrEpisode, DownloadTask, ExtensionMeta, MediaItem, MediaStatus, MediaType, ProgressEntry } from '@shared/types';
+import type { ChapterOrEpisode, DownloadTask, ExtensionMeta, LibraryEntry, MediaItem, MediaStatus, MediaType, ProgressEntry } from '@shared/types';
 import { useApp, type DetailTarget } from '@/context/AppContext';
-import { api, errorMessage } from '@/lib/api';
+import { api, errorMessage, sourceContext } from '@/lib/api';
+import { missingAdvice, resolveSavedSource } from '@/lib/backupSource';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { toggleChapterBookmark, useBookmarks } from '@/lib/bookmarks';
 import { useAsync, useStoredState } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
+import { log, type LogContext } from '@/lib/diagnostics';
 import { formatNumber, itemNoun, itemShort, normalizeTs, sortItemsAsc, statusLabel } from '@/lib/format';
 import { HIDDEN_NSFW_HINT, formatPreferredDate, getPreferences, usePreferences, type ChapterSwipeAction } from '@/lib/preferences';
 import { useSocial } from '@/lib/socialClient';
-import { normalizeTitle, resolveCrossDeviceSource, type MissingExtensionIntervention } from '@/lib/syncResolver';
+import { fold, matchesFolded } from '@/lib/text';
+import { problemText, titleProblem, type ProblemText } from '@/lib/titleProblem';
+import { normalizeTitle, type MissingExtensionIntervention } from '@/lib/syncResolver';
 import { useTrackers } from '@/lib/trackerStore';
 import { Cover } from '@/components/Cover';
 import { requestSyncIntervention } from '@/components/SyncInterventionModal';
 import { TrackerBar } from '@/components/TrackerBar';
 import { RecommendModal } from '@/components/social/RecommendModal';
-import { CooldownCard, HealthPill, knownSourceName, loadRepoEntries } from './ExtensionsView';
+import { CooldownCard, HealthPill, M3Button as BrowseButton, M3Dialog, knownSourceName, loadRepoEntries } from './ExtensionsView';
+import { MigrateDialog } from './migration/MigrateDialog';
+import { useSourceLabel } from './migration/common';
+import { countChapters, findDuplicates, loadBackupSourceNames, subjectFromEntry } from '@/lib/migration';
 import { sourceContextFor } from './settings/sync';
 import {
   BarButton,
@@ -82,7 +90,8 @@ export interface DetailViewProps {
   /** Defaults to the live «Solo descargados» switch of Más. */
   downloadedOnly?: boolean;
   /** Falls back to searching the title in Explorar. */
-  onMigrate?: (media: MediaItem) => void;
+  /** «Migrar»: `entry` is its library row, if it has one. */
+  onMigrate?: (media: MediaItem, entry: LibraryEntry | null) => void;
   /** Falls back to Ajustes → Biblioteca. */
   onManageCategories?: (type: MediaType) => void;
 }
@@ -118,13 +127,32 @@ type SourceLookup =
 /** URLs found by title, so reopening a title does not search again. */
 const foundUrls = new Map<string, string>();
 
+/** `findEquivalent`, with what it could not solve in the diagnostic log. */
+async function lookUpSource(target: DetailTarget, extensions: readonly ExtensionMeta[]): Promise<SourceLookup> {
+  const context: LogContext = { ...sourceContext(target.sourceId), 'media.id': `${target.sourceId}::${target.url}`, 'media.title': target.seed?.title, step: 'find-equivalent' };
+  try {
+    const found = await findEquivalent(target, extensions);
+    if (found.status === 'missing') {
+      const { extensionName, pkg, hint } = found.intervention;
+      log.warn('source', 'source.equivalent_missing', 'Falta la fuente de un título y no hay otra que la sustituya', { ...context, 'extension.name': extensionName, 'extension.pkg': pkg, outcome: found.status, reason: hint });
+    } else if (found.status !== 'mapped') {
+      const reason = found.status === 'unmatched' ? `${found.sourceName} no tiene el título` : found.status === 'login' ? `${found.bridge} necesita iniciar sesión` : `${found.bridge} no responde`;
+      log.warn('source', 'source.equivalent_unavailable', 'La fuente equivalente de un título no sirve ahora', { ...context, outcome: found.status, reason });
+    }
+    return found;
+  } catch (err) {
+    log.error('source', 'source.equivalent_failed', 'No se pudo buscar la fuente equivalente de un título', context, err);
+    throw err;
+  }
+}
+
 async function findEquivalent(target: DetailTarget, extensions: readonly ExtensionMeta[]): Promise<SourceLookup> {
   const title = target.seed?.title ?? '';
   const type = target.seed?.type ?? (/anime|aniyomi/.test(target.sourceId) ? 'anime' : 'manga');
   const saved = { sourceId: target.sourceId, url: target.url, title, type };
   const context = await sourceContextFor(extensions);
-  let found = resolveCrossDeviceSource(saved, extensions, context);
-  if (found.status === 'missing') found = resolveCrossDeviceSource(saved, extensions, { ...context, catalog: await loadRepoEntries(type).catch(() => []) });
+  let found = resolveSavedSource(saved, extensions, context);
+  if (found.status === 'missing') found = resolveSavedSource(saved, extensions, { ...context, catalog: await loadRepoEntries(type).catch(() => []) });
 
   if (found.status === 'ready') return { status: 'mapped', sourceId: found.resolvedSourceId, url: target.url };
   const bridge = type === 'anime' ? 'Anime Bridge' : 'Suwayomi';
@@ -135,8 +163,9 @@ async function findEquivalent(target: DetailTarget, extensions: readonly Extensi
   if (found.status === 'missing') {
     const { intervention } = found;
     if (!target.sourceId.startsWith('backup:')) return { status: 'missing', intervention };
-    const name = knownSourceName(target.sourceId) ?? target.sourceId.replace(/^backup:/, '');
-    return { status: 'missing', intervention: { ...intervention, title: name, extensionName: name } };
+    const restored = (await loadBackupSourceNames())[target.sourceId];
+    const name = restored ?? knownSourceName(target.sourceId) ?? target.sourceId.replace(/^backup:/, '');
+    return { status: 'missing', intervention: { ...intervention, title: name, extensionName: name, hint: missingAdvice(intervention, name) } };
   }
 
   const sourceId = found.resolvedSourceId;
@@ -184,7 +213,7 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
 
   const ext = extensionById(target.sourceId);
   // Synced, shared or restored titles may come from a source this device lacks.
-  const lookup = useAsync(() => findEquivalent(target, extensions), [target, extensions], !ext && !extensionsError && extensions.length > 0);
+  const lookup = useAsync(() => lookUpSource(target, extensions), [target, extensions], !ext && !extensionsError && extensions.length > 0);
   const mapped = !ext && lookup.data?.status === 'mapped' ? lookup.data : null;
   /** Who answers for this title. Library and progress keep the identity it was saved with. */
   const sourceId = mapped?.sourceId ?? target.sourceId;
@@ -278,8 +307,14 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
     return [...out.values()];
   }, [progress.data, tasks, mediaId, target.sourceId, target.url]);
 
-  const offline = !chapters.data && (missing || Boolean(chapters.error));
-  const ascending = useMemo(() => sortItemsAsc(chapters.data ?? (offline ? savedItems : [])), [chapters.data, offline, savedItems]);
+  /** One reason for both failures; a pause and a missing source have their own notices. */
+  const problem = missing || paused ? null : titleProblem([details.error, chapters.error]);
+  const failed = missing || Boolean(chapters.error);
+  /** Also when the source answers with an empty list, as some do for a title they no longer have. */
+  const fromDevice = savedItems.length > 0 && !chapters.data?.length && (failed || Boolean(chapters.data));
+  const ascending = useMemo(() => sortItemsAsc(fromDevice ? savedItems : (chapters.data ?? [])), [chapters.data, fromDevice, savedItems]);
+  /** Without the repeated uploads of a chapter: the number the migration screens show. */
+  const distinct = useMemo(() => countChapters(ascending), [ascending]);
 
   /**
    * Progress of each item, and every row behind it. The same chapter read from an equivalent source on
@@ -317,7 +352,7 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
   const filtering = filters.unread !== 0 || filters.downloaded !== 0 || filters.bookmarked !== 0;
 
   const visible = useMemo(() => {
-    const q = (query ?? '').trim().toLowerCase();
+    const q = fold((query ?? '').trim());
     const list = ascending.filter((c) => {
       const downloaded = byItem.get(downloadKey(mediaId, c.url))?.status === 'completed';
       return (
@@ -325,7 +360,7 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
         matchesTri(filters.downloaded, downloaded) &&
         matchesTri(filters.unread, !progressByUrl.get(c.url)?.completed) &&
         matchesTri(filters.bookmarked, bookmarked.has(c.url)) &&
-        (!q || c.name.toLowerCase().includes(q) || formatNumber(c.number) === q)
+        (matchesFolded(q, c.name) || formatNumber(c.number) === q)
       );
     });
     if (sortBy === 'date') list.sort((a, b) => normalizeTs(a.dateUpload ?? 0) - normalizeTs(b.dateUpload ?? 0));
@@ -350,13 +385,17 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
   );
 
   /* ───── actions ───── */
-  const run = async (action: () => Promise<unknown>, done?: string) => {
+  /** An action of this screen that did not work: `op` says which, and the context which title. */
+  const logAction = (op: string, err: unknown, context?: LogContext) =>
+    log.error('ui', 'detail.action_failed', `No se completó una acción de la ficha (${op})`, { ...sourceContext(sourceId), op, 'media.id': mediaId, 'media.title': media.title, ...context }, err);
+  const run = async (op: string, action: () => Promise<unknown>, done?: string) => {
     setBusy(true);
     try {
       await action();
       bumpData();
       if (done) toast(done, 'success');
     } catch (err) {
+      logAction(op, err);
       toast(errorMessage(err), 'error');
     } finally {
       setBusy(false);
@@ -379,7 +418,10 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
       warnMissing();
       return;
     }
-    toggleDownload({ ...media, sourceId, url: sourceUrl }, chapter).catch((err) => toast(`No se pudo descargar: ${errorMessage(err)}`, 'error'));
+    toggleDownload({ ...media, sourceId, url: sourceUrl }, chapter).catch((err) => {
+      logAction('download', err, { 'item.url': chapter.url, 'item.name': chapter.name });
+      toast(`No se pudo descargar: ${errorMessage(err)}`, 'error');
+    });
   });
 
   const toggleBookmark = useStable((chapter: ChapterOrEpisode) => {
@@ -388,7 +430,7 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
 
   const toggleRead = useStable((chapter: ChapterOrEpisode) => {
     const saved = progressByUrl.get(chapter.url);
-    void run(() =>
+    void run('toggle-read', () =>
       saved?.completed
         ? Promise.all((rowsByUrl.get(chapter.url) ?? []).map((p) => api().deleteHistoryEntry(mediaId, p.itemUrl)))
         : api().saveProgress({
@@ -418,15 +460,42 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
 
   const addToLibrary = (category: string) =>
     run(
+      'add-to-library',
       () => api().addToLibrary(media, categoryValue(category)),
       `«${media.title}» añadido a ${categoryValue(category) === category ? category : 'tu biblioteca'}${ext?.nsfw && !prefs.showNsfw ? HIDDEN_NSFW_HINT : ''}`,
     );
 
-  const toggleLibrary = () => {
-    if (entry) void run(() => api().removeFromLibrary(mediaId), `«${media.title}» quitado de la biblioteca`);
-    else if (categories.data?.length) setOverlay('category');
+  const addWithCategory = () => {
+    if (categories.data?.length) setOverlay('category');
     else void addToLibrary(categoryName(getPreferences().defaultCategory));
   };
+
+  /**
+   * The same work already saved from other sources (Mihon's duplicate check), best match first:
+   * offer to migrate one of them here. `chosen` is the one «Migrar aquí» takes.
+   */
+  const [duplicate, setDuplicate] = useState<{ entries: LibraryEntry[]; chosen: string; migrating: boolean } | null>(null);
+  const sourceLabel = useSourceLabel();
+  const findDuplicateEntries = async (): Promise<LibraryEntry[]> => {
+    if (!ext || !media.title) return [];
+    const saved = await api()
+      .getLibrary()
+      .catch((err: unknown) => {
+        logAction('find-duplicates', err);
+        return [];
+      });
+    return findDuplicates(saved, media.title, type, mediaId).map((d) => d.entry);
+  };
+
+  const toggleLibrary = () => {
+    if (entry) void run('remove-from-library', () => api().removeFromLibrary(mediaId), `«${media.title}» quitado de la biblioteca`);
+    else
+      void findDuplicateEntries().then((found) => {
+        if (found.length) setDuplicate({ entries: found, chosen: found[0].mediaId, migrating: false });
+        else addWithCategory();
+      });
+  };
+  const duplicateChosen = duplicate ? (duplicate.entries.find((e) => e.mediaId === duplicate.chosen) ?? duplicate.entries[0]) : null;
 
   const webUrl = useMemo(() => {
     try {
@@ -437,7 +506,10 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
   }, [sourceUrl, servingExt?.baseUrl]);
 
   const openWeb = () => {
-    if (webUrl) api().openExternalUrl(webUrl).catch((err) => toast(errorMessage(err), 'error'));
+    if (webUrl) api().openExternalUrl(webUrl).catch((err) => {
+        logAction('open-web', err, { 'url.full': webUrl });
+        toast(errorMessage(err), 'error');
+      });
     else warnMissing();
   };
 
@@ -450,12 +522,13 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
     try {
       await navigator.clipboard.writeText(text);
       toast(webUrl ? 'Enlace copiado' : 'Título copiado', 'success');
-    } catch {
+    } catch (err) {
+      logAction('copy-link', err);
       toast(`No se pudo copiar: ${text}`, 'error');
     }
   };
 
-  const migrate = () => (onMigrate ? onMigrate(media) : searchInBrowse(media.title));
+  const migrate = () => (onMigrate ? onMigrate(media, entry) : searchInBrowse(media.title));
   const retrySource = () => void refreshExtensions(true).then(lookup.reload);
   // With a session, it is of another server: signing in again does not help.
   const signIn = session
@@ -471,6 +544,15 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
     chapters.reload();
   };
 
+  // What failed for lack of connection loads by itself when it is back.
+  const waitsForNetwork = problem === 'offline' || problem === 'silent';
+  const reloadOnline = useStable(reload);
+  useEffect(() => {
+    if (!waitsForNetwork) return;
+    window.addEventListener('online', reloadOnline);
+    return () => window.removeEventListener('online', reloadOnline);
+  }, [waitsForNetwork, reloadOnline]);
+
   const overflowItems: MenuItem[] = [
     ...(canFetch ? [{ label: 'Actualizar', onClick: reload }] : []),
     ...(entry ? [{ label: 'Cambiar categoría', onClick: () => setOverlay('category') }] : []),
@@ -481,7 +563,7 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
 
   const trackingCount = trackers.bindings[mediaId]?.length ?? 0;
   const noun = itemNoun(type, true).toLowerCase();
-  const loadingItems = !offline && !chapters.data;
+  const loadingItems = !failed && !chapters.data;
   const status = media.status ?? 'UNKNOWN';
   const StatusIcon = STATUS_ICON[status];
   const showFab = Boolean(next) && !loadingItems;
@@ -560,7 +642,8 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
                 </p>
                 {health && (
                   <p className="flex">
-                    <HealthPill health={health} />
+                    {/* Without a connection, what was known of the source is not what is happening now. */}
+                    <HealthPill health={problem === 'offline' ? { ...health, status: 'offline' } : health} />
                   </p>
                 )}
               </div>
@@ -589,6 +672,15 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
 
             {missing && <SourceBanner lookup={lookup.data} error={lookup.error} type={type} busy={lookup.loading} signIn={signIn} onSolve={solveMissing} onMigrate={migrate} onRetry={retrySource} />}
 
+            {problem && (
+              <ProblemBanner
+                {...problemText(problem, { source: servingExt?.name ?? 'La fuente', noun, saved: fromDevice })}
+                busy={details.loading || chapters.loading}
+                onRetry={reload}
+                onMigrate={migrate}
+              />
+            )}
+
             {servingExt && <CooldownCard source={servingExt} onRetry={retryPaused} className="mx-4 mt-4 md:mx-6" />}
 
             <Synopsis
@@ -600,17 +692,15 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
               onGenre={searchInBrowse}
             />
 
-            {details.error && !paused && (
-              <p className="px-4 pt-2 text-[13px] text-(--m-error) md:px-6">No se pudieron cargar los datos: {details.error}</p>
-            )}
-
             {/* Chapters / episodes */}
             <div className="flex h-12 items-center pr-1 pl-4 md:pl-6">
               {query === null ? (
                 <h2 className="flex-1 font-sans text-[16px] font-medium tracking-normal">
                   {loadingItems
                     ? itemNoun(type, true)
-                    : `${filtering || onlyDownloaded ? `${visible.length} de ` : ''}${ascending.length} ${itemNoun(type, ascending.length !== 1).toLowerCase()}`}
+                    : filtering || onlyDownloaded
+                      ? `${visible.length} de ${ascending.length} ${itemNoun(type, ascending.length !== 1).toLowerCase()}`
+                      : `${distinct} ${itemNoun(type, distinct !== 1).toLowerCase()}${distinct < ascending.length ? ` · ${ascending.length} versiones` : ''}`}
                 </h2>
               ) : (
                 <input
@@ -630,17 +720,6 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
               )}
             </div>
 
-            {chapters.error && !paused && (
-              <div className="flex flex-wrap items-center gap-2 px-4 pb-2 md:px-6">
-                <p className="min-w-0 flex-1 text-[13px] leading-5 text-(--m-error)">
-                  No se pudieron cargar los {noun}: {chapters.error}
-                </p>
-                <M3Button icon={RotateCw} tone="text" onClick={chapters.reload}>
-                  Reintentar
-                </M3Button>
-              </div>
-            )}
-
             {loadingItems ? (
               <ul aria-label={`Cargando ${noun}`}>
                 {Array.from({ length: 6 }, (_, i) => (
@@ -658,6 +737,8 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
                     ? `Aquí verás los ${noun} cuando haya una fuente para esta obra.`
                     : paused
                       ? `Los ${noun} se podrán cargar cuando termine la pausa.`
+                      : problem
+                        ? `Aquí verás los ${noun} cuando se puedan cargar.`
                       : `Sin ${noun}`}
               </div>
             ) : (
@@ -764,7 +845,7 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
           onManage={manageCategories}
           onPick={(name) => {
             if (!entry) void addToLibrary(name);
-            else if (name !== categoryName(entry.category)) void run(() => api().setLibraryCategory(mediaId, categoryValue(name)), `Movido a ${name}`);
+            else if (name !== categoryName(entry.category)) void run('set-category', () => api().setLibraryCategory(mediaId, categoryValue(name)), `Movido a ${name}`);
           }}
         />
       )}
@@ -777,7 +858,94 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
         </Sheet>
       )}
       <RecommendModal open={overlay === 'share'} onClose={() => setOverlay(null)} media={media} />
+      {duplicate && !duplicate.migrating && ext && (
+        <M3Dialog
+          open
+          title="Ya está en tu biblioteca"
+          onClose={() => setDuplicate(null)}
+          actions={
+            <>
+              <BrowseButton onClick={() => setDuplicate(null)}>Cancelar</BrowseButton>
+              <BrowseButton
+                onClick={() => {
+                  setDuplicate(null);
+                  addWithCategory();
+                }}
+              >
+                Añadir igualmente
+              </BrowseButton>
+              <BrowseButton variant="filled" onClick={() => setDuplicate({ ...duplicate, migrating: true })}>
+                Migrar aquí
+              </BrowseButton>
+            </>
+          }
+        >
+          {duplicate.entries.length === 1 ? (
+            <p>
+              «{duplicate.entries[0].title}» ya está guardado desde {sourceLabel(duplicate.entries[0].sourceId).name}. Puedes migrarlo a {ext.name} con su progreso, marcadores,
+              categoría y seguimiento, o tener los dos.
+            </p>
+          ) : (
+            <>
+              <p>
+                Está guardado desde {joinNames(duplicate.entries.map((e) => sourceLabel(e.sourceId).name))}. Elige cuál migrar a {ext.name} con su progreso, marcadores, categoría y
+                seguimiento.
+              </p>
+              <div role="radiogroup" aria-label="Copia que migrar" className="-mx-2 mt-3 flex flex-col">
+                {duplicate.entries.map((e) => (
+                  <DuplicateChoice
+                    key={e.mediaId}
+                    entry={e}
+                    sourceName={sourceLabel(e.sourceId).name}
+                    checked={e.mediaId === duplicateChosen?.mediaId}
+                    onPick={() => setDuplicate({ ...duplicate, chosen: e.mediaId })}
+                  />
+                ))}
+              </div>
+            </>
+          )}
+        </M3Dialog>
+      )}
+      {duplicate?.migrating && duplicateChosen && ext && (
+        <MigrateDialog
+          subject={subjectFromEntry(duplicateChosen)}
+          item={media}
+          source={ext}
+          knownChapters={chapters.data}
+          showPreview={false}
+          onClose={() => setDuplicate(null)}
+          onDone={() => setDuplicate(null)}
+        />
+      )}
     </div>
+  );
+}
+
+/** «A», «A y B», «A, B y C» (each name once). */
+function joinNames(names: string[]): string {
+  const list = [...new Set(names)];
+  return list.length <= 1 ? (list[0] ?? '') : `${list.slice(0, -1).join(', ')} y ${list[list.length - 1]}`;
+}
+
+/** One saved copy in «Ya está en tu biblioteca», as an M3 radio row. */
+function DuplicateChoice({ entry, sourceName, checked, onPick }: { entry: LibraryEntry; sourceName: string; checked: boolean; onPick: () => void }) {
+  return (
+    <label className="m3-state-layer flex min-h-14 cursor-pointer items-center gap-4 rounded-xl px-2 py-1.5 text-(--md-on-surface)">
+      <input type="radio" name="duplicate-copy" className="peer sr-only" checked={checked} onChange={onPick} />
+      <span
+        aria-hidden
+        className={cn(
+          'flex size-5 shrink-0 items-center justify-center rounded-full border-2 transition-colors duration-150 peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-(--md-primary)',
+          checked ? 'border-(--md-primary)' : 'border-(--md-on-surface-variant)',
+        )}
+      >
+        <span className={cn('m3-spring size-2.5 rounded-full bg-(--md-primary) transition-[scale]', checked ? 'scale-100' : 'scale-0')} />
+      </span>
+      <span className="flex min-w-0 flex-col">
+        <span className="line-clamp-2 text-[15px] leading-snug text-(--md-on-surface)">{entry.title}</span>
+        <span className="truncate text-[12.5px] text-(--md-on-surface-variant)">{sourceName}</span>
+      </span>
+    </label>
   );
 }
 
@@ -1029,6 +1197,29 @@ const ChapterRow = memo(function ChapterRow({
     </li>
   );
 });
+
+/** Its source could not be read right now. What this device knows stays below. */
+function ProblemBanner({ title, text, migrate, busy, onRetry, onMigrate }: ProblemText & { busy: boolean; onRetry: () => void; onMigrate: () => void }) {
+  return (
+    <section role="status" className="mx-4 mt-4 flex gap-4 rounded-2xl bg-(--m-container-high) p-4 md:mx-6">
+      <TriangleAlert size={24} aria-hidden className="mt-0.5 shrink-0 text-(--m-error)" />
+      <div className="min-w-0 flex-1">
+        <p className="text-[16px] leading-6 font-medium break-words">{title}</p>
+        <p className="mt-0.5 text-[14px] leading-5 break-words text-(--m-on-variant)">{text}</p>
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          {migrate && (
+            <M3Button icon={ArrowLeftRight} onClick={onMigrate}>
+              Migrar
+            </M3Button>
+          )}
+          <M3Button icon={RotateCw} tone={migrate ? 'text' : undefined} disabled={busy} onClick={onRetry}>
+            Reintentar
+          </M3Button>
+        </div>
+      </div>
+    </section>
+  );
+}
 
 /** Why a title cannot be opened here, with the way out one tap away. */
 function SourceBanner({

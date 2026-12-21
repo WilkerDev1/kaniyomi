@@ -7,6 +7,7 @@ import { browseScreen } from './browse';
 import { dataScreen } from './data';
 import { downloadsScreen } from './downloads';
 import { libraryScreen } from './library';
+import { migrationScreen } from './migration';
 import type { ScreenDef, SettingsSection } from './model';
 import { playerScreens } from './player';
 import { readerScreen } from './reader';
@@ -23,6 +24,7 @@ export const SCREENS: readonly ScreenDef[] = [
   trackingScreen,
   syncScreen,
   browseScreen,
+  migrationScreen,
   dataScreen,
   securityScreen,
   advancedScreen,
@@ -38,10 +40,10 @@ export const MAIN_LIST: ReadonlyArray<{ id: SettingsSection; icon: LucideIcon; t
   { id: 'downloads', icon: Download, title: 'Descargas', subtitle: 'Descarga automática, descargar por adelantado' },
   { id: 'tracking', icon: RefreshCw, title: 'Seguimiento', subtitle: 'Sincronización de progreso, AniList y MyAnimeList' },
   { id: 'sync', icon: Cloud, title: 'Sincronización', subtitle: 'Servidor Kaniyomi, dispositivos y puente Suwayomi' },
-  { id: 'browse', icon: Compass, title: 'Explorar', subtitle: 'Fuentes, extensiones, repositorios y búsqueda global' },
+  { id: 'browse', icon: Compass, title: 'Explorar', subtitle: 'Fuentes, extensiones, migración y búsqueda global' },
   { id: 'data', icon: Server, title: 'Datos y almacenamiento', subtitle: 'Copias de seguridad manuales y automáticas, almacenamiento' },
   { id: 'security', icon: ShieldHalf, title: 'Seguridad y privacidad', subtitle: 'Bloqueo de aplicación con PIN, pantalla segura, modo incógnito' },
-  { id: 'advanced', icon: CodeXml, title: 'Avanzado', subtitle: 'Registros de diagnóstico, User-Agent, DoH, puerto del proxy, carpeta de extensiones' },
+  { id: 'advanced', icon: CodeXml, title: 'Avanzado', subtitle: 'Registros de diagnóstico, User-Agent, DoH, puerto del proxy' },
   { id: 'about', icon: Info, title: 'Acerca de' },
 ];
 

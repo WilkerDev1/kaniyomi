@@ -1,0 +1,17 @@
+{
+  "//": "How the row of a copy joins the one that is already here. Shared by `restored_rows_join_by_the_shared_rule` in src-tauri/src/db.rs and tests/restore.test.mts (the mock core). Rows: [position, total, completed, updatedAt].",
+  "rows": [
+    ["an older copy never goes back", [18, 20, false, 5000], [3, 20, false, 4000], [18, 20, false, 5000]],
+    ["a newer copy goes on", [3, 20, false, 4000], [18, 20, false, 5000], [18, 20, false, 5000]],
+    ["a newer copy may be a second reading", [18, 20, false, 4000], [3, 20, false, 5000], [3, 20, false, 5000]],
+    ["with the same date, the furthest", [3, 20, false, 4000], [18, 20, false, 4000], [18, 20, false, 4000]],
+    ["with the same date, the furthest is already here", [18, 20, false, 4000], [3, 20, false, 4000], [18, 20, false, 4000]],
+    ["finished here, opened later in the copy", [19, 20, true, 4000], [5, 20, false, 5000], [19, 20, true, 5000]],
+    ["finished in an older copy", [5, 20, false, 5000], [0, 0, true, 4000], [5, 20, true, 5000]],
+    ["finished on both sides", [0, 0, true, 5000], [19, 20, true, 4000], [19, 20, true, 5000]],
+    ["only opened, without a position", [18, 20, false, 4000], [0, 0, false, 5000], [18, 20, false, 5000]],
+    ["the copy does not know the total", [3, 20, false, 4000], [9, 0, false, 5000], [9, 20, false, 5000]],
+    ["the total is only in the copy", [9, 0, false, 5000], [3, 20, false, 4000], [9, 20, false, 5000]],
+    ["the copy has no date", [18, 20, false, 5000], [3, 20, false, 0], [18, 20, false, 5000]]
+  ]
+}

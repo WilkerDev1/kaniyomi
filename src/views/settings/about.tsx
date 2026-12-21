@@ -161,9 +161,9 @@ interface Lib {
 }
 
 const PROJECTS: Lib[] = [
-  { name: 'Aniyomi', license: 'Apache-2.0', url: 'https://github.com/aniyomiorg/aniyomi', note: 'Diseño de la interfaz, ajustes y formato de las copias de seguridad.' },
-  { name: 'Mihon', license: 'Apache-2.0', url: 'https://github.com/mihonapp/mihon', note: 'Modelo de extensiones y base de Aniyomi.' },
-  { name: 'Tachiyomi', license: 'Apache-2.0', url: 'https://github.com/tachiyomiorg', note: 'Proyecto original de Mihon y Aniyomi.' },
+  { name: 'Aniyomi', license: 'Apache-2.0', url: 'https://github.com/aniyomiorg/aniyomi', note: 'Diseño de la interfaz, ajustes y formato de las copias de seguridad' },
+  { name: 'Mihon', license: 'Apache-2.0', url: 'https://github.com/mihonapp/mihon', note: 'Modelo de extensiones y base de Aniyomi' },
+  { name: 'Tachiyomi', license: 'Apache-2.0', url: 'https://github.com/tachiyomiorg', note: 'Proyecto original de Mihon y Aniyomi' },
 ];
 
 const LIBS: Lib[] = [
@@ -172,7 +172,7 @@ const LIBS: Lib[] = [
   { name: 'cheerio', license: 'MIT', url: 'https://github.com/cheeriojs/cheerio' },
   { name: 'hls.js', license: 'Apache-2.0', url: 'https://github.com/video-dev/hls.js' },
   { name: 'Lucide', license: 'ISC', url: 'https://github.com/lucide-icons/lucide' },
-  { name: 'mpv', license: 'GPL-2.0-or-later / LGPL-2.1-or-later', url: 'https://github.com/mpv-player/mpv', note: 'Programa externo: Kaniyomi lo usa si está instalado, no lo incluye.' },
+  { name: 'mpv', license: 'GPL-2.0-or-later / LGPL-2.1-or-later', url: 'https://github.com/mpv-player/mpv', note: 'Programa externo: Kaniyomi lo usa si está instalado, no lo incluye' },
   { name: 'React', license: 'MIT', url: 'https://github.com/facebook/react' },
   { name: 'reqwest', license: 'MIT / Apache-2.0', url: 'https://github.com/seanmonstar/reqwest' },
   { name: 'rusqlite', license: 'MIT', url: 'https://github.com/rusqlite/rusqlite' },

@@ -38,7 +38,7 @@ use axum::Router;
 use base64::Engine;
 use bytes::{Bytes, BytesMut};
 use futures_util::future::{BoxFuture, FutureExt, Shared, WeakShared};
-use futures_util::StreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use regex::Regex;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -628,7 +628,22 @@ fn upstream_headers(target: &Url, custom: &BTreeMap<String, String>, accept: &st
     h
 }
 
-fn upstream_error(err: &reqwest::Error) -> Reply {
+/// The errors of a body do not say whose it was: `target` does.
+fn unreachable_site(target: &Url, step: &str, err: &reqwest::Error) {
+    let url = err.url().unwrap_or(target);
+    let host = url.host_str().unwrap_or_default();
+    tracing::warn!(area = "network", event = "proxy.unreachable", url.host = host, url.full = url.as_str(), step, error = err as &dyn std::error::Error, "{host} no respondió");
+}
+
+/// The site answered, but not with a picture or a video. The viewer only learns that it did not load,
+/// so the cause has to be here. The log groups what repeats by site and reason.
+fn unusable(url: &Url, step: &str, reason: &str, got: serde_json::Value) {
+    let host = url.host_str().unwrap_or_default();
+    tracing::warn!(area = "network", event = "proxy.unusable", url.host = host, url.full = url.as_str(), step, reason, stats = %got, error = reason, "{host} envió algo que no se puede mostrar");
+}
+
+fn upstream_error(target: &Url, step: &str, err: &reqwest::Error) -> Reply {
+    unreachable_site(target, step, err);
     if err.is_timeout() {
         Reply::error(StatusCode::GATEWAY_TIMEOUT, "Upstream request timed out")
     } else {
@@ -664,10 +679,42 @@ fn status_error(s: StatusCode, upstream: &HeaderMap) -> Reply {
 async fn refused(permit: &host_guard::Permit, mut upstream: reqwest::Response) -> Reply {
     let body = host_guard::error_prefix(&mut upstream).await;
     let status = upstream.status();
+    // Covers, pages and video: the renderer only learns that an image did not load.
+    let host = upstream.url().host_str().unwrap_or_default();
+    tracing::warn!(
+        area = "network",
+        event = "proxy.refused",
+        url.host = host,
+        url.full = upstream.url().as_str(),
+        http.status_code = status.as_u16(),
+        error = format!("HTTP {}", status.as_u16()).as_str(),
+        "{host} respondió HTTP {}",
+        status.as_u16()
+    );
     match permit.observe(upstream.url(), status.as_u16(), upstream.headers(), &body) {
         Some(cooldown) => Reply::cooldown(&cooldown),
         None => status_error(status, upstream.headers()),
     }
+}
+
+/// An image that an APK extension had to download. `key` is only an address in a cover.
+#[cfg(any(test, target_os = "android"))]
+fn apk_image_failed(source_id: &str, kind: &str, key: &str, step: &str, error: &str) {
+    if Cooldown::parse(error).is_some() {
+        return; // the pause has its own entry, and until it ends every image would add one
+    }
+    let url = Url::parse(key).ok().filter(|_| kind == "cover");
+    tracing::warn!(
+        area = "extension",
+        event = "extension.image_failed",
+        source.id = source_id,
+        url.host = url.as_ref().and_then(Url::host_str),
+        url.full = url.as_ref().map(Url::as_str),
+        op = kind,
+        step,
+        error,
+        "Una extensión no pudo cargar una imagen"
+    );
 }
 
 /// APK images are reached by normal WebView image requests and by Rust's own preloader.
@@ -776,7 +823,7 @@ impl ProxyState {
             .await;
         let upstream = match upstream {
             Ok(r) => r,
-            Err(e) => return upstream_error(&e),
+            Err(e) => return upstream_error(&target, "image", &e),
         };
         let status = upstream.status();
         if !status.is_success() {
@@ -789,18 +836,24 @@ impl ProxyState {
         if let Some(cooldown) = permit.observe(upstream.url(), status.as_u16(), upstream.headers(), &[]) {
             return Reply::cooldown(&cooldown);
         }
-        let bad_gateway = |msg: &str| Reply::error(StatusCode::BAD_GATEWAY, msg);
+        let answered = upstream.url().clone();
+        let encoding = upstream.headers().get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
         let content_type = upstream
             .headers()
             .get(header::CONTENT_TYPE)
             .cloned()
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| HeaderValue::from_static(guess_image_type(target.as_str())));
+        let bad_gateway = |msg: &str, bytes: u64| {
+            unusable(&answered, "image", msg, serde_json::json!({ "bytes": bytes, "contentType": content_type.to_str().unwrap_or_default(), "encoding": encoding }));
+            Reply::error(StatusCode::BAD_GATEWAY, msg)
+        };
+        let announced = upstream.content_length().unwrap_or(0);
         if content_type
             .to_str()
             .is_ok_and(|ct| matches!(mime_of(ct).as_str(), "text/html" | "application/xhtml+xml"))
         {
-            return bad_gateway("Upstream returned HTML instead of an image");
+            return bad_gateway("Upstream returned HTML instead of an image", announced);
         }
         if upstream
             .headers()
@@ -808,7 +861,7 @@ impl ProxyState {
             .iter()
             .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
         {
-            return bad_gateway("Upstream returned an unsupported image encoding");
+            return bad_gateway("Upstream returned an unsupported image encoding", announced);
         }
         let mut out = image_headers(content_type.clone());
         if let Some(lm) = upstream.headers().get(header::LAST_MODIFIED) {
@@ -819,10 +872,10 @@ impl ProxyState {
         while let Some(chunk) = stream.next().await {
             let chunk = match chunk {
                 Ok(chunk) => chunk,
-                Err(err) => return upstream_error(&err),
+                Err(err) => return upstream_error(&target, "image-body", &err),
             };
             if bytes.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
-                return bad_gateway("Upstream image exceeds the size limit");
+                return bad_gateway("Upstream image exceeds the size limit", announced.max((bytes.len() + chunk.len()) as u64));
             }
             bytes.extend_from_slice(&chunk);
         }
@@ -831,7 +884,7 @@ impl ProxyState {
             apply_xor_mask(&mut bytes, &key);
         }
         if looks_like_html(&bytes) {
-            return bad_gateway("Upstream returned HTML instead of an image");
+            return bad_gateway("Upstream returned HTML instead of an image", bytes.len() as u64);
         }
         if let Some(path) = cache_path.filter(|_| status == StatusCode::OK) {
             if let Err(err) = store_cached_image(&path, &bytes, &content_type).await {
@@ -1200,8 +1253,12 @@ async fn stream(
     let send = st.client.request(upstream_method, &q.target).headers(headers).send();
     let upstream = match tokio::time::timeout(Duration::from_secs(30), send).await {
         Ok(Ok(r)) => r,
-        Ok(Err(e)) => return upstream_error(&e).into_response(),
-        Err(_) => return json_error(StatusCode::GATEWAY_TIMEOUT, "Upstream request timed out"),
+        Ok(Err(e)) => return upstream_error(&target, "stream", &e).into_response(),
+        Err(_) => {
+            let host = target.host_str().unwrap_or_default();
+            tracing::warn!(area = "network", event = "proxy.unreachable", url.host = host, url.full = target.as_str(), step = "stream", error = "Upstream request timed out after 30 s", "{host} no respondió");
+            return json_error(StatusCode::GATEWAY_TIMEOUT, "Upstream request timed out");
+        }
     };
     let status = upstream.status();
     if !status.is_success() {
@@ -1223,7 +1280,9 @@ async fn stream(
         "text/html" | "application/xhtml+xml" | "image/svg+xml"
             | "application/javascript" | "text/javascript"
     ) {
-        return json_error(StatusCode::BAD_GATEWAY, "Upstream returned an active document instead of media");
+        const REASON: &str = "Upstream returned an active document instead of media";
+        unusable(&final_url, "stream", REASON, serde_json::json!({ "bytes": upstream.content_length(), "contentType": content_type }));
+        return json_error(StatusCode::BAD_GATEWAY, REASON);
     }
     let meta_hls = is_hls_by_meta(final_url.as_str(), &content_type)
         || is_hls_by_meta(&q.target, &content_type);
@@ -1279,7 +1338,7 @@ async fn stream(
                 head_len += chunk.len();
                 head.push(chunk);
             }
-            Some(Err(e)) => return upstream_error(&e).into_response(),
+            Some(Err(e)) => return upstream_error(&final_url, "stream-body", &e).into_response(),
             None => {
                 finished = true;
                 break;
@@ -1299,11 +1358,12 @@ async fn stream(
                 match chunk {
                     Ok(c) => {
                         if buf.len() + c.len() > MAX_PLAYLIST_BYTES {
+                            unusable(&final_url, "stream", "Playlist too large", serde_json::json!({ "bytes": buf.len() + c.len(), "contentType": content_type }));
                             return json_error(StatusCode::BAD_GATEWAY, "Playlist too large");
                         }
                         buf.extend_from_slice(&c);
                     }
-                    Err(e) => return upstream_error(&e).into_response(),
+                    Err(e) => return upstream_error(&final_url, "stream-body", &e).into_response(),
                 }
             }
         }
@@ -1333,7 +1393,8 @@ async fn stream(
     }
 
     let replay = futures_util::stream::iter(head.into_iter().map(Ok::<Bytes, reqwest::Error>));
-    let full = replay.chain(body);
+    // The answer has already begun, so the player only sees the video stop.
+    let full = replay.chain(body.inspect_err(move |e| unreachable_site(&final_url, "stream-body", e)));
     let mut res = Response::new(Body::from_stream(full));
     *res.status_mut() = status;
     *res.headers_mut() = out;
@@ -2223,6 +2284,74 @@ mod tests {
         assert_eq!(seen(), [None]);
         crate::suwayomi::set_bridge_auth("", "");
         crate::aniyomi::set_bridge_auth("", "");
+    }
+
+    #[tokio::test]
+    async fn answers_that_cannot_be_shown_say_why_in_the_log() {
+        let _log = crate::diagnostics::capture::start();
+        let page = |kind: &'static str, encoding: &'static str| get(move || async move { ([(header::CONTENT_TYPE, kind), (header::CONTENT_ENCODING, encoding)], "<!DOCTYPE html>") });
+        let cut = || async {
+            // Promises more than it sends.
+            let body = futures_util::stream::iter([Ok(Bytes::from(vec![1u8; 100])), Err(std::io::Error::other("cut"))]).then(|chunk| async move {
+                if chunk.is_err() {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                chunk
+            });
+            ([(header::CONTENT_TYPE, "video/mp4")], Body::from_stream(body))
+        };
+        let cdn = Router::new()
+            .route("/page.webp", page("text/html", "identity"))
+            .route("/fake.webp", page("image/webp", "identity"))
+            .route("/gzip.webp", page("image/webp", "gzip"))
+            .route("/cut.webp", get(cut))
+            .route("/video", page("text/html", "identity"))
+            .route("/cut.mp4", get(cut))
+            .route("/list.m3u8", get(|| async { vec![b'#'; MAX_PLAYLIST_BYTES + 1] }));
+        let (cdn, proxy, _guard) = guarded_proxy(cdn, None).await;
+        let client = reqwest::Client::new();
+        for (kind, path) in [("image", "page.webp?token=abcdef123456"), ("image", "fake.webp"), ("image", "gzip.webp"), ("image", "cut.webp"), ("stream", "video"), ("stream", "cut.mp4"), ("stream", "list.m3u8")] {
+            let response = client.get(build_proxy_url(&proxy, kind, &format!("{cdn}/{path}"), "")).send().await.unwrap();
+            let _ = response.bytes().await;
+        }
+        use crate::diagnostics::capture;
+        let unusable = capture::of("proxy.unusable");
+        let got: Vec<_> = unusable.iter().map(|e| (e.context["step"].as_str().unwrap(), e.context["reason"].as_str().unwrap())).collect();
+        assert_eq!(
+            got,
+            [
+                ("image", "Upstream returned HTML instead of an image"),
+                ("image", "Upstream returned HTML instead of an image"),
+                ("image", "Upstream returned an unsupported image encoding"),
+                ("stream", "Upstream returned an active document instead of media"),
+                ("stream", "Playlist too large"),
+            ]
+        );
+        for entry in &unusable {
+            assert_eq!(entry.level, crate::diagnostics::store::Level::Warn, "shown at Normal");
+            assert_eq!(entry.context["url.host"], "cdn.test");
+            assert_eq!(entry.error.as_ref().unwrap().kind, "media.invalid");
+        }
+        assert_eq!(unusable[0].context["stats"]["contentType"], "text/html");
+        assert!(!format!("{unusable:?}").contains("abcdef123456"));
+        let cuts = capture::of("proxy.unreachable");
+        assert_eq!(cuts.iter().map(|e| (e.context["step"].as_str().unwrap(), e.context["url.host"].as_str().unwrap())).collect::<Vec<_>>(), [("image-body", "cdn.test"), ("stream-body", "cdn.test")]);
+        // The same reason on the same site is one entry with a count.
+        assert_eq!(unusable[0].fingerprint(), unusable[1].fingerprint());
+        assert_ne!(unusable[0].fingerprint(), unusable[2].fingerprint());
+    }
+
+    #[test]
+    fn apk_images_that_fail_say_which_source_and_why() {
+        let _log = crate::diagnostics::capture::start();
+        let source = "apk-manga::a.b::1";
+        apk_image_failed(source, "cover", "https://cdn.test/a.jpg?token=abcdef123456", "download", "La extensión falló: HTTP 404");
+        apk_image_failed(source, "page", &"a".repeat(64), "read", "The APK source returned an invalid image");
+        apk_image_failed(source, "page", &"a".repeat(64), "download", "[cooldown host=a.test until=99999999999999 reason=challenge] Pausa");
+        let got = crate::diagnostics::capture::of("extension.image_failed");
+        assert_eq!(got.iter().map(|e| e.error.as_ref().unwrap().kind.as_str()).collect::<Vec<_>>(), ["http.4xx", "media.invalid"]);
+        assert_eq!((&got[0].context["source.id"], &got[0].context["url.host"]), (&serde_json::json!(source), &serde_json::json!("cdn.test")));
+        assert!(!format!("{got:?}").contains("abcdef123456") && !got[1].context.contains_key("url.full"));
     }
 
     #[tokio::test]

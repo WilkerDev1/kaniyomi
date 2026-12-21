@@ -15,16 +15,16 @@ function EngineStatus({ ctx }: { ctx: SettingsCtx }) {
   const forcedWeb = ctx.prefs.playerBackend === 'webview';
   if (caps.loading) return <Row title="Motor activo" subtitle="Comprobando…" trailing={<Spinner />} />;
   if (caps.error || !caps.data) {
-    return <Row title="Motor activo" subtitle="No se pudo comprobar el reproductor nativo. Toca para reintentar." onClick={caps.reload} />;
+    return <Row title="Motor activo" subtitle="No se pudo comprobar el reproductor nativo. Toca para reintentar" onClick={caps.reload} />;
   }
   const { available, backend, version } = caps.data;
   const name = backend === 'mpv' ? 'mpv nativo' : backend === 'exoplayer' ? 'ExoPlayer (Media3) nativo' : 'Reproductor integrado';
   const native = available && backend !== 'webview';
   const subtitle = native
-    ? `${name}${version ? ` · ${version}` : ''}${forcedWeb ? '\nDisponible, pero has elegido el reproductor integrado.' : ''}`
+    ? `${name}${version ? ` · ${version}` : ''}${forcedWeb ? '\nDisponible, pero has elegido el reproductor integrado' : ''}`
     : ctx.app.isMobile
-      ? 'Reproductor integrado. El reproductor nativo no está disponible en este dispositivo.'
-      : 'Reproductor integrado. Instala mpv en tu sistema para usar el reproductor nativo.';
+      ? 'Reproductor integrado. El reproductor nativo no está disponible en este dispositivo'
+      : 'Reproductor integrado. Instala mpv en tu sistema para usar el reproductor nativo';
   return (
     <Row
       title="Motor activo"
@@ -88,7 +88,7 @@ const internal: ScreenDef = {
     ]),
     group('Progreso', [
       numberChoice(ctx, 'playerMarkWatchedPercent', 'A qué punto marcar el episodio como visto', [100, 95, 90, 85, 80, 75, 70], (n) => `${n} %`),
-      toggle(ctx, 'playerAutoNext', 'Siguiente episodio automático', 'Al terminar, empieza el siguiente tras una cuenta atrás.', {
+      toggle(ctx, 'playerAutoNext', 'Siguiente episodio automático', 'Al terminar, empieza el siguiente tras una cuenta atrás', {
         onChange: (v) => void ctx.save({ playerAutoNext: v }),
       }),
     ]),
@@ -118,7 +118,7 @@ const internal: ScreenDef = {
         { value: '1080p', label: '1080p' },
         { value: '720p', label: '720p' },
         { value: '480p', label: '480p' },
-      ], { subtitle: 'Elige el servidor más cercano a esta calidad.' }),
+      ], { subtitle: 'Elige el servidor más cercano a esta calidad' }),
       choice(ctx, 'playerAudio', 'Versión preferida', [
         { value: 'sub', label: 'Subtitulado' },
         { value: 'dub', label: 'Doblado' },
@@ -133,15 +133,15 @@ const gestures: ScreenDef = {
   parent: 'player',
   build: (ctx) => [
     group('Controles deslizantes', [
-      toggle(ctx, 'gestureBrightness', 'Brillo con gesto vertical', 'Desliza en la mitad izquierda.'),
-      toggle(ctx, 'gestureVolume', 'Volumen con gesto vertical', 'Desliza en la mitad derecha.'),
+      toggle(ctx, 'gestureBrightness', 'Brillo con gesto vertical', 'Desliza en la mitad izquierda'),
+      toggle(ctx, 'gestureVolume', 'Volumen con gesto vertical', 'Desliza en la mitad derecha'),
     ]),
     group('Búsqueda', [toggle(ctx, 'gestureHorizontalSeek', 'Avanzar y retroceder con gesto horizontal')]),
     group('Pulsación doble', [
       numberChoice(ctx, 'gestureDoubleTapSec', 'Duración de salto con doble toque', [0, 3, 5, 10, 20, 30], (n) => (n ? `${n} s` : 'Desactivar')),
     ]),
     group('Controles multimedia', [
-      toggle(ctx, 'gestureMediaControls', 'Responder a los controles multimedia', 'Teclas y auriculares: anterior, reproducir/pausar y siguiente.'),
+      toggle(ctx, 'gestureMediaControls', 'Responder a los controles multimedia', 'Teclas y auriculares: anterior, reproducir/pausar y siguiente'),
     ]),
   ],
 };
@@ -257,7 +257,7 @@ const audio: ScreenDef = {
       { value: 'mono', label: 'Mono' },
       { value: 'stereo', label: 'Estéreo' },
       { value: '5.1', label: '5.1' },
-    ], { subtitle: MPV_ONLY }),
+    ], { subtitle: MPV_ONLY.replace(/\.$/, '') }),
   ],
 };
 

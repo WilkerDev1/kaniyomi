@@ -55,8 +55,113 @@ pub struct ParsedBackup {
     pub anime_sources: BTreeMap<i64, String>,
     pub manga_extension_repos: Vec<ParsedBackupExtensionRepo>,
     pub anime_extension_repos: Vec<ParsedBackupExtensionRepo>,
-    /// Non-fatal problems found while decoding (never encoded).
-    pub warnings: Vec<String>,
+    /// Categories, sources and repositories that could not be read (never encoded).
+    #[serde(skip)]
+    pub warnings: Vec<BackupWarning>,
+    /// Titles, and rows inside them, that could not be read.
+    #[serde(skip)]
+    pub faults: Vec<BackupFault>,
+}
+
+impl ParsedBackup {
+    /// Position in the file of each title of `manga` or `anime`: those that could not be read are
+    /// not in the list, but they count.
+    pub fn file_positions(&self, anime: bool) -> impl Iterator<Item = usize> {
+        let unreadable: std::collections::HashSet<usize> =
+            self.faults.iter().filter(|f| f.anime == anime && f.item.is_none()).map(|f| f.title_index).collect();
+        (0..).filter(move |i| !unreadable.contains(i))
+    }
+}
+
+/// Something of a backup that is not a title and could not be read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BackupWarning {
+    pub kind: WarningKind,
+    /// Technical, for the log.
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WarningKind {
+    Category,
+    Source,
+    Repository,
+}
+
+/// What the user reads of `warnings`, one line for each kind.
+pub fn describe_warnings(warnings: &[BackupWarning]) -> Vec<String> {
+    [(WarningKind::Category, "categoría", "categorías"), (WarningKind::Source, "fuente", "fuentes"), (WarningKind::Repository, "repositorio", "repositorios")]
+        .into_iter()
+        .filter_map(|(kind, one, many)| match warnings.iter().filter(|w| w.kind == kind).count() {
+            0 => None,
+            1 => Some(format!("No se pudo leer 1 {one} de la copia")),
+            n => Some(format!("No se pudieron leer {n} {many} de la copia")),
+        })
+        .collect()
+}
+
+/// What the user reads when a decoder of this module fails. Its error is technical, for the log.
+pub fn user_message(error: &str) -> String {
+    let says = |text: &str| error.contains(text);
+    let cause = if says("JSON backups") {
+        "Las copias .json de Tachiyomi son de una versión muy antigua y no se pueden restaurar"
+    } else if says("larger than") || says("exceeds") {
+        "La copia es demasiado grande para restaurarla"
+    } else if says("it is empty") {
+        "El archivo está vacío"
+    } else if says("not an Aniyomi") {
+        "Este archivo no es una copia de Aniyomi, Mihon ni Tachiyomi"
+    } else if says("gzip data") || says("truncated") {
+        "El archivo está incompleto o dañado: puede que la copia o la descarga no terminara"
+    } else {
+        "Este archivo no es una copia válida o está dañado"
+    };
+    format!("{cause}. No se cambió nada en tu biblioteca")
+}
+
+/// Name for a title the copy does not name: the end of its address, without query nor extension.
+/// The renderer does the same with the `.json` ones (`nameFromUrl`).
+pub fn name_from_url(url: &str) -> String {
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    let last = path.rsplit('/').find(|part| !part.trim().is_empty()).unwrap_or_default();
+    let name = crate::diagnostics::mask::percent_decode(last, false);
+    let name = name.trim().trim_end_matches(".html").trim_end_matches(".htm").trim();
+    if name.is_empty() { "Sin título".into() } else { name.chars().take(120).collect() }
+}
+
+/// A title of a backup, or one row of it, that could not be read or restored. Enough to find it in
+/// the file.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BackupFault {
+    pub anime: bool,
+    /// Position of the title among the manga (or anime) of the file, from 0.
+    pub title_index: usize,
+    /// Empty when not even that could be read.
+    pub title: String,
+    pub source_id: Option<i64>,
+    pub source_name: Option<String>,
+    /// What was being done: `decode`, `library`, `chapter`, `episode`, `history`, `tracking`.
+    pub step: &'static str,
+    /// The row inside the title; `None` when it is the whole title.
+    pub item: Option<FaultItem>,
+    /// Technical, for the log.
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FaultItem {
+    /// Position among the rows of its kind, from 0.
+    pub index: usize,
+    /// Name or address, when it could be read.
+    pub name: String,
+}
+
+/// A damaged row, before it is known which title it belongs to.
+#[derive(Debug)]
+pub struct RowFault {
+    pub step: &'static str,
+    pub item: FaultItem,
+    pub error: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -685,12 +790,15 @@ fn decode_extension_repo(buf: &[u8]) -> PResult<ParsedBackupExtensionRepo> {
 
 /// `BackupManga` and `BackupAnime` share every field number Kaniyomi reads; only the type of the
 /// items in field 16 differs.
+///
+/// A damaged row is reported in `faults` and left out; anything else that is wrong fails the title.
 macro_rules! entry_decoder {
-    ($fn:ident, $ty:ident, $items:ident, $decode_item:ident) => {
-        fn $fn(buf: &[u8]) -> PResult<$ty> {
+    ($fn:ident, $ty:ident, $items:ident, $decode_item:ident, $step:literal) => {
+        fn $fn(buf: &[u8], faults: &mut Vec<RowFault>) -> PResult<$ty> {
             let mut r = Reader::new(buf);
             let mut m = $ty::default();
             let (mut source, mut url) = (None, None);
+            let (mut items, mut history, mut tracking) = (0, 0, 0);
             while let Some((field, v)) = r.next_field()? {
                 match field {
                     1 => source = Some(v.int("source")?),
@@ -703,11 +811,11 @@ macro_rules! entry_decoder {
                     8 => m.status = v.int32("status")?,
                     9 => m.thumbnail_url = v.opt_string("thumbnailUrl")?,
                     13 => m.date_added = v.int("dateAdded")?,
-                    16 => m.$items.push($decode_item(v.bytes(stringify!($items))?)?),
+                    16 => m.$items.extend(decode_row($step, &mut items, v, $decode_item, faults)),
                     17 => v.push_ints("categories", &mut m.categories)?,
-                    18 => m.tracking.push(decode_tracking(v.bytes("tracking")?)?.into()),
+                    18 => m.tracking.extend(decode_row("tracking", &mut tracking, v, decode_tracking, faults).map(Into::into)),
                     100 => m.favorite = v.bool("favorite")?,
-                    104 => m.history.push(decode_history(v.bytes("history")?)?),
+                    104 => m.history.extend(decode_row("history", &mut history, v, decode_history, faults)),
                     _ => {}
                 }
             }
@@ -717,8 +825,42 @@ macro_rules! entry_decoder {
         }
     };
 }
-entry_decoder!(decode_manga, ParsedBackupManga, chapters, decode_chapter);
-entry_decoder!(decode_anime, ParsedBackupAnime, episodes, decode_episode);
+entry_decoder!(decode_manga, ParsedBackupManga, chapters, decode_chapter, "chapter");
+entry_decoder!(decode_anime, ParsedBackupAnime, episodes, decode_episode, "episode");
+
+fn decode_row<T>(
+    step: &'static str,
+    index: &mut usize,
+    v: Value,
+    decode: fn(&[u8]) -> PResult<T>,
+    faults: &mut Vec<RowFault>,
+) -> Option<T> {
+    let at = *index;
+    *index += 1;
+    match v.bytes(step).and_then(decode) {
+        Ok(row) => Some(row),
+        Err(error) => {
+            // The name (2) of a chapter, or the address (1) of whatever it is.
+            let name = match v {
+                Value::Bytes(b) => peek(b, 2).or_else(|| peek(b, 1)).unwrap_or_default(),
+                _ => String::new(),
+            };
+            faults.push(RowFault { step, item: FaultItem { index: at, name }, error });
+            None
+        }
+    }
+}
+
+/// The fields that can still be read of a damaged message, up to the damage.
+fn readable(buf: &[u8]) -> impl Iterator<Item = (u64, Value<'_>)> {
+    let mut r = Reader::new(buf);
+    std::iter::from_fn(move || r.next_field().ok().flatten())
+}
+
+/// A text field of a damaged message.
+fn peek(buf: &[u8], field: u64) -> Option<String> {
+    readable(buf).filter(|(f, _)| *f == field).find_map(|(_, v)| v.string("").ok()).filter(|s| !s.is_empty())
+}
 
 // ---------------------------------------------------------------------------
 // Backup decoder
@@ -752,18 +894,55 @@ fn gunzip(raw: &[u8], limit: u64) -> Result<Vec<u8>, String> {
 #[derive(Default)]
 struct Collector {
     decoded: usize,
-    failed: Vec<String>,
+    failed: Vec<BackupWarning>,
+    faults: Vec<BackupFault>,
+    /// Titles of each kind seen so far, readable or not.
+    manga: usize,
+    anime: usize,
 }
 
 impl Collector {
-    fn decode<T>(&mut self, kind: &str, v: Value, decode: fn(&[u8]) -> PResult<T>) -> Option<T> {
-        match v.bytes(kind).and_then(decode) {
+    fn decode<T>(&mut self, kind: WarningKind, v: Value, decode: fn(&[u8]) -> PResult<T>) -> Option<T> {
+        match v.bytes("entry").and_then(decode) {
             Ok(item) => {
                 self.decoded += 1;
                 Some(item)
             }
-            Err(e) => {
-                self.failed.push(format!("Skipped an unreadable {kind} entry: {e}"));
+            Err(error) => {
+                self.failed.push(BackupWarning { kind, error });
+                None
+            }
+        }
+    }
+
+    /// A title. What can be read of a damaged one goes with the fault, to know which it was.
+    fn title<T>(&mut self, anime: bool, v: Value, decode: fn(&[u8], &mut Vec<RowFault>) -> PResult<T>) -> Option<T> {
+        let seen = if anime { &mut self.anime } else { &mut self.manga };
+        let title_index = *seen;
+        *seen += 1;
+        let mut rows = Vec::new();
+        let decoded = v.bytes("title").and_then(|buf| decode(buf, &mut rows));
+        if decoded.is_ok() && rows.is_empty() {
+            self.decoded += 1;
+            return decoded.ok();
+        }
+        let buf = v.bytes("title").unwrap_or_default();
+        let of_title = BackupFault {
+            anime,
+            title_index,
+            title: peek(buf, 3).unwrap_or_default(),
+            source_id: readable(buf).find(|(f, _)| *f == 1).and_then(|(_, v)| v.int("").ok()),
+            step: "decode",
+            ..Default::default()
+        };
+        match decoded {
+            Ok(title) => {
+                self.decoded += 1;
+                self.faults.extend(rows.into_iter().map(|r| BackupFault { step: r.step, item: Some(r.item), error: r.error, ..of_title.clone() }));
+                Some(title)
+            }
+            Err(error) => {
+                self.faults.push(BackupFault { error, ..of_title });
                 None
             }
         }
@@ -814,27 +993,28 @@ pub fn decode_backup_bytes(raw: &[u8]) -> Result<ParsedBackup, String> {
     let mut c = Collector::default();
     for (field, v) in fields {
         match (field, legacy) {
-            (1, _) => out.manga.extend(c.decode("manga", v, decode_manga)),
-            (2, _) => out.manga_categories.extend(c.decode("manga category", v, decode_category)),
-            (101, _) => out.manga_sources.extend(c.decode("manga source", v, decode_source)),
-            (3, true) | (501, false) => out.anime.extend(c.decode("anime", v, decode_anime)),
-            (4, true) | (502, false) => out.anime_categories.extend(c.decode("anime category", v, decode_category)),
-            (103, true) | (503, false) => out.anime_sources.extend(c.decode("anime source", v, decode_source)),
+            (1, _) => out.manga.extend(c.title(false, v, decode_manga)),
+            (2, _) => out.manga_categories.extend(c.decode(WarningKind::Category, v, decode_category)),
+            (101, _) => out.manga_sources.extend(c.decode(WarningKind::Source, v, decode_source)),
+            (3, true) | (501, false) => out.anime.extend(c.title(true, v, decode_anime)),
+            (4, true) | (502, false) => out.anime_categories.extend(c.decode(WarningKind::Category, v, decode_category)),
+            (103, true) | (503, false) => out.anime_sources.extend(c.decode(WarningKind::Source, v, decode_source)),
             (108, true) | (106, false) => {
-                out.manga_extension_repos.extend(c.decode("manga extension repo", v, decode_extension_repo));
+                out.manga_extension_repos.extend(c.decode(WarningKind::Repository, v, decode_extension_repo));
             }
             (107, true) | (505, false) => {
-                out.anime_extension_repos.extend(c.decode("anime extension repo", v, decode_extension_repo));
+                out.anime_extension_repos.extend(c.decode(WarningKind::Repository, v, decode_extension_repo));
             }
             _ => {}
         }
     }
     if c.decoded == 0 {
-        if let Some(first) = c.failed.first() {
+        if let Some(first) = c.failed.first().map(|w| &w.error).or(c.faults.first().map(|f| &f.error)) {
             return Err(format!("Invalid backup file: nothing in it could be read. {first}"));
         }
     }
     out.warnings = c.failed;
+    out.faults = c.faults;
 
     out.manga_sources.retain(|_, name| !name.trim().is_empty());
     out.anime_sources.retain(|_, name| !name.trim().is_empty());
@@ -843,6 +1023,10 @@ pub fn decode_backup_bytes(raw: &[u8]) -> Result<ParsedBackup, String> {
     }
     for a in &mut out.anime {
         a.source_name = out.anime_sources.get(&a.source_id).cloned();
+    }
+    for f in &mut out.faults {
+        let names = if f.anime { &out.anime_sources } else { &out.manga_sources };
+        f.source_name = f.source_id.and_then(|id| names.get(&id).cloned());
     }
     Ok(out)
 }
@@ -1201,6 +1385,88 @@ mod tests {
 
     const NEGATIVE_ID: i64 = -6_912_345_678_901_234_567;
 
+    /// Writes an Aniyomi-style backup whose titles come from sources Kaniyomi has no extension for,
+    /// with read chapters and categories: the fixture used to try «Migrar» by hand.
+    /// `KANIYOMI_MIGRATION_FIXTURE=/tmp/x.tachibk cargo test write_migration_fixture -- --ignored`
+    #[test]
+    #[ignore]
+    fn write_migration_fixture() {
+        let Ok(path) = std::env::var("KANIYOMI_MIGRATION_FIXTURE") else { return };
+        const MANGAONI: i64 = 1_203_917_935_502_126_753;
+        const LECTOR: i64 = 4_097_111_295_486_074_350;
+        const ANIMEFLV: i64 = 7_570_101_320_206_504_111;
+        let manga = |source: i64, title: &str, read: i64, partial: Option<i64>, categories: Vec<i64>| {
+            let slug: String = title.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
+            let mut chapters: Vec<ParsedBackupChapter> = (1..=read)
+                .map(|n| ParsedBackupChapter {
+                    url: format!("/{slug}/capitulo-{n}"),
+                    name: format!("Capítulo {n}"),
+                    read: true,
+                    chapter_number: n as f64,
+                    last_modified_at: 1_700_000_000_000 + n * 60_000,
+                    ..Default::default()
+                })
+                .collect();
+            if let Some(page) = partial {
+                let n = read + 1;
+                chapters.push(ParsedBackupChapter {
+                    url: format!("/{slug}/capitulo-{n}"),
+                    name: format!("Capítulo {n}"),
+                    last_page_read: page,
+                    chapter_number: n as f64,
+                    last_modified_at: 1_700_000_000_000 + n * 60_000,
+                    ..Default::default()
+                });
+            }
+            let history = chapters.iter().map(|c| ParsedBackupHistory { url: c.url.clone(), last_read: c.last_modified_at, read_duration: 0 }).collect();
+            ParsedBackupManga {
+                source_id: source,
+                url: format!("/manga/{slug}"),
+                title: title.into(),
+                favorite: true,
+                date_added: 1_650_000_000_000,
+                categories,
+                chapters,
+                history,
+                ..Default::default()
+            }
+        };
+        let mut b = ParsedBackup { format: FORMAT_ANIYOMI.into(), ..Default::default() };
+        b.manga_categories = vec![category("Viendo", 0, 0), category("Pendientes", 1, 0)];
+        b.anime_categories = vec![category("Viendo", 0, 0)];
+        b.manga_sources.insert(MANGAONI, "MangaOni".into());
+        b.manga_sources.insert(LECTOR, "Lector Manga".into());
+        b.anime_sources.insert(ANIMEFLV, "AnimeFLV".into());
+        b.manga.push(manga(MANGAONI, "Super no Ura de Yani Suu Futari", 30, Some(5), vec![0]));
+        b.manga.push(manga(MANGAONI, "Sono Bisque Doll wa Koi wo Suru", 20, None, vec![0]));
+        b.manga.push(manga(MANGAONI, "Dandadan", 12, Some(3), vec![1]));
+        b.manga.push(manga(LECTOR, "Kaguya-sama wa Kokurasetai: Tensai-tachi no Renai Zunousen", 50, None, vec![]));
+        b.manga.push(manga(LECTOR, "Chainsaw Man", 10, Some(8), vec![1]));
+        b.anime.push(ParsedBackupAnime {
+            source_id: ANIMEFLV,
+            url: "/anime/sousou-no-frieren".into(),
+            title: "Sousou no Frieren".into(),
+            favorite: true,
+            date_added: 1_650_000_000_000,
+            categories: vec![0],
+            episodes: (1..=5)
+                .map(|n| ParsedBackupEpisode {
+                    url: format!("/ver/sousou-no-frieren-{n}"),
+                    name: format!("Episodio {n}"),
+                    seen: n < 5,
+                    last_second_seen: if n < 5 { 0 } else { 600_000 },
+                    total_seconds: 1_440_000,
+                    episode_number: n as f64,
+                    last_modified_at: 1_700_000_000_000 + n * 60_000,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        std::fs::write(&path, encode_backup_bytes(&b).unwrap()).unwrap();
+        assert_eq!(decode_backup_bytes(&std::fs::read(&path).unwrap()).unwrap().manga.len(), 5);
+    }
+
     fn s(v: &str) -> Option<String> {
         Some(v.into())
     }
@@ -1340,6 +1606,7 @@ mod tests {
                 ..Default::default()
             }],
             warnings: vec![],
+            faults: vec![],
         }
     }
 
@@ -1382,6 +1649,20 @@ mod tests {
         }
         assert!(decode_backup_base64("¡no!").unwrap_err().contains("base64"));
         assert!(decode_backup_base64("").unwrap_err().contains("empty"));
+        // The user reads a plain sentence; the technical one is only for the log.
+        let read = |file: &str| user_message(&decode_backup_base64(file).unwrap_err());
+        assert_eq!(read(""), "El archivo está vacío. No se cambió nada en tu biblioteca");
+        assert_eq!(read("¡no!"), "Este archivo no es una copia válida o está dañado. No se cambió nada en tu biblioteca");
+        assert!(read("e30=").contains(".json"));
+        assert!(read("MA8=").starts_with("Este archivo no es una copia de"), "{}", read("MA8="));
+        assert!(user_message("Invalid backup file: the backup is larger than 128 MiB").contains("grande"));
+    }
+
+    #[test]
+    fn a_copy_cut_in_the_middle_says_that_nothing_changed() {
+        let whole = encode_backup_bytes(&sample_backup()).unwrap();
+        let error = decode_backup_bytes(&whole[..whole.len() * 6 / 10]).unwrap_err();
+        assert_eq!(user_message(&error), "El archivo está incompleto o dañado: puede que la copia o la descarga no terminara. No se cambió nada en tu biblioteca", "{error}");
     }
 
     /// Bytes written by hand from the Kotlin models, so a mistake shared by our encoder and
@@ -1546,7 +1827,7 @@ mod tests {
         });
         let b = decode_backup_bytes(&bytes).unwrap();
         assert_eq!(b.format, "mihon");
-        assert_eq!(b.warnings, Vec::<String>::new());
+        assert_eq!(b.warnings, []);
         let mut expected = sample_manga();
         expected.chapters.truncate(1);
         expected.source_name = None;
@@ -1590,7 +1871,7 @@ mod tests {
     }
 
     #[test]
-    fn damaged_entries_become_warnings() {
+    fn damaged_entries_are_left_out_and_located() {
         let bytes = proto(|w| {
             w.message(1, |w| w.req_str(3, "No source nor url"));
             w.bytes(1, &[0x0a, 0x50, 0x00]);
@@ -1598,7 +1879,35 @@ mod tests {
         });
         let b = decode_backup_bytes(&bytes).unwrap();
         assert_eq!(b.manga.len(), 1);
-        assert_eq!(b.warnings.len(), 2, "{:?}", b.warnings);
+        assert_eq!(b.faults.len(), 2, "{:?}", b.faults);
+        assert_eq!((b.faults[0].title.as_str(), b.faults[0].title_index, b.faults[0].step), ("No source nor url", 0, "decode"));
+        assert_eq!(b.faults[1].title_index, 1);
+        assert_eq!(b.file_positions(false).next(), Some(2), "where the good one is in the file");
+    }
+
+    /// A chapter that cannot be read used to take its whole title with it.
+    #[test]
+    fn a_damaged_row_does_not_cost_its_title() {
+        let bytes = proto(|w| {
+            w.message(1, |w| {
+                encode_manga(w, &sample_manga());
+                w.message(16, |w| w.req_str(2, "Chapter without url"));
+                w.bytes(104, &[0x0a, 0x50, 0x00]);
+                w.message(18, |w| w.req_str(5, "tracker without id"));
+            });
+            w.message(101, |w| {
+                w.str(1, "Named");
+                w.req_int(2, sample_manga().source_id);
+            });
+        });
+        let b = decode_backup_bytes(&bytes).unwrap();
+        let sample = sample_manga();
+        assert_eq!((b.manga[0].chapters.len(), b.manga[0].history.len()), (sample.chapters.len(), sample.history.len()));
+        let steps: Vec<_> = b.faults.iter().map(|f| (f.step, f.item.as_ref().unwrap().index)).collect();
+        assert_eq!(steps, [("chapter", sample.chapters.len()), ("history", sample.history.len()), ("tracking", sample.tracking.len())]);
+        let chapter = &b.faults[0];
+        assert_eq!((chapter.item.as_ref().unwrap().name.as_str(), chapter.title.as_str()), ("Chapter without url", sample.title.as_str()));
+        assert_eq!((chapter.source_id, chapter.source_name.as_deref()), (Some(sample.source_id), Some("Named")));
     }
 
     #[test]

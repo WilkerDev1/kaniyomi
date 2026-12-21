@@ -16,12 +16,14 @@ import {
 } from 'lucide-react';
 import type { MangaPageImage } from '@shared/types';
 import { useApp, useImmersive, type PlaybackSession } from '@/context/AppContext';
-import { api, errorMessage } from '@/lib/api';
+import { api, errorMessage, sourceContext } from '@/lib/api';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { toggleChapterBookmark, useBookmarks } from '@/lib/bookmarks';
 import { isTypingTarget, useStoredState } from '@/lib/hooks';
 import { loadPageImage, pagesAhead, PageQueue, ReadingPace } from '@/lib/pageQueue';
 import { cn } from '@/lib/cn';
+import { LEAVE_BUTTON, usePlayerFocus } from './playerFocus';
+import { hostOf, log } from '@/lib/diagnostics';
 import { formatNumber } from '@/lib/format';
 import { useSystemBars } from '@/lib/systemBars';
 import {
@@ -310,6 +312,20 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
       }),
   );
   const [pace] = useState(() => new ReadingPace());
+  const pageFailed = (src: string, idx: number, index: number, url: string) => {
+    failing.current.add(src);
+    // The status of the answer is in the entry of the proxy (`proxy.refused`) for the same host.
+    log.error('reader', 'reader.page_failed', 'Una página no se pudo mostrar', {
+      ...sourceContext(servedBy),
+      'media.id': media.id,
+      'media.title': media.title,
+      'item.name': items[idx]?.name,
+      'item.url': items[idx]?.url,
+      'url.full': url,
+      'url.host': hostOf(url),
+      step: `página ${index + 1}`,
+    });
+  };
   const pageLoaded = (src: string, size: PageSize) => {
     sizes.current.set(src, size);
     failing.current.delete(src);
@@ -465,6 +481,9 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
     return true;
   });
 
+  const rootRef = useRef<HTMLDivElement>(null);
+  const focusProps = usePlayerFocus(rootRef, sheet !== null);
+
   /* ───── Keyboard ───── */
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -538,6 +557,9 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
           break;
         case '-':
           setZoom(zoom - 10);
+          break;
+        case 'Tab':
+          setHud(true);
           break;
         case 'Escape':
           if (document.fullscreenElement) exitFullscreen();
@@ -614,11 +636,14 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
 
   return (
     <div
+      ref={rootRef}
+      tabIndex={-1}
+      {...focusProps}
       onPointerUp={() => {
         const a = document.activeElement;
         if (a instanceof HTMLButtonElement) a.blur();
       }}
-      className="k-media fixed inset-0 z-50 flex animate-fade-in flex-col select-none"
+      className="k-media fixed inset-0 z-50 flex animate-fade-in flex-col outline-none select-none"
       style={{ background }}
     >
       {/* Stage */}
@@ -679,7 +704,7 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
                           index={i}
                           size={size}
                           onSize={(loaded) => pageLoaded(src, loaded)}
-                          onError={() => failing.current.add(src)}
+                          onError={() => pageFailed(src, s.chapterIdx, i, s.pages[i].imageUrl)}
                           recoveries={recoveries[src] ?? 0}
                           eager={distance <= preloadCount}
                           className="mx-auto block"
@@ -722,7 +747,7 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
                   index={i}
                   size={sizes.current.get(src)}
                   onSize={(loaded) => pageLoaded(src, loaded)}
-                  onError={() => failing.current.add(src)}
+                  onError={() => pageFailed(src, chapterIdx, i, pages[i].imageUrl)}
                   recoveries={recoveries[src] ?? 0}
                   eager
                   whole
@@ -744,7 +769,7 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
 
       {prefs.showPageNumber && !hud && total > 0 && (
         <span className="pointer-events-none absolute inset-x-0 bottom-[calc(var(--safe-bottom)+6px)] text-center text-label-medium text-white tabular-nums [text-shadow:0_0_3px_#000,0_0_3px_#000,0_1px_2px_#000]">
-          {lastVisible + 1} / {total}
+          {lastVisible + 1} de {total}
         </span>
       )}
 
@@ -757,7 +782,7 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
         )}
       >
         <div className="flex h-16 items-center px-1">
-          <M3IconButton icon={IconArrowBack} label="Cerrar lector (Esc)" onClick={close} className="text-md-on-surface!" />
+          <M3IconButton icon={IconArrowBack} label="Cerrar lector (Esc)" {...LEAVE_BUTTON} onClick={close} className="text-md-on-surface!" />
           <button type="button" onClick={() => setSheet('chapters')} title="Elegir capítulo" className="flex min-w-0 flex-1 flex-col rounded-lg px-2 py-1 text-left">
             <span className="flex min-w-0 text-title-medium">
               <span className="truncate">{media.title}</span>
@@ -796,7 +821,7 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
           {chapterButton(-1)}
           <div className={cn('k-media-bar flex h-14 min-w-0 flex-1 items-center gap-3 rounded-full px-5', rtl && 'flex-row-reverse')}>
             <span className="min-w-14 shrink-0 text-center text-label-large whitespace-nowrap tabular-nums">
-              {total ? lastVisible + 1 : 0} / {total}
+              {total ? lastVisible + 1 : 0} de {total}
             </span>
             <input
               type="range"
@@ -951,7 +976,7 @@ function ReaderSettings({
         <M3ListItem title="Mantener la pantalla encendida" checked={prefs.keepScreenOn} onCheckedChange={(keepScreenOn) => setPrefs({ keepScreenOn })} />
         <M3ListItem
           title="Modo incógnito"
-          subtitle="No guarda el progreso ni avisa a los trackers"
+          subtitle="No guarda el progreso ni avisa al seguimiento"
           checked={prefs.incognitoMode}
           onCheckedChange={(incognitoMode) => setPrefs({ incognitoMode })}
         />

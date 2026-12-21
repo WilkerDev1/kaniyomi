@@ -12,8 +12,9 @@
  */
 import { useCallback, useSyncExternalStore } from 'react';
 import type { AppSettings, NativePlayRequest } from '@shared/types';
-import { normalizeTs } from './format';
+import { normalizeTs, setDateFormatter } from './format';
 import type { ReaderBuffer } from './pageQueue';
+import { writeStored } from './storage';
 
 /* ───────────────────────── types ───────────────────────── */
 
@@ -552,11 +553,7 @@ function emit(): void {
 }
 
 function persist(): void {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(current));
-  } catch {
-    /* storage blocked — keep in memory */
-  }
+  writeStored(STORAGE_KEY, current); // when it fails, they last until the app closes
 }
 
 if (typeof window !== 'undefined') {
@@ -664,9 +661,11 @@ export function formatPreferredDate(ts: number, p: Pick<Preferences, 'dateFormat
     case 'yyyy-MM-dd':
       return `${d.getFullYear()}-${MM}-${dd}`;
     default:
-      return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+      return d.toLocaleDateString('es', { day: 'numeric', month: 'short', year: 'numeric' });
   }
 }
+
+setDateFormatter((ts) => formatPreferredDate(ts, { dateFormat: current.dateFormat, relativeTimestamps: false }));
 
 /** Index of the subtitle track to enable, or -1 for none (idiomas, lista blanca y lista negra). */
 export function pickSubtitleTrack(tracks: ReadonlyArray<{ lang: string; label: string }>, p: Preferences = current): number {

@@ -35,9 +35,39 @@ jobs:
       - run: npx tsx tests/proxy-fetch.test.mts
       - run: npx tsx tests/source-settings.test.mts
       - run: npx tsx tests/format.test.mts
+      - run: npx tsx tests/input-modality.test.mts
       - run: npx tsx tests/source-health.test.mts
       - run: npx tsx tests/host-guard.test.mts
+      - run: npx tsx tests/apk-image-proxy.test.mts
       - run: npx tsx tests/reader-player.test.mts
+      - run: npx tsx tests/migration.test.mts
+      - run: npx tsx tests/migration-write.test.mts
+      - run: npx tsx tests/migration-search.test.mts
+      - run: npx tsx tests/migration-batch.test.mts
+      - run: npx tsx tests/migration-sync.test.mts
+      - run: npx tsx tests/menu-placement.test.mts
+      - run: npx tsx tests/restore-result.test.mts
+      - run: npx tsx tests/sync-restore.test.mts
+      - run: npx tsx tests/sync-backup.test.mts
+      - run: npx tsx tests/sync-migrations.test.mts
+      - run: npx tsx tests/sync-upload.test.mts
+      - run: npx tsx tests/sync-races.test.mts
+      - run: npx tsx tests/sync-owner.test.mts
+      - run: npx tsx tests/sync-broken.test.mts
+      - run: npx tsx tests/sync-stories.test.mts
+      - run: npx tsx tests/session.test.mts
+      - run: npx tsx tests/diagnostics.test.mts
+      - run: npx tsx tests/logs-coverage.test.mts
+      - run: npx tsx tests/restore.test.mts
+      - run: npx tsx tests/virtual-rows.test.mts
+      - run: npx tsx tests/library-query.test.mts
+      - run: npx tsx tests/history.test.mts
+      - run: npx tsx tests/sync-notices.test.mts
+      - run: npx tsx tests/text.test.mts
+      - run: npx tsx tests/journal.test.mts
+      - run: npx tsx tests/connection.test.mts
+      - run: npx tsx tests/page-recovery.test.mts
+      - run: npx tsx tests/title-problem.test.mts
       - run: npm run test:trackers
         env:
           OFFLINE: '1'
@@ -90,6 +120,20 @@ jobs:
       - run: cargo test --manifest-path src-tauri/android-plugin/Cargo.toml
       - run: cargo clippy --manifest-path sync-server/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --manifest-path sync-server/Cargo.toml
+      # With the app and the server of 0.4.2 too: the sources of that version are read from its tag.
+      - name: Sync against the real server
+        env:
+          KANIYOMI_SYNC_BIN: ${{ runner.temp }}/sync-new
+          KANIYOMI_OLD_SYNC_BIN: ${{ runner.temp }}/sync-old
+        run: |
+          git fetch --depth=1 origin refs/tags/v0.4.2:refs/tags/v0.4.2
+          cargo build --manifest-path sync-server/Cargo.toml
+          cp sync-server/target/debug/kaniyomi-sync "$KANIYOMI_SYNC_BIN"
+          mkdir -p "$RUNNER_TEMP/v0.4.2"
+          git archive v0.4.2 sync-server | tar -x -C "$RUNNER_TEMP/v0.4.2"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/v0.4.2/target" cargo build --manifest-path "$RUNNER_TEMP/v0.4.2/sync-server/Cargo.toml"
+          cp "$RUNNER_TEMP/v0.4.2/target/debug/kaniyomi-sync" "$KANIYOMI_OLD_SYNC_BIN"
+          npx tsx tests/sync-server.test.mts
 
   android-kotlin-check:
     runs-on: ubuntu-latest

@@ -16,7 +16,9 @@ name: kaniyomi
 services:
   kaniyomi-sync:
     build: .
-    image: kaniyomi-sync:0.1.0
+    # Its own tag per version (the one in Cargo.toml): a build must never take the tag of the image to go back to.
+    # See README: "Actualizar" and "Volver a la versión anterior".
+    image: kaniyomi-sync:${KANIYOMI_SYNC_TAG:-0.2.0}
     container_name: kaniyomi-sync
     restart: unless-stopped
     # Must own ./data on the host (see README: "Permisos").
@@ -41,6 +43,8 @@ services:
       # Same for anime: https://<server>/aniyomi → the kaniyomi-anime-bridge service below.
       ANIYOMI_BRIDGE_URL: ${ANIYOMI_BRIDGE_URL-http://kaniyomi-anime-bridge:4568}
       KANIYOMI_MAX_BODY_MB: ${KANIYOMI_MAX_BODY_MB:-32}
+      # Oldest app that can sync (0 = all). See README: "Exigir una versión mínima de la app".
+      KANIYOMI_MIN_SYNC_PROTOCOL: ${KANIYOMI_MIN_SYNC_PROTOCOL:-0}
       KANIYOMI_WORKER_THREADS: ${KANIYOMI_WORKER_THREADS:-2}
       RUST_LOG: ${RUST_LOG:-info}
       TZ: ${TZ:-UTC}

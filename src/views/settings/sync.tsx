@@ -4,7 +4,7 @@
  * what to sync, the round with the server (rules in `@/lib/syncResolver`) and the automatic sync
  * (`startAutoSync`, started by `SettingsView.tsx`).
  */
-import { useEffect, useState, useSyncExternalStore, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from 'react';
 import { CircleCheck, RefreshCw } from 'lucide-react';
 import type { AnimeBridgeStatus, ExtensionMeta, ExternalRepoExtension, LibraryEntry, ProgressEntry, SourceOrigin } from '@shared/types';
 import { clearSyncInterventions, openSyncInterventions, publishSyncInterventions, useSyncInterventions } from '@/components/SyncInterventionModal';
@@ -12,8 +12,19 @@ import { M3Button, M3Dialog } from '@/components/m3';
 import { OutlinedField } from '@/components/social/SocialBits';
 import { api, errorMessage, hasDesktopBridge, onProgressSaved, rawApi, syncAccount } from '@/lib/api';
 import { cn } from '@/lib/cn';
+import { connection } from '@/lib/connection';
+import { log } from '@/lib/diagnostics';
 import { formatCount, formatRelative, hostOf } from '@/lib/format';
+import { closeMigration, loadBackupSourceNames } from '@/lib/migration';
+import { followMigrations, type FollowInput } from '@/lib/migrationFollow';
+import { logReconciled, startRunLog, statusOf, type RunLog } from '@/lib/runLog';
+import { isBackgroundCut, throughCuts } from '@/lib/sourceHealth';
+import { onStorageFailure, writeStored } from '@/lib/storage';
+import { LOG_KEY, MARKS_KEY, clearLibraryFor, joinLibrary, libraryOfAnother, ownLibrary } from '@/lib/syncOwner';
+import { cleanLibraryEntry, cleanProgressEntry, cleanRows, type LeftOutRow } from '@/lib/syncRows';
+import { OLD_SERVER_LIMITS, UPLOAD_LIMITS, uploadPlan } from '@/lib/syncUpload';
 import {
+  AccountChangedError,
   DEFAULT_ANIME_BRIDGE_URL,
   DEFAULT_SUWAYOMI_URL,
   DEFAULT_SYNC_SERVER_URL,
@@ -31,17 +42,27 @@ import {
   isOfflineError,
   isSuwayomiBridgeUrl,
   login,
+  mustBeSignedInAs,
   normalizeServerUrl,
-  pushSnapshot,
   setServerUrl,
   subscribeSocial,
   suwayomiTokenFor,
+  syncPeer,
   useSocial,
+  type SyncPeer,
 } from '@/lib/socialClient';
 import {
+  BASELINE_KEY,
+  appliedLedgerSize,
   buildSyncBaseline,
-  confirmPendingOps,
+  changesSoFar,
+  claimMigrations,
+  createSyncClock,
+  databaseTurn,
+  isHistoryOp,
   progressKey,
+  pruneAppliedLedger,
+  queuePendingOps,
   readAppliedLedger,
   readPendingOps,
   readSnoozedInterventions,
@@ -49,8 +70,13 @@ import {
   reconcileSyncState,
   recordAppliedLibrary,
   recordAppliedProgress,
+  restoreLeft,
+  restoredIds,
   saveAppliedLedger,
+  saveSentMigrations,
   saveTombstones,
+  unsentMigrations,
+  type AppliedLedger,
   type AutoResolution,
   type PendingOp,
   type RemoteSyncState,
@@ -61,14 +87,12 @@ import {
 } from '@/lib/syncResolver';
 import { loadRepoEntries } from '@/views/ExtensionsView';
 import { Row, Spinner } from './kit';
+import { createBackup } from './backups';
 import { group, type ScreenDef, type SettingsCtx } from './model';
 
 /* ───────────── store ───────────── */
 
 const PREFS_KEY = 'kaniyomi:sync.prefs';
-const BASELINE_KEY = 'kaniyomi:sync.baseline';
-const MARKS_KEY = 'kaniyomi:sync.lastSync';
-const LOG_KEY = 'kaniyomi:sync.log';
 const TOKEN_KEY = 'kaniyomi:sync.suwayomiToken';
 
 export interface SyncPrefs {
@@ -87,8 +111,24 @@ interface SyncState {
   lastSyncAt: number;
   /** Why the automatic sync is waiting to try again. */
   syncError: string | null;
+  /** The server no longer syncs with this version: nothing is lost, it goes on after updating. */
+  outdated: boolean;
+  /** The user has been told, here or in the notice of `App`: once per run is enough. */
+  toldOutdated: boolean;
+  /** The library here is of another account: nothing is synced until the user says what to do with it (`settleLibrary`). */
+  otherLibrary: OtherLibrary | null;
+  /** The question is on screen. */
+  asking: boolean;
   /** What was decided without asking, newest first. */
   log: AutoResolution[];
+}
+export interface OtherLibrary {
+  /** The account that has signed in. */
+  account: string;
+  username: string;
+  /** Whose library it is, when it is known. */
+  owner?: string;
+  titles: number;
 }
 
 function read<T>(key: string): T | null {
@@ -98,21 +138,16 @@ function read<T>(key: string): T | null {
     return null;
   }
 }
-function write(key: string, value: unknown): void {
-  try {
-    if (value === null) localStorage.removeItem(key);
-    else localStorage.setItem(key, JSON.stringify(value));
-  } catch {
-    /* storage blocked: kept in memory only */
-  }
-}
-
 let state: SyncState = {
   prefs: { auto: false, library: true, history: true, ...read<Partial<SyncPrefs>>(PREFS_KEY) },
   syncing: false,
   outcome: null,
   lastSyncAt: 0,
   syncError: null,
+  outdated: false,
+  toldOutdated: false,
+  otherLibrary: null,
+  asking: false,
   log: read<AutoResolution[]>(LOG_KEY) ?? [],
 };
 const listeners = new Set<() => void>();
@@ -125,12 +160,16 @@ const subscribe = (l: () => void) => {
   return () => void listeners.delete(l);
 };
 const getState = () => state;
+export const getSyncState = getState;
 
 export const useSyncState = () => useSyncExternalStore(subscribe, getState, getState);
 
+export const setToldOutdated = (): void => void (state.toldOutdated || update({ toldOutdated: true }));
+
 function setSyncPrefs(patch: Partial<SyncPrefs>): void {
   const prefs = { ...state.prefs, ...patch };
-  write(PREFS_KEY, prefs);
+  writeStored(PREFS_KEY, prefs);
+  retryNow();
   lastSeen = null; // the half just switched on has to be compared again
   update({ prefs, syncError: null });
   if (prefs.auto) void autoSync();
@@ -167,7 +206,7 @@ function addToLog(entries: readonly AutoResolution[]): void {
   const fresh = entries.filter((e) => !known.has(e.message));
   if (!fresh.length) return;
   const log = [...fresh, ...state.log].slice(0, LOG_SIZE);
-  write(LOG_KEY, log);
+  writeStored(LOG_KEY, log);
   update({ log });
 }
 
@@ -218,6 +257,17 @@ export async function sourceContextFor(extensions: readonly ExtensionMeta[]): Pr
   };
 }
 
+/** Said once: it is the same at every sync, until the row changes. */
+const saidLeftOut = new Set<string>();
+function sayLeftOut(diary: RunLog, rows: readonly LeftOutRow[]): void {
+  for (const { list, mediaId, title, itemUrl, reason } of rows) {
+    const key = `${list}|${mediaId}|${itemUrl}|${title}`;
+    if (saidLeftOut.has(key)) continue;
+    saidLeftOut.add(key);
+    diary.run.warn('sync.row_left_out', `Un dato dañado se queda en este dispositivo sin sincronizar (${list})`, { 'media.id': mediaId, 'media.title': title, 'item.url': itemUrl, reason });
+  }
+}
+
 interface Received {
   library: number;
   moved: number;
@@ -225,34 +275,42 @@ interface Received {
   removed: number;
 }
 
+/** «Borrar historial» on another device may delete tens of thousands. */
+const DELETED_AT_ONCE = 1_000;
+
 /** A row the local database refuses does not stop the rest. */
-async function attempt<T>(job: () => Promise<T>): Promise<{ value: T } | null> {
+async function attempt<T>(diary: RunLog, step: string, item: Parameters<RunLog['failed']>[1], job: () => Promise<T>): Promise<{ value: T } | null> {
   try {
     return { value: await job() };
   } catch (err) {
-    console.warn('[sync] a change could not be applied here:', err);
+    diary.failed(step, item, err);
     return null;
   }
 }
 
 /**
  * Writes the plan in this device's database. `rawApi()` on purpose: none of this is new reading, so
- * trackers must not hear about it, nor are the deletions new ones.
+ * trackers must not hear about it, nor are the deletions new ones. `still` throws when it must stop: the next
+ * round goes on from what is written.
  */
-async function applyPlan(plan: SyncPlan['local'], before: readonly ProgressEntry[]): Promise<Received> {
+async function applyPlan(still: () => void, plan: SyncPlan['local'], before: readonly ProgressEntry[], applied: { ledger: AppliedLedger; dirty: boolean; clockIsSlow: boolean }, diary: RunLog): Promise<Received> {
   const bridge = rawApi();
   const got: Received = { library: 0, moved: 0, progress: 0, removed: 0 };
-  let ledger = readAppliedLedger();
   const rows: Array<{ saved: ProgressEntry; original: ProgressEntry }> = [];
+  const added: Array<{ saved: LibraryEntry; original: LibraryEntry }> = [];
   const stampBefore = new Map(before.map((p) => [progressKey(p), p.updatedAt]));
+  const write = <T,>(step: string, item: Parameters<RunLog['failed']>[1], job: () => Promise<T>) => {
+    still();
+    return attempt(diary, step, item, job);
+  };
   try {
-    for (const category of plan.createCategories) await attempt(() => bridge.createCategory(category));
+    for (const category of plan.createCategories) await write('category', { category: category.name }, () => bridge.createCategory(category));
     // Before adding titles: saving progress also moves the date of the ones already in the library.
     for (const original of plan.saveProgress) {
       const { resetAt: _reset, deviceId: _device, ...entry } = original;
       // The core keeps `updatedAt`, unless the stored row is newer. When that row is the one this
       // plan was made from (a clock that ran ahead), the merged version still has to win.
-      const save = (reset: boolean) => attempt(() => bridge.saveProgress({ ...entry, reset } as Parameters<typeof bridge.saveProgress>[0]));
+      const save = (reset: boolean) => write('progress', { ...entry, title: entry.mediaTitle }, () => bridge.saveProgress({ ...entry, reset } as Parameters<typeof bridge.saveProgress>[0]));
       let saved = (await save(false))?.value;
       const refused = saved && saved.updatedAt > entry.updatedAt && saved.updatedAt === stampBefore.get(progressKey(entry));
       if (refused) saved = (await save(true))?.value;
@@ -260,26 +318,51 @@ async function applyPlan(plan: SyncPlan['local'], before: readonly ProgressEntry
       rows.push({ saved, original });
       got.progress++;
     }
-    for (const { mediaId, itemUrl } of plan.deleteProgress) await attempt(() => bridge.deleteHistoryEntry(mediaId, itemUrl));
+    // Only the rows that were read: a chapter opened meanwhile stays, and goes up with the next round.
+    const gone = plan.deleteProgress.flatMap((p) => {
+      const stamp = stampBefore.get(progressKey(p));
+      return stamp === undefined ? [] : [[p.mediaId, p.itemUrl, stamp] as const];
+    });
+    for (let i = 0; i < gone.length; i += DELETED_AT_ONCE) {
+      await write('progress-delete', { mediaId: gone[i][0], itemUrl: gone[i][1] }, () => bridge.deleteProgressRows(gone.slice(i, i + DELETED_AT_ONCE)));
+    }
     for (const original of plan.addToLibrary) {
       const { mediaId: id, sourceId, type, url, title, thumbnailUrl, author, status, headers, category } = original;
-      const saved = await attempt(() => bridge.addToLibrary({ id, sourceId, type, url, title, thumbnailUrl, author, status, headers }, category || undefined));
+      const saved = await write('library-add', original, () =>
+        bridge.addToLibrary({ id, sourceId, type, url, title, thumbnailUrl, author, status, headers }, category || undefined),
+      );
       if (!saved) continue;
-      ledger = recordAppliedLibrary(ledger, saved.value, original);
+      added.push({ saved: saved.value, original });
       got.library++;
     }
-    for (const { mediaId, category } of plan.setCategory) if (await attempt(() => bridge.setLibraryCategory(mediaId, category))) got.moved++;
-    for (const mediaId of plan.removeFromLibrary) if (await attempt(() => bridge.removeFromLibrary(mediaId))) got.removed++;
+    for (const { mediaId, category } of plan.setCategory) {
+      if (await write('library-category', { mediaId, category }, () => bridge.setLibraryCategory(mediaId, category))) got.moved++;
+    }
+    for (const mediaId of plan.removeFromLibrary) {
+      if (await write('library-remove', { mediaId }, () => bridge.removeFromLibrary(mediaId))) got.removed++;
+    }
   } finally {
     // Also after an interruption: rows without their original date would look like new reading.
-    if (rows.length || got.library) saveAppliedLedger(recordAppliedProgress(ledger, rows));
+    const { ledger, dirty, clockIsSlow } = applied;
+    if (rows.length || added.length || dirty) saveAppliedLedger(recordAppliedProgress(recordAppliedLibrary(ledger, added), rows, clockIsSlow));
   }
   return got;
 }
 
 /** Changes waiting to be uploaded, without those of a half that is switched off. */
 const pendingOpsOf = (account: string): PendingOp[] =>
-  readPendingOps(account).filter((op) => (op.kind === 'progress' || op.kind === 'progress-reset' ? state.prefs.history : state.prefs.library));
+  readPendingOps(account).filter((op) => {
+    const half = op.kind === 'restored' ? op.half : isHistoryOp(op) ? 'history' : 'library';
+    return half ? state.prefs[half] : state.prefs.library || state.prefs.history;
+  });
+
+/**
+ * Titles whose progress could not be read in the last round. What a migration or a restore brought to them waits in
+ * the queue: confirming it would leave those rows without protection once they can be read again.
+ */
+let unread: ReadonlySet<string> = new Set();
+const waitsForRow = (op: PendingOp) =>
+  op.kind === 'progress-carried' ? unread.has(op.mediaId) : op.kind === 'restored' && op.half === 'history' && restoredIds(op).every((id) => unread.has(id));
 
 /** Library as it was after the last sync; null until the first one of this session. */
 let lastSeen: string | null = null;
@@ -294,73 +377,260 @@ function enqueue<T>(job: () => Promise<T>): Promise<T> {
   return run;
 }
 
+type Trigger = 'manual' | 'auto';
+const isOutdated = (err: unknown) => err instanceof SocialApiError && err.outdated;
+
+/** What a round asks the sources and the repositories, which may take a while. */
+interface Surroundings {
+  extensions: ExtensionMeta[];
+  context?: SourceContext;
+  catalog?: ExternalRepoExtension[];
+}
+
+/**
+ * A backup restored, or a title migrated, while the round was reading makes it start again. The second time it keeps
+ * the database to itself from the reading on, or a mass migration would never let it end. By then it only has local
+ * things to do: it already knows its surroundings.
+ */
+async function wholeRound(peer: SyncPeer, trigger: Trigger) {
+  const known: { surroundings?: Surroundings } = {};
+  for (;;) {
+    const done = await syncRound(peer, trigger, known);
+    if (done) return done;
+  }
+}
+
+class OtherLibraryError extends Error {
+  constructor() {
+    super('Elige primero qué hacer con la biblioteca de este dispositivo.');
+    this.name = 'OtherLibraryError';
+  }
+}
+
+/** Stops before anything of one account goes to another one. An automatic sync asks once, «Sincronizar ahora» every time. */
+async function mustOwnLibrary(peer: SyncPeer, trigger: Trigger): Promise<void> {
+  const other = await libraryOfAnother(peer);
+  mustBeSignedInAs(peer);
+  if (!other) {
+    if (state.otherLibrary && !settling) update({ otherLibrary: null, asking: false });
+    return;
+  }
+  const first = !state.otherLibrary;
+  if (first) log.info('sync', 'sync.other_library', 'La biblioteca de este dispositivo es de otra cuenta: no se sincroniza hasta que el usuario elija', { reason: trigger, count: other.titles });
+  if (first || trigger === 'manual') {
+    update({ otherLibrary: { account: peer.account, username: getSession()?.user.username ?? '', owner: other.owner.username, titles: other.titles }, asking: true });
+  }
+  throw new OtherLibraryError();
+}
+
+/** The answer is being applied: the question stays on screen until the library is here. */
+let settling = false;
+export const dismissOtherLibrary = (): void => update({ asking: false });
+
+/**
+ * The answer: `replace` leaves only what the account has, `join` puts both together in it. Then it syncs. Throws if it
+ * could not get that far: then it can be asked again.
+ */
+export async function settleLibrary(how: 'replace' | 'join'): Promise<{ ok: boolean; text: string }> {
+  log.breadcrumb('user', how === 'replace' ? 'Usar solo lo de esta cuenta' : 'Unir las dos bibliotecas');
+  const peer = syncPeer();
+  if (!peer || peer.account !== state.otherLibrary?.account) throw new AccountChangedError();
+  settling = true;
+  try {
+    await enqueue(async () => {
+      if (how === 'join') return joinLibrary(peer);
+      // Nothing is removed until it is known that there is something to put in its place, and a way back.
+      await throughCuts(() => fetchSnapshot(peer));
+      await createBackup('switch');
+      closeMigration(); // it would bring titles that are gone to the new library
+      await clearLibraryFor(peer);
+    });
+    lastSeen = null;
+    heldBack = null;
+    clearSyncInterventions();
+    const done = await runFullSync();
+    update({ otherLibrary: null, asking: false });
+    return done;
+  } finally {
+    settling = false;
+  }
+}
+
+/** A round, and another one if it found something read in titles that are other ones now. */
+async function syncAll(trigger: Trigger): ReturnType<typeof wholeRound> {
+  const peer = syncPeer();
+  if (!peer) throw new Error('Inicia sesión para sincronizar.');
+  await mustOwnLibrary(peer, trigger);
+  const first = await wholeRound(peer, trigger);
+  if (!(await followMigrations({ ...first.follow, manual: trigger === 'manual', peer }))) return first;
+  const second = await wholeRound(peer, trigger);
+  const sum = (key: keyof Received) => first[key] + second[key];
+  return { ...second, library: sum('library'), moved: sum('moved'), progress: sum('progress'), removed: sum('removed'), remembered: first.remembered && second.remembered };
+}
+
 /**
  * One round with the server, in the order of `docs/SYNC_EDGE_CASES.md` §7: read, reconcile, write
  * here, upload, confirm, ask. Any step may fail: the next round starts over with the same result.
+ * Null when a backup was restored, or a title migrated, before it wrote anything: what it had read is old. It is all for `peer`: if another
+ * account signs in, it stops where it is, with the queue as it was.
  */
-async function syncRound(): Promise<Received & { pending: number }> {
-  const account = currentAccount();
+async function syncRound(peer: SyncPeer, trigger: Trigger, known: { surroundings?: Surroundings }): Promise<Received & { pending: number; damaged: number; remembered: boolean; follow: Omit<FollowInput, 'manual' | 'peer'> } | null> {
+  const { account } = peer;
   const { library: withLibrary, history: withHistory } = state.prefs;
-  if (!account) throw new Error('Inicia sesión para sincronizar.');
-  const sameAccount = () => {
-    if (currentAccount() !== account) throw new Error('La sesión cambió durante la sincronización.');
-  };
+  const sameAccount = () => mustBeSignedInAs(peer);
+  sameAccount();
 
-  const snapshot = await fetchSnapshot();
+  const start = () => startRunLog('sync', 'Sincronización iniciada', { reason: trigger });
+  // An automatic sync without a connection is tried again every minute: only a line, not a whole run.
+  let diary = trigger === 'manual' ? start() : null;
+  let snapshot: Awaited<ReturnType<typeof fetchSnapshot>>;
+  try {
+    snapshot = await fetchSnapshot(peer);
+  } catch (err) {
+    if (isOutdated(err)) {
+      log.warn('sync', 'sync.outdated', 'El servidor pide una versión más reciente de Kaniyomi: la sincronización queda en pausa', { step: 'download', reason: trigger, 'http.status_code': statusOf(err) });
+      diary?.run.end('failed', { step: 'download' });
+    } else if (diary) diary.abort('download', err);
+    else {
+      const level = isBackgroundCut(err) ? 'info' : !isOfflineError(err) ? 'error' : state.syncError === null ? 'warn' : 'info';
+      log[level]('sync', 'sync.failed', 'La sincronización automática no pudo leer el servidor', { step: 'download', 'http.status_code': statusOf(err) }, err);
+    }
+    throw err;
+  }
+  sameAccount();
+  ownLibrary(peer); // before anything is mixed
+  diary ??= start();
+  let step = 'read';
   const startedAt = Date.now();
   progressDirty = false;
+  // What this device remembers of the sync may not fit in the storage of a huge library: then the
+  // next one starts from old data, so this one did not end well.
+  const forgotten = new Set<string>();
+  const stopListening = onStorageFailure((key, err) => {
+    if (!key.startsWith('kaniyomi:sync.') || forgotten.has(key)) return;
+    forgotten.add(key);
+    diary.failed(`storage-${key.slice('kaniyomi:sync.'.length)}`, {}, err);
+  });
   try {
-    const ops = pendingOpsOf(account);
-    const [data, categories, extensions] = await Promise.all([
-      collectLocalSyncData(),
-      rawApi().listCategories().catch(() => undefined),
-      api().listExtensions().catch(() => []),
-    ]);
-    sameAccount();
-
-    // A half that is switched off is left out on both sides, so nothing in it looks missing.
-    const local = {
-      library: withLibrary ? data.library : [],
-      progress: withHistory ? data.progress : [],
-      categories: withLibrary ? categories : undefined,
-      tombstones: withLibrary ? readTombstones(account) : [],
-    };
-    const remote: RemoteSyncState = {
-      library: withLibrary ? snapshot.library : [],
-      progress: withHistory ? snapshot.progress : [],
-      deletedMediaIds: withLibrary ? snapshot.deletedMediaIds : [],
-      serverTime: snapshot.serverTime,
-    };
-    const marks = readMarks(account);
-    const baseline = withLibrary ? readBaseline(account) : null;
-    const context = withLibrary ? await sourceContextFor(extensions).catch(() => undefined) : undefined;
-    const reconcile = (catalog?: ExternalRepoExtension[]) =>
-      reconcileSyncState(local, remote, {
-        // Deletions depend on this date, so the library's one rules.
-        lastSyncAt: withLibrary ? marks.library : marks.history,
-        baseline,
-        applied: readAppliedLedger(),
-        pendingOps: ops,
-        deviceId: getDeviceId(),
-        installedExtensions: extensions,
-        context: context && { ...context, catalog },
-        snoozed: readSnoozedInterventions(),
-      });
-    let result = reconcile();
-    // The repositories are large: they are only read when a source has no obvious equivalent.
-    if (result.interventions.some((i) => i.kind === 'missing-extension')) {
-      const catalog = await loadRepoEntries().catch(() => []);
-      if (catalog.length) result = reconcile(catalog);
+    const damaged = new Set<string>();
+    const leftOut: LeftOutRow[] = [];
+    const alone = known.surroundings;
+    /** Reads, reconciles and writes here. Null when what it read is old. */
+    const inDatabase = async () => {
+      let historyCut = false;
+      const changesBefore = changesSoFar();
+      // One that is writing right now is read whole.
+      if (!alone) await databaseTurn(async () => undefined);
       sameAccount();
-    }
+      // Before the database: a migration writes its record after the new title, so one read here is complete.
+      if (withLibrary) claimMigrations(account);
+      const migrations = withLibrary ? unsentMigrations(account) : undefined;
+      const [found, categories, extensions] = await Promise.all([
+        collectLocalSyncData((what, err, mediaId) => {
+          if (mediaId) damaged.add(mediaId);
+          historyCut ||= what === 'history';
+          diary.failed(`read-${what}`, { mediaId }, err);
+        }),
+        rawApi()
+          .listCategories()
+          .catch((err: unknown) => void diary.failed('read-categories', {}, err)),
+        alone?.extensions ??
+          api()
+            .listExtensions()
+            .catch((err: unknown): ExtensionMeta[] => {
+              diary.failed('read-extensions', {}, err);
+              return [];
+            }),
+      ]);
+      const data = {
+        ...found,
+        library: cleanRows('biblioteca', found.library, cleanLibraryEntry, leftOut),
+        progress: cleanRows('progreso', found.progress, cleanProgressEntry, leftOut),
+      };
+      // After the database: a migration queues what it is about to write before writing it.
+      const ops = pendingOpsOf(account);
+      if (historyCut) {
+        // Only the titles of the library were read one by one.
+        const here = new Set(data.library.map((l) => l.mediaId));
+        for (const op of ops) {
+          const ids = op.kind === 'progress-carried' ? [op.mediaId] : op.kind === 'restored' ? restoredIds(op) : [];
+          for (const id of ids) if (!here.has(id)) damaged.add(id);
+        }
+      }
+      unread = damaged;
+      sameAccount();
 
-    const got = await applyPlan(result.plan.local, data.progress);
+      // A half that is switched off is left out on both sides, so nothing in it looks missing.
+      const local = {
+        library: withLibrary ? data.library : [],
+        progress: withHistory ? data.progress : [],
+        categories: withLibrary ? categories : undefined,
+        tombstones: withLibrary ? readTombstones(account) : [],
+      };
+      const remote: RemoteSyncState = {
+        library: withLibrary ? snapshot.library : [],
+        progress: withHistory ? snapshot.progress : [],
+        deletedMediaIds: withLibrary ? snapshot.deletedMediaIds : [],
+        migrations: snapshot.migrations,
+        serverTime: snapshot.serverTime,
+      };
+      const { skewed, offset } = createSyncClock(Date.now(), snapshot.serverTime);
+      const clockIsSlow = skewed && offset > 0;
+      const noted = readAppliedLedger();
+      // A row that could not be read still needs its note.
+      const ledger = damaged.size || historyCut ? noted : pruneAppliedLedger(noted, data, clockIsSlow);
+      const marks = readMarks(account);
+      const baseline = withLibrary ? readBaseline(account) : null;
+      const context = alone ? alone.context : withLibrary ? ((await sourceContextFor(extensions).catch((err: unknown) => void diary.failed('source-context', {}, err))) ?? undefined) : undefined;
+      const backupNames = [...local.library, ...(remote.library ?? [])].some((e) => e.sourceId.startsWith('backup:')) ? await loadBackupSourceNames() : undefined;
+      step = 'reconcile';
+      const reconcile = (catalog = alone?.catalog) =>
+        reconcileSyncState(local, remote, {
+          // Deletions depend on this date, so the library's one rules.
+          lastSyncAt: withLibrary ? marks.library : marks.history,
+          baseline,
+          applied: ledger,
+          pendingOps: ops,
+          migrations,
+          deviceId: getDeviceId(),
+          installedExtensions: extensions,
+          context: context && { ...context, catalog, backupNames },
+          snoozed: readSnoozedInterventions(),
+        });
+      let result = reconcile();
+      let catalog: ExternalRepoExtension[] | undefined;
+      // The repositories are large: they are only read when a source has no obvious equivalent.
+      if (!alone && result.interventions.some((i) => i.kind === 'missing-extension')) {
+        catalog = await loadRepoEntries().catch((err: unknown): ExternalRepoExtension[] => {
+          diary.failed('repositories', {}, err);
+          return [];
+        });
+        if (catalog.length) result = reconcile(catalog);
+        sameAccount();
+      }
+
+      logReconciled(diary, result);
+
+      step = 'apply';
+      // With the dates as they are in the database, whatever was put right.
+      const apply = () => applyPlan(sameAccount, result.plan.local, found.progress, { ledger, dirty: appliedLedgerSize(ledger) < appliedLedgerSize(noted), clockIsSlow }, diary);
+      const got = alone ? await apply() : await databaseTurn(async () => (changesSoFar() === changesBefore ? apply() : null));
+      if (!got) known.surroundings = { extensions, context, catalog };
+      return got && { got, data, ops, local, remote, marks, baseline, extensions, result };
+    };
+    const written = await (alone ? databaseTurn(inDatabase) : inDatabase());
+    if (!written) {
+      diary.run.end('partial', { step, reason: 'Se restauró un respaldo o se migró una obra mientras tanto: empieza de nuevo' });
+      return null;
+    }
+    const { got, data, ops, local, remote, marks, baseline, extensions, result } = written;
     const repos = withLibrary ? data.externalRepos : [];
     if (withLibrary) {
       const here = new Set(repos.map((r) => r.url));
       const deleted = new Set((snapshot.deletedRepoIds ?? []).map((r) => r.id));
       for (const { id, name, url, type } of snapshot.externalRepos ?? []) {
-        if (!here.has(url) && !deleted.has(id)) await attempt(() => rawApi().addExternalRepo({ name, url, type }));
+        sameAccount();
+        if (!here.has(url) && !deleted.has(id)) await attempt(diary, 'repository', { itemUrl: url }, () => rawApi().addExternalRepo({ name, url, type }));
       }
     }
     // Read before uploading: what the user changes from here on belongs to the next round.
@@ -370,13 +640,42 @@ async function syncRound(): Promise<Received & { pending: number }> {
     const there = new Set((snapshot.externalRepos ?? []).map((r) => r.url));
     const externalRepos = repos.filter((r) => !there.has(r.url));
     const { push } = result.plan;
-    if (push.library.length || push.progress.length || push.deletedMediaIds.length || externalRepos.length) {
-      await pushSnapshot({ ...push, externalRepos, deviceId: getDeviceId() });
+    step = 'upload';
+    if (push.library.length || push.progress.length || push.deletedMediaIds.length || push.migrations.length || externalRepos.length) {
+      const refused = await uploadPlan(peer, push, externalRepos, getDeviceId(), snapshot.migrations ? UPLOAD_LIMITS : OLD_SERVER_LIMITS).catch((err: unknown) => {
+        // Too many rows for the server or the connection: how much was sent tells.
+        diary.run.warn(
+          'sync.upload_failed',
+          'La subida no terminó',
+          {
+            step,
+            'http.status_code': statusOf(err),
+            stats: {
+              library: push.library.length,
+              progress: push.progress.length,
+              deleted: push.deletedMediaIds.length,
+              repositories: externalRepos.length,
+              chars: err instanceof SocialApiError ? err.sentChars : undefined,
+            },
+          },
+          err,
+        );
+        throw err;
+      });
+      sameAccount();
+      leftOut.push(...refused);
     }
 
-    confirmPendingOps(ops);
+    sayLeftOut(diary, leftOut);
+    step = 'confirm'; // from here on it does not wait for anything
+    const left = ops.flatMap((op) => restoreLeft(op, { library: withLibrary, history: withHistory, unread: damaged }));
+    queuePendingOps(left, ops.filter((op) => !waitsForRow(op)));
     if (withLibrary) {
-      const late = readTombstones(account).filter((t) => t.deletedAt >= startedAt);
+      if (snapshot.migrations) saveSentMigrations(account, [...snapshot.migrations, ...push.migrations]);
+      // Those this round took into account go on with the date agreed for them, those that came later with their own.
+      const had = new Set(local.library.map((e) => e.mediaId));
+      const settled = new Set(local.tombstones.flatMap((t) => (had.has(t.mediaId) ? [] : [`${t.mediaId}|${t.deletedAt}`])));
+      const late = readTombstones(account).filter((t) => t.deletedAt >= startedAt && !settled.has(`${t.mediaId}|${t.deletedAt}`));
       const lateIds = new Set(late.map((t) => t.mediaId));
       saveTombstones([...result.tombstones.filter((t) => !lateIds.has(t.mediaId)), ...late], account);
       const agreed = new Map(result.mergedLibrary.map((e) => [e.mediaId, e.category]));
@@ -385,23 +684,40 @@ async function syncRound(): Promise<Received & { pending: number }> {
         result.unsettledMediaIds,
         baseline,
       );
-      write(BASELINE_KEY, { account, entries } satisfies Baseline);
+      writeStored(BASELINE_KEY, { account, entries } satisfies Baseline);
     }
-    write(MARKS_KEY, {
+    writeStored(MARKS_KEY, {
       ...read<Record<string, SyncMarks>>(MARKS_KEY),
       [account]: { ...marks, ...(withLibrary && { library: startedAt }), ...(withHistory && { history: startedAt }) },
     });
     lastSeen = fingerprint(stored);
 
-    // After the account was closed there is nobody to ask.
-    if (currentAccount() === account) {
-      addToLog(result.autoResolved);
-      publish(result.interventions);
-    }
-    return { ...got, pending: result.interventions.length };
+    addToLog(result.autoResolved);
+    publish(result.interventions);
+    diary.end({
+      libraryHere: local.library.length,
+      libraryServer: remote.library?.length,
+      progressHere: local.progress.length,
+      progressServer: remote.progress?.length,
+      received: { ...got },
+      sent: { library: push.library.length, progress: push.progress.length, deleted: push.deletedMediaIds.length, repositories: externalRepos.length },
+      waiting: result.interventions.length,
+      autoResolved: result.autoResolved.length,
+      leftOut: leftOut.length,
+    });
+    const follow = {
+      follow: result.follow,
+      withProgress: new Set([...data.progress, ...result.plan.local.saveProgress].map((p) => p.mediaId)),
+      extensions,
+      sourceMappings: result.sourceMappings,
+    };
+    return { ...got, pending: result.interventions.length, damaged: leftOut.length, remembered: !forgotten.size, follow };
   } catch (err) {
+    diary.abort(step, err);
     progressDirty = true;
     throw err;
+  } finally {
+    stopListening();
   }
 }
 
@@ -414,24 +730,30 @@ export function onSyncApplied(listener: () => void): () => void {
   return () => void appliedListeners.delete(listener);
 }
 
-export async function runFullSync(): Promise<{ ok: boolean; text: string }> {
+/** `asked`: it did not start, because the user has something to decide first, and is already seeing it. */
+export async function runFullSync(): Promise<{ ok: boolean; text: string; asked?: true }> {
   if (state.syncing) return { ok: true, text: 'Sincronización en curso' };
+  log.breadcrumb('user', 'Sincronizar ahora');
   update({ syncing: true, outcome: null });
   let outcome: { ok: boolean; text: string } = { ok: true, text: 'Todo al día' };
   try {
-    const got = await enqueue(syncRound);
+    const got = await throughCuts(() => enqueue(() => syncAll('manual')));
     const parts = [
       got.library ? count(got.library, 'obra recibida', 'obras recibidas') : '',
       got.moved ? count(got.moved, 'cambio de categoría', 'cambios de categoría') : '',
       got.progress ? count(got.progress, 'avance recibido', 'avances recibidos') : '',
       got.removed ? count(got.removed, 'obra quitada', 'obras quitadas') : '',
       got.pending ? `${formatCount(got.pending)} por revisar` : '',
+      got.damaged ? `${count(got.damaged, 'elemento dañado', 'elementos dañados')} sin sincronizar` : '',
+      got.remembered ? '' : 'Sin espacio para recordar lo sincronizado: algunos cambios pueden repetirse',
     ].filter(Boolean);
     outcome = { ok: true, text: parts.length ? parts.join(' · ') : 'Todo al día' };
-    update({ outcome, lastSyncAt: Date.now(), syncError: null });
+    retryNow();
+    update({ outcome, lastSyncAt: Date.now(), syncError: null, outdated: false });
   } catch (e) {
+    if (e instanceof OtherLibraryError) return { ok: false, text: e.message, asked: true };
     outcome = { ok: false, text: errorMessage(e) };
-    update({ outcome });
+    update({ outcome, outdated: isOutdated(e) });
     if (e instanceof SocialApiError && e.unauthorized) void fetchMe().catch(() => undefined); // closes an expired session
   } finally {
     update({ syncing: false });
@@ -454,19 +776,47 @@ const autoActive = () => hasDesktopBridge() && state.prefs.auto && (state.prefs.
 
 async function somethingToSync(): Promise<boolean> {
   if (lastSeen === null || progressDirty || Date.now() - state.lastSyncAt > PULL_EVERY_MS) return true;
-  if (pendingOpsOf(currentAccount()).length) return true;
+  // Those that wait for a damaged row would start a sync every minute.
+  if (pendingOpsOf(currentAccount()).some((op) => !waitsForRow(op))) return true;
   return state.prefs.library && fingerprint(await rawApi().getLibrary()) !== lastSeen;
 }
 
+/** After a failure each attempt waits twice as long as the one before, up to this. */
+const MAX_RETRY_MS = 30 * 60_000;
+/** With an app the server no longer accepts, only an update (or a change of mind on the server) helps. */
+const OUTDATED_RETRY_MS = 60 * 60_000;
+let failures = 0;
+let retryAt = 0;
+/** The next attempt does not wait: something that could have been the reason has changed. */
+function retryNow(): void {
+  failures = 0;
+  retryAt = 0;
+}
+function postpone(outdated: boolean): void {
+  if (outdated) {
+    retryAt = Date.now() + OUTDATED_RETRY_MS;
+    return;
+  }
+  // A little less than whole minutes: the check every minute must not skip one.
+  retryAt = Date.now() + Math.min(LIBRARY_CHECK_MS * 2 ** failures, MAX_RETRY_MS) - 5_000;
+  failures = Math.min(failures + 1, 10);
+}
+
 async function autoSync(): Promise<void> {
-  if (!autoActive()) return;
+  // The `online` event brings it back after a cut. A clock set back must not leave it waiting for hours.
+  if (!autoActive() || connection.isCut() || (Date.now() < retryAt && retryAt - Date.now() <= OUTDATED_RETRY_MS)) return;
   try {
-    const got = await enqueue(async () => (autoActive() && (await somethingToSync()) ? syncRound() : null));
+    const got = await enqueue(async () => (autoActive() && (await somethingToSync()) ? syncAll('auto') : null));
     if (!got) return;
-    update({ lastSyncAt: Date.now(), syncError: null });
+    retryNow();
+    update({ lastSyncAt: Date.now(), syncError: null, outdated: false });
     if (got.library || got.moved || got.progress || got.removed) appliedListeners.forEach((l) => l());
   } catch (e) {
-    update({ syncError: errorMessage(e) }); // everything stays pending for the next attempt
+    if (isBackgroundCut(e)) return; // nothing failed: it waits for the app to be in view
+    if (e instanceof AccountChangedError) return; // the new session has its own sync
+    if (e instanceof OtherLibraryError) return; // it waits for the user
+    postpone(isOutdated(e));
+    update({ syncError: errorMessage(e), outdated: isOutdated(e) }); // everything stays pending for the next attempt
     if (e instanceof SocialApiError && e.unauthorized) void fetchMe().catch(() => undefined);
   }
 }
@@ -491,8 +841,15 @@ export function startAutoSync(): void {
   window.setInterval(() => {
     if (!document.hidden) void autoSync();
   }, LIBRARY_CHECK_MS);
-  document.addEventListener('visibilitychange', () => void autoSync());
-  window.addEventListener('online', () => void autoSync());
+  document.addEventListener('visibilitychange', () => {
+    // Whoever comes back to the app expects it up to date. An outdated one only gets the same answer: once a minute.
+    if (!document.hidden && (!state.outdated || Date.now() - (retryAt - OUTDATED_RETRY_MS) >= LIBRARY_CHECK_MS)) retryAt = 0;
+    void autoSync();
+  });
+  window.addEventListener('online', () => {
+    retryNow();
+    void autoSync();
+  });
 
   // What is pending belongs to the account that found it.
   let account = currentAccount();
@@ -501,9 +858,10 @@ export function startAutoSync(): void {
     account = currentAccount();
     lastSeen = null;
     heldBack = null;
+    retryNow();
     clearSyncInterventions();
-    write(LOG_KEY, null);
-    update({ log: [], lastSyncAt: 0, outcome: null, syncError: null });
+    writeStored(LOG_KEY, null);
+    update({ log: [], lastSyncAt: 0, outcome: null, syncError: null, outdated: false, otherLibrary: null, asking: false });
     void autoSync();
   });
 }
@@ -684,27 +1042,45 @@ export function useLastSync(): { lastSyncAt: number; lastError: string | null } 
 }
 
 /** Signing out lives in «Mi perfil», one row above. */
-function SyncAction() {
-  const { prefs, syncing, outcome } = useSyncState();
+function SyncAction({ onUpdate }: { onUpdate: () => void }) {
+  const { prefs, syncing, outcome, outdated, otherLibrary } = useSyncState();
+  const box = useRef<HTMLDivElement>(null);
+  // Ajustes stays mounted behind the other screens: only once this is on view has it been read.
+  useEffect(() => {
+    if (!outdated || !box.current) return;
+    const seen = new IntersectionObserver((entries) => entries.some((e) => e.isIntersecting) && setToldOutdated());
+    seen.observe(box.current);
+    return () => seen.disconnect();
+  }, [outdated]);
   const nothing = !prefs.library && !prefs.history;
   const { lastSyncAt: last } = useLastSync();
   const when = last ? `Última sincronización: ${formatRelative(last)}` : 'Todavía no has sincronizado este dispositivo';
 
   return (
-    <div className="flex flex-col gap-2 px-4 py-2 sm:flex-row sm:items-center sm:gap-4">
-      <M3Button icon={syncing ? SpinningSync : RefreshCw} disabled={nothing || syncing} aria-busy={syncing} onClick={() => void runFullSync()} className="w-full sm:w-auto">
+    <div ref={box} className="flex flex-col gap-2 px-4 py-2 sm:flex-row sm:items-center sm:gap-4">
+      {/* Until then a sync only gets the same answer: it is still there, for after the server changes. */}
+      {outdated && (
+        <M3Button onClick={onUpdate} className="w-full sm:w-auto">
+          Actualizar
+        </M3Button>
+      )}
+      <M3Button variant={outdated ? 'outlined' : 'filled'} icon={syncing ? SpinningSync : RefreshCw} disabled={nothing || syncing} aria-busy={syncing} onClick={() => void runFullSync()} className="w-full sm:w-auto">
         Sincronizar ahora
       </M3Button>
-      <p role="status" className={cn('min-w-0 text-[13px] leading-[18px] break-words', outcome?.ok === false ? 'text-[var(--md-error)]' : 'text-[var(--md-on-surface-variant)]')}>
+      <p role="status" className={cn('min-w-0 text-[13px] leading-[18px] break-words', outcome?.ok === false && !outdated ? 'text-[var(--md-error)]' : 'text-[var(--md-on-surface-variant)]')}>
         {syncing
           ? 'Sincronizando…'
           : nothing
             ? 'Activa abajo qué quieres sincronizar.'
-            : outcome
-              ? outcome.ok
-                ? `${when} · ${outcome.text}`
-                : `No se pudo sincronizar: ${outcome.text}`
-              : when}
+            : outdated
+              ? 'Actualiza Kaniyomi para seguir sincronizando. Lo que hagas mientras tanto se guarda aquí y se subirá después.'
+              : otherLibrary
+                ? 'En pausa: este dispositivo tiene la biblioteca de otra cuenta. Pulsa el botón para elegir qué hacer con ella.'
+                : outcome
+                  ? outcome.ok
+                    ? `${when} · ${outcome.text}`
+                    : `No se pudo sincronizar. ${outcome.text}`
+                  : when}
       </p>
     </div>
   );
@@ -826,7 +1202,7 @@ function TokenDialog({ ctx, url, onClose }: { ctx: SettingsCtx; url: string; onC
   const [draft, setDraft] = useState(saved);
   const token = draft.trim().replace(/^Bearer\s+/i, '');
   const store = (next: string) => {
-    write(TOKEN_KEY, next ? { url: suwayomiBase(url), token: next } : null);
+    writeStored(TOKEN_KEY, next ? { url: suwayomiBase(url), token: next } : null);
     void ctx.save({ suwayomiToken: next }).then(() => {
       if (ctx.settings?.suwayomiEnabled) return ctx.app.refreshExtensions(true);
     });
@@ -1059,7 +1435,7 @@ function AnimeBridgeAuthRow({ ctx }: { ctx: SettingsCtx }) {
       title="Cuenta"
       subtitle={
         access === 'admin'
-          ? 'Puedes ver anime con sus extensiones. Solo los administradores pueden instalarlas o quitarlas.'
+          ? 'Puedes ver anime con sus extensiones. Solo los administradores pueden instalarlas o quitarlas'
           : animeBridgeTokenFor(url, session)
             ? 'Administrador: puedes instalar y quitar extensiones'
             : 'Este servidor no pide una cuenta'
@@ -1084,22 +1460,24 @@ export const syncScreen: ScreenDef = {
   // `SettingsView` subscribes to both stores read here (`useSocial`, `useSyncState`).
   build: (ctx) => {
     const { settings, app } = ctx;
-    const { prefs, lastSyncAt, syncError } = state;
+    const { prefs, lastSyncAt, syncError, outdated } = state;
     const signedIn = getSession() !== null;
     const autoStatus = !prefs.auto
       ? ''
       : !signedIn
         ? 'Empezará cuando inicies sesión.'
-        : syncError
-          ? 'No se pudo sincronizar: se volverá a intentar.'
-          : lastSyncAt
-            ? `Última vez: ${formatRelative(lastSyncAt)}`
-            : '';
+        : outdated
+          ? 'En pausa hasta que actualices Kaniyomi.'
+          : syncError
+            ? 'No se pudo sincronizar: se volverá a intentar.'
+            : lastSyncAt
+              ? `Última vez: ${formatRelative(lastSyncAt)}`
+              : '';
     return [
       group('Cuenta y sincronización en la nube', [
         { kind: 'custom', title: 'Cuenta de Kaniyomi', subtitle: 'Iniciar sesión, perfil, cerrar sesión', keywords: 'nube usuario conectado sincronizar comunidad', render: () => <AccountRow ctx={ctx} /> },
         signedIn
-          ? { kind: 'custom', title: 'Sincronizar ahora', keywords: 'nube cuenta subir descargar dispositivos', render: () => <SyncAction /> }
+          ? { kind: 'custom', title: 'Sincronizar ahora', keywords: 'nube cuenta subir descargar dispositivos', render: () => <SyncAction onUpdate={() => void ctx.app.checkForUpdatesNow(true)} /> }
           : null,
         signedIn ? { kind: 'custom', title: 'Cosas por revisar', keywords: 'asuntos conflictos extensiones faltan', render: () => <PendingRow /> } : null,
         { kind: 'custom', title: 'Servidor de sincronización', subtitle: getServerUrl(), keywords: 'nube cuenta sincronizar url probar kaniyomi sync', render: () => <ServerRow ctx={ctx} /> },

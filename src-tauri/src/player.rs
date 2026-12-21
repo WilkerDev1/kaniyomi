@@ -12,6 +12,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Runtime};
 
+use crate::models::ProgressInput;
+
 /// Fraction of the video that must be reached for an episode to count as watched.
 pub const COMPLETION_THRESHOLD: f64 = 0.85;
 
@@ -42,7 +44,7 @@ pub struct SubtitleTrack {
     pub label: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativePlayRequest {
     pub url: String,
@@ -71,6 +73,33 @@ pub struct NativePlayRequest {
     pub preferred_subtitle_lang: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub playback_speed: Option<f64>,
+    /// What to save when the page that asked is no longer there (see `page.rs`). Absent in incognito.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_page_dies: Option<KeptProgress>,
+}
+
+/// The episode being watched, without how far it got.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeptProgress {
+    pub entry: ProgressInput,
+    /// «Marcar como visto al…», in percent.
+    pub watched_percent: f64,
+}
+
+impl KeptProgress {
+    /// The same row `AnimePlayer.tsx` would save. None when nothing was played.
+    pub fn progress(self, result: &NativePlayResult) -> Option<ProgressInput> {
+        let known = result.duration_sec > 0.0;
+        let completed =
+            if known { result.position_sec / result.duration_sec >= (self.watched_percent / 100.0).min(0.995) } else { result.completed };
+        (result.ok && (known || completed)).then(|| ProgressInput {
+            position: result.position_sec.floor(),
+            total: result.duration_sec.floor(),
+            completed,
+            ..self.entry
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -976,6 +1005,29 @@ mod tests {
         assert!(is_completed(85.0, 100.0));
         assert!(!is_completed(84.9, 100.0));
         assert!(!is_completed(10.0, 0.0));
+    }
+
+    #[test]
+    fn the_progress_of_a_page_that_is_gone_is_the_one_it_would_have_saved() {
+        let req: NativePlayRequest = serde_json::from_value(serde_json::json!({
+            "url": "https://x/v.m3u8",
+            "ifPageDies": {
+                "entry": { "mediaId": "s::/a", "sourceId": "s", "type": "anime", "mediaTitle": "Serie", "mediaUrl": "/a", "itemUrl": "/a/1", "itemName": "Episodio 1", "itemNumber": 1 },
+                "watchedPercent": 80,
+            },
+        }))
+        .unwrap();
+        let keep = req.if_page_dies.unwrap();
+        let saved = |ok, position_sec, duration_sec, completed| {
+            let result = NativePlayResult { ok, position_sec, duration_sec, completed, backend: "exoplayer".into(), error: None };
+            keep.clone().progress(&result).map(|p| (p.position, p.total, p.completed))
+        };
+        assert_eq!(saved(true, 754.9, 1440.5, false), Some((754.0, 1440.0, false)));
+        assert_eq!(saved(true, 1160.0, 1440.0, false), Some((1160.0, 1440.0, true)), "the percent of the user rules");
+        assert_eq!(saved(true, 0.0, 0.0, false), None, "closed while loading");
+        assert_eq!(saved(false, 0.0, 1440.0, false), None, "it did not play");
+        let entry = keep.entry.clone();
+        assert_eq!((entry.media_type.as_str(), entry.item_url.as_str()), ("anime", "/a/1"));
     }
 
     #[test]

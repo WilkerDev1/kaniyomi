@@ -3,12 +3,13 @@ import { BookOpen, CheckCheck, Clock, Download, LibraryBig, Play, type LucideIco
 import type { DownloadTask, LibraryEntry, MediaType, ProgressEntry } from '@shared/types';
 import { useApp } from '@/context/AppContext';
 import { api } from '@/lib/api';
+import { HISTORY_LIMIT, recentHistory } from '@/lib/history';
 import { useAsync } from '@/lib/hooks';
 import { formatCount } from '@/lib/format';
 import { formatBytes } from './DownloadsView';
 import { M3Error, M3Loading, M3MediaTabs, M3Screen, M3TopAppBar, useMediaTab, type SubScreenProps } from './HistoryView';
+import { useSourceLabel } from './migration/common';
 
-const HISTORY_LIMIT = 500;
 /** Rough average used to turn pages read into reading time. */
 const SECONDS_PER_PAGE = 12;
 const TOP_SOURCES = 5;
@@ -31,9 +32,8 @@ function secondsSpent(h: ProgressEntry): number {
   return Math.max(0, pages) * SECONDS_PER_PAGE;
 }
 
-function computeStats(type: MediaType, library: LibraryEntry[], history: ProgressEntry[], downloads: DownloadTask[] | null) {
+function computeStats(type: MediaType, library: LibraryEntry[], progress: ProgressEntry[], downloads: DownloadTask[] | null) {
   const entries = library.filter((e) => e.type === type);
-  const progress = history.filter((h) => h.type === type);
   const completed = entries.filter((e) => e.status === 'COMPLETED').length;
   const ongoing = entries.filter((e) => e.status === 'ONGOING').length;
   const bySource = new Map<string, number>();
@@ -55,13 +55,14 @@ function computeStats(type: MediaType, library: LibraryEntry[], history: Progres
 }
 
 export function StatisticsView({ active = true, onBack }: SubScreenProps) {
-  const { dataVersion, extensionById } = useApp();
+  const { dataVersion } = useApp();
+  const sourceLabel = useSourceLabel();
   const [tab, setTab] = useMediaTab();
   const data = useAsync(
     async () => {
       const [library, history, downloads] = await Promise.all([
         api().getLibrary(),
-        api().getHistory(HISTORY_LIMIT),
+        recentHistory(),
         // Downloads are a secondary figure: shown as «—» when they can't be read.
         (async () => api().listDownloads())().catch(() => null),
       ]);
@@ -70,7 +71,7 @@ export function StatisticsView({ active = true, onBack }: SubScreenProps) {
     [dataVersion],
     active,
   );
-  const stats = useMemo(() => data.data && computeStats(tab, data.data.library, data.data.history, data.data.downloads), [data.data, tab]);
+  const stats = useMemo(() => data.data && computeStats(tab, data.data.library, data.data.history[tab], data.data.downloads), [data.data, tab]);
   const manga = tab === 'manga';
 
   return (
@@ -128,7 +129,7 @@ export function StatisticsView({ active = true, onBack }: SubScreenProps) {
                 {stats.sources.slice(0, TOP_SOURCES).map(([id, count]) => (
                   <li key={id} className="flex flex-col gap-1.5">
                     <span className="flex items-baseline gap-3 text-[14px]">
-                      <span className="min-w-0 flex-1 truncate">{extensionById(id)?.name ?? id}</span>
+                      <span className="min-w-0 flex-1 truncate">{sourceLabel(id).name}</span>
                       <span className="text-[var(--md-on-surface-variant)] tabular-nums">{formatCount(count)}</span>
                     </span>
                     <span aria-hidden className="h-1 overflow-hidden rounded-full bg-[var(--md-surface-container-high)]">
@@ -140,9 +141,9 @@ export function StatisticsView({ active = true, onBack }: SubScreenProps) {
             )}
           </Section>
 
-          {data.data && data.data.history.length >= HISTORY_LIMIT && (
+          {data.data && data.data.history[tab].length >= HISTORY_LIMIT && (
             <p className="px-2 text-[12px] leading-4 text-[var(--md-on-surface-variant)]">
-              El tiempo y los {manga ? 'capítulos' : 'episodios'} se calculan con las últimas {HISTORY_LIMIT} entradas del historial.
+              El tiempo y los {manga ? 'capítulos' : 'episodios'} se calculan con las últimas {HISTORY_LIMIT} entradas del historial de {tab}.
             </p>
           )}
         </div>

@@ -6,6 +6,38 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y e
 
 ## [Sin publicar]
 
+## [0.5.0] - 2026-12-21
+
+### Añadido
+
+- **«Migrar», rehecho.** Desde un título, la biblioteca o un aviso de sincronización se abre directamente la búsqueda de ese título en las fuentes de tus idiomas, con la mejor coincidencia arriba.
+- **Elige qué llevarte al migrar**: progreso con la página exacta, marcadores, categoría y seguimiento. Antes de escribir nada, Kaniyomi dice cuántos capítulos tiene la fuente nueva y qué se quedaría fuera.
+- **Migración masiva**: selecciona varios títulos y Kaniyomi busca cada uno por orden de prioridad de fuentes. Lo dudoso, como otra temporada, otra edición o menos capítulos, queda aparte para que lo revises.
+- **Un título migrado es el mismo en todos tus dispositivos.** Funciona también si migraste sin sesión iniciada o si dos dispositivos lo llevaron a fuentes distintas: gana la migración más reciente y se conserva lo leído en ambos.
+- **Entrar con otra cuenta en el mismo dispositivo ya no mezcla las bibliotecas.** Kaniyomi pregunta antes de sincronizar: usar solo lo de esa cuenta, con una copia de seguridad de lo que había, o unir las dos.
+- **Ajustes → Avanzado → Registros de diagnóstico**: qué ha fallado en las últimas 48 horas, para verlo o exportarlo en JSON. Las contraseñas, los tokens y las cookies se ocultan antes de guardarse.
+- **Restaurar una copia dañada** recupera todo lo que está sano y enumera lo que no se pudo leer.
+- Al añadir un título que ya tienes desde otra fuente, Kaniyomi ofrece migrarlo.
+
+### Cambiado
+
+- **Bibliotecas de miles de títulos**: la lista solo dibuja lo que se ve, y la sincronización sube los cambios por partes y continúa donde se quedó si se corta la red.
+- **Ajustes más claros**: textos sencillos, una acción principal por pantalla y «Seguimiento» en lugar de «Trackers», con lo menos habitual en «Opciones avanzadas».
+- **Accesibilidad**: zonas táctiles más grandes, textos al 200 %, lector de pantalla, foco del teclado y movimiento reducido.
+- **Servidor**: la versión nueva necesita mucha menos memoria con bibliotecas grandes y puede exigir una versión mínima de la app. Actualiza el servidor antes que la app.
+
+### Corregido
+
+- **Restaurar una copia y sincronizar después ya no deshace lo restaurado**, y una base de datos perdida nunca borra lo que hay en la nube.
+- **«Borrar historial» se mantiene borrado** al sincronizar.
+- **Un dato dañado ya no detiene la sincronización**: se queda en el dispositivo, se anota en los registros y el resto se sincroniza.
+- Cambiar de cuenta en mitad de una sincronización ya no mezcla los datos de las dos.
+- Un ajuste cambiado justo antes de cerrarse la app ya no se pierde.
+- **Android: la app ya no se cierra si el sistema termina el proceso que dibuja la pantalla.** Se recarga sola y ofrece seguir con el capítulo, el episodio o la sincronización.
+- **Historial y Estadísticas** ya no se quedan vacíos en Anime cuando hay más de 500 mangas leídos después, ni al revés.
+- Los cortes de red de Android con la app en segundo plano ya no cuentan como fallos de las fuentes.
+- La copia de seguridad lee todo el historial, no solo los 1.000 títulos más recientes.
+
 ## [0.4.2] - 2026-12-08
 
 ### Añadido

@@ -85,8 +85,12 @@
     var(--native-inset-ime, 0px) - var(--viewport-top, 0px)
   );
 
-  /* Height of the bottom navigation bar while one is mounted (excluding the inset). */
+  /* Height of the bottom navigation bar while it is shown (excluding the inset). */
   --m3-nav-height: 0px;
+  /* The same for what else can sit at the bottom: an action bar, a FAB and a view's own snackbar. */
+  --m3-bar-height: 0px;
+  --m3-fab-height: 0px;
+  --m3-snackbar-height: 0px;
 
   /* Syntax colors (code viewer, JSON tree) */
   --tok-kw: #ff9a66;
@@ -104,9 +108,24 @@
   --tok-type: #00695f;
   --tok-null: #7b3fa8;
 }
-:root:has(.m3-nav-bar) {
+:root:has(.m3-nav-bar:not([inert])) {
   --m3-nav-height: 80px;
 }
+/* `inert`: on a screen that is hidden or covered by another one. */
+:root:has(.m3-action-bar:not([inert] *)) {
+  --m3-bar-height: 64px;
+}
+:root:has(.m3-fab:not([inert] *)) {
+  --m3-fab-height: 72px;
+}
+:root:has(.m3-view-snackbar:not([inert] *)) {
+  --m3-snackbar-height: 60px;
+}
+
+/* The focus ring is for the keyboard. After a tap, focus moved by the app (to «Volver» on a screen that
+   opens) must not show it, though the browser counts it as `:focus-visible`. Text fields always do.
+   `data-input` comes from src/lib/inputModality.ts. */
+@custom-variant focus-visible (&:focus-visible:not(:root[data-input="pointer"] :not(input, textarea, select)));
 
 /* md-* utilities reference the live --md-* role, so they also follow scoped overrides. */
 @theme inline {
@@ -284,6 +303,9 @@
     outline: 2px solid var(--md-primary);
     outline-offset: 2px;
   }
+  :root[data-input="pointer"] :focus-visible:not(input, textarea, select) {
+    outline: none;
+  }
   ::selection {
     background: color-mix(in srgb, var(--md-primary) 32%, transparent);
   }
@@ -321,7 +343,7 @@
       opacity: 0.08;
     }
   }
-  .m3-state-layer:focus-visible::before {
+  :root:not([data-input="pointer"]) .m3-state-layer:focus-visible::before {
     opacity: 0.1;
   }
   .m3-state-layer:not(:disabled, [aria-disabled="true"]):active::after {
@@ -472,9 +494,27 @@ body {
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--md-primary) 25%, transparent);
 }
 
-/* Toasts sit 12px above the navigation bar, like a snackbar */
-.bottom-\[calc\(env\(safe-area-inset-bottom\)\+80px\)\] {
-  bottom: calc(var(--m3-nav-height) + var(--m3-safe-bottom) + 12px);
+/* Toasts and snackbars: 12px above whatever is at the bottom, or above the keyboard. */
+.m3-messages {
+  bottom: calc(
+    12px +
+      max(
+        var(--visible-bottom),
+        var(--m3-safe-bottom) + var(--m3-nav-height) + var(--m3-bar-height) + var(--m3-fab-height) + var(--m3-snackbar-height)
+      )
+  );
+}
+/* A dialog or a sheet has its buttons there: toasts go to the top edge, over the scrim. */
+:root:has([aria-modal="true"]:not([data-full-screen])) .m3-toasts {
+  position: fixed;
+  top: calc(var(--visible-top) + 8px);
+  inset-inline: 12px;
+}
+/* The reader and the player have their controls at both edges: under the top bar. */
+.m3-toasts[data-immersive] {
+  position: fixed;
+  top: calc(var(--safe-top) + 72px);
+  inset-inline: 12px;
 }
 
 video::cue {
@@ -490,6 +530,8 @@ video::cue {
   *::before,
   *::after {
     animation-duration: 0.01ms !important;
+    /* Without this, an endless one flickers thousands of times a second. */
+    animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
   }
 }
@@ -502,6 +544,23 @@ video::cue {
   animation-iteration-count: 1 !important;
   transition-duration: 0.01ms !important;
   scroll-behavior: auto !important;
+}
+
+/* What is loading must still show it: a slow fade, with nothing moving. */
+@keyframes k-still-loading {
+  50% { opacity: 0.45; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .animate-spin,
+  .animate-pulse,
+  .k-skeleton {
+    animation: k-still-loading 2.4s ease-in-out infinite !important;
+  }
+}
+.k-reduced-motion .animate-spin,
+.k-reduced-motion .animate-pulse,
+.k-reduced-motion .k-skeleton {
+  animation: k-still-loading 2.4s ease-in-out infinite !important;
 }
 
 /* Ajustes → Reproductor → Tamaño de subtítulos */

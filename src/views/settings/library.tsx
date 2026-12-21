@@ -22,13 +22,13 @@ export const libraryScreen: ScreenDef = {
         {
           kind: 'list',
           title: 'Categoría por defecto',
-          subtitle: 'Se asigna al añadir una obra a la biblioteca.',
+          subtitle: 'Se asigna al añadir una obra a la biblioteca',
           value: prefs.defaultCategory,
           options: ctx.categories.map((c) => ({ value: c, label: c })),
           onPick: (defaultCategory) => set({ defaultCategory }),
         },
         toggle(ctx, 'showCategoryTabs', 'Mostrar pestañas de categorías'),
-        toggle(ctx, 'showItemCount', 'Mostrar número de elementos', 'En el título y en cada categoría.'),
+        toggle(ctx, 'showItemCount', 'Mostrar número de elementos', 'En el título y en cada categoría'),
       ]),
       group('Visualización', [
         choice(ctx, 'displayMode', 'Modo de visualización', [
@@ -38,7 +38,7 @@ export const libraryScreen: ScreenDef = {
         ]),
         { kind: 'slider', title: 'Columnas en móvil', value: prefs.gridColumnsMobile, min: 0, max: 6, format: columns, onChange: (v) => set({ gridColumnsMobile: v }), keywords: 'cuadrícula grilla tamaño' },
         { kind: 'slider', title: 'Columnas en escritorio', value: prefs.gridColumnsDesktop, min: 0, max: 12, format: columns, onChange: (v) => set({ gridColumnsDesktop: v }), keywords: 'cuadrícula grilla tamaño' },
-        toggle(ctx, 'showUnreadBadge', 'Insignia de pendientes', 'Capítulos o episodios sin leer ni ver.'),
+        toggle(ctx, 'showUnreadBadge', 'Insignia de pendientes', 'Capítulos o episodios sin leer ni ver'),
         toggle(ctx, 'showDownloadBadge', 'Insignia de descargados'),
         choice(ctx, 'librarySort', 'Orden por defecto', [
           { value: 'recent', label: 'Actividad reciente' },
@@ -70,7 +70,7 @@ export const libraryScreen: ScreenDef = {
           { value: '24h', label: 'Diarias' },
           { value: '48h', label: 'Cada 2 días' },
           { value: 'weekly', label: 'Semanales' },
-        ], { subtitle: 'Busca capítulos y episodios nuevos mientras la app está abierta.' }),
+        ], { subtitle: 'Busca capítulos y episodios nuevos mientras la app está abierta' }),
       ]),
       group('Deslizar capítulos', [
         choice(ctx, 'chapterSwipeRight', 'Al deslizar a la derecha', SWIPE, { keywords: 'capítulo episodio gesto' }),

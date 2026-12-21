@@ -3,30 +3,14 @@ import { M3Dialog } from '@/components/m3/M3Dialog';
 import { api, errorMessage } from '@/lib/api';
 import { resetPreferences } from '@/lib/preferences';
 import { sourceHealth } from '@/lib/sourceHealth';
-import { dateStamp, downloadText } from './backups';
 import { openExtensionsFolder } from './browse';
 import { CORE_SUPPORT } from './coreSupport';
-import { buildDiagnosticsReport } from './diagnostics';
 import { ConfirmDialog, Row } from './kit';
+import { resetMigrationSettings } from './migration';
+import { logsGroup } from './logs';
 import { choice, group, type ScreenDef, type SettingsCtx } from './model';
 
-const PENDING = 'Se guarda, pero esta versión todavía no lo aplica a las conexiones.';
-
-async function exportLogs(ctx: SettingsCtx): Promise<void> {
-  const { app } = ctx;
-  const player = await Promise.resolve()
-    .then(() => api().getPlayerCapabilities())
-    .catch((e) => errorMessage(e));
-  const text = buildDiagnosticsReport(app.appInfo, {
-    player,
-    extensions: app.extensions.length,
-    sourcesDown: Object.entries(app.extensionHealth).filter(([, h]) => h.status === 'offline').map(([id]) => id),
-    suwayomiEnabled: ctx.settings?.suwayomiEnabled,
-  });
-  const name = `kaniyomi_logs_${dateStamp()}.txt`;
-  downloadText(text, name);
-  app.toast(`Registros exportados · ${name}`, 'success');
-}
+const PENDING = 'Se guarda, pero esta versión todavía no lo aplica a las conexiones';
 
 /** Only what can be rebuilt: the session, trackers, preferences and flags are never touched. */
 async function clearUiCache(): Promise<void> {
@@ -48,10 +32,11 @@ function ResetRow({ ctx }: { ctx: SettingsCtx }) {
           onClose={() => setAsking(false)}
           onConfirm={() => {
             resetPreferences();
+            resetMigrationSettings();
             ctx.app.toast('Preferencias restablecidas', 'success');
           }}
         >
-          Se perderán tus ajustes de apariencia, biblioteca, lector, reproductor, descargas y explorar. Se conservan la biblioteca, el historial, las cuentas, el PIN, los scripts y los archivos de
+          Se perderán tus ajustes de apariencia, biblioteca, lector, reproductor, descargas, explorar y migración. Se conservan la biblioteca, el historial, las cuentas, el PIN, los scripts y los archivos de
           configuración de mpv.
         </ConfirmDialog>
       )}
@@ -118,13 +103,7 @@ export const advancedScreen: ScreenDef = {
   build: (ctx) => {
     const { app, settings, prefs, set } = ctx;
     return [
-      {
-        kind: 'action',
-        title: 'Exportar registros de diagnóstico',
-        subtitle: 'Guarda los errores de esta sesión en un archivo para compartirlo con los desarrolladores',
-        keywords: 'logs fallos crash',
-        onClick: () => void exportLogs(ctx),
-      },
+      logsGroup(ctx),
       group('Red', [
         {
           kind: 'text',
@@ -185,7 +164,7 @@ export const advancedScreen: ScreenDef = {
         {
           kind: 'action',
           title: 'Limpiar la caché de la interfaz',
-          subtitle: 'Borra datos temporales. No afecta a tu sesión, biblioteca ni preferencias.',
+          subtitle: 'Borra datos temporales. No afecta a tu sesión, biblioteca ni preferencias',
           onClick: () =>
             void clearUiCache().then(
               () => app.toast('Caché de la interfaz limpiada', 'success'),

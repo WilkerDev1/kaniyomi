@@ -168,20 +168,24 @@ const SERVERS = [
 function ServerDisclosure({ url, onChange }: { url: string; onChange: (url: string) => void }) {
   const [open, setOpen] = useState(false);
   const [health, setHealth] = useState<'checking' | 'ok' | 'down'>('checking');
+  const server = normalizeServerUrl(url);
 
   useEffect(() => {
     if (!open) return;
     let alive = true;
     setHealth('checking');
     const t = window.setTimeout(async () => {
-      const res = await checkServerHealth(normalizeServerUrl(url));
-      if (alive) setHealth(res.ok ? 'ok' : 'down');
+      const res = await checkServerHealth(server);
+      if (!alive) return;
+      setHealth(res.ok ? 'ok' : 'down');
+      // It answers: kept from now on, not only after signing in. Leaving the screen must not go back to the official one.
+      if (res.ok) setServerUrl(server);
     }, 500);
     return () => {
       alive = false;
       window.clearTimeout(t);
     };
-  }, [open, url]);
+  }, [open, server]);
 
   return (
     <div className="flex flex-col pt-4">
@@ -195,6 +199,9 @@ function ServerDisclosure({ url, onChange }: { url: string; onChange: (url: stri
         Servidor avanzado
         <ChevronDown size={18} aria-hidden="true" className={cn('transition-transform duration-200', open && 'rotate-180')} />
       </button>
+      {!open && server !== DEFAULT_SYNC_SERVER_URL && (
+        <p className="px-4 text-center text-body-small break-all text-md-on-surface-variant">Entrarás en {server.replace(/^https?:\/\//, '')}</p>
+      )}
       {open && (
         <div className="flex animate-fade-up flex-col gap-3 pt-3">
           <OutlinedField
@@ -211,7 +218,7 @@ function ServerDisclosure({ url, onChange }: { url: string; onChange: (url: stri
           />
           <div className="flex gap-2">
             {SERVERS.map((s) => (
-              <ChoiceChip key={s.url} selected={normalizeServerUrl(url) === s.url} onClick={() => onChange(s.url)}>
+              <ChoiceChip key={s.url} selected={server === s.url} onClick={() => onChange(s.url)}>
                 {s.label}
               </ChoiceChip>
             ))}

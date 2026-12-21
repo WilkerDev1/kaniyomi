@@ -1,6 +1,6 @@
 [package]
 name = "kaniyomi-sync"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Kaniyomi Sync Server: self-hosted multi-user library/progress sync, social features + extension repo mirror"
 license = "MIT"
@@ -24,6 +24,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 getrandom = "0.3"
 httpdate = "1"
 percent-encoding = "2"
+flate2 = "1"
 anyhow = "1"
 # Password hashing (pure Rust, Argon2id PHC strings) + session-token digests.
 argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash"] }

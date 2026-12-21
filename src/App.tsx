@@ -1,6 +1,7 @@
-import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react';
-import type { MediaType } from '@shared/types';
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import type { MediaType, ProgressEntry } from '@shared/types';
 import { AppProvider, isSubScreen, useApp, type ModeFilter, type ViewKey } from '@/context/AppContext';
+import { LibraryOwnerDialog } from '@/components/LibraryOwnerDialog';
 import { NavRail } from '@/components/NavRail';
 import { TopBar } from '@/components/TopBar';
 import { Toasts } from '@/components/Toasts';
@@ -13,6 +14,10 @@ import { Spinner } from '@/components/ui';
 import { rawApi, syncAccount } from '@/lib/api';
 import { BACK_EXIT_PROMPT_EVENT, BACK_EXIT_WINDOW_MS, BACK_PRIORITY, installGlobalBackListener, useBackHandler } from '@/lib/backHandler';
 import { cn } from '@/lib/cn';
+import { migrationPreviewStore, migrationRequestStore, returnToBatchRow, startMigration, subjectFromEntry, subjectFromMedia, useMigrationStore } from '@/lib/migration';
+import { MigrationHost } from '@/views/migration/MigrationHost';
+import { leftHalfway, noteDoing, recoveryNotice, type RecoveryNotice } from '@/lib/pageRecovery';
+import { getPreferences } from '@/lib/preferences';
 import { animeBridgeAccess, useSocial } from '@/lib/socialClient';
 import { LibraryView } from '@/views/LibraryView';
 import { UpdatesView, useScheduledLibraryRefresh } from '@/views/UpdatesView';
@@ -25,6 +30,7 @@ import { DownloadsView } from '@/views/DownloadsView';
 import { CategoriesView } from '@/views/CategoriesView';
 import { StatisticsView } from '@/views/StatisticsView';
 import { SettingsView } from '@/views/SettingsView';
+import { runFullSync, setToldOutdated, useSyncState } from '@/views/settings/sync';
 import { SocialView } from '@/views/SocialView';
 import { MoreMobileView, useMoreFlags, type MoreDestination } from '@/views/MoreMobileView';
 
@@ -33,6 +39,36 @@ const AnimePlayer = lazy(() => import('@/player/AnimePlayer'));
 
 /** Every other view draws its own heading (Comunidad included), so the shared bar would repeat it. */
 const USES_APP_BAR: ReadonlySet<ViewKey> = new Set(['studio']);
+
+/**
+ * While something covers the screen the browser drops the focus. Once it closes, focus goes back to where it was or,
+ * if that is gone or still covered, to the first button of what is on screen: «Volver» in a detail.
+ */
+function useFocusReturn(covered: boolean, screen: () => HTMLElement | null | undefined) {
+  const now = useRef({ covered, screen });
+  // Before painting: afterwards what is covered is `inert`, and has already lost it.
+  useLayoutEffect(() => {
+    now.current = { covered, screen };
+  });
+  useLayoutEffect(() => {
+    if (!covered) return;
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const lost = () => !document.activeElement || document.activeElement === document.body || Boolean(document.activeElement.closest('[inert]'));
+    const giveBack = () => {
+      if (now.current.covered || !lost()) return;
+      if (opener !== document.body && opener?.isConnected && !opener.closest('[inert]')) opener.focus({ preventScroll: true });
+      if (!lost()) return;
+      const buttons = [...(now.current.screen()?.querySelectorAll<HTMLElement>('button:not(:disabled)') ?? [])];
+      // A screen has its own layers, some of them covered.
+      buttons.find((b) => !b.closest('[inert]') && b.getClientRects().length > 0)?.focus({ preventScroll: true });
+    };
+    return () => {
+      window.requestAnimationFrame(giveBack);
+      // The screen reads its data again when something was migrated or read, and may replace what has just taken the focus.
+      for (const later of [200, 700]) window.setTimeout(giveBack, later);
+    };
+  }, [covered]);
+}
 
 const openNativeDialogs = () => [...document.querySelectorAll<HTMLDialogElement>('dialog[open]')];
 
@@ -88,6 +124,21 @@ function Shell() {
   const { view, detail, reader, player, isDesktop, isMobile, navigate, goBack, openSettings, openMigration, setMode, toast, refreshExtensions, bumpData, settings } = app;
   const { downloadedOnly } = useMoreFlags();
   const { exitPrompt, hideExitPrompt } = useShellBack();
+  const migrating = useMigrationStore(migrationRequestStore) !== null;
+  /** The migration screens cover everything under them (unless a title is previewed over them). */
+  const previewing = useMigrationStore(migrationPreviewStore) !== null;
+  const migrationCovers = migrating && !previewing;
+  // The screen that had the focus hides behind the preview: it goes to the first button here, «Volver».
+  const detailRef = useRef<HTMLElement>(null);
+  const previewShown = previewing && Boolean(detail);
+  useEffect(() => {
+    if (previewShown) detailRef.current?.querySelector('button')?.focus({ preventScroll: true });
+  }, [previewShown, detail]);
+  const viewRef = useRef<HTMLElement>(null);
+  const onScreen = () => (detail ? detailRef.current : viewRef.current);
+  const playing = Boolean(reader || player);
+  useFocusReturn(migrating, onScreen);
+  useFocusReturn(playing, onScreen);
   const { session } = useSocial(); // `syncAccount()` follows the session too
   const canUseAnimeBridge = Boolean(settings?.animeBridgeEnabled) && animeBridgeAccess(settings?.animeBridgeUrl, session) === 'ok';
   useScheduledLibraryRefresh();
@@ -102,9 +153,20 @@ function Shell() {
     setMode(type); // Categorías opens on the tab of the current type
     navigate('categories');
   };
-  const migrate = (item: { type: MediaType; title: string }) => {
-    openMigration(item.type);
-    toast(`Para migrar «${item.title}», elige su fuente de origen`);
+  /** Titles of a missing source found by sync: their own search, or Explorar → Migrar if none is saved here. */
+  const migrateMissing = (item: { type: MediaType; mediaIds: string[]; titles: string[] }, query: string) => {
+    void rawApi()
+      .getLibrary()
+      .catch(() => [])
+      .then((library) => {
+        const subjects = item.mediaIds.flatMap((id) => {
+          const entry = library.find((e) => e.mediaId === id);
+          return entry ? [subjectFromEntry(entry)] : [];
+        });
+        if (subjects.length) return startMigration(subjects, subjects.length === 1 ? query : undefined);
+        openMigration(item.type);
+        toast(`Para migrar «${query || item.titles[0] || 'el título'}», elige su fuente de origen`);
+      });
   };
   const openFromMore = (dest: string) => {
     switch (dest as MoreDestination) {
@@ -131,7 +193,7 @@ function Shell() {
             mediaType={key}
             downloadedOnly={downloadedOnly}
             onManageCategories={manageCategories}
-            onMigrate={migrate}
+            onMigrate={(entry) => startMigration(subjectFromEntry(entry))}
             onRestoreBackup={() => openSettings('data')}
           />
         );
@@ -165,11 +227,13 @@ function Shell() {
   };
 
   return (
-    <div className={cn('flex h-full overflow-hidden bg-canvas text-bone', isMobile && 'flex-col')}>
-      {!isMobile && <NavRail />}
+    // `role="group"`: Android's accessibility tree never hears of what comes and goes right inside an element
+    // that means nothing to it, as a plain layout `div`; the navigation bar stayed missing after closing a title.
+    <div role="group" className={cn('flex h-full overflow-hidden bg-canvas text-bone', isMobile && 'flex-col')}>
+      {!isMobile && <NavRail inert={playing} />}
       <div
         // Covered by the reader or the player: out of reach for screen readers too.
-        inert={Boolean(reader || player)}
+        inert={playing}
         className={cn(
           'relative flex min-w-0 flex-1 flex-col',
           isMobile && 'min-h-0 pt-(--safe-top) pr-(--safe-right) pl-(--safe-left)',
@@ -184,27 +248,34 @@ function Shell() {
             return (
               <section
                 key={key}
+                ref={key === view ? viewRef : undefined}
                 className={cn('absolute inset-0 bg-canvas', key === view ? 'block' : 'hidden')}
-                aria-hidden={!active}
+                // `inert`, not `aria-hidden`: a covered screen must also let go of focus (the
+                // browser refuses to hide a focused element and warns).
+                inert={!active || migrationCovers}
               >
                 {renderView(key, active)}
               </section>
             );
           })}
-          {detail && (
-            <section className="absolute inset-0 z-10 bg-canvas">
+          {/* Always mounted, like the navigation bar and the migration screens: only what is inside comes and goes.
+              Android's accessibility tree can miss a landmark that is removed and added again. */}
+          <section ref={detailRef} className={cn('absolute inset-0 z-10', detail ? 'bg-canvas' : 'invisible')} inert={!detail || migrationCovers}>
+            {detail && (
               <DetailView
                 key={`${detail.sourceId}::${detail.url}`}
                 target={detail}
                 downloadedOnly={downloadedOnly}
-                onMigrate={migrate}
+                // Closing it goes back to the batch, on the search of that row.
+                onMigrate={(media, entry) => (returnToBatchRow() ? app.closeDetail() : startMigration(subjectFromMedia(media, entry)))}
                 onManageCategories={manageCategories}
               />
-            </section>
-          )}
+            )}
+          </section>
+          <MigrationHost />
         </main>
       </div>
-      {isMobile && !detail && !reader && !player && <MobileNavBar />}
+      {isMobile && <MobileNavBar hidden={Boolean(detail) || migrating || playing} />}
 
       <Suspense
         fallback={
@@ -219,7 +290,7 @@ function Shell() {
       <UpdateModal />
       <SyncInterventionModal
         account={syncAccount()}
-        onMigrate={(item, query) => migrate({ type: item.type, title: query })}
+        onMigrate={(item, query) => migrateMissing(item, query)}
         onInstallAnimeBridge={
           canUseAnimeBridge
             ? async (input) => {
@@ -231,9 +302,69 @@ function Shell() {
         onExtensionsChanged={() => void refreshExtensions()}
         onResolved={() => bumpData()}
       />
+      <OutdatedNotice hidden={Boolean(reader || player)} onUpdate={() => void app.checkForUpdatesNow(true)} />
+      <LibraryOwnerDialog hidden={Boolean(reader || player)} />
+      <RecoveredNotice />
       <M3Snackbar open={exitPrompt} message="Pulsa atrás de nuevo para salir" duration={BACK_EXIT_WINDOW_MS} onClose={hideExitPrompt} />
       <Toasts />
     </div>
+  );
+}
+
+/** Android ended the process of the page and the app opened it again: says so, and offers to go on with what was cut. */
+function RecoveredNotice() {
+  const { appInfo, reader, player, resumeProgress, openSyncSettings } = useApp();
+  const { syncing, prefs } = useSyncState();
+  const [left] = useState(leftHalfway);
+  const [notice, setNotice] = useState<(RecoveryNotice & { latest?: ProgressEntry }) | null>(null);
+
+  const media = (reader ?? player)?.media.id;
+  useEffect(() => noteDoing({ media: getPreferences().incognitoMode ? undefined : media, sync: syncing }), [media, syncing]);
+
+  const recovered = Boolean(appInfo?.pageRecovered);
+  useEffect(() => {
+    if (!recovered) return;
+    let alive = true;
+    void (left.media ? rawApi().getProgressForMedia(left.media) : Promise.resolve([]))
+      .catch((): ProgressEntry[] => [])
+      .then((rows) => {
+        const latest = rows.reduce<ProgressEntry | undefined>((a, b) => (a && a.updatedAt >= b.updatedAt ? a : b), undefined);
+        if (alive) setNotice({ ...recoveryNotice(left, latest, prefs.auto), latest });
+      });
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [recovered]);
+
+  const goOn = () => {
+    if (notice?.action?.does === 'resume' && notice.latest) void resumeProgress(notice.latest);
+    else if (notice?.action?.does === 'sync') {
+      openSyncSettings();
+      void runFullSync();
+    }
+  };
+  return (
+    <M3Snackbar
+      open={notice !== null && !media}
+      message={notice?.message}
+      action={notice?.action && { label: notice.action.label, onClick: goOn }}
+      onClose={() => setNotice(null)}
+    />
+  );
+}
+
+/** The sync server asks for a newer app. Said once per run, never over a chapter, nor when Ajustes → Sincronización is already saying it. */
+function OutdatedNotice({ hidden, onUpdate }: { hidden: boolean; onUpdate: () => void }) {
+  const { outdated, toldOutdated } = useSyncState();
+  return (
+    <M3Snackbar
+      open={outdated && !toldOutdated && !hidden}
+      message="Actualiza Kaniyomi para seguir sincronizando"
+      duration={12_000}
+      action={{ label: 'Actualizar', onClick: onUpdate }}
+      onClose={setToldOutdated}
+    />
   );
 }
 

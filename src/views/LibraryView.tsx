@@ -2,12 +2,11 @@
  * Biblioteca (Aniyomi / Mangayomi). One screen per media type: `<LibraryView mediaType="anime" />`
  * and `<LibraryView mediaType="manga" />`; without the prop it follows the app-wide mode.
  */
-import { memo, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useDeferredValue, useMemo, useRef, useState } from 'react';
 import {
   ArchiveRestore,
   ArrowLeft,
   ArrowLeftRight,
-  Bell,
   Compass,
   EllipsisVertical,
   Eye,
@@ -25,13 +24,18 @@ import {
 import type { LibraryEntry, MediaType } from '@shared/types';
 import { useApp } from '@/context/AppContext';
 import { api, errorMessage } from '@/lib/api';
+import { IconUpdatesOutlined } from '@/components/m3';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
-import { useAsync } from '@/lib/hooks';
+import { useAsync, useWindowWidth } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
 import { useSwipeTabs } from '@/lib/swipeTabs';
 import { formatCount } from '@/lib/format';
-import { usePreference, usePreferences, type LibraryDisplayMode, type LibrarySort } from '@/lib/preferences';
+import { byTitle, countByCategory, reuseEntries, searchLibrary, sortLibrary, type LibrarySortKey } from '@/lib/libraryQuery';
+import { usePreference, usePreferences, type LibraryDisplayMode } from '@/lib/preferences';
+import { fold } from '@/lib/text';
+import { autoColumns } from '@/lib/virtualRows';
 import { Cover } from '@/components/Cover';
+import { VirtualList } from '@/components/VirtualList';
 import {
   BarButton,
   CategoryPicker,
@@ -89,7 +93,6 @@ interface LibraryFilters {
   unread: TriState;
   completed: TriState;
 }
-type SortKey = LibrarySort | 'unread';
 
 const NO_FILTERS: LibraryFilters = { downloaded: 0, unread: 0, completed: 0 };
 const ALL_TAB = '\u0000all';
@@ -100,6 +103,8 @@ const sortStore = createStoredStore<{ byUnread: boolean; reversed: boolean }>('l
 /** How many titles hidden by the +18 filter the notice had when it was dismissed. */
 const nsfwNoticeStore = createStoredStore<Partial<Record<LibraryMediaType, number>>>('library.nsfwNotice', {});
 const categoryStore = createStoredStore<Partial<Record<LibraryMediaType, string>>>('library.category', {});
+
+const NO_COUNTS: ReadonlyMap<string, number> = new Map();
 
 const TITLES: Record<LibraryMediaType, string> = { all: 'Biblioteca', anime: 'Anime', manga: 'Manga' };
 
@@ -112,7 +117,7 @@ export function LibraryView({ active, mediaType, downloadedOnly, onManageCategor
   const showNsfw = usePreference('showNsfw');
   const filters = filterStore.use();
   const sort = sortStore.use();
-  const sortKey: SortKey = sort.byUnread ? 'unread' : prefs.librarySort;
+  const sortKey: LibrarySortKey = sort.byUnread ? 'unread' : prefs.librarySort;
   const selectedTab = categoryStore.use()[type] ?? ALL_TAB;
   const dismissedNsfw = nsfwNoticeStore.use()[type] ?? 0;
   const refresh = useLibraryRefresh();
@@ -129,7 +134,7 @@ export function LibraryView({ active, mediaType, downloadedOnly, onManageCategor
   const [categoryFor, setCategoryFor] = useState<LibraryEntry | null>(null);
   const [removing, setRemoving] = useState<LibraryEntry | null>(null);
 
-  const library = useAsync(async () => api().getLibrary(), [dataVersion], active);
+  const library = useAsync(async () => api().getLibrary(), [dataVersion], active, reuseEntries);
   const categories = useAsync(async () => loadCategories(type === 'all' ? undefined : type), [type, dataVersion], active);
   const { tasks, error: downloadsError } = useDownloads(active);
   const known = useKnownItems();
@@ -155,27 +160,24 @@ export function LibraryView({ active, mediaType, downloadedOnly, onManageCategor
     return out;
   }, [tasks]);
 
-  const matching = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    const list = entries.filter((e) => {
+  const wanted = useMemo(() => fold(search.trim()), [search]);
+  // One step for each thing that can change: typing does not sort, nor does a filter.
+  const titled = useMemo(() => byTitle(entries), [entries]);
+  const sorted = useMemo(() => sortLibrary(titled, sortKey, sort.reversed, sortKey === 'unread' ? unreadOf : NO_COUNTS), [titled, sortKey, sort.reversed, sortKey === 'unread' ? unreadOf : NO_COUNTS]);
+  const filtering = filters.downloaded !== 0 || filters.unread !== 0 || filters.completed !== 0;
+  const filtered = useMemo(() => {
+    if (!filtering && !onlyDownloaded) return sorted;
+    return sorted.filter((e) => {
       const downloaded = (downloadedOf.get(e.mediaId) ?? 0) > 0;
       return (
         (!onlyDownloaded || downloaded) &&
         matchesTri(filters.downloaded, downloaded) &&
         matchesTri(filters.unread, (unreadOf.get(e.mediaId) ?? 0) > 0) &&
-        matchesTri(filters.completed, e.status === 'COMPLETED') &&
-        (!q || e.title.toLowerCase().includes(q) || Boolean(e.author?.toLowerCase().includes(q)))
+        matchesTri(filters.completed, e.status === 'COMPLETED')
       );
     });
-    const byTitle = (a: LibraryEntry, b: LibraryEntry) => a.title.localeCompare(b.title, 'es', { numeric: true });
-    const compare = (a: LibraryEntry, b: LibraryEntry) => {
-      if (sortKey === 'title') return byTitle(a, b);
-      if (sortKey === 'added') return b.addedAt - a.addedAt;
-      if (sortKey === 'unread') return (unreadOf.get(b.mediaId) ?? 0) - (unreadOf.get(a.mediaId) ?? 0);
-      return b.lastUpdatedAt - a.lastUpdatedAt;
-    };
-    return list.sort((a, b) => (sort.reversed ? -compare(a, b) : compare(a, b)) || byTitle(a, b));
-  }, [entries, search, filters, onlyDownloaded, sortKey, sort.reversed, unreadOf, downloadedOf]);
+  }, [sorted, filtering, filters, onlyDownloaded, unreadOf, downloadedOf]);
+  const matching = useMemo(() => searchLibrary(filtered, wanted), [filtered, wanted]);
 
   /* ───── category tabs ───── */
   const tabs = useMemo(() => {
@@ -184,14 +186,12 @@ export function LibraryView({ active, mediaType, downloadedOnly, onManageCategor
     // Rows saved before categories existed may carry a name the list does not know.
     const names = [...new Set([...own, ...[...used].filter((n) => n !== DEFAULT_CATEGORY)])];
     if (!names.length) return [];
+    const counts = prefs.showItemCount ? countByCategory(matching, categoryName) : null;
     return [
       { value: ALL_TAB, label: 'Todos' },
       ...(used.has(DEFAULT_CATEGORY) ? [{ value: DEFAULT_CATEGORY, label: DEFAULT_CATEGORY }] : []),
       ...names.map((n) => ({ value: n, label: n })),
-    ].map((t) => ({
-      ...t,
-      count: prefs.showItemCount ? matching.filter((e) => t.value === ALL_TAB || categoryName(e.category) === t.value).length : undefined,
-    }));
+    ].map((t) => ({ ...t, count: counts ? (t.value === ALL_TAB ? matching.length : (counts.get(t.value) ?? 0)) : undefined }));
   }, [entries, categories.data, matching, prefs.showItemCount]);
 
   const showTabs = prefs.showCategoryTabs && tabs.length > 0;
@@ -199,10 +199,6 @@ export function LibraryView({ active, mediaType, downloadedOnly, onManageCategor
   const visible = useMemo(() => (tab === ALL_TAB ? matching : matching.filter((e) => categoryName(e.category) === tab)), [matching, tab]);
 
   const scroller = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    // Braces matter: newer Chromium returns a Promise from scrollTo, which React would take as a cleanup.
-    scroller.current?.scrollTo({ top: 0 });
-  }, [tab, type]);
   const selectTab = (v: string) => categoryStore.set({ ...categoryStore.get(), [type]: v });
   const swipe = useSwipeTabs({ ref: scroller, values: showTabs ? tabs.map((t) => t.value) : [], value: tab, onChange: selectTab });
 
@@ -234,23 +230,22 @@ export function LibraryView({ active, mediaType, downloadedOnly, onManageCategor
   /** Dismissed, it comes back when another title gets hidden. An empty library always says why. */
   const nsfwNotice = entries.length > 0 && hiddenNsfw > dismissedNsfw;
 
-  const filtering = filters.downloaded !== 0 || filters.unread !== 0 || filters.completed !== 0;
   const noSources = extensionsLoading && extensions.length === 0;
   const loading = !library.data && !library.error;
   const face = type === 'anime' ? '(╥﹏╥)' : '(·Д·。)';
-  const columns = isMobile ? prefs.gridColumnsMobile : prefs.gridColumnsDesktop;
-  const gridClass = columns > 0 ? 'grid' : 'grid grid-cols-2 min-[360px]:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7';
-  const gridStyle = columns > 0 ? { gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))` } : undefined;
+  const width = useWindowWidth();
+  const columns = prefs.displayMode === 'list' ? 1 : (isMobile ? prefs.gridColumnsMobile : prefs.gridColumnsDesktop) || autoColumns(width);
 
   return (
     <div style={M3_VARS} className="relative flex h-full flex-col overflow-x-clip bg-(--m-surface) font-sans text-(--m-on-surface)">
       {onlyDownloaded && (
         <p className="shrink-0 bg-(--m-tertiary) px-4 py-1 text-center text-[12px] leading-4 font-medium text-(--m-on-tertiary)">Solo descargados</p>
       )}
-      <header className={cn('flex h-16 shrink-0 items-center pr-1', query === null ? 'pl-4' : 'pl-1')}>
+      {/* With large text the title does not fit beside the buttons: they go under it. */}
+      <header className={cn('flex min-h-16 shrink-0 items-center py-1 pr-1', query === null ? 'flex-wrap pl-4' : 'pl-1')}>
         {query === null ? (
-          <div className="flex min-w-0 flex-1 items-center gap-2">
-            <h1 className="truncate font-sans text-[22px] font-normal tracking-normal">{TITLES[type]}</h1>
+          <div className="flex min-w-min flex-1 flex-wrap items-center gap-x-2">
+            <h1 className="font-sans text-[22px] leading-7 font-normal tracking-normal">{TITLES[type]}</h1>
             {entries.length > 0 && (
               <span className="rounded-full bg-(--m-container-high) px-2 text-[12px] leading-5 text-(--m-on-variant)" title="Obras en la biblioteca">
                 {entries.length}
@@ -276,14 +271,15 @@ export function LibraryView({ active, mediaType, downloadedOnly, onManageCategor
           </>
         )}
         {/* The bottom bar has no Novedades; on desktop it is in the rail. */}
-        {isMobile && query === null && <BarButton icon={Bell} label="Novedades" onClick={openUpdates} />}
+        {isMobile && query === null && <BarButton icon={IconUpdatesOutlined} label="Novedades" onClick={openUpdates} />}
         {query === null ? (
           <BarButton icon={Search} label="Buscar" onClick={() => setQuery('')} />
         ) : (
           query && <BarButton icon={X} label="Borrar búsqueda" onClick={() => setQuery('')} />
         )}
         <BarButton icon={ListFilter} label="Filtrar, ordenar y vista" active={filtering} onClick={() => setSheetOpen(true)} />
-        {query === null && (
+        {/* On phones it is in the menu: with it the title did not fit. */}
+        {!isMobile && query === null && (
           <BarButton icon={RotateCw} label="Actualizar biblioteca" spin={refresh.running} disabled={refresh.running || noSources} onClick={update} />
         )}
         <BarButton icon={EllipsisVertical} label="Más opciones" onClick={(e) => setOverflow(anchorBelow(e))} />
@@ -317,7 +313,7 @@ export function LibraryView({ active, mediaType, downloadedOnly, onManageCategor
             </M3Button>
           </KaomojiEmpty>
         ) : loading ? (
-          <div aria-label="Cargando biblioteca" className={cn(gridClass, 'p-1 md:p-2')} style={gridStyle}>
+          <div aria-label="Cargando biblioteca" className="grid p-1 md:p-2" style={{ gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))` }}>
             {Array.from({ length: 12 }, (_, i) => (
               <div key={i} className="p-1">
                 <div className="aspect-[2/3] animate-pulse rounded-[4px] bg-(--m-container)" />
@@ -366,21 +362,30 @@ export function LibraryView({ active, mediaType, downloadedOnly, onManageCategor
             )}
           </KaomojiEmpty>
         ) : (
-          <div
-            className={prefs.displayMode === 'list' ? 'py-1 pb-20' : cn(gridClass, 'p-1 pb-20 md:p-2 md:pb-20')}
-            style={prefs.displayMode === 'list' ? undefined : gridStyle}
-          >
-            {visible.map((e) => (
-              <LibraryItem
-                key={e.mediaId}
-                entry={e}
-                display={prefs.displayMode}
-                unread={prefs.showUnreadBadge ? (unreadOf.get(e.mediaId) ?? 0) : 0}
-                downloaded={prefs.showDownloadBadge ? (downloadedOf.get(e.mediaId) ?? 0) : 0}
-                onOpen={open}
-                onPress={press}
-              />
-            ))}
+          <div className={prefs.displayMode === 'list' ? 'py-1 pb-20' : 'p-1 pb-20 md:p-2 md:pb-20'}>
+            <VirtualList
+              label={`${TITLES[type]}: ${showTabs && tab !== ALL_TAB ? tab : 'todos'}`}
+              count={visible.length}
+              columns={columns}
+              estimate={prefs.displayMode === 'list' ? 56 : (width / columns) * 1.5}
+              layoutKey={prefs.displayMode}
+              resetKey={`${type}|${tab}|${wanted}`}
+              arrowKeys
+              keyOf={(i) => visible[i].mediaId}
+              renderItem={(i) => {
+                const e = visible[i];
+                return (
+                  <LibraryItem
+                    entry={e}
+                    display={prefs.displayMode}
+                    unread={prefs.showUnreadBadge ? (unreadOf.get(e.mediaId) ?? 0) : 0}
+                    downloaded={prefs.showDownloadBadge ? (downloadedOf.get(e.mediaId) ?? 0) : 0}
+                    onOpen={open}
+                    onPress={press}
+                  />
+                );
+              }}
+            />
           </div>
         )}
       </div>
@@ -535,7 +540,7 @@ const LibraryItem = memo(function LibraryItem({
 
 type SheetTab = 'filter' | 'sort' | 'display';
 
-const SORTS: Array<{ key: SortKey; label: string; natural: 'asc' | 'desc' }> = [
+const SORTS: Array<{ key: LibrarySortKey; label: string; natural: 'asc' | 'desc' }> = [
   { key: 'title', label: 'Alfabéticamente', natural: 'asc' },
   { key: 'recent', label: 'Actividad reciente', natural: 'desc' },
   { key: 'unread', label: 'Cantidad sin leer o sin ver', natural: 'desc' },
@@ -548,7 +553,7 @@ const DISPLAYS: Array<{ value: LibraryDisplayMode; label: string; icon: LucideIc
   { value: 'list', label: 'Lista', icon: LayoutList },
 ];
 
-function DisplaySheet({ sortKey, lockDownloaded, onClose }: { sortKey: SortKey; lockDownloaded: boolean; onClose: () => void }) {
+function DisplaySheet({ sortKey, lockDownloaded, onClose }: { sortKey: LibrarySortKey; lockDownloaded: boolean; onClose: () => void }) {
   const { isMobile } = useApp();
   const [tab, setTab] = useState<SheetTab>('filter');
   const [prefs, setPrefs] = usePreferences();
@@ -558,7 +563,7 @@ function DisplaySheet({ sortKey, lockDownloaded, onClose }: { sortKey: SortKey; 
   const columns = prefs[columnsKey];
 
   const setFilter = (patch: Partial<LibraryFilters>) => filterStore.set({ ...filters, ...patch });
-  const chooseSort = (key: SortKey) => {
+  const chooseSort = (key: LibrarySortKey) => {
     if (key === sortKey) {
       sortStore.set({ ...sort, reversed: !sort.reversed });
       return;

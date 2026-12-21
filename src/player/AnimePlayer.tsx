@@ -24,11 +24,13 @@ import {
 } from 'lucide-react';
 import type { NativePlayerCapabilities, NativePlayRequest, NativePlayResult, ProgressEntry, VideoSource } from '@shared/types';
 import { useApp, useImmersive, type PlaybackSession } from '@/context/AppContext';
-import { api, errorMessage } from '@/lib/api';
+import { api, errorMessage, sourceContext } from '@/lib/api';
+import { hostOf, log, type LogContext } from '@/lib/diagnostics';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { isTypingTarget, useStoredState } from '@/lib/hooks';
 import { looksLikeHls } from '@/lib/proxy';
 import { cn } from '@/lib/cn';
+import { LEAVE_BUTTON, usePlayerFocus } from './playerFocus';
 import { formatNumber, formatTime } from '@/lib/format';
 import { useSystemBars } from '@/lib/systemBars';
 import { getPreferences, nativePlayerOptions, pickSubtitleTrack, PLAYER_SPEEDS, usePreferences, type Preferences } from '@/lib/preferences';
@@ -141,6 +143,23 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
   const completedRef = useRef(false);
   const hideTimer = useRef<number | undefined>(undefined);
 
+  const videoFailed = (event: string, message: string, context?: LogContext, err?: unknown) =>
+    log.error(
+      'player',
+      event,
+      message,
+      {
+        ...sourceContext(servedBy),
+        'media.id': media.id,
+        'media.title': media.title,
+        'item.name': episode?.name,
+        'item.url': episode?.url,
+        ...(source && { 'url.full': source.url, 'url.host': hostOf(source.url) }),
+        ...context,
+      },
+      err,
+    );
+
   /* ───── Progress for the episode drawer ───── */
   useEffect(() => {
     api()
@@ -150,27 +169,33 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
   }, [media.id]);
 
   /* ───── Persist progress (`api()` keeps nothing in incognito) ───── */
+  const entryOf = useCallback(
+    (ep: PlaybackSession['items'][number]) => ({
+      mediaId: media.id,
+      sourceId: media.sourceId,
+      type: 'anime' as const,
+      mediaTitle: media.title,
+      mediaUrl: media.url,
+      thumbnailUrl: media.thumbnailUrl,
+      headers: media.headers,
+      itemUrl: ep.url,
+      itemName: ep.name,
+      itemNumber: ep.number,
+    }),
+    [media],
+  );
   const saveProgress = useCallback(
     (ep: PlaybackSession['items'][number], position: number, total: number, completed: boolean) =>
       api()
         .saveProgress({
-          mediaId: media.id,
-          sourceId: media.sourceId,
-          type: 'anime',
-          mediaTitle: media.title,
-          mediaUrl: media.url,
-          thumbnailUrl: media.thumbnailUrl,
-          headers: media.headers,
-          itemUrl: ep.url,
-          itemName: ep.name,
-          itemNumber: ep.number,
+          ...entryOf(ep),
           position: Math.floor(position),
           total: Math.floor(total),
           completed,
         })
         .then((entry) => setProgressMap((m) => new Map(m).set(entry.itemUrl, entry)))
         .catch(() => undefined),
-    [media],
+    [entryOf],
   );
 
   const saveNow = useCallback(() => {
@@ -206,7 +231,10 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
         if (!alive) return;
         setSources(list);
         setSrcIdx(pickPreferredSource(list, getPreferences()));
-        if (!list.length) setListError('La fuente no devolvió servidores de video para este episodio.');
+        if (!list.length) {
+          setListError('La fuente no devolvió servidores de video para este episodio.');
+          videoFailed('player.no_servers', 'La fuente no devolvió servidores de vídeo', { 'url.full': undefined, 'url.host': undefined });
+        }
       })
       .catch((err) => alive && setListError(errorMessage(err)))
       .finally(() => alive && setListLoading(false));
@@ -241,6 +269,7 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
           seeker.hold();
           hls.recoverMediaError();
         } else {
+          videoFailed('player.stream_failed', `HLS: ${data.details}`, { 'http.status_code': data.response?.code, step: data.type }, data.error);
           setPlayError(`HLS: ${data.details}${data.response?.code ? ` (HTTP ${data.response.code})` : ''}`);
           setBuffering(false);
         }
@@ -282,7 +311,8 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
           const url = URL.createObjectURL(new Blob([text], { type: 'text/vtt' }));
           created.push(url);
           return url;
-        } catch {
+        } catch (err) {
+          videoFailed('player.subtitles_failed', 'No se cargaron unos subtítulos', { 'url.full': s.url, 'url.host': hostOf(s.url) }, err);
           return proxied;
         }
       }),
@@ -361,6 +391,7 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
       headers: viaProxy(video.url) ? undefined : video.headers,
       startPositionSec: startAt > 0 ? startAt : undefined,
       subtitles: video.subtitles?.map((t) => ({ ...t, url: nativeUrl(t.url) })),
+      ifPageDies: getPreferences().incognitoMode ? undefined : { entry: entryOf(ep), watchedPercent: getPreferences().playerMarkWatchedPercent },
     };
     let result: NativePlayResult;
     try {
@@ -373,7 +404,7 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
 
     if (!result.ok) {
       if (!mounted.current) return;
-      console.warn('[player] native playback failed:', result.error);
+      videoFailed('player.native_failed', 'El reproductor nativo no pudo abrir el vídeo', { op: result.backend || nativeName }, result.error);
       toast(`No se pudo usar ${nativeName}. Sigues en el reproductor integrado.`);
       pendingSeek.current = result.positionSec || startAt;
       setEngine('webview');
@@ -452,6 +483,8 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
     close();
     return true;
   });
+  const rootRef = useRef<HTMLDivElement>(null);
+  const focusProps = usePlayerFocus(rootRef, sheet !== null);
   // On desktop the list sits beside the video instead of over it.
   useBackHandler(drawer && isMobile, BACK_PRIORITY.MODAL, () => {
     setDrawer(false);
@@ -647,6 +680,9 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
         case 'S':
           skipIntro();
           break;
+        case 'Tab':
+          // Shows the controls, which are out of reach while hidden.
+          break;
         case 'Escape':
           if (drawer) setDrawer(false);
           else if (document.fullscreenElement) exitFullscreen();
@@ -708,6 +744,7 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
     if (!v?.error || !source) return;
     if (looksLikeHls(source.url, source.isHls) && Hls.isSupported()) return; // handled by hls.js
     const codes: Record<number, string> = { 1: 'Reproducción abortada', 2: 'Error de red', 3: 'Error de decodificación', 4: 'Formato no soportado' };
+    videoFailed('player.stream_failed', codes[v.error.code] ?? 'Error de video', { step: `code ${v.error.code}` }, v.error.message || undefined);
     setPlayError(`${codes[v.error.code] ?? 'Error de video'}${v.error.message ? ` — ${v.error.message}` : ''}`);
     setBuffering(false);
   };
@@ -741,13 +778,16 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
 
   return (
     <div
+      ref={rootRef}
+      tabIndex={-1}
+      {...focusProps}
       onMouseMove={isMobile ? undefined : poke}
       onPointerUp={() => {
         const a = document.activeElement;
         if (a instanceof HTMLButtonElement) a.blur();
       }}
       className={cn(
-        'k-media k-over-video fixed inset-0 z-50 flex animate-fade-in overflow-hidden bg-black select-none',
+        'k-media k-over-video fixed inset-0 z-50 flex animate-fade-in overflow-hidden bg-black outline-none select-none',
         `k-subs-${prefs.playerSubtitleSize}`,
         prefs.subtitleBold && 'k-subs-bold',
       )}
@@ -954,7 +994,7 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
             !showControls && '-translate-y-4 opacity-0',
           )}
         >
-          <M3IconButton icon={IconArrowBack} label="Volver (Esc)" onClick={close} className="text-md-on-surface!" />
+          <M3IconButton icon={IconArrowBack} label="Cerrar reproductor (Esc)" {...LEAVE_BUTTON} onClick={close} className="text-md-on-surface!" />
           <div className="flex min-w-0 flex-1 flex-col px-1">
             <span className="truncate text-title-medium">{media.title}</span>
             <span className="flex min-w-0 items-center gap-1.5 text-body-small text-md-on-surface-variant">

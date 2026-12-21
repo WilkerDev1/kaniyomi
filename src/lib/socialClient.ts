@@ -13,7 +13,7 @@
  * `offline` / `unauthorized` flags so the UI can degrade gracefully.
  */
 import { useSyncExternalStore } from 'react';
-import type { ExternalRepoConfig, LibraryEntry, MediaType, ProgressEntry } from '@shared/types';
+import type { ExternalRepoConfig, LibraryEntry, MediaType, ProgressEntry, ProgressPage } from '@shared/types';
 import type {
   ActivityEvent,
   AuthSession,
@@ -29,6 +29,11 @@ import type {
   WatchPartyState,
 } from '@shared/social-types';
 import { rawApi } from './api';
+import { hostOf, log, type LogContext } from './diagnostics';
+import type { MigrationRecord } from './migrationRecords';
+import { isDeviceOffline } from './sourceHealth';
+import { writeStored } from './storage';
+import { renameSyncAccount } from './syncResolver';
 
 /** Production Kaniyomi Sync server (HTTPS, public). */
 export const DEFAULT_SYNC_SERVER_URL = 'https://kaniyomi.ishiroart.com';
@@ -57,15 +62,6 @@ function readJson<T>(key: string): T | null {
     return raw ? (JSON.parse(raw) as T) : null;
   } catch {
     return null;
-  }
-}
-
-function writeJson(key: string, value: unknown): void {
-  try {
-    if (value === null || value === undefined) localStorage.removeItem(key);
-    else localStorage.setItem(key, JSON.stringify(value));
-  } catch {
-    /* storage blocked — keep in memory only */
   }
 }
 
@@ -141,18 +137,28 @@ interface SocialState {
   syncMeta: SyncMeta;
 }
 
-function isSession(v: unknown): v is AuthSession {
+const isText = (v: unknown): v is string => typeof v === 'string' && v !== '';
+/** The page of a captive portal, or any other answer with a 200, is not a user. */
+const isUser = (v: unknown): v is UserProfile => {
+  const u = v as UserProfile | null | undefined;
+  return Boolean(u && typeof u === 'object' && isText(u.id) && isText(u.username));
+};
+const isSession = (v: unknown): v is AuthSession => {
   const s = v as AuthSession | null;
-  return Boolean(s && typeof s.token === 'string' && s.token && s.user && typeof s.user.id === 'string');
-}
+  return Boolean(s && typeof s === 'object' && isText(s.token) && isUser(s.user));
+};
+
+/** A session that an older version stored without its user (see `healSession`). */
+let nameless: { serverUrl: string; token: string } | null = null;
 
 let state: SocialState = (() => {
   const stored = readJson<AuthSession>(SESSION_KEY);
   const session = isSession(stored) ? { ...stored, serverUrl: normalizeServerUrl(stored.serverUrl) } : null;
+  if (!session && isText(stored?.token) && isText(stored?.serverUrl)) nameless = { serverUrl: normalizeServerUrl(stored.serverUrl), token: stored.token };
   let storedServer = readJson<string>(SERVER_KEY);
   // Migration: logged-out installs that only ever had the old LAN default move to production.
-  if (!session && storedServer && normalizeServerUrl(storedServer) === LAN_SYNC_SERVER_URL) storedServer = null;
-  const serverUrl = normalizeServerUrl(session?.serverUrl ?? storedServer ?? DEFAULT_SYNC_SERVER_URL);
+  if (!session && !nameless && storedServer && normalizeServerUrl(storedServer) === LAN_SYNC_SERVER_URL) storedServer = null;
+  const serverUrl = normalizeServerUrl(session?.serverUrl ?? nameless?.serverUrl ?? storedServer ?? DEFAULT_SYNC_SERVER_URL);
   return { session, serverUrl, syncMeta: readJson<SyncMeta>(SYNC_META_KEY) ?? {} };
 })();
 
@@ -160,9 +166,12 @@ const listeners = new Set<() => void>();
 
 function setState(patch: Partial<SocialState>): void {
   state = { ...state, ...patch };
-  if ('session' in patch) writeJson(SESSION_KEY, state.session);
-  if ('serverUrl' in patch) writeJson(SERVER_KEY, state.serverUrl);
-  if ('syncMeta' in patch) writeJson(SYNC_META_KEY, state.syncMeta);
+  if ('session' in patch) {
+    nameless = null;
+    writeStored(SESSION_KEY, state.session);
+  }
+  if ('serverUrl' in patch) writeStored(SERVER_KEY, state.serverUrl);
+  if ('syncMeta' in patch) writeStored(SYNC_META_KEY, state.syncMeta);
   listeners.forEach((l) => l());
 }
 
@@ -198,8 +207,38 @@ export function logout(): void {
   setState({ session: null });
 }
 
-function updateSessionUser(user: UserProfile): void {
-  if (state.session) setState({ session: { ...state.session, user } });
+const NOT_THE_SERVER = 'La respuesta no es del servidor de Kaniyomi. Si la red pide iniciar sesión en una página, hazlo y vuelve a intentarlo.';
+/** `asked`: the session that asked. If another one was opened meanwhile, the answer says nothing about it. */
+function updateSessionUser(user: UserProfile, asked: AuthSession | null): UserProfile {
+  if (!isUser(user) || (asked && user.id !== asked.user.id)) throw new SocialApiError(NOT_THE_SERVER, { offline: true });
+  if (state.session && state.session.token === asked?.token) setState({ session: { ...state.session, user } });
+  return user;
+}
+
+/**
+ * Whose sync it is, read once when it starts: every request and every write of a round is for this account, even if
+ * another one signs in meanwhile.
+ */
+export interface SyncPeer {
+  /** `<server>|<user>` */
+  account: string;
+  serverUrl: string;
+  token: string;
+}
+export function syncPeer(): SyncPeer | null {
+  const s = state.session;
+  return s && { account: `${s.serverUrl}|${s.user.id}`, serverUrl: s.serverUrl, token: s.token };
+}
+export class AccountChangedError extends Error {
+  constructor() {
+    super('La sesión cambió durante la sincronización.');
+    this.name = 'AccountChangedError';
+  }
+}
+export const isSignedInAs = (peer: SyncPeer): boolean => syncPeer()?.account === peer.account;
+/** Stops what was being done for an account that is no longer the one signed in. */
+export function mustBeSignedInAs(peer: SyncPeer): void {
+  if (!isSignedInAs(peer)) throw new AccountChangedError();
 }
 
 /** React hook: live social state (session, server URL, last sync). */
@@ -212,16 +251,26 @@ export function useSocial(): SocialState {
 export class SocialApiError extends Error {
   readonly status?: number;
   readonly offline: boolean;
+  /** Offline because it took too long, not because nobody was there. */
+  readonly timedOut: boolean;
   readonly body?: unknown;
-  constructor(message: string, opts: { status?: number; offline?: boolean; body?: unknown } = {}) {
-    super(message);
+  /** Size of the request's body, in characters: an upload may be too large for the server or the connection. */
+  readonly sentChars?: number;
+  constructor(message: string, opts: { status?: number; offline?: boolean; timedOut?: boolean; body?: unknown; sentChars?: number; cause?: unknown } = {}) {
+    super(message, opts.cause === undefined ? undefined : { cause: opts.cause });
     this.name = 'SocialApiError';
     this.status = opts.status;
     this.offline = Boolean(opts.offline);
+    this.timedOut = Boolean(opts.timedOut);
     this.body = opts.body;
+    this.sentChars = opts.sentChars;
   }
   get unauthorized(): boolean {
     return this.status === 401;
+  }
+  /** The server no longer syncs with this version of the app. Everything else goes on. */
+  get outdated(): boolean {
+    return this.status === 426;
   }
 }
 
@@ -243,11 +292,76 @@ interface RequestOptions {
 
 function extractError(body: unknown): string | undefined {
   if (!body) return undefined;
-  if (typeof body === 'string') return body.slice(0, 240);
+  // The error page of a proxy says nothing to the user: its status does.
+  if (typeof body === 'string') return /^\s*</.test(body) ? undefined : body.slice(0, 240);
   const b = body as Record<string, unknown>;
   if (typeof b.error === 'string') return b.error;
   if (typeof b.message === 'string') return b.message;
   return undefined;
+}
+
+/* What a failed request leaves in the log: route, host, status, time and size. Never the body of the
+ * request or of the answer, nor who it is about: ids and user names in the path are replaced. */
+
+const ROUTE_WORDS = new Set(
+  'api auth login register me change-password health profile users friends request accept activity groups join recommendations watch-party shared extensions media sync snapshot push'.split(' '),
+);
+const routeOf = (path: string) =>
+  path
+    .split(/[?#]/)[0]
+    .split('/')
+    .map((part) => (!part || ROUTE_WORDS.has(part) ? part : ':id'))
+    .join('/');
+
+/** While nobody answers, the same request fails again and again: one entry until something works. */
+const unreachable = new Set<string>();
+
+function requestLogger(base: string, path: string, method: string, sentChars: number | undefined) {
+  const startedAt = Date.now();
+  const route = routeOf(path);
+  const area = route.startsWith('/api/sync/') ? 'sync' : 'network';
+  const context = (extra?: LogContext): LogContext => ({
+    op: `${method} ${route}`,
+    'http.method': method,
+    'url.host': hostOf(base),
+    duration_ms: Date.now() - startedAt,
+    ...(sentChars !== undefined && { stats: { sentChars } }),
+    ...extra,
+  });
+  return {
+    offline(error: SocialApiError, timedOut: boolean): void {
+      const known = `${base}|${route}`;
+      const level = unreachable.has(known) ? 'info' : 'error';
+      unreachable.add(known);
+      log[level](area, 'server.unreachable', `${method} ${route}: ${timedOut ? 'sin respuesta a tiempo' : 'sin conexión con el servidor'}`, context({ reason: timedOut ? 'timeout' : 'connection' }), error);
+    },
+    refused(status: number, statusText: string): void {
+      unreachable.clear();
+      const what = `${method} ${route}: HTTP ${status}${statusText ? ` ${statusText}` : ''}`;
+      // An expired session, a wrong password or an app to update are answers, not faults.
+      log[status === 401 || status === 426 ? 'warn' : 'error'](area, 'server.request_failed', what, context({ 'http.status_code': status }), what);
+    },
+    unreadable(reason: 'body' | 'json', receivedChars: number, error: unknown): void {
+      log.warn(
+        area,
+        'server.bad_answer',
+        `${method} ${route}: ${reason === 'body' ? 'la respuesta se cortó' : 'la respuesta no es JSON'}`,
+        context({ reason, stats: { ...(sentChars !== undefined && { sentChars }), receivedChars } }),
+        error,
+      );
+    },
+    answered: () => unreachable.clear(),
+  };
+}
+
+/** Nobody answered, for the user. The technical part is in the log (`diary.offline`). */
+export function noAnswer(base: string, timedOut: boolean, offline = isDeviceOffline()): string {
+  if (offline) return 'Sin conexión a internet. Revisa el wifi o los datos móviles.';
+  if (timedOut) return 'El servidor no respondió a tiempo. Revisa tu conexión o inténtalo más tarde.';
+  // Whoever chose the server can do something about it.
+  return base === DEFAULT_SYNC_SERVER_URL
+    ? 'No se pudo conectar con el servidor. Revisa tu conexión o inténtalo más tarde.'
+    : `No se pudo conectar con ${base.replace(/^https?:\/\//, '')}. Revisa que la dirección sea correcta y que el servidor esté encendido.`;
 }
 
 async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
@@ -260,47 +374,54 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
     headers.Authorization = `Bearer ${token}`;
   }
 
+  const method = opts.method ?? 'GET';
+  const payload = opts.body !== undefined ? JSON.stringify(opts.body) : undefined;
+  const diary = requestLogger(base, path, method, payload?.length);
   const ctrl = new AbortController();
-  const timer = window.setTimeout(() => ctrl.abort(), opts.timeoutMs ?? REQUEST_TIMEOUT_MS);
+  const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs ?? REQUEST_TIMEOUT_MS);
   let res: Response;
   try {
     res = await fetch(`${base}${path}`, {
-      method: opts.method ?? 'GET',
+      method,
       headers,
-      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      body: payload,
       signal: ctrl.signal,
     });
   } catch (err) {
     const aborted = (err as { name?: string })?.name === 'AbortError';
-    throw new SocialApiError(
-      aborted
-        ? `${base} no respondió a tiempo. Comprueba tu conexión (o que naski esté encendido si usas el servidor LAN).`
-        : `No se pudo conectar con ${base}. Comprueba que kaniyomi-sync está en marcha y que la URL es correcta.`,
-      { offline: true },
-    );
+    const error = new SocialApiError(noAnswer(base, aborted), { offline: true, timedOut: aborted, sentChars: payload?.length, cause: err });
+    diary.offline(error, aborted);
+    throw error;
   } finally {
-    window.clearTimeout(timer);
+    clearTimeout(timer);
   }
 
-  const text = await res.text().catch(() => '');
+  const text = await res.text().catch((err: unknown) => {
+    diary.unreadable('body', 0, err);
+    return '';
+  });
   let body: unknown;
   if (text) {
     try {
       body = JSON.parse(text);
     } catch {
       body = text;
+      // A captive portal or a proxy answered instead of the server. The parser's message quotes the body.
+      if (res.ok) diary.unreadable('json', text.length, 'La respuesta no es JSON');
     }
   }
   if (!res.ok) {
+    diary.refused(res.status, res.statusText);
     const msg =
       extractError(body) ??
       (res.status === 401
         ? 'Sesión caducada o credenciales inválidas.'
         : res.status === 404
-          ? `Endpoint ${path} no disponible en este servidor (¿versión antigua de kaniyomi-sync?).`
+          ? `Endpoint ${path.split('?')[0]} no disponible en este servidor (¿versión antigua de kaniyomi-sync?).`
           : res.statusText || `HTTP ${res.status}`);
-    throw new SocialApiError(msg, { status: res.status, body });
+    throw new SocialApiError(msg, { status: res.status, body, sentChars: payload?.length });
   }
+  diary.answered();
   return body as T;
 }
 
@@ -322,14 +443,18 @@ export async function checkServerHealth(
       serverUrl,
       timeoutMs: 6000,
     });
-    return { ok: res?.ok !== false, version: res?.version, service: res?.service };
+    if (!res || typeof res !== 'object' || res.ok !== true) return { ok: false, error: NOT_THE_SERVER };
+    return { ok: true, version: res?.version, service: res?.service };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
 }
 
 function startSession(serverUrl: string, res: { token: string; user: UserProfile }): AuthSession {
-  if (!res?.token || !res.user) throw new SocialApiError('Respuesta de autenticación inesperada del servidor.');
+  if (!isText(res?.token) || !isUser(res.user)) {
+    log.error('network', 'server.bad_session', 'El servidor aceptó la cuenta, pero su respuesta no trae una sesión', { 'url.host': hostOf(serverUrl), reason: isText(res?.token) ? 'user' : 'session' });
+    throw new SocialApiError(NOT_THE_SERVER);
+  }
   const session: AuthSession = { serverUrl: normalizeServerUrl(serverUrl), token: res.token, user: res.user };
   setState({ session, serverUrl: session.serverUrl });
   return session;
@@ -362,14 +487,35 @@ export async function register(input: RegisterInput, serverUrl = getServerUrl())
 
 /** Refreshes the cached profile; logs out on 401. */
 export async function fetchMe(): Promise<UserProfile> {
+  const asked = state.session;
   try {
-    const user = await request<UserProfile>('/api/auth/me');
-    updateSessionUser(user);
-    return user;
+    return updateSessionUser(await request<UserProfile>('/api/auth/me'), asked);
   } catch (err) {
-    if (err instanceof SocialApiError && err.unauthorized) logout();
+    if (err instanceof SocialApiError && err.unauthorized && state.session?.token === asked?.token) logout();
     throw err;
   }
+}
+
+/**
+ * Asks again who the session of an older version belongs to, if it was stored without its user: its token is still
+ * good. Until the server answers it waits, and nobody is signed in. Never throws.
+ */
+export async function healSession(): Promise<void> {
+  const mine = nameless;
+  if (!mine) return;
+  try {
+    const user = await request<UserProfile>('/api/auth/me', mine);
+    if (nameless !== mine || !isUser(user)) return;
+    // What was removed or migrated meanwhile was written down under nobody.
+    renameSyncAccount(`${mine.serverUrl}|undefined`, `${mine.serverUrl}|${user.id}`);
+    setState({ session: { ...mine, user }, serverUrl: mine.serverUrl });
+  } catch (err) {
+    if (err instanceof SocialApiError && err.unauthorized && nameless === mine) logout();
+  }
+}
+if (nameless && typeof window !== 'undefined') {
+  const again = () => void healSession().then(() => nameless && setTimeout(again, 60_000));
+  setTimeout(again, 0);
 }
 
 export interface ProfilePatch {
@@ -384,14 +530,14 @@ export interface ProfilePatch {
 }
 
 export async function updateProfile(patch: ProfilePatch): Promise<UserProfile> {
-  const user = await request<UserProfile>('/api/profile', { method: 'PATCH', body: patch });
-  updateSessionUser(user);
-  return user;
+  const asked = state.session;
+  return updateSessionUser(await request<UserProfile>('/api/profile', { method: 'PATCH', body: patch }), asked);
 }
 
 /** `POST /api/auth/change-password` — the session token stays valid. */
 export async function changePassword(currentPassword: string, newPassword: string): Promise<void> {
-  await request<unknown>('/api/auth/change-password', { method: 'POST', body: { currentPassword, newPassword } });
+  const res = await request<{ ok?: boolean } | null>('/api/auth/change-password', { method: 'POST', body: { currentPassword, newPassword } });
+  if (res?.ok !== true) throw new SocialApiError(NOT_THE_SERVER);
 }
 
 /** Full public profile of a friend / club member (respects their privacy switches). */
@@ -498,8 +644,10 @@ export interface SyncSnapshot {
   library: LibraryEntry[];
   progress: ProgressEntry[];
   externalRepos: ExternalRepoConfig[];
-  deletedMediaIds?: Array<{ mediaId: string; deletedAt: number }>;
+  deletedMediaIds?: Array<{ mediaId: string; deletedAt: number; removedAt?: number }>;
   deletedRepoIds?: Array<{ id: string; deletedAt: number }>;
+  /** Absent in servers that keep none. */
+  migrations?: MigrationRecord[];
   serverTime?: number;
 }
 
@@ -507,39 +655,88 @@ export function getDeviceId(): string {
   let id = readJson<string>(DEVICE_KEY);
   if (!id) {
     id = `desktop-${Math.random().toString(36).slice(2, 10)}`;
-    writeJson(DEVICE_KEY, id);
+    writeStored(DEVICE_KEY, id);
   }
   return id;
 }
 
 const progressKey = (p: Pick<ProgressEntry, 'mediaId' | 'itemUrl'>) => `${p.mediaId}|${p.itemUrl}`;
 
-/** Gathers everything worth syncing from the local bridge. */
-export async function collectLocalSyncData(): Promise<Pick<SyncSnapshot, 'library' | 'progress' | 'externalRepos'>> {
+type Unread = 'history' | 'repositories' | 'progress';
+type OnUnread = (what: Unread, err: unknown, mediaId?: string) => void;
+
+/**
+ * Every progress row, page by page, so a huge history neither blocks the screen nor is cut at the
+ * 1,000 titles of `getHistory`. A damaged row only loses its title («progress»); when a page cannot
+ * be read at all («history»), the titles of the library are still asked for one by one.
+ */
+async function readAllProgress(library: readonly LibraryEntry[], onError?: OnUnread): Promise<ProgressEntry[]> {
   const bridge = rawApi();
-  const [library, history, externalRepos] = await Promise.all([
-    bridge.getLibrary(),
-    bridge.getHistory(1000).catch(() => [] as ProgressEntry[]),
-    bridge.listExternalRepos().catch(() => [] as ExternalRepoConfig[]),
-  ]);
-  // getHistory returns only the latest entry per title → expand per media.
-  const mediaIds = new Set<string>([...library.map((l) => l.mediaId), ...history.map((h) => h.mediaId)]);
-  const progress = new Map<string, ProgressEntry>();
-  const ids = [...mediaIds];
-  for (let i = 0; i < ids.length; i += 8) {
-    const chunk = await Promise.all(ids.slice(i, i + 8).map((id) => bridge.getProgressForMedia(id).catch(() => [])));
-    chunk.flat().forEach((p) => progress.set(progressKey(p), p));
+  const rows = new Map<string, ProgressEntry>();
+  const add = (list: readonly ProgressEntry[]) => list.forEach((p) => rows.set(progressKey(p), p));
+  const damaged = new Set<string>();
+  try {
+    let after: number | null = 0;
+    while (after !== null) {
+      const page: ProgressPage = await bridge.getProgressPage(after);
+      add(page.entries);
+      for (const { mediaId, error } of page.unreadable) {
+        if (!damaged.has(mediaId)) onError?.('progress', new Error(error), mediaId);
+        damaged.add(mediaId);
+      }
+      after = page.next;
+    }
+  } catch (err) {
+    onError?.('history', err);
+    const ids = library.map((l) => l.mediaId);
+    for (let i = 0; i < ids.length; i += 8) {
+      const chunk = await Promise.all(
+        ids.slice(i, i + 8).map((id) =>
+          bridge.getProgressForMedia(id).catch((e: unknown): ProgressEntry[] => {
+            onError?.('progress', e, id);
+            return [];
+          }),
+        ),
+      );
+      chunk.forEach(add);
+    }
   }
-  history.forEach((h) => {
-    const k = progressKey(h);
-    if (!progress.has(k)) progress.set(k, h);
-  });
-  return { library, progress: [...progress.values()], externalRepos };
+  return [...rows.values()];
 }
 
-export const fetchSnapshot = () => request<SyncSnapshot>('/api/sync/snapshot', { timeoutMs: 30_000 });
-export const pushSnapshot = (payload: Partial<SyncSnapshot> & { deviceId?: string }) =>
-  request<unknown>('/api/sync/push', { method: 'POST', body: payload, timeoutMs: 30_000 });
+/** Gathers everything worth syncing from the local bridge. `onError` hears of what could not be read. */
+export async function collectLocalSyncData(
+  onError?: OnUnread,
+): Promise<Pick<SyncSnapshot, 'library' | 'progress' | 'externalRepos'>> {
+  const bridge = rawApi();
+  const [library, externalRepos] = await Promise.all([
+    bridge.getLibrary(),
+    bridge.listExternalRepos().catch((err: unknown): ExternalRepoConfig[] => {
+      onError?.('repositories', err);
+      return [];
+    }),
+  ]);
+  return { library, progress: await readAllProgress(library, onError), externalRepos };
+}
+
+/**
+ * How this app syncs, told in every request so the server can ask to update one that is too old. In the
+ * address and not in a header: the servers before it only allow the headers they know.
+ * 1 (says nothing): up to v0.4.2. 2: migration records and uploads in pieces.
+ */
+export const SYNC_PROTOCOL = 2;
+const syncPath = (path: string) => `/api/sync/${path}?protocol=${SYNC_PROTOCOL}`;
+/** A cut answer, or the page of a captive portal, must not pass for an empty cloud. */
+const whole = <T extends object>(answer: T | string | undefined, valid: (answer: T) => boolean): T => {
+  if (answer && typeof answer === 'object' && valid(answer)) return answer;
+  throw new SocialApiError('La respuesta del servidor llegó incompleta. Inténtalo de nuevo.');
+};
+
+export const fetchSnapshot = async ({ serverUrl, token }: SyncPeer): Promise<SyncSnapshot> =>
+  whole(await request<SyncSnapshot>(syncPath('snapshot'), { serverUrl, token, timeoutMs: 60_000 }), (s) => Array.isArray(s.library) && Array.isArray(s.progress));
+/** `reply=stats`: without it (and in older servers) the answer is everything the account has. */
+export const pushSnapshot = async ({ serverUrl, token }: SyncPeer, payload: Partial<SyncSnapshot> & { deviceId?: string }): Promise<void> =>
+  void whole(await request<object>(`${syncPath('push')}&reply=stats`, { serverUrl, token, method: 'POST', body: payload, timeoutMs: 60_000 }), () => true);
 
 /* ───────────────────────── avatars ───────────────────────── */
 

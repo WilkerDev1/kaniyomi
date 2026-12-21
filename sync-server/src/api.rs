@@ -3,8 +3,9 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{middleware, Extension, Json, Router};
@@ -15,7 +16,7 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::aniyomi_proxy::{self, AniyomiProxy};
 use crate::auth::{require_session, require_user, AuthMode, AuthUser, Authenticator};
-use crate::db::{Db, ImportMode};
+use crate::db::{Db, ImportMode, JsonBody};
 use crate::error::HttpError;
 use crate::mirror::Mirror;
 use crate::models::*;
@@ -25,6 +26,11 @@ use crate::suwayomi_proxy::{self, SuwayomiProxy};
 
 pub const SERVICE: &str = "kaniyomi-sync";
 
+/// Version of the sync requests: `?protocol=` in the address, 1 when it is missing. It is not a header because
+/// the servers before this one only let the app send three of them.
+/// 1: up to Kaniyomi 0.4.2. 2: migration records, uploads in pieces, true removal dates.
+pub const SYNC_PROTOCOL: u64 = 2;
+
 #[derive(Clone)]
 pub struct AppState {
     pub db: Arc<Db>,
@@ -32,6 +38,8 @@ pub struct AppState {
     pub started: Instant,
     /// Server invite code required to register every account after the first.
     pub invite_code: Arc<str>,
+    /// Sync requests of an older protocol are refused (426); 0 accepts all. Everything else keeps working.
+    pub min_sync_protocol: u64,
 }
 
 pub struct RouterOptions {
@@ -61,10 +69,15 @@ pub fn router(state: AppState, opts: RouterOptions) -> Router {
     let authn = Arc::new(Authenticator { mode: (*opts.auth).clone(), db: state.db.clone() });
     let auth_layer = middleware::from_fn_with_state(authn.clone(), require_user);
 
-    let protected = Router::new()
+    // The last layer runs first: an old app is refused before its session and its body are read.
+    let sync = Router::new()
         .route("/api/sync/snapshot", get(snapshot))
         .route("/api/sync/push", post(push))
         .route("/api/sync/changes", get(changes))
+        .route_layer(auth_layer.clone())
+        .route_layer(middleware::from_fn_with_state(state.min_sync_protocol, require_protocol));
+
+    let protected = Router::new()
         .route("/api/backup/export", get(backup_export))
         .route("/api/backup/import", post(backup_import))
         .route("/api/mirror/refresh", post(mirror_refresh))
@@ -91,6 +104,7 @@ pub fn router(state: AppState, opts: RouterOptions) -> Router {
 
     Router::new()
         .merge(public)
+        .merge(sync)
         .merge(protected)
         .merge(mirror)
         .fallback(|| async { (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "not found" }))) })
@@ -100,6 +114,28 @@ pub fn router(state: AppState, opts: RouterOptions) -> Router {
         .layer(DefaultBodyLimit::max(opts.max_body_bytes))
         .layer(CompressionLayer::new())
         .layer(cors_layer())
+}
+
+#[derive(Debug, Deserialize)]
+struct ProtocolQuery {
+    protocol: Option<String>,
+}
+
+async fn require_protocol(State(min): State<u64>, Query(q): Query<ProtocolQuery>, request: Request, next: Next) -> Response {
+    let protocol = q.protocol.and_then(|p| p.parse().ok()).unwrap_or(1);
+    if protocol >= min {
+        return next.run(request).await;
+    }
+    tracing::info!(protocol, min, "sync refused: the app has to be updated");
+    let body = json!({
+        "ok": false,
+        // Kaniyomi 0.4.2 shows it as it is.
+        "error": "Actualiza Kaniyomi para seguir sincronizando",
+        "code": "client_outdated",
+        "protocol": protocol,
+        "minProtocol": min,
+    });
+    (StatusCode::UPGRADE_REQUIRED, Json(body)).into_response()
 }
 
 /// `HttpError` → its status + `{ ok: false, error }`; anything else → 500
@@ -135,7 +171,7 @@ async fn root() -> Json<serde_json::Value> {
         "endpoints": {
             "health": "GET /api/health",
             "snapshot": "GET /api/sync/snapshot",
-            "push": "POST /api/sync/push",
+            "push": "POST /api/sync/push[?reply=stats]",
             "changes": "GET /api/sync/changes?since=<unix_ms>",
             "backupExport": "GET /api/backup/export",
             "backupImport": "POST /api/backup/import?mode=merge|replace",
@@ -165,34 +201,66 @@ async fn health(State(s): State<AppState>) -> Json<serde_json::Value> {
         "service": SERVICE,
         "version": env!("CARGO_PKG_VERSION"),
         "uptimeSecs": s.started.elapsed().as_secs(),
+        "syncProtocol": { "current": SYNC_PROTOCOL, "min": s.min_sync_protocol },
     }))
 }
 
-async fn snapshot(State(s): State<AppState>, Extension(u): Extension<AuthUser>) -> ApiResult<Json<Snapshot>> {
+/// Whether the answer can go compressed. Every browser accepts it.
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    headers.get_all(header::ACCEPT_ENCODING).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).any(|v| {
+        let mut parts = v.split(';').map(str::trim);
+        parts.next().is_some_and(|name| name.eq_ignore_ascii_case("gzip")) && !parts.any(|q| matches!(q, "q=0" | "q=0.0"))
+    })
+}
+
+impl IntoResponse for JsonBody {
+    fn into_response(self) -> Response {
+        let mut resp = self.bytes.into_response();
+        let h = resp.headers_mut();
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        h.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+        if self.gzip {
+            h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        }
+        resp
+    }
+}
+
+async fn snapshot(State(s): State<AppState>, Extension(u): Extension<AuthUser>, headers: HeaderMap) -> ApiResult<JsonBody> {
     let db = s.db.clone();
-    Ok(Json(blocking(move || db.snapshot(&u.id)).await?))
+    let gzip = accepts_gzip(&headers);
+    blocking(move || db.snapshot_json(&u.id, gzip)).await
+}
+
+#[derive(Debug, Deserialize)]
+struct PushQuery {
+    reply: Option<String>,
 }
 
 async fn push(
     State(s): State<AppState>,
     Extension(u): Extension<AuthUser>,
+    Query(q): Query<PushQuery>,
+    headers: HeaderMap,
     Json(payload): Json<SyncPush>,
-) -> ApiResult<Json<PushResult>> {
+) -> ApiResult<JsonBody> {
     let db = s.db.clone();
     let device = payload.device_id.clone().unwrap_or_else(|| "-".into());
     let user = u.id.clone();
-    let result = blocking(move || db.push(&u.id, &payload)).await?;
-    let st = &result.stats;
+    let brief = q.reply.as_deref() == Some("stats");
+    let gzip = accepts_gzip(&headers);
+    let (st, reply) = blocking(move || db.push(&u.id, &payload, brief, gzip)).await?;
     tracing::info!(
         user = %user,
         device = %device,
         library = ?(st.library.inserted, st.library.updated, st.library.deleted, st.library.stale),
         progress = ?(st.progress.inserted, st.progress.updated, st.progress.stale),
         repos = ?(st.external_repos.inserted, st.external_repos.updated, st.external_repos.deleted),
+        migrations = ?(st.migrations.inserted, st.migrations.stale),
         conflicts = st.conflicts,
         "sync push merged (inserted, updated, deleted, stale)"
     );
-    Ok(Json(result))
+    Ok(reply)
 }
 
 #[derive(Debug, Deserialize)]
@@ -204,10 +272,12 @@ async fn changes(
     State(s): State<AppState>,
     Extension(u): Extension<AuthUser>,
     Query(q): Query<ChangesQuery>,
-) -> ApiResult<Json<Changes>> {
+    headers: HeaderMap,
+) -> ApiResult<JsonBody> {
     let db = s.db.clone();
     let since = q.since.unwrap_or(0);
-    Ok(Json(blocking(move || db.changes_since(&u.id, since)).await?))
+    let gzip = accepts_gzip(&headers);
+    blocking(move || db.changes_json(&u.id, since, gzip)).await
 }
 
 async fn backup_export(State(s): State<AppState>, Extension(u): Extension<AuthUser>) -> ApiResult<Response> {
@@ -309,6 +379,10 @@ pub mod tests {
     }
 
     pub fn app_with_auth(dir: &std::path::Path, aniyomi: Option<AniyomiProxy>, auth: AuthMode) -> Router {
+        app_with_protocol(dir, aniyomi, auth, 0)
+    }
+
+    fn app_with_protocol(dir: &std::path::Path, aniyomi: Option<AniyomiProxy>, auth: AuthMode, min_sync_protocol: u64) -> Router {
         let mirror = Mirror::new(MirrorConfig {
             enabled: false,
             root: dir.join("mirror"),
@@ -323,6 +397,7 @@ pub mod tests {
             mirror: Arc::new(mirror),
             started: Instant::now(),
             invite_code: INVITE.into(),
+            min_sync_protocol,
         };
         router(
             state,
@@ -408,8 +483,16 @@ pub mod tests {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(body["ok"], true);
         assert_eq!(body["service"], "kaniyomi-sync");
-        assert_eq!(body["version"], "0.1.0");
+        assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
         assert!(body["uptimeSecs"].is_u64());
+    }
+
+    /// Each version builds its own image: with a tag left behind, a build would take the name of the one to go back to.
+    #[test]
+    fn the_image_has_the_tag_of_this_version() {
+        let compose = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docker-compose.yml")).unwrap();
+        let image = format!("image: kaniyomi-sync:${{KANIYOMI_SYNC_TAG:-{}}}", env!("CARGO_PKG_VERSION"));
+        assert!(compose.contains(&image), "docker-compose.yml must have `{image}`");
     }
 
     #[tokio::test]
@@ -528,5 +611,92 @@ pub mod tests {
         assert_eq!(st, StatusCode::BAD_REQUEST);
         let (st, _, _) = call(&b, "POST", "/api/backup/import", true, Some(json!({ "format": "tachiyomi-proto" }))).await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+
+    /// Turned on, only the sync of the old apps stops, before anything is read or written.
+    #[tokio::test]
+    async fn an_old_app_is_asked_to_update_and_only_its_sync_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app_with_protocol(dir.path(), None, AuthMode::Token(TOKEN.into()), SYNC_PROTOCOL);
+        let push = json!({ "library": [serde_json::to_value(lib("a", "x", 100)).unwrap()] });
+        for (method, uri, body) in [
+            ("GET", "/api/sync/snapshot", None),
+            ("GET", "/api/sync/snapshot?protocol=1", None),
+            ("GET", "/api/sync/snapshot?protocol=x", None),
+            ("GET", "/api/sync/changes?since=0", None),
+            ("POST", "/api/sync/push", Some(push.clone())),
+            // Not even read: a session or a body that are wrong would answer something else.
+            ("POST", "/api/sync/push", Some(json!("no es una subida"))),
+        ] {
+            for auth in [true, false] {
+                let (st, answer, _) = call(&app, method, uri, auth, body.clone()).await;
+                assert_eq!(st, StatusCode::UPGRADE_REQUIRED, "{method} {uri}");
+                assert_eq!((answer["ok"].as_bool(), answer["code"].as_str()), (Some(false), Some("client_outdated")));
+                assert_eq!(answer["error"], "Actualiza Kaniyomi para seguir sincronizando");
+            }
+        }
+        // The new app goes on, and finds nothing of what was refused.
+        let (st, body, _) = call(&app, "GET", "/api/sync/snapshot?protocol=2", true, None).await;
+        assert_eq!((st, body["library"].as_array().unwrap().len()), (StatusCode::OK, 0));
+        assert_eq!(call(&app, "POST", "/api/sync/push?protocol=2&reply=stats", true, Some(push)).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "GET", "/api/sync/snapshot?protocol=2", false, None).await.0, StatusCode::UNAUTHORIZED);
+        // Everything else answers the old one as always.
+        for uri in ["/api/health", "/api/auth/me", "/api/friends", "/api/activity", "/api/groups", "/api/mirror/status", "/api/backup/export"] {
+            let (st, body, _) = call(&app, "GET", uri, true, None).await;
+            assert_ne!(st, StatusCode::UPGRADE_REQUIRED, "{uri}");
+            assert!(st.is_success() || uri == "/api/auth/me" || st == StatusCode::FORBIDDEN, "{uri}: {st} {body}");
+        }
+        let account = json!({ "username": "alice", "password": "una clave larga", "displayName": "Alice" });
+        let (st, _, _) = call(&app, "POST", "/api/auth/register", false, Some(account.clone())).await;
+        assert!(st.is_success(), "{st}");
+        assert!(call(&app, "POST", "/api/auth/login", false, Some(account)).await.0.is_success());
+        let (_, body, _) = call(&app, "GET", "/api/health", false, None).await;
+        assert_eq!(body["syncProtocol"], json!({ "current": 2, "min": 2 }));
+    }
+
+    #[tokio::test]
+    async fn migration_records_and_short_replies_over_http() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path());
+        // The minimum is off by default: apps from before the protocol are served, and are told nothing new that breaks them.
+        let (st, body, _) = call(&app, "GET", "/api/sync/snapshot", true, None).await;
+        assert_eq!((st, &body["migrations"]), (StatusCode::OK, &json!([])));
+        let record = json!({ "id": "m", "from": "a::/1", "to": "b::/1", "at": 5 });
+        let push = json!({
+            "library": [serde_json::to_value(lib("b::/1", "x", 100)).unwrap()],
+            "deletedMediaIds": [{ "mediaId": "a::/1", "deletedAt": 9, "removedAt": 5 }],
+            "migrations": [record, { "id": "damaged" }],
+            "quietMediaIds": ["b::/1"],
+        });
+        let (st, body, _) = call(&app, "POST", "/api/sync/push?protocol=2&reply=stats", true, Some(push.clone())).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!((&body["stats"]["migrations"]["inserted"], &body["stats"]["migrations"]["stale"]), (&json!(1), &json!(1)));
+        assert!(body.get("library").is_none() && body.get("migrations").is_none() && body["serverTime"].is_i64());
+        let (_, body, _) = call(&app, "POST", "/api/sync/push", true, Some(push)).await;
+        assert_eq!(body["migrations"], json!([record]));
+        assert_eq!(body["deletedMediaIds"], json!([{ "mediaId": "a::/1", "deletedAt": 9, "removedAt": 5 }]));
+        assert_eq!(call(&app, "POST", "/api/sync/push", true, Some(json!({ "migrations": "x" }))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_goes_compressed_only_to_who_asks() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path());
+        let push = json!({ "library": [serde_json::to_value(lib("a", "x", 100)).unwrap()] });
+        assert_eq!(call(&app, "POST", "/api/sync/push", true, Some(push)).await.0, StatusCode::OK);
+        for (accept, gzip) in [("gzip, deflate, br", true), ("br;q=1, GZIP;q=0.5", true), ("gzip;q=0", false), ("identity", false)] {
+            let req = Request::builder()
+                .uri("/api/sync/snapshot")
+                .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                .header(header::ACCEPT_ENCODING, accept)
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.headers().get(header::CONTENT_ENCODING).is_some(), gzip, "{accept}");
+            assert_eq!(resp.headers()[header::CONTENT_TYPE], "application/json");
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let text = if gzip { std::io::read_to_string(flate2::read::GzDecoder::new(&bytes[..])).unwrap() } else { String::from_utf8(bytes.to_vec()).unwrap() };
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&text).unwrap()["library"][0]["mediaId"], "a", "{accept}");
+        }
     }
 }

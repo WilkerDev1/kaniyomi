@@ -1,17 +1,5 @@
-import { StrictMode } from 'react';
-import { createRoot } from 'react-dom/client';
-import App from './App';
-import { startSettingsRuntime } from './views/settings/runtime';
 import './index.css';
+import { journal } from './lib/journal';
 
-const root = document.getElementById('root');
-if (!root) throw new Error('Kaniyomi: #root no encontrado');
-
-// Before the first render: theme, PIN lock, clear-cache-on-launch and automatic backups.
-startSettingsRuntime();
-
-createRoot(root).render(
-  <StrictMode>
-    <App />
-  </StrictMode>,
-);
+// First of all, what the webview lost when the app was last closed: the rest reads its storage as it loads.
+void (journal?.restore() ?? Promise.resolve(0)).then(() => import('./start'));

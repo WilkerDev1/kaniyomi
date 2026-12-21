@@ -5,6 +5,7 @@ import type { SharedExtension, SocialGroup } from '@shared/social-types';
 import { useApp } from '@/context/AppContext';
 import { api, errorMessage } from '@/lib/api';
 import { cn } from '@/lib/cn';
+import { fold, matchesFolded } from '@/lib/text';
 import { hostOf, langLabel } from '@/lib/format';
 import { useAsync } from '@/lib/hooks';
 import { shareExtension, type ShareExtensionInput } from '@/lib/socialClient';
@@ -393,10 +394,10 @@ function PackagePicker({ onPick }: Picker) {
   }, []);
 
   const found = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = fold(query.trim());
     const seen = new Set<string>();
     return (catalog.data ?? [])
-      .filter((c) => (!q || c.name.toLowerCase().includes(q) || c.pkg.toLowerCase().includes(q)) && !seen.has(c.pkg) && seen.add(c.pkg))
+      .filter((c) => matchesFolded(q, c.name, c.pkg) && !seen.has(c.pkg) && seen.add(c.pkg))
       .slice(0, 60);
   }, [catalog.data, query]);
 
