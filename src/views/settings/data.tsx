@@ -1,11 +1,11 @@
 /** «Datos y almacenamiento»: location, backups, storage usage and export. */
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { ChevronDown, CircleAlert, CircleCheck, Download, History, Trash2, TriangleAlert } from 'lucide-react';
+import { ChevronDown, ChevronRight, CircleAlert, CircleCheck, Download, History, Trash2, TriangleAlert } from 'lucide-react';
 import type { BackupRestoreSummary, StorageStats } from '@shared/types';
 import { api, errorMessage } from '@/lib/api';
 import { exportBackup, restoreBackupFile } from '@/lib/backup';
 import { log } from '@/lib/diagnostics';
-import { loadBackupSourceNames } from '@/lib/migration';
+import { loadBackupSourceNames, useBackupSourceNames } from '@/lib/migration';
 import { formatCount, formatRelative } from '@/lib/format';
 import { formatBytes } from '@/views/DownloadsView';
 import { BACKUPS_EVENT, createBackup, dateStamp, deleteStoredBackup, downloadBlob, downloadText, listStoredBackups, restoreTachibk, type StoredBackup } from './backups';
@@ -187,6 +187,9 @@ export function SkippedNote({ result, ctx }: { result: Skipped; ctx: SettingsCtx
   const { skippedTitles, skippedItems, skipped } = result;
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
+  const names = useBackupSourceNames();
+  /** `backup:<id>` says nothing to a reader. */
+  const sourceLabel = (source: string) => (source.startsWith('backup:') ? names[source] || 'Fuente sin instalar' : source);
   const rest = skippedTitles + skippedItems - skipped.length;
   const run = async () => {
     setBusy(true);
@@ -194,6 +197,16 @@ export function SkippedNote({ result, ctx }: { result: Skipped; ctx: SettingsCtx
     setMessage(await exportLogs({ extensions: ctx.app.extensions, settings: ctx.settings }).catch((e: unknown) => `No se pudieron exportar: ${errorMessage(e)}`));
     setBusy(false);
   };
+  const exporter = (
+    <>
+      <TextButton busy={busy} className="-ml-4 min-h-12 self-start" onClick={() => void run()}>
+        Exportar registros
+      </TextButton>
+      <p role="status" className="text-[13px] leading-[18px] break-words">
+        {message ?? EXPORT_CONTENTS}
+      </p>
+    </>
+  );
   return (
     <section className="mt-3 flex flex-col rounded-xl bg-[color-mix(in_srgb,var(--md-on-surface)_7%,transparent)] px-4 py-3">
       {skippedTitles > 0 && <p className="text-[var(--md-on-surface)]">{plural(skippedTitles, 'título no se pudo restaurar', 'títulos no se pudieron restaurar')}</p>}
@@ -214,19 +227,15 @@ export function SkippedNote({ result, ctx }: { result: Skipped; ctx: SettingsCtx
             {skipped.map((e, i) => (
               <li key={i} className="flex flex-col break-words">
                 <span className="text-[var(--md-on-surface)]">{e.title}</span>
-                <span className="text-[13px] leading-[18px]">{[e.source, e.reason].filter(Boolean).join(' · ')}</span>
+                <span className="text-[13px] leading-[18px]">{[sourceLabel(e.source), e.reason].filter(Boolean).join(' · ')}</span>
               </li>
             ))}
             {rest > 0 && <li className="text-[13px]">Y {formatCount(rest)} más</li>}
           </ul>
+          {exporter}
         </details>
       )}
-      <TextButton busy={busy} className="-ml-4 min-h-12 self-start" onClick={() => void run()}>
-        Exportar registros
-      </TextButton>
-      <p role="status" className="text-[13px] leading-[18px] break-words">
-        {message ?? EXPORT_CONTENTS}
-      </p>
+      {skipped.length === 0 && exporter}
     </section>
   );
 }
@@ -238,6 +247,9 @@ function ResultDialog({ result, ctx, onClose }: { result: RestoreResult; ctx: Se
   };
   const skipped = result.skippedTitles + result.skippedItems > 0;
   const incomplete = skipped || result.partial;
+  // Rows of zero only add noise, unless nothing at all came in.
+  const counted = result.rows.filter(([, value]) => value !== '0');
+  const rows = counted.length ? counted : result.rows;
   return (
     <Dialog
       icon={incomplete ? CircleAlert : CircleCheck}
@@ -246,14 +258,13 @@ function ResultDialog({ result, ctx, onClose }: { result: RestoreResult; ctx: Se
       actions={
         <>
           <TextButton onClick={onClose}>Cerrar</TextButton>
-          {result.migrate && <TextButton onClick={() => goTo('browse')}>Ir a Explorar</TextButton>}
-          <TextButton onClick={() => goTo('library')}>Ver biblioteca</TextButton>
+          <TextButton filled onClick={() => goTo('library')}>Ver biblioteca</TextButton>
         </>
       }
     >
       <p className="pb-3 text-center break-all">{result.file}</p>
       <dl className="flex flex-col divide-y divide-[var(--md-outline-variant)]">
-        {result.rows.map(([label, value]) => (
+        {rows.map(([label, value]) => (
           <div key={label} className="flex items-baseline justify-between gap-4 py-2.5">
             <dt>{label}</dt>
             <dd className="text-[16px] font-medium text-[var(--md-on-surface)] tabular-nums">{value}</dd>
@@ -262,9 +273,17 @@ function ResultDialog({ result, ctx, onClose }: { result: RestoreResult; ctx: Se
       </dl>
       {skipped && <SkippedNote result={result} ctx={ctx} />}
       {result.migrate && (
-        <p className="mt-3 rounded-xl bg-[var(--md-secondary-container)] px-4 py-3 text-[13px] leading-[19px] text-[var(--md-on-secondary-container)]">
-          Si falta la fuente de alguna obra, instala su extensión o cámbiala de fuente en <strong className="font-medium">Explorar → Migrar</strong>.
-        </p>
+        <button
+          type="button"
+          onClick={() => goTo('browse')}
+          className="mt-3 flex min-h-12 w-full items-center gap-3 rounded-xl bg-[var(--md-secondary-container)] px-4 py-3 text-left text-[14px] leading-[20px] text-[var(--md-on-secondary-container)] transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--md-primary)] active:opacity-80"
+        >
+          <span className="min-w-0 flex-1">
+            <span className="block font-medium">¿Falta la fuente de alguna obra?</span>
+            <span className="block text-[13px] leading-[19px]">Instala su extensión o cambia de fuente en Explorar</span>
+          </span>
+          <ChevronRight size={20} aria-hidden className="shrink-0" />
+        </button>
       )}
       {result.warnings.length > 0 && (
         <details className="mt-3">
