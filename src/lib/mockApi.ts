@@ -842,6 +842,9 @@ export function createMockApi(): KaniyomiApi {
         message: 'Vista previa web: la descarga es simulada, no se instaló nada.',
       };
     },
+    // The browser's own storage is enough here.
+    journalWrite: async () => undefined,
+    journalRead: async () => [],
     logDiagnostics: diagnostics.logDiagnostics,
     getDiagnosticsStatus: diagnostics.getDiagnosticsStatus,
     setDiagnosticsConfig: diagnostics.setDiagnosticsConfig,

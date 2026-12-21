@@ -609,6 +609,13 @@ export interface DiagnosticsExportInput {
   sync?: { auto: boolean; library: boolean; history: boolean; lastSyncAt: number | null };
 }
 
+/** A write to localStorage: `value` null for a removed key; `stamp` always grows. */
+export interface JournalEntry {
+  key: string;
+  value: string | null;
+  stamp: number;
+}
+
 export interface KaniyomiApi {
   // App & environment
   getAppInfo(): Promise<{
@@ -763,6 +770,11 @@ export interface KaniyomiApi {
     expectedSha256?: string;
     signature?: string;
   }): Promise<UpdateInstallResult>;
+
+  // Durable copy of localStorage, which the webview writes to disk late (`src/lib/storage.ts`)
+  journalWrite(entries: JournalEntry[]): Promise<void>;
+  /** What was written after `after`, oldest first. */
+  journalRead(after: number): Promise<JournalEntry[]>;
 
   // Diagnostic logs: entries from the renderer, settings and the export (Ajustes → Avanzado)
   /** `flush`: written to disk before it resolves (the app goes to the background). */

@@ -178,6 +178,8 @@
     downloadAndInstallUpdate: function (input) { return invoke('download_and_install_update', { input: input || {} }); },
 
     // Diagnostic logs (Ajustes → Avanzado); the export comes back as an ArrayBuffer
+    journalWrite: function (entries) { return invoke('journal_write', { entries: entries || [] }); },
+    journalRead: function (after) { return invoke('journal_read', { after: after || 0 }); },
     logDiagnostics: function (entries, flush) { return invoke('log_diagnostics', { entries: entries || [], flush: !!flush }); },
     getDiagnosticsStatus: function () { return invoke('get_diagnostics_status'); },
     setDiagnosticsConfig: function (patch) { return invoke('set_diagnostics_config', { patch: patch || {} }); },

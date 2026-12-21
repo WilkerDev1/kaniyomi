@@ -21,6 +21,7 @@ import { api, errorMessage } from '@/lib/api';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { cn } from '@/lib/cn';
 import { getPreferences, setPreferences, subscribePreferences } from '@/lib/preferences';
+import { writeRaw } from '@/lib/storage';
 import { IconUpdatesOutlined } from '@/components/m3';
 import { CrabMark } from '@/components/ui';
 import { CategoriesView } from './CategoriesView';
@@ -72,11 +73,7 @@ export function setMoreFlag(flag: keyof MoreFlags, value: boolean): void {
     setPreferences({ incognitoMode: value });
     return;
   }
-  try {
-    localStorage.setItem(DOWNLOADED_ONLY_KEY, String(value));
-  } catch {
-    /* storage blocked — keep in memory */
-  }
+  writeRaw(DOWNLOADED_ONLY_KEY, String(value)); // if it does not fit, it stays in memory
   update({ downloadedOnly: value });
 }
 

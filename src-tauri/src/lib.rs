@@ -23,6 +23,7 @@ pub mod ext_host;
 #[path = "ext_host_android.rs"]
 mod ext_host_android;
 pub mod host_guard;
+pub mod journal;
 pub mod models;
 pub mod native_sources;
 pub mod player;
@@ -1190,6 +1191,16 @@ async fn delete_progress_if_unchanged(
     updated_at: i64,
 ) -> CmdResult<bool> {
     state.db.delete_progress_if_unchanged(&media_id, &item_url, updated_at)
+}
+
+#[tauri::command]
+async fn journal_write(state: tauri::State<'_, AppState>, entries: Vec<journal::JournalEntry>) -> CmdResult<()> {
+    state.db.journal_write(&entries)
+}
+
+#[tauri::command]
+async fn journal_read(state: tauri::State<'_, AppState>, after: i64) -> CmdResult<Vec<journal::JournalEntry>> {
+    state.db.journal_read(after)
 }
 
 #[tauri::command]
@@ -2438,6 +2449,8 @@ pub fn run() {
             set_library_category,
             delete_history_entry,
             delete_progress_if_unchanged,
+            journal_write,
+            journal_read,
             clear_history,
             list_categories,
             create_category,

@@ -30,7 +30,7 @@ import { sortItemsAsc } from '@/lib/format';
 import { getPreferences, usePreference } from '@/lib/preferences';
 import { animeBridgeTokenFor, suwayomiTokenFor, useSocial } from '@/lib/socialClient';
 import { isDeviceOffline, MANUAL_PING_GAP_MS, sourceHealth } from '@/lib/sourceHealth';
-import { failingStorageKeys, onStorageFailure } from '@/lib/storage';
+import { failingStorageKeys, onStorageFailure, writeRaw } from '@/lib/storage';
 import type { SettingsSection } from '@/views/settings/model';
 import { customSuwayomiToken, onSyncApplied, setSyncWatching } from '@/views/settings/sync';
 
@@ -605,11 +605,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const dismissUpdateModal = useCallback(() => setUpdateModalOpen(false), []);
   const skipUpdateVersion = useCallback(
     (version: string) => {
-      try {
-        localStorage.setItem(SKIPPED_UPDATE_KEY, version);
-      } catch {
-        /* storage blocked */
-      }
+      writeRaw(SKIPPED_UPDATE_KEY, version);
       setUpdateModalOpen(false);
       toast(`No volveremos a avisarte de la v${version}`);
     },

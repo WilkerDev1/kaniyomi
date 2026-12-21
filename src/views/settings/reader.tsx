@@ -1,4 +1,5 @@
 import { READER_BACKGROUNDS, READER_BUFFERS } from '@/lib/preferences';
+import { writeRaw } from '@/lib/storage';
 import { choice, group, numberChoice, toggle, type ScreenDef } from './model';
 
 const READER_PREFIXES = ['kaniyomi:reader.mode.', 'kaniyomi:reader.dir.'];
@@ -6,7 +7,7 @@ const READER_PREFIXES = ['kaniyomi:reader.mode.', 'kaniyomi:reader.dir.'];
 /** Forgets the mode and direction each title remembers. */
 function resetPerSeries(): number {
   const keys = Object.keys(localStorage).filter((k) => READER_PREFIXES.some((p) => k.startsWith(p)));
-  keys.forEach((k) => localStorage.removeItem(k));
+  keys.forEach((k) => writeRaw(k, null));
   return keys.length;
 }
 

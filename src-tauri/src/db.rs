@@ -1,7 +1,7 @@
 //! Kaniyomi persistence layer — 100% Rust SQLite via `rusqlite` (bundled SQLite, so it builds
 //! self-contained on Linux and Windows). Uses WAL journaling and a single guarded connection.
 //!
-//! Tables: `library`, `progress`, `external_repos`, `settings`, `extension_state`.
+//! Tables: `library`, `progress`, `external_repos`, `settings`, `extension_state`, `storage_journal`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -129,13 +129,21 @@ CREATE TABLE IF NOT EXISTS extension_state (
   enabled    INTEGER NOT NULL DEFAULT 1,
   updated_at INTEGER NOT NULL
 );
+
+-- Durable copy of the renderer's localStorage: see journal.rs.
+CREATE TABLE IF NOT EXISTS storage_journal (
+  key   TEXT PRIMARY KEY,
+  value TEXT,
+  stamp INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_journal_stamp ON storage_journal(stamp);
 "#;
 
 /// The library row of the same title, used as a header fallback for progress rows saved
 /// before `progress.headers` existed.
 const LIBRARY_DATA_OF_P: &str = "(SELECT l.data FROM library l WHERE l.media_id = p.media_id) AS library_data";
 
-type DbResult<T> = Result<T, String>;
+pub(crate) type DbResult<T> = Result<T, String>;
 
 /// Headers stored as a bare JSON object (`progress.headers`).
 fn headers_from_json(text: Option<String>) -> Option<SourceHeaders> {
@@ -273,7 +281,7 @@ impl Database {
         })
     }
 
-    fn with<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> DbResult<T> {
+    pub(crate) fn with<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> DbResult<T> {
         let guard = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         f(&guard).map_err(sql_err)
     }

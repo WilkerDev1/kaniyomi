@@ -1,9 +1,11 @@
 /**
  * Writes to `localStorage` that may not fit: with a huge library the 5 MB quota does run out. A
  * failed write never throws; it leaves an entry in the log (one per key until it works again) and
- * tells whoever listens, so that a sync does not end «ok» and the user knows.
+ * tells whoever listens, so that a sync does not end «ok» and the user knows. A good one also goes to
+ * the core's database (`journal.ts`), because the webview takes a while to reach the disk.
  */
 import { areaOfTag, log } from './diagnostics';
+import { journal } from './journal';
 
 type FailureListener = (key: string, error: unknown) => void;
 
@@ -59,6 +61,7 @@ export function writeRaw(key: string, raw: string | null): boolean {
     if (raw === null) localStorage.removeItem(key);
     else localStorage.setItem(key, raw);
     failing.delete(key);
+    journal?.note(key, raw);
     return true;
   } catch (error) {
     failed(key, raw?.length ?? 0, error);
