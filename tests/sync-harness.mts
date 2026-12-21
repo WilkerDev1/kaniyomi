@@ -5,7 +5,8 @@
  */
 import assert from 'node:assert/strict';
 import Module from 'node:module';
-import type { ChapterOrEpisode, LibraryEntry, MediaItem, ProgressEntry } from '../shared/types.ts';
+import type { BackupRestoreSummary, ChapterOrEpisode, InstalledSource, LibraryEntry, MediaItem, ProgressEntry } from '../shared/types.ts';
+import { copyTime, joinProgress } from '../src/lib/joinProgress.ts';
 
 /* ───────────── just enough browser to load the sync screen ───────────── */
 
@@ -27,6 +28,11 @@ const element = (): Any => ({ style: { setProperty: noop }, dataset: {}, classLi
 g.localStorage = new Storage();
 g.window = Object.assign(g, { addEventListener: noop, removeEventListener: noop, matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }) });
 g.document = { documentElement: element(), body: element(), head: element(), createElement: element, addEventListener: noop, querySelector: () => null, getElementById: () => null, hidden: false };
+g.FileReader = class {
+  result = '';
+  onload?: () => void;
+  readAsDataURL = (blob: Blob) => void blob.arrayBuffer().then((b) => ((this.result = `data:;base64,${Buffer.from(b).toString('base64')}`), this.onload?.()));
+};
 (Module as Any)._extensions['.svg'] = (Module as Any)._extensions['.css'] = (m: Any) => void (m.exports = '');
 
 /* ───────────── clock ───────────── */
@@ -60,6 +66,8 @@ class Database {
   requests = 0;
   /** Rows that cannot be read. */
   damaged = new Set<string>();
+  /** Runs before each write: to fail, to sync in the middle… */
+  beforeWrite: (row: { mediaId: string }) => void | Promise<void> = noop;
   key = (p: { mediaId: string; itemUrl: string }) => `${p.mediaId}|${p.itemUrl}`;
   upsert(out: ProgressEntry, force: boolean, keepCompleted: boolean) {
     const here = this.progress.get(this.key(out));
@@ -67,6 +75,15 @@ class Database {
     this.progress.set(this.key(out), { ...out, completed: out.completed || (keepCompleted && Boolean(here?.completed)) });
     const lib = this.library.get(out.mediaId);
     if (lib) lib.lastUpdatedAt = Math.max(lib.lastUpdatedAt, out.updatedAt);
+  }
+  /** A row of a copy joins the one that is here (`JOIN_PROGRESS`). */
+  join(copy: ProgressEntry): ProgressEntry {
+    const here = this.progress.get(this.key(copy));
+    const out = here ? { ...copy, ...here, ...joinProgress(here, copy) } : copy;
+    this.progress.set(this.key(copy), out);
+    const lib = this.library.get(out.mediaId);
+    if (lib) lib.lastUpdatedAt = Math.max(lib.lastUpdatedAt, out.updatedAt);
+    return out;
   }
   rowOf(e: Any, updatedAt: number): ProgressEntry {
     const { mediaId, sourceId, type, mediaTitle, mediaUrl, thumbnailUrl, itemUrl, itemName, itemNumber, position, total, completed, headers } = e;
@@ -88,10 +105,12 @@ class Database {
     },
     getDetails: async () => null,
     getLibrary: async () => [...this.library.values()].map((e) => ({ ...e })),
-    addToLibrary: async (item: MediaItem, category = 'Default', addedAt?: number) => {
+    addToLibrary: async (item: MediaItem, category = 'Default', addedAt?: number, lastUpdatedAt?: number) => {
+      await this.beforeWrite({ mediaId: item.id });
       const at = Date.now();
+      const past = (date?: number) => (date && date > 0 && date <= at ? date : at);
       const old = this.library.get(item.id);
-      const entry = { mediaId: item.id, sourceId: item.sourceId, type: item.type, url: item.url, title: item.title, category, addedAt: old?.addedAt ?? (addedAt && addedAt > 0 && addedAt <= at ? addedAt : at), lastUpdatedAt: at } as LibraryEntry;
+      const entry = { mediaId: item.id, sourceId: item.sourceId, type: item.type, url: item.url, title: item.title, category, addedAt: old?.addedAt ?? past(addedAt), lastUpdatedAt: old ? at : past(lastUpdatedAt) } as LibraryEntry;
       this.library.set(item.id, entry);
       return { ...entry };
     },
@@ -109,6 +128,10 @@ class Database {
     },
     getProgressForMedia: async (id: string) => [...this.progress.values()].filter((p) => p.mediaId === id).map((p) => ({ ...p })),
     saveProgress: async (e: Any) => {
+      if (e.merge) {
+        await this.beforeWrite(e);
+        return { ...this.join(this.rowOf(e, copyTime(e.updatedAt))) };
+      }
       const at = e.updatedAt > 0 ? e.updatedAt : undefined;
       const row = this.rowOf(e, at ?? Date.now());
       this.upsert(row, Boolean(e.reset), at === undefined && !e.reset);
@@ -124,6 +147,22 @@ class Database {
       const written = !here || (!here.completed && here.updatedAt <= guard.notAfter && guard.sourceUpdatedAt !== undefined && (row.completed || here.updatedAt < guard.sourceUpdatedAt));
       if (written) this.upsert(row, true, false);
       return { written, entry: { ...(this.progress.get(this.key(row)) as ProgressEntry) } };
+    },
+    /** All or nothing, as the core: `backup:<id>` titles go to the extension of this device with that source. */
+    restoreBackup: async ({ dataBase64, installedSources = [] }: { dataBase64: string; installedSources?: InstalledSource[] }): Promise<BackupRestoreSummary> => {
+      const copy = JSON.parse(Buffer.from(dataBase64, 'base64').toString()) as { library: LibraryEntry[]; progress: ProgressEntry[] };
+      const libraryWasEmpty = this.library.size === 0;
+      const here = <T extends { mediaId: string; sourceId: string }>(row: T): T => {
+        const source = installedSources.find((s) => row.sourceId === `backup:${s.id}`)?.sourceId;
+        return source ? { ...row, sourceId: source, mediaId: source + row.mediaId.slice(row.sourceId.length) } : { ...row };
+      };
+      const [library, progress] = [copy.library.map(here), copy.progress.map(here)];
+      for (const e of library) if (!this.library.has(e.mediaId)) this.library.set(e.mediaId, e);
+      for (const p of progress) this.join(p);
+      return {
+        format: 'mihon', mangaCount: library.length, animeCount: 0, categoriesCount: 0, progressCount: progress.length, sourcesMapped: 0, warnings: [], skippedTitles: 0, skippedItems: 0, skippedChapters: 0,
+        skipped: [], skippedUnlisted: 0, reposCount: 0, restoredIds: [...new Set([...library, ...progress].map((e) => e.mediaId))], libraryWasEmpty, bookmarks: [], tracking: [],
+      };
     },
     clearHistory: async (type?: string) => {
       for (const [k, p] of this.progress) if (!type || p.type === type) this.progress.delete(k);

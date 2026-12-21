@@ -19,6 +19,7 @@ import type {
   MediaType,
   ProgressEntry,
 } from '@shared/types';
+import { joinProgress } from './joinProgress';
 import { writeRaw } from './storage';
 
 /* ───────────────────────── types ───────────────────────── */
@@ -360,8 +361,9 @@ const latestOf = (a: number | undefined, b: number | undefined) => Math.max(num(
 
 /**
  * Merges two versions of one chapter or episode, with dates already on the same clock:
- * an explicit reset discards what came before it, a finished item stays finished at its furthest
- * point, and otherwise the newest wins (the furthest one on a tie).
+ * an explicit reset discards what came before it, and the rest joins as the row of a backup does
+ * (`joinProgress`): a finished item stays finished at its furthest point, and otherwise the newest
+ * one that has a position wins (the furthest one on a tie).
  */
 export function mergeProgressEntries(a: SyncProgressEntry, b: SyncProgressEntry): SyncProgressEntry {
   const last = num(a.resetAt) !== num(b.resetAt) ? num(a.resetAt) > num(b.resetAt) : isCleared(a) || !isCleared(b);
@@ -373,21 +375,16 @@ export function mergeProgressEntries(a: SyncProgressEntry, b: SyncProgressEntry)
     // Read again since, or brought here by a migration: an empty row has nothing to add.
     if (isCleared(reset) && !isCleared(other)) return withReset(other);
   }
-  const aFirst = a.updatedAt !== b.updatedAt ? a.updatedAt > b.updatedAt : a.position >= b.position;
+  const aFirst = (a.updatedAt - b.updatedAt || a.position - b.position || a.total - b.total) >= 0;
   const [newer, older] = aFirst ? [a, b] : [b, a];
   const merged: SyncProgressEntry = {
     ...newer,
     thumbnailUrl: newer.thumbnailUrl ?? older.thumbnailUrl,
     headers: newer.headers ?? older.headers,
-    total: newer.total || older.total,
+    ...joinProgress(older, newer),
     carriedAt: latestOf(a.carriedAt, b.carriedAt),
     keptAt: latestOf(a.keptAt, b.keptAt),
   };
-  if (a.completed || b.completed) {
-    merged.completed = true;
-    merged.position = Math.max(a.position, b.position);
-    merged.total = Math.max(a.total, b.total);
-  }
   return withReset(merged);
 }
 
@@ -1453,6 +1450,7 @@ export const BASELINE_KEY = 'kaniyomi:sync.baseline';
  * Call after restoring a backup, with every title that got something back (in the library or in the history).
  * The rows keep their old dates, so without this an older deletion or «no leído» would undo the restore in
  * the next sync. What was read or removed after `at`, here or elsewhere, still wins. Works without a session.
+ * A restore that writes row by row also calls it before the first one, with the same `at`: the app may close halfway.
  */
 export function noteRestore({ at, mediaIds, libraryWasEmpty }: { at: number; mediaIds: readonly string[]; libraryWasEmpty: boolean }): void {
   // What was agreed with the server says nothing about a database that started again from an old copy.
@@ -1460,6 +1458,25 @@ export function noteRestore({ at, mediaIds, libraryWasEmpty }: { at: number; med
   const ids = groupIds(mediaIds.filter(text));
   if (ids.length) queuePendingOp({ kind: 'restored', at: num(at) || Date.now(), account: currentAccount(), ids });
 }
+
+let turn: Promise<unknown> = Promise.resolve();
+let restores = 0;
+/** One at a time: a restore, or a sync that is writing. */
+export function databaseTurn<T>(job: () => Promise<T>): Promise<T> {
+  const run = turn.then(job);
+  turn = run.catch(() => undefined);
+  return run;
+}
+/**
+ * Every restore runs in here. A sync in the middle would take its note as done with half of the titles still
+ * to be written, and an older deletion would then undo those.
+ */
+export function restoreTurn<T>(job: () => Promise<T>): Promise<T> {
+  restores++;
+  return databaseTurn(job);
+}
+/** Restores asked for since the app started: what was read before the last one is old. */
+export const restoresSoFar = (): number => restores;
 
 /** What remains of a restore after a sync that left out a half, or that could not read some titles. */
 export function restoreLeft(op: PendingOp, synced: { library: boolean; history: boolean; unread: ReadonlySet<string> }): PendingOp[] {

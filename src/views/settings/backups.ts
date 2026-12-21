@@ -11,6 +11,7 @@ import { getBookmarks } from '@/lib/bookmarks';
 import { log } from '@/lib/diagnostics';
 import { setPreferences } from '@/lib/preferences';
 import { restoreLocal } from '@/lib/restoreLocal';
+import { noteRestore, restoreTurn } from '@/lib/syncResolver';
 
 export type BackupKind = 'auto' | 'manual';
 export interface StoredBackup {
@@ -174,7 +175,14 @@ function installedSources(extensions: readonly Pick<ExtensionMeta, 'id' | 'type'
 
 /** `extensions`: those of this device, so that the titles of a copy go straight to their source. */
 export async function restoreTachibk(file: Blob, fileName: string, extensions: readonly Pick<ExtensionMeta, 'id' | 'type'>[] = []): Promise<TachibkSummary> {
-  const { bookmarks, tracking, ...summary } = await api().restoreBackup({ dataBase64: await blobToBase64(file), fileName, installedSources: installedSources(extensions) });
+  const dataBase64 = await blobToBase64(file);
+  const { bookmarks, tracking, ...summary } = await restoreTurn(async () => {
+    const at = Date.now();
+    // All or nothing: when it fails there is nothing to note.
+    const restored = await api().restoreBackup({ dataBase64, fileName, installedSources: installedSources(extensions) });
+    noteRestore({ at, mediaIds: restored.restoredIds, libraryWasEmpty: restored.libraryWasEmpty });
+    return restored;
+  });
   const local = restoreLocal(bookmarks, tracking);
   return { ...summary, bookmarks: local.bookmarks, trackers: local.trackers, warnings: [...summary.warnings, ...local.warnings] };
 }

@@ -47,6 +47,7 @@ import {
   appliedLedgerSize,
   buildSyncBaseline,
   createSyncClock,
+  databaseTurn,
   isHistoryOp,
   progressKey,
   pruneAppliedLedger,
@@ -60,6 +61,7 @@ import {
   recordAppliedProgress,
   restoreLeft,
   restoredIds,
+  restoresSoFar,
   saveAppliedLedger,
   saveTombstones,
   type AppliedLedger,
@@ -315,11 +317,22 @@ function enqueue<T>(job: () => Promise<T>): Promise<T> {
   return run;
 }
 
+type Trigger = 'manual' | 'auto';
+
+/** A backup restored while the round was reading makes it start again. */
+async function syncAll(trigger: Trigger) {
+  for (;;) {
+    const done = await syncRound(trigger);
+    if (done) return done;
+  }
+}
+
 /**
  * One round with the server, in the order of `docs/SYNC_EDGE_CASES.md` §7: read, reconcile, write
  * here, upload, confirm, ask. Any step may fail: the next round starts over with the same result.
+ * Null when a backup was restored before it wrote anything: what it had read is old.
  */
-async function syncRound(trigger: 'manual' | 'auto'): Promise<Received & { pending: number; remembered: boolean }> {
+async function syncRound(trigger: Trigger): Promise<(Received & { pending: number; remembered: boolean }) | null> {
   const account = currentAccount();
   const { library: withLibrary, history: withHistory } = state.prefs;
   if (!account) throw new Error('Inicia sesión para sincronizar.');
@@ -356,6 +369,9 @@ async function syncRound(trigger: 'manual' | 'auto'): Promise<Received & { pendi
   try {
     const damaged = new Set<string>();
     let historyCut = false;
+    // One that is being restored right now is read whole.
+    await databaseTurn(async () => undefined);
+    const restoresBefore = restoresSoFar();
     const [data, categories, extensions] = await Promise.all([
       collectLocalSyncData((what, err, mediaId) => {
         if (mediaId) damaged.add(mediaId);
@@ -434,7 +450,13 @@ async function syncRound(trigger: 'manual' | 'auto'): Promise<Received & { pendi
     logReconciled(diary, result);
 
     step = 'apply';
-    const got = await applyPlan(result.plan.local, data.progress, { ledger, dirty: appliedLedgerSize(ledger) < appliedLedgerSize(known), clockIsSlow }, diary);
+    const got = await databaseTurn(async () =>
+      restoresSoFar() === restoresBefore ? applyPlan(result.plan.local, data.progress, { ledger, dirty: appliedLedgerSize(ledger) < appliedLedgerSize(known), clockIsSlow }, diary) : null,
+    );
+    if (!got) {
+      diary.run.end('partial', { step, reason: 'Se restauró un respaldo mientras tanto: empieza de nuevo' });
+      return null;
+    }
     const repos = withLibrary ? data.externalRepos : [];
     if (withLibrary) {
       const here = new Set(repos.map((r) => r.url));
@@ -535,7 +557,7 @@ export async function runFullSync(): Promise<{ ok: boolean; text: string }> {
   update({ syncing: true, outcome: null });
   let outcome: { ok: boolean; text: string } = { ok: true, text: 'Todo al día' };
   try {
-    const got = await enqueue(() => syncRound('manual'));
+    const got = await enqueue(() => syncAll('manual'));
     const parts = [
       got.library ? count(got.library, 'obra recibida', 'obras recibidas') : '',
       got.moved ? count(got.moved, 'cambio de categoría', 'cambios de categoría') : '',
@@ -596,7 +618,7 @@ async function autoSync(): Promise<void> {
   // A clock set back must not leave it waiting for hours.
   if (!autoActive() || (Date.now() < retryAt && retryAt - Date.now() <= MAX_RETRY_MS)) return;
   try {
-    const got = await enqueue(async () => (autoActive() && (await somethingToSync()) ? syncRound('auto') : null));
+    const got = await enqueue(async () => (autoActive() && (await somethingToSync()) ? syncAll('auto') : null));
     if (!got) return;
     retryNow();
     update({ lastSyncAt: Date.now(), syncError: null });

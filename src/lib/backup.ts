@@ -14,6 +14,7 @@ import { addsProgress, copyTime, joinProgress } from './joinProgress';
 import { restoreLocal } from './restoreLocal';
 import { startRunLog, type RunLog } from './runLog';
 import { collectLocalSyncData } from './socialClient';
+import { noteRestore, restoreTurn } from './syncResolver';
 import { getTrackerState } from './trackerStore';
 import { BACKEND_SETTING_KEYS, getPreferences, importPreferences, pickBackendSettings, type Preferences } from './preferences';
 
@@ -360,7 +361,15 @@ export async function restoreBackupFile(file: Blob, name: string, applySettings:
       categories: backup.categories?.length ?? 0,
       damagedRows: parsed.rejected.length,
     };
-    await writeBackup(parsed, applySettings, diary, summary, at);
+    await restoreTurn(async () => {
+      const startedAt = Date.now();
+      const noteForSync = (mediaIds: readonly string[]) => noteRestore({ at: startedAt, mediaIds, libraryWasEmpty: summary.libraryWasEmpty });
+      try {
+        await writeBackup(parsed, applySettings, diary, summary, at, noteForSync);
+      } finally {
+        noteForSync(summary.restoredIds);
+      }
+    });
     diary.end(totals());
     return summary;
   } catch (err) {
@@ -378,6 +387,7 @@ async function writeBackup(
   diary: RunLog,
   summary: RestoreSummary,
   at: { step: string },
+  noteForSync: (mediaIds: readonly string[]) => void,
 ): Promise<void> {
   const bridge = rawApi();
   const items: SkippedEntry[] = [];
@@ -424,6 +434,8 @@ async function writeBackup(
     return [];
   });
   summary.libraryWasEmpty = readable && local.length === 0;
+  // Before writing any: if the app closes halfway, those written until then are noted.
+  noteForSync([...backup.library, ...backup.history, ...backup.progress].map((row) => row.mediaId));
 
   await restoreCategories(backup, diary, summary, (err) => {
     if (isDeviceFailure(err)) throw stopped('No se puede escribir en la base de datos de Kaniyomi, así que no se restauró nada', err);
