@@ -1,4 +1,4 @@
-import { ArrowRightLeft, Cloud } from 'lucide-react';
+import { Cloud } from 'lucide-react';
 import type { LangCode } from '@shared/types';
 import { api, errorMessage } from '@/lib/api';
 import { cn } from '@/lib/cn';
@@ -78,9 +78,8 @@ export const browseScreen: ScreenDef = {
         },
         {
           kind: 'action',
-          icon: ArrowRightLeft,
           title: 'Migración',
-          subtitle: 'Datos que se llevan, cómo se busca y prioridad de fuentes',
+          subtitle: 'Datos que se llevan, búsqueda y prioridad de fuentes',
           keywords: 'migrar fuente cambiar copiar',
           onClick: () => ctx.open('migration'),
         },

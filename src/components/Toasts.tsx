@@ -5,8 +5,9 @@ import { cn } from '@/lib/cn';
 export function Toasts() {
   const { toasts, dismissToast } = useApp();
   return (
-    // Top center: the bottom edge belongs to the FABs, the snackbars and the navigation bar.
-    <div className="pointer-events-none fixed top-[calc(var(--safe-top)+12px)] left-1/2 z-[90] flex w-[min(400px,calc(100vw-24px))] -translate-x-1/2 flex-col gap-2">
+    // Top center: the bottom edge belongs to the FABs, the snackbars and the navigation bar. On a
+    // phone, under the 64px top bar, so «Volver» stays in reach.
+    <div className="pointer-events-none fixed top-[calc(var(--safe-top)+72px)] sm:top-[calc(var(--safe-top)+12px)] left-1/2 z-[90] flex w-[min(400px,calc(100vw-24px))] -translate-x-1/2 flex-col gap-2">
       {toasts.map((t) => {
         const Icon = t.tone === 'success' ? CircleCheck : t.tone === 'error' ? CircleAlert : Info;
         return (

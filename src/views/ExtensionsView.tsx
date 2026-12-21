@@ -248,11 +248,13 @@ export function M3Button({
       onClick={onClick}
       className={cn(
         // `after` stretches the 40px pill to a 48px touch target.
-        'relative inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded-full after:absolute after:inset-x-0 after:-inset-y-1 text-[14px] font-medium whitespace-nowrap transition-colors disabled:opacity-40',
+        'relative inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded-full after:absolute after:inset-x-0 after:-inset-y-1 text-[14px] font-medium whitespace-nowrap transition-colors',
+        // Disabled: neutral instead of faded, so what it says can still be read.
+        'disabled:pointer-events-none disabled:text-(--md-on-surface)/65',
         variant === 'text' && 'px-3 text-(--md-primary) hover:bg-(--md-primary)/8 active:bg-(--md-primary)/12',
         variant === 'danger' && 'px-3 text-(--md-error) hover:bg-(--md-error)/8',
-        variant === 'filled' && 'bg-(--md-primary) px-5 text-(--md-on-primary) hover:opacity-90',
-        variant === 'tonal' && 'bg-(--md-primary)/14 px-4 text-(--md-primary) hover:bg-(--md-primary)/20',
+        variant === 'filled' && 'bg-(--md-primary) px-5 text-(--md-on-primary) hover:opacity-90 disabled:bg-(--md-on-surface)/10',
+        variant === 'tonal' && 'bg-(--md-primary)/14 px-4 text-(--md-primary) hover:bg-(--md-primary)/20 disabled:bg-(--md-on-surface)/8',
         className,
       )}
     >
@@ -671,6 +673,17 @@ export function CooldownCard({ source, onRetry, className }: { source: Pick<Exte
   );
 }
 
+/** Two letters that tell sources apart: «MangaKatana» → MK, «MANGA Plus (Español)» → MP, «Mangapill» → MA. */
+function glyphLetters(name: string): string {
+  const words = name
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2')
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter(Boolean);
+  const letters = words.length > 1 ? words[0][0] + words[1][0] : (words[0] ?? name).slice(0, 2);
+  return letters.toUpperCase();
+}
+
 function GlyphImage({ src, name, className }: { src: string; name: string; className: string }) {
   const [failed, setFailed] = useState(false);
   const [prevSrc, setPrevSrc] = useState(src);
@@ -688,7 +701,7 @@ function GlyphImage({ src, name, className }: { src: string; name: string; class
       className={cn('flex shrink-0 items-center justify-center font-semibold', className)}
       style={{ background: `hsl(${hue} 42% 30%)`, color: `hsl(${hue} 80% 88%)` }}
     >
-      {name.replace(/[^\p{L}\p{N}]/gu, '').slice(0, 2).toUpperCase()}
+      {glyphLetters(name)}
     </span>
   );
 }

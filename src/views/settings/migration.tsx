@@ -8,7 +8,7 @@
 import { useState } from 'react';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { migrationFlagsStore, migrationPrefsStore, useMigrationStore, type MigrationFlags, type MigrationSearchPrefs } from '@/lib/migration';
-import { ChoiceDialog, ConfirmDialog, Row, SwitchRow } from './kit';
+import { ChoiceDialog, ConfirmDialog, Row, SwitchRow, TextButton } from './kit';
 import { group, type CustomItem, type ScreenDef, type SettingsCtx } from './model';
 
 type BoolKey<T> = { [K in keyof T]: T[K] extends boolean ? K : never }[keyof T];
@@ -59,7 +59,8 @@ function ScopeChoice({ title }: { title: string }) {
   );
 }
 
-function PriorityReset({ ctx, title }: { ctx: SettingsCtx; title: string }) {
+/** Its state and «Restablecer». The order itself is edited where it is used: at the start of a mass migration. */
+function PriorityRow({ ctx, title }: { ctx: SettingsCtx; title: string }) {
   const prefs = useMigrationStore(migrationPrefsStore);
   const [confirm, setConfirm] = useState(false);
   useBackHandler(confirm, BACK_PRIORITY.MODAL, () => {
@@ -73,9 +74,14 @@ function PriorityReset({ ctx, title }: { ctx: SettingsCtx; title: string }) {
     <>
       <Row
         title={title}
-        subtitle={`${state}\n${custom || excluded ? 'Toca para restablecerla.' : 'Se ordena al iniciar una migración masiva.'}`}
-        disabled={!custom && !excluded}
-        onClick={() => setConfirm(true)}
+        subtitle={state}
+        trailing={
+          (custom || excluded > 0) && (
+            <TextButton className="-mr-4 min-h-12" aria-label="Restablecer la prioridad de fuentes" onClick={() => setConfirm(true)}>
+              Restablecer
+            </TextButton>
+          )
+        }
       />
       {confirm && (
         <ConfirmDialog
@@ -87,26 +93,29 @@ function PriorityReset({ ctx, title }: { ctx: SettingsCtx; title: string }) {
             ctx.app.toast('Prioridad de fuentes restablecida', 'success');
           }}
         >
-          Se vuelve a buscar en todas las fuentes de tus idiomas: primero las fijadas y después por nombre.
+          Se vuelve a buscar en todas: primero las fijadas y después las de tus idiomas, en su orden.
         </ConfirmDialog>
       )}
     </>
   );
 }
 
-const flag = (key: keyof MigrationFlags, title: string, subtitle?: string, keywords?: string): CustomItem => ({
+/** «migrar» finds them all, not only the row of Explorar that opens this screen. */
+const FINDABLE = 'migración migrar';
+
+const flag = (key: keyof MigrationFlags, title: string, subtitle?: string, keywords = ''): CustomItem => ({
   kind: 'custom',
   title,
   subtitle,
-  keywords,
+  keywords: `${FINDABLE} ${keywords}`,
   render: () => <FlagSwitch flag={key} title={title} subtitle={subtitle} />,
 });
 
-const pref = (key: BoolKey<MigrationSearchPrefs>, title: string, subtitle?: string, keywords?: string): CustomItem => ({
+const pref = (key: BoolKey<MigrationSearchPrefs>, title: string, subtitle?: string, keywords = ''): CustomItem => ({
   kind: 'custom',
   title,
   subtitle,
-  keywords,
+  keywords: `${FINDABLE} ${keywords}`,
   render: () => <PrefSwitch pref={key} title={title} subtitle={subtitle} />,
 });
 
@@ -115,7 +124,7 @@ export const migrationScreen: ScreenDef = {
   title: 'Migración',
   parent: 'browse',
   build: (ctx) => [
-    group('Datos a incluir', [
+    group('Datos que se llevan', [
       flag('progress', 'Progreso', 'Leído o visto, con la página o el minuto', 'capítulos episodios leído visto lectura visionado'),
       flag('bookmarks', 'Marcadores', undefined, 'favoritos'),
       flag('category', 'Categoría'),
@@ -124,18 +133,18 @@ export const migrationScreen: ScreenDef = {
       { kind: 'info', text: 'Salen marcados por defecto. Puedes cambiarlos en cada migración.' },
     ]),
     group('Búsqueda', [
-      { kind: 'custom', title: 'Fuentes en las que buscar', keywords: 'fijadas ancladas todas idiomas', render: () => <ScopeChoice title="Fuentes en las que buscar" /> },
+      { kind: 'custom', title: 'Fuentes en las que buscar', keywords: `${FINDABLE} fijadas ancladas todas idiomas`, render: () => <ScopeChoice title="Fuentes en las que buscar" /> },
       pref('onlyHits', 'Solo fuentes con resultados', 'Oculta las que aún buscan o no encuentran nada'),
     ]),
     group('Migración masiva', [
       pref('deep', 'Búsqueda avanzada', 'Prueba variantes del título. Más lenta.', 'profunda variantes'),
-      pref('preferMoreChapters', 'Preferir la fuente más completa', 'La de más capítulos o episodios. Busca en todas: más lenta.', 'capítulos episodios'),
+      pref('preferMoreChapters', 'Elegir la fuente con más capítulos', 'También episodios. Busca en todas: más lenta.', 'episodios completa'),
       pref('hideUnmatched', 'Ocultar sin coincidencia', 'Quita de la lista los títulos que no se encuentren'),
-      pref('onlyWithNewChapters', 'Solo con novedades', 'Quita los que no tengan capítulos o episodios sin leer o ver', 'capítulos episodios nuevos'),
-      { kind: 'custom', title: 'Prioridad de fuentes', keywords: 'orden excluidas restablecer', render: () => <PriorityReset ctx={ctx} title="Prioridad de fuentes" /> },
+      pref('onlyWithNewChapters', 'Solo con capítulos nuevos', 'Quita los que no tengan nada sin leer o ver', 'episodios novedades'),
+      { kind: 'custom', title: 'Prioridad de fuentes', keywords: `${FINDABLE} orden excluidas restablecer`, render: () => <PriorityRow ctx={ctx} title="Prioridad de fuentes" /> },
       {
         kind: 'info',
-        text: 'Se busca en las fuentes por orden y se usa la primera que tenga el título. El orden se cambia al empezar una migración masiva.',
+        text: 'Se usa la primera fuente, por orden, que tenga el título y casi todo lo que has leído o visto. Si no hay ninguna, la que tenga más. El orden se cambia al empezar una migración masiva.',
       },
     ]),
   ],
