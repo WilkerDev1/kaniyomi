@@ -191,6 +191,33 @@ test('.json stopped halfway: what was written stays on every device, and the res
   same([one, two], 'abc', 20);
 });
 
+test('.json that restores nothing: what was removed stays removed everywhere, and the note of an earlier restore is still there', async () => {
+  for (const fail of ['disk I/O error', 'fila rara']) {
+    const { one, two, copy } = await removedEverywhere();
+    const { addToLibrary, saveProgress } = one.db.api;
+    const broken = async () => {
+      throw new Error(fail);
+    };
+    Object.assign(one.db.api, { addToLibrary: broken, saveProgress: broken });
+    await restore(one, '.json', copy).catch(() => undefined);
+    Object.assign(one.db.api, { addToLibrary, saveProgress });
+    assert.equal(S.readPendingOps().length, 0, fail);
+    await settle(one, two);
+    same([one, two], '', 0, fail);
+
+    // One that works, and another that does not before the next sync.
+    later(HOUR);
+    await restore(one, '.json', copy);
+    const noted = JSON.stringify(S.readPendingOps());
+    lose(one);
+    later(HOUR);
+    Object.assign(one.db.api, { addToLibrary: broken, saveProgress: broken });
+    await restore(one, '.json', copy).catch(() => undefined);
+    Object.assign(one.db.api, { addToLibrary, saveProgress });
+    assert.equal(JSON.stringify(S.readPendingOps()), noted, fail);
+  }
+});
+
 test('.json with the app closed halfway: nobody was told, and what was written stays', async () => {
   const { one, two, copy } = await removedEverywhere();
   // What is on the disk at that moment; the other one goes on by itself.

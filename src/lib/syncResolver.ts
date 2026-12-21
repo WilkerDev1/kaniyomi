@@ -1564,13 +1564,19 @@ export const BASELINE_KEY = 'kaniyomi:sync.baseline';
  * Call after restoring a backup, with every title that got something back (in the library or in the history).
  * The rows keep their old dates, so without this an older deletion or «no leído» would undo the restore in
  * the next sync. What was read or removed after `at`, here or elsewhere, still wins. Works without a session.
- * A restore that writes row by row also calls it before the first one, with the same `at`: the app may close halfway.
+ * A restore that writes row by row calls it before the first one, with all of them: the app may close halfway. At the
+ * end it calls what this returns, which leaves the queue without that note, and then again with what was restored.
  */
-export function noteRestore({ at, mediaIds, libraryWasEmpty }: { at: number; mediaIds: readonly string[]; libraryWasEmpty: boolean }): void {
+export function noteRestore({ at, mediaIds, libraryWasEmpty }: { at: number; mediaIds: readonly string[]; libraryWasEmpty: boolean }): () => void {
   // What was agreed with the server says nothing about a database that started again from an old copy.
   if (libraryWasEmpty) writeRaw(BASELINE_KEY, null);
   const ids = groupIds(mediaIds.filter(text));
-  if (ids.length) queuePendingOp({ kind: 'restored', at: num(at) || Date.now(), account: currentAccount(), ids });
+  if (!ids.length) return () => undefined;
+  const note: PendingOp = { kind: 'restored', at: num(at) || Date.now(), account: currentAccount(), ids };
+  // Those of earlier restores lose the titles of this one, and have to get them back if it brings nothing.
+  const earlier = readPendingOps().filter((op) => op.kind === 'restored' && op.at < note.at);
+  queuePendingOp(note);
+  return () => writeSyncStorage(SYNC_STORAGE_KEYS.pendingOps, [...earlier, ...acknowledgePendingOps(readPendingOps(), [note, ...earlier])]);
 }
 
 let turn: Promise<unknown> = Promise.resolve();

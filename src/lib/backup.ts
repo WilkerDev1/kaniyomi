@@ -363,10 +363,14 @@ export async function restoreBackupFile(file: Blob, name: string, applySettings:
     };
     await restoreTurn(async () => {
       const startedAt = Date.now();
-      const noteForSync = (mediaIds: readonly string[]) => noteRestore({ at: startedAt, mediaIds, libraryWasEmpty: summary.libraryWasEmpty });
+      let withoutNote = () => undefined as void;
+      const noteForSync = (mediaIds: readonly string[]) => {
+        withoutNote = noteRestore({ at: startedAt, mediaIds, libraryWasEmpty: summary.libraryWasEmpty });
+      };
       try {
         await writeBackup(parsed, applySettings, diary, summary, at, noteForSync);
       } finally {
+        withoutNote();
         noteForSync(summary.restoredIds);
       }
     });
