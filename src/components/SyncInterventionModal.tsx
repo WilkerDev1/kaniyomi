@@ -348,16 +348,16 @@ function usedBy(titles: readonly string[]): string {
   return `${formatCount(titles.length)} títulos usan esta extensión: ${someOf(titles.map((t) => `«${t}»`))}`;
 }
 
-/** «A, B y 3 más». */
-function someOf(names: readonly string[]): string {
-  const rest = names.length - 2;
+/** «A, B y 3 más». `unnamed`: how many others there are without a name to say. */
+function someOf(names: readonly string[], unnamed = 0): string {
+  const rest = Math.max(0, names.length - 2) + unnamed;
   return rest > 0 ? `${names.slice(0, 2).join(', ')} y ${formatCount(rest)} más` : names.join(' y ');
 }
 
-function describe(item: SyncInterventionItem): string {
+export function describe(item: SyncInterventionItem): string {
   switch (item.kind) {
     case 'missing-extension':
-      if (item.sources) return `${formatCount(item.titles.length)} títulos de tu copia de seguridad las usan${item.sources.length ? `: ${someOf(item.sources)}` : ''}.`;
+      if (item.sources) return `${formatCount(item.titles.length)} títulos de tu copia de seguridad las usan${item.sources.length ? `: ${someOf(item.sources, item.unnamed)}` : ''}.`;
       return `${usedBy(item.titles)}. ${ORIGIN[item.origin]}.`;
     case 'category-conflict':
       return 'La cambiaste de categoría en dos dispositivos.';

@@ -168,6 +168,8 @@ export interface MissingExtensionIntervention extends InterventionBase {
   origin: 'android' | 'desktop' | 'suwayomi' | 'backup' | 'unknown';
   /** Names of the sources, when one notice covers several (those of a restored backup). */
   sources?: string[];
+  /** How many more there are that the backup gave no name to. */
+  unnamed?: number;
   titles: string[];
   mediaIds: string[];
   /** Why there is no direct install, when there is none. */
@@ -653,6 +655,8 @@ function groupBackupSources(items: readonly MissingExtensionIntervention[]): Mis
       continue;
     }
     const titles = mine.flatMap((i) => i.titles);
+    const nameless = extensionName({ family: 'backup' }, '', undefined);
+    const sources = mine.flatMap((i) => (i.extensionName === nameless ? [] : [i.extensionName]));
     out.push({
       id: `missing:backup:${type}`,
       kind: 'missing-extension',
@@ -661,7 +665,8 @@ function groupBackupSources(items: readonly MissingExtensionIntervention[]): Mis
       extensionName: `${mine.length} extensiones`,
       sourceId: 'backup',
       origin: 'backup',
-      sources: mine.flatMap((i) => (i.extensionName === extensionName({ family: 'backup' }, '', undefined) ? [] : [i.extensionName])),
+      sources,
+      unnamed: mine.length - sources.length,
       titles,
       mediaIds: mine.flatMap((i) => i.mediaIds),
       hint: 'Instálalas desde Extensiones o migra sus obras a otra fuente.',
