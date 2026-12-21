@@ -137,6 +137,7 @@
     deleteCategory: function (id) { return invoke('delete_category', { id: id }); },
     reorderCategories: function (type, orderedIds) { return invoke('reorder_categories', { type: type, orderedIds: orderedIds }); },
     restoreBackup: function (input) { return invoke('restore_backup', { input: input }); },
+    inspectBackup: function (input) { return invoke('inspect_backup', { input: input }); },
     createBackup: function (input) { return invoke('create_backup', { input: input }); },
     listDownloads: function () { return invoke('list_downloads'); },
     enqueueDownload: function (input) { return invoke('enqueue_download', { input: input }); },

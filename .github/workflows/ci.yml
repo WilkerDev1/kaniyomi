@@ -59,6 +59,7 @@ jobs:
       - run: npx tsx tests/diagnostics.test.mts
       - run: npx tsx tests/logs-coverage.test.mts
       - run: npx tsx tests/restore.test.mts
+      - run: npx tsx tests/backup-choice.test.mts
       - run: npx tsx tests/virtual-rows.test.mts
       - run: npx tsx tests/library-query.test.mts
       - run: npx tsx tests/history.test.mts

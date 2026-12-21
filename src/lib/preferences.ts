@@ -584,6 +584,12 @@ export function setPreferences(patch: Partial<Preferences>): Preferences {
 
 /** Tied to this device: neither «Restablecer» nor a restored backup may change them. */
 const DEVICE_KEYS = ['appLockEnabled', 'appLockPin', 'lastBackupAt'] as const satisfies ReadonlyArray<keyof Preferences>;
+/** What a copy may carry: never the lock of the app. */
+export function exportPreferences(): Partial<Preferences> {
+  const out: Partial<Preferences> = { ...current };
+  for (const k of DEVICE_KEYS) delete out[k];
+  return out;
+}
 /** Text the user wrote: «Restablecer» keeps it. */
 const AUTHORED_KEYS = ['customButtons', 'mpvScripts', 'mpvConf', 'inputConf'] as const satisfies ReadonlyArray<keyof Preferences>;
 

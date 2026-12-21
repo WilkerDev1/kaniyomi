@@ -64,6 +64,7 @@ Restaurar una copia de seguridad (`noteRestore`, que llaman `restoreTachibk` y `
 - Es un solo aviso agrupado por fuente (6.000 obras ocupan unos 300 KB), sirve sin sesión y se confirma como el resto de la cola. Si una mitad está desactivada, espera a que se active.
 - Se anota **antes** de escribir la primera fila de un `.json`, con todas las obras de la copia, y al terminar o al detenerse, con las que se restauraron: si la app se cierra a medias, lo escrito también cuenta.
 - Mientras se restaura, la sincronización espera (`restoreTurn`). Si ya había leído la base, empieza de nuevo.
+- Solo se anota si se eligió restaurar los títulos: unos ajustes, categorías o repositorios sueltos no cambian nada de esto. Sin el progreso de la copia, el aviso lleva `half: 'library'`: la obra vuelve, y su avance se resuelve como siempre.
 - Si la biblioteca estaba vacía, se descarta el baseline: lo acordado con el servidor no dice nada de una copia antigua.
 
 ## 3. Fuentes

@@ -53,6 +53,14 @@ trackers are joined and never lost without saying so, also with a full storage o
 progress rows join is in `restore-progress-vectors.json`, which `db.rs` reads as well. Also how a title whose source was not
 installed opens with its extension later (`src/lib/backupSource.ts`).
 
+```sh
+npx tsx tests/backup-choice.test.mts
+```
+
+What the user picks to save or to bring back, in both kinds of copy: each option alone, what is never saved (sessions, PIN,
+cookies) and what is saved only when asked for (logins), and reading a copy without writing anything. The format is in
+`docs/BACKUP_FORMAT.md`.
+
 ## Historial and notices of the sync (offline, ~1 s)
 
 ```sh

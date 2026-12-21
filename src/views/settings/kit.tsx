@@ -2,7 +2,7 @@
  * Material 3 pieces shared by every settings screen. Metrics follow Aniyomi's preference widgets
  * (`BasePreferenceWidget`: 16dp paddings, 16sp titles, 56dp minimum height).
  */
-import { useId, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type CSSProperties, type ReactNode } from 'react';
+import { Fragment, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ButtonHTMLAttributes, type CSSProperties, type ReactNode } from 'react';
 import { ArrowLeft, Check, ChevronDown, Info, LoaderCircle, type LucideIcon } from 'lucide-react';
 import { cn } from '@/lib/cn';
 
@@ -62,6 +62,54 @@ export function BarButton({
     >
       <Icon size={size} strokeWidth={1.9} />
     </button>
+  );
+}
+
+/** A phone on its side: a bar at the bottom would leave room for two rows. */
+const SHORT = '(max-height: 420px)';
+const subscribeShort = (cb: () => void) => {
+  const mq = window.matchMedia(SHORT);
+  mq.addEventListener('change', cb);
+  return () => mq.removeEventListener('change', cb);
+};
+
+/** App bar + scrolling body; the bar tints once the body scrolls under it. `action`: the button of the screen, always in sight. */
+export function Pane({
+  title,
+  onBack,
+  actions,
+  search,
+  action,
+  children,
+}: {
+  title: string;
+  onBack?: () => void;
+  actions?: ReactNode;
+  search?: ReactNode;
+  action?: { label: string; onClick: () => void; disabled?: boolean; busy?: boolean };
+  children: ReactNode;
+}) {
+  const [scrolled, setScrolled] = useState(false);
+  const short = useSyncExternalStore(subscribeShort, () => window.matchMedia(SHORT).matches);
+  const button = action && (
+    <TextButton filled disabled={action.disabled} busy={action.busy} onClick={action.onClick} className={short ? 'mr-3' : 'min-h-12 w-full text-[16px]'}>
+      {action.label}
+    </TextButton>
+  );
+  return (
+    <div className="flex h-full min-h-0 min-w-0 flex-col bg-[var(--md-surface)] text-[var(--md-on-surface)]">
+      <AppBar title={title} onBack={onBack} actions={short && button ? button : actions} scrolled={scrolled}>
+        {search}
+      </AppBar>
+      <div className="k-scroll min-h-0 flex-1 overflow-y-auto overscroll-contain" onScroll={(e) => setScrolled(e.currentTarget.scrollTop > 0)}>
+        <div className="mx-auto w-full max-w-[840px] pb-10">{children}</div>
+      </div>
+      {!short && button && (
+        <div className="m3-action-bar shrink-0 bg-[var(--md-surface-container)]">
+          <div className="mx-auto w-full max-w-[840px] px-4 py-2">{button}</div>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -169,6 +217,61 @@ export function SwitchRow({
         )}
       </span>
       <SwitchTrack checked={checked} />
+    </button>
+  );
+}
+
+/** A checkbox: the whole row is the target. `nested`: it depends on the one above. */
+export function CheckRow({
+  title,
+  detail,
+  subtitle,
+  checked,
+  onChange,
+  disabled,
+  nested,
+}: {
+  title: string;
+  /** How much of it there is, after the title. */
+  detail?: string;
+  subtitle?: ReactNode;
+  checked: boolean;
+  onChange: (v: boolean) => void;
+  disabled?: boolean;
+  nested?: boolean;
+}) {
+  const id = useId();
+  return (
+    <button
+      type="button"
+      role="checkbox"
+      aria-checked={checked}
+      aria-labelledby={`${id}-t`}
+      aria-describedby={subtitle ? `${id}-s` : undefined}
+      disabled={disabled}
+      onClick={() => onChange(!checked)}
+      className={cn('flex min-h-14 w-full items-center gap-4 py-2.5 pr-4 text-left disabled:opacity-40', nested ? 'pl-12' : 'pl-4', STATE, FOCUS)}
+    >
+      <span
+        aria-hidden
+        className={cn(
+          'flex size-[18px] shrink-0 items-center justify-center rounded-[3px] border-2 transition-colors duration-150',
+          checked ? 'border-[var(--md-primary)] bg-[var(--md-primary)] text-[var(--md-on-primary)]' : 'border-[var(--md-on-surface-variant)]',
+        )}
+      >
+        {checked && <Check size={14} strokeWidth={3.5} />}
+      </span>
+      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+        <span id={`${id}-t`} className="text-[16px] leading-6 break-words text-[var(--md-on-surface)]">
+          {title}
+          {detail && <span className="text-[var(--md-on-surface-variant)]"> · {detail}</span>}
+        </span>
+        {subtitle && (
+          <span id={`${id}-s`} className="text-[13px] leading-[18px] break-words text-[var(--md-on-surface-variant)]">
+            {subtitle}
+          </span>
+        )}
+      </span>
     </button>
   );
 }
@@ -399,7 +502,9 @@ export function Dialog({
     if (!el) return;
     if (document.activeElement instanceof HTMLElement && !focusLost() && !document.activeElement.closest('dialog')) opener = document.activeElement;
     if (!el.open) el.showModal();
-    el.querySelector<HTMLElement>('[data-autofocus]')?.focus();
+    const first = el.querySelector<HTMLElement>('[data-autofocus]');
+    if (first) first.focus();
+    else el.scrollTop = 0; // the browser focuses the first button, which may be far below the title
     return () => {
       el.close();
       returnFocus();
@@ -423,6 +528,8 @@ export function Dialog({
       }}
       className={cn(
         'top-(--visible-top) bottom-(--visible-bottom) m-auto max-h-[min(86dvh,760px,100%-40px-var(--visible-top)-var(--visible-bottom))] w-[calc(100vw-40px)] flex-col overflow-hidden rounded-[28px] bg-[var(--md-surface-container-high)] p-0 text-[var(--md-on-surface)] shadow-xl open:flex backdrop:bg-black/60',
+        // On a phone held sideways the title scrolls with the body, as in M3Dialog: large text would leave no room for it.
+        'k-scroll [@media(max-height:480px)]:overflow-y-auto',
         wide ? 'max-w-[680px]' : 'max-w-[420px]',
       )}
     >
@@ -432,9 +539,31 @@ export function Dialog({
           {title}
         </h2>
       </div>
-      <div className="k-scroll min-h-0 flex-1 overflow-y-auto px-6 focus-visible:-outline-offset-2 text-[14px] leading-5 text-[var(--md-on-surface-variant)]">{children}</div>
-      {actions && <div className="flex shrink-0 flex-wrap items-center justify-end gap-x-1 gap-y-2 px-4 pt-4 pb-4">{actions}</div>}
+      <div className="k-scroll min-h-0 flex-1 overflow-y-auto px-6 [@media(max-height:480px)]:flex-none [@media(max-height:480px)]:overflow-visible focus-visible:-outline-offset-2 text-[14px] leading-5 text-[var(--md-on-surface-variant)]">{children}</div>
+      {actions && (
+        <div className="flex shrink-0 flex-wrap items-center justify-end gap-x-1 gap-y-2 bg-[var(--md-surface-container-high)] px-4 pt-4 pb-4 [@media(max-height:480px)]:sticky [@media(max-height:480px)]:bottom-0 [@media(max-height:480px)]:py-3">
+          {actions}
+        </div>
+      )}
     </dialog>
+  );
+}
+
+/** The name of a file, which has no spaces: it breaks after `_` before breaking anywhere. */
+export function FileName({ children }: { children: string }) {
+  return (
+    <span className="wrap-anywhere">
+      {children.split('_').map((part, i) => (
+        <Fragment key={i}>
+          {i > 0 && (
+            <>
+              _<wbr />
+            </>
+          )}
+          {part}
+        </Fragment>
+      ))}
+    </span>
   );
 }
 

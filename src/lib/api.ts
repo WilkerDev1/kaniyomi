@@ -70,6 +70,7 @@ const SOURCE_EVENTS: Record<string, string> = {
 /** Where a core command belongs in the logs. Commands not here are about the local database. */
 const COMMAND_AREAS: Record<string, Parameters<typeof log.error>[0]> = {
   restoreBackup: 'restore',
+  inspectBackup: 'restore',
   createBackup: 'backup',
   getBackupSourceNames: 'backup',
   listDownloads: 'download',
@@ -134,6 +135,7 @@ function describeInput(method: string, input: Record<string, unknown>): LogConte
     case 'addExternalRepo':
       return { 'item.name': text('name'), 'item.url': text('url'), 'media.type': text('type') };
     case 'restoreBackup':
+    case 'inspectBackup':
     case 'installSharedExtension':
       return { 'file.name': text('fileName') };
     case 'downloadAndInstallUpdate':

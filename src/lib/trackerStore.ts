@@ -696,3 +696,42 @@ export async function handleProgressSaved(entry: ProgressEntry): Promise<SyncPro
   if (!state.autoSync || !entry.completed) return [];
   return syncMediaProgress(entry.mediaId, entry.itemNumber);
 }
+
+/* ───────────────────────── logins in a copy ───────────────────────── */
+
+/** The connected accounts, for a copy whose maker asked for them. Never the half-done authorisation of MyAnimeList. */
+export function exportTrackerLogins(): Record<string, unknown> {
+  const { credentials, viewers, anilistClientId, malClientId, malRedirectUri } = state;
+  return {
+    ...(credentials.anilist && { anilist: { credentials: credentials.anilist, viewer: viewers.anilist, clientId: anilistClientId } }),
+    ...(credentials.mal && { mal: { credentials: credentials.mal, viewer: viewers.mal, clientId: malClientId, redirectUri: malRedirectUri } }),
+  };
+}
+
+/** Connects the accounts of a copy. Where there is one already, that one stays (`kept`). */
+export function importTrackerLogins(logins: Record<string, unknown>): { added: TrackerProviderId[]; kept: TrackerProviderId[] } {
+  const accounts = Object.fromEntries(PROVIDERS.map((p) => [p, isRecord(logins[p]) ? logins[p] : {}])) as Record<TrackerProviderId, Record<string, unknown>>;
+  const pick = (field: 'credentials' | 'viewer') => Object.fromEntries(PROVIDERS.map((p) => [p, accounts[p][field]]));
+  const credentials = parseByProvider<TrackerCredentials>(pick('credentials'), (c) => typeof c.accessToken === 'string' && c.accessToken !== '');
+  const viewers = parseByProvider<TrackerUser>(pick('viewer'), () => true);
+  const [added, kept]: [TrackerProviderId[], TrackerProviderId[]] = [[], []];
+  const next: Partial<TrackerState> = { credentials: { ...state.credentials }, viewers: { ...state.viewers } };
+  for (const p of PROVIDERS) {
+    if (!credentials[p]) continue;
+    if (state.credentials[p]) {
+      if (state.credentials[p]!.accessToken !== credentials[p]!.accessToken) kept.push(p);
+      continue;
+    }
+    next.credentials![p] = credentials[p];
+    if (viewers[p]) next.viewers![p] = viewers[p];
+    added.push(p);
+  }
+  // The token is renewed with the id of the app that asked for it.
+  if (added.includes('anilist')) next.anilistClientId = text(accounts.anilist.clientId) || state.anilistClientId;
+  if (added.includes('mal')) {
+    next.malClientId = text(accounts.mal.clientId) || state.malClientId;
+    next.malRedirectUri = text(accounts.mal.redirectUri) || state.malRedirectUri;
+  }
+  if (added.length) setState(next);
+  return { added, kept };
+}
