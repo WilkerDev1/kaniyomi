@@ -19,7 +19,7 @@ const storage = new Map<string, string>();
 const B = await import('../src/lib/migrationBatch.ts');
 const M = await import('../src/lib/migration.ts');
 const { rawApi } = await import('../src/lib/api.ts');
-const { searchProblem } = await import('../src/lib/sourceHealth.ts');
+const { searchProblem, sourceHealth } = await import('../src/lib/sourceHealth.ts');
 
 type Row = import('../src/lib/migrationBatch.ts').BatchRow;
 type Hold = import('../src/lib/migrationBatch.ts').Hold;
@@ -34,7 +34,7 @@ const found = (id: string, { score = 1, covered = 3, count = 3 } = {}) => ({
   coverage: { covered, total: 3 },
 });
 const row = (o: Partial<Row> = {}): Row => ({ subject, status: 'done', match: null, failures: [], ...o });
-const fail = (id: string, kind: 'paused' | 'offline' | 'network' | 'error' = 'error') => ({ id, name: id.toUpperCase(), kind });
+const fail = (id: string, kind: 'paused' | 'protected' | 'offline' | 'network' | 'error' = 'error') => ({ id, name: id.toUpperCase(), kind });
 
 const flush = async () => {
   for (let i = 0; i < 20; i++) await Promise.resolve();
@@ -211,6 +211,17 @@ test('holdOf: only when every source is paused, until the first one is back', ()
   assert.equal(B.holdOf([], health({}), true), null);
 });
 
+test('holdOf: nobody waits for a source protected by its site', () => {
+  const health = (pauses: Record<string, number>, closed: string[]) => ({
+    cooldownForSource: (id: string) => (pauses[id] ? ({ until: pauses[id] } as never) : undefined),
+    isProtected: (id: string) => closed.includes(id),
+  });
+  assert.equal(B.holdOf([src('a')], health({ a: 100 }, ['a']), false), null);
+  // The other one does come back.
+  assert.deepEqual(B.holdOf([src('a'), src('b')], health({ a: 100, b: 200 }, ['a']), false), { reason: 'paused', until: 200, names: ['B'] });
+  assert.equal(B.holdOf([src('a')], health({}, ['a']), true)?.reason, 'offline');
+});
+
 /* ───────────── sources that failed ───────────── */
 
 /** Runs the search with sources that answer, are empty, or fail at `search` or `chapters`. */
@@ -262,6 +273,45 @@ test('R2-7: a first source that failed is reported although a later one has the 
   assert.equal(B.groupOf(row(lower), false), 'ready');
 });
 
+test('a source protected by its site is asked last, keeps its priority, and is not waited for', async () => {
+  const api = rawApi();
+  const { search: s, getChaptersOrEpisodes } = api;
+  const asked: string[] = [];
+  const has = new Set(['g1']);
+  api.search = async (id) => {
+    asked.push(id);
+    return { items: has.has(id) ? [item(id)] : [], hasNextPage: false };
+  };
+  api.getChaptersOrEpisodes = async () => [chapter(1)];
+  const list = ['g1', 'g2', 'g3'].map(src);
+  const challenge = `[cooldown host=g1.example until=${Date.now() + 60_000} reason=challenge] protegida`;
+  try {
+    sourceHealth.setSources(list);
+    sourceHealth.failed(sourceHealth.begin('g1'), challenge);
+    assert.deepEqual(B.failureOf(list[0], new Error(challenge), sourceHealth, false), { id: 'g1', name: 'G1', kind: 'protected' });
+    sourceHealth.applyEvent({ host: 'g1.example', cleared: true });
+    const match = await M.findMatch(subject, list, { deep: false, preferMoreChapters: false });
+    assert.deepEqual([...new Set(asked)], ['g2', 'g3', 'g1']);
+    assert.deepEqual([match?.source.id, match?.rank], ['g1', 0]);
+    // It answered, so it is one more again.
+    assert.equal(sourceHealth.isProtected('g1'), false);
+    // With the title in another one, a protected source is not even asked.
+    asked.length = 0;
+    const others = ['h1', 'h2'].map(src);
+    sourceHealth.setSources(others);
+    sourceHealth.failed(sourceHealth.begin('h1'), 'HTTP 403 captcha');
+    for (const { id } of others) has.add(id);
+    assert.equal((await M.findMatch(subject, others, { deep: false, preferMoreChapters: false }))?.source.id, 'h2');
+    assert.deepEqual([...new Set(asked)], ['h2']);
+  } finally {
+    Object.assign(api, { search: s, getChaptersOrEpisodes });
+    sourceHealth.forgetProtected();
+    sourceHealth.setSources([]);
+  }
+  assert.equal(B.searchAgain(null, [fail('a', 'protected')], 1), false);
+  assert.equal(B.canRetry(row({ failures: [fail('a', 'protected')] })), true);
+});
+
 test('searchAgain: a site with errors is not waited for; no network at all is', () => {
   assert.equal(B.searchAgain(null, [fail('a')], 1), false);
   assert.equal(B.searchAgain(null, [fail('a', 'network')], 1), true);
@@ -285,6 +335,8 @@ test('failureText: plain words, never the error', () => {
   assert.equal(B.failureText([fail('a', 'paused')]), 'A está en pausa');
   assert.equal(B.failureText([fail('a', 'paused'), fail('b')]), 'A y B no respondieron');
   assert.equal(B.failureText([fail('a'), fail('b'), fail('c'), fail('d')]), 'A, B y 2 más no respondieron');
+  assert.equal(B.failureText([fail('a', 'protected')]), 'A está protegida por su web');
+  assert.equal(B.failureText([fail('a', 'protected'), fail('b', 'protected')]), 'A y B están protegidas por su web');
   assert.equal(B.failureText([fail('a', 'offline')]), 'Sin conexión a internet');
   assert.equal(searchProblem('network', true), 'Sin conexión a internet');
   assert.equal(searchProblem('other', false), 'No se pudo buscar en esta fuente');

@@ -3,13 +3,16 @@ import assert from 'node:assert/strict';
 import type { ExtensionHealth, HostCooldown } from '../shared/types.ts';
 import {
   HEALTH_TTL_MS,
+  PROTECTED_TTL_MS,
   classifyError,
+  cooldownExplanation,
   createHostGate,
   createSourceHealth,
   formatPause,
   healthLabel,
   normalizeHost,
   parseCooldownError,
+  searchProblem,
   stripCooldownPrefix,
 } from '../src/lib/sourceHealth.ts';
 
@@ -307,11 +310,88 @@ test('several hosts failing at once are the fault of the device, even if it says
 });
 
 test('a refusal without a cooldown is shown as such', () => {
-  const { engine } = setup();
+  const { engine, ok } = setup();
+  ok('foo');
   engine.failed(engine.begin('foo'), 'El sitio bloqueó la petición (HTTP 403), posiblemente por Cloudflare');
   engine.failed(engine.begin('bar'), 'HTTP 403 Forbidden for https://bar.net/x');
   assert.equal(healthLabel(engine.health('foo')), 'Bloqueo Cloudflare');
   assert.equal(healthLabel(engine.health('bar')), 'Restringida');
+});
+
+/* ───── protected by their site ───── */
+
+const challenge = (host: string, until: number, strikes = 1): HostCooldown => ({ host, until, reason: 'challenge', strikes });
+const asked = (cooldown: HostCooldown) => ({ host: cooldown.host, cooldown });
+
+test('a challenge at first contact is «Protegida por su web», without a time, and only for that site', () => {
+  const { clock, engine } = setup();
+  engine.failed(engine.begin('foo'), cooldownError('foo.com', T0 + 10 * MIN, 'challenge'));
+  const paused = engine.health('foo');
+  assert.deepEqual([paused.status, paused.protectedBySite, healthLabel(paused, clock.now)], ['cooldown', true, 'Protegida por su web']);
+  assert.doesNotMatch(cooldownExplanation('Foo', paused.cooldownReason, true) + searchProblem('cooldown', false, true), /\d|min|rato|más tarde/);
+  assert.deepEqual([engine.isProtected('bar'), engine.isProtected('manhwaweb-es')], [false, false]);
+  // The pause ends, the site is still like that as far as anyone knows.
+  clock.now += 11 * MIN;
+  assert.equal(engine.cooldownForSource('foo'), undefined);
+  assert.doesNotThrow(() => engine.assertNotPaused('foo'));
+  assert.equal(healthLabel(engine.health('foo')), 'Protegida por su web');
+  // The other pauses are not that.
+  engine.failed(engine.begin('bar'), cooldownError('bar.net', clock.now + 10 * MIN));
+  assert.equal(engine.isProtected('bar'), false);
+  assert.equal(healthLabel(engine.health('bar'), clock.now), 'En pausa · 10 min');
+});
+
+test('an extension that says so itself, without a pause, is protected too', () => {
+  const { engine } = setup();
+  engine.failed(engine.begin('foo'), 'Cloudflare bypass currently disabled');
+  assert.equal(engine.isProtected('foo'), true);
+  // A video host asking for it says nothing of the source.
+  engine.failed(engine.begin('bar', true), 'HTTP 403 captcha');
+  assert.equal(engine.isProtected('bar'), false);
+});
+
+test('a source that worked is only paused, until its site has asked three times in a row', () => {
+  const { clock, engine, ok, status } = setup();
+  ok('foo');
+  engine.applyEvent(asked(challenge('foo.com', clock.now + 10 * MIN)));
+  assert.deepEqual([status('foo'), engine.isProtected('foo')], ['cooldown', false]);
+  engine.applyEvent(asked(challenge('foo.com', clock.now + 40 * MIN, 3)));
+  assert.equal(engine.isProtected('foo'), true);
+});
+
+test('a protected source comes back by itself: with an answer, or a day later', () => {
+  const { clock, engine, ok, status } = setup();
+  for (const host of ['mangadex.org', 'foo.com']) engine.applyEvent(asked(challenge(host, T0 + 10 * MIN)));
+  clock.now += 11 * MIN;
+  // One answer is enough for every source of the site.
+  ok('mangadex-es');
+  assert.deepEqual([engine.isProtected('mangadex-es'), engine.isProtected('mangadex-en'), engine.isProtected('foo')], [false, false, true]);
+  assert.equal(status('mangadex-es'), 'online');
+  clock.now = T0 + PROTECTED_TTL_MS - 1;
+  assert.equal(engine.isProtected('foo'), true);
+  clock.now += 1;
+  assert.deepEqual([engine.isProtected('foo'), status('foo')], [false, 'unknown']);
+});
+
+test('protected sources are remembered between runs, never for longer than a day', () => {
+  let saved: Record<string, number> = {};
+  const clock = { now: T0 };
+  const start = () => {
+    const engine = createSourceHealth({ now: () => clock.now, isOffline: () => false, memory: { load: () => saved, save: (list) => void (saved = list) } });
+    engine.setSources(SOURCES);
+    return engine;
+  };
+  start().applyEvent(asked(challenge('foo.com', T0 + 10 * MIN)));
+  assert.deepEqual(saved, { foo: T0 + PROTECTED_TTL_MS });
+  clock.now += 60 * MIN;
+  const next = start();
+  assert.equal(healthLabel(next.health('foo')), 'Protegida por su web');
+  // A clock moved back does not make it longer.
+  clock.now = T0 - 48 * 60 * MIN;
+  assert.equal(next.isProtected('foo'), false);
+  clock.now = T0 + 60 * MIN;
+  next.forgetProtected();
+  assert.deepEqual([next.isProtected('foo'), saved], [false, {}]);
 });
 
 test('probes are merged by source and skip what is paused or fresh', () => {

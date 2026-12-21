@@ -243,6 +243,8 @@ export interface ExtensionHealth {
   cooldownReason?: CooldownReason;
   host?: string;
   source?: 'passive' | 'probe';
+  /** Its site asked for a browser check from the first request: waiting does not help. */
+  protectedBySite?: boolean;
 }
 
 export interface UpdateInfo {

@@ -2827,6 +2827,7 @@ mod tests {
         let mut pauses = 0;
         tokio::time::timeout(Duration::from_secs(60), async {
             loop {
+                guard.forget_pace();
                 let tasks = manager.list();
                 assert!(tasks.iter().all(|task| task.status != "failed"), "after {pauses} pauses: {tasks:?}");
                 if tasks.iter().all(|task| task.status == "completed") {

@@ -47,11 +47,13 @@ mensaje listo para mostrarlo. `{id}` es el `id` de la fuente, `aniyomi-bridge::<
 ## Respeto a los sitios
 
 Todos los usuarios salen a internet con la dirección IP del servidor. Por eso `HostGuard` limita cada sitio a
-5 peticiones simultáneas y 4 por segundo (sin contar imágenes y videos), y las peticiones idénticas que
+3 peticiones simultáneas y 4 por segundo (sin contar imágenes y videos), y las peticiones idénticas que
 coinciden se envían una sola vez.
 
 Si un sitio responde con un 429, una comprobación anti-bots o un bloqueo, se le deja en paz un tiempo: el que
 pida con `Retry-After`, o uno que crece si se repite. Mientras tanto sus peticiones fallan al momento con un 429.
+Al terminar pasa una sola petición de prueba y, si va bien, las demás salen más despacio durante un rato.
+Las reglas son las mismas que en la app: [HostGuard](../../docs/HOST_GUARD_AND_RATE_LIMITING.md).
 Las comprobaciones anti-bots solo se detectan: el puente nunca intenta superarlas.
 
 `HostGuard.kt` y `KeyedCalls.kt` son copias de los del plugin de Android. Cambia los dos a la vez.

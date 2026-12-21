@@ -6,7 +6,7 @@
  * source — or only the pinned ones, and puts the best match on top.
  */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Check, CircleAlert, Eye, Hourglass, Languages, Pin, RefreshCw, Search, SearchX, Settings2, Sparkles, TriangleAlert, type LucideIcon } from 'lucide-react';
+import { Check, CircleAlert, Eye, Hourglass, Languages, Pin, RefreshCw, Search, SearchX, Settings2, Shield, Sparkles, TriangleAlert, type LucideIcon } from 'lucide-react';
 import type { ExtensionMeta, MediaItem, ProgressEntry } from '@shared/types';
 import { useApp } from '@/context/AppContext';
 import { api } from '@/lib/api';
@@ -29,7 +29,7 @@ import {
   type MigrationSubject,
 } from '@/lib/migration';
 import { mapChapters, type Coverage } from '@/lib/migrationMatch';
-import { compareSources, hasGoodCoverage, pickMatch, userLangs, type Rankable, type RowState } from '@/lib/migrationSearch';
+import { compareSources, hasGoodCoverage, pickMatch, protectedLast, userLangs, type Rankable, type RowState } from '@/lib/migrationSearch';
 import { looksOffline } from '@/lib/migrationBatch';
 import { Cover } from '@/components/Cover';
 import { M3KaomojiEmpty, m3Ripple } from '@/components/m3';
@@ -262,7 +262,7 @@ export function MigrationSearchScreen({
     const langs = userLangs(settings?.preferredLangs, enabledLangs);
     return eligible.filter((e) => scope === 'all' || pinned.includes(e.id) || e.id === subject.sourceId).sort((a, b) => compareSources(a, b, { pinned, langs }));
   }, [sourcesOverride, eligible, scope, pinned, enabledLangs, settings?.preferredLangs, subject.sourceId]);
-  const { results, retry } = useMultiSearch(sources, submitted);
+  const { results, retry, late } = useMultiSearch(sources, submitted);
   const searchKey = `${submitted}\n${sources.map((x) => x.id).join(',')}`;
 
   const rows = useMemo(
@@ -284,7 +284,7 @@ export function MigrationSearchScreen({
   /** Nothing to search yet (a title of only spaces, or the field cleared): no source is asked. */
   const empty = !submitted;
   const searching = !empty && answered < sources.length;
-  const shownIds = useStableRows(rows, searchKey);
+  const shownIds = useStableRows(protectedLast(rows, (r) => late.has(r.id)), searchKey);
   const shown = shownIds.flatMap((id) => rows.find((r) => r.id === id) ?? []);
   const candidates = useMemo<SourceHits[]>(
     () => rows.flatMap((r, rank) => (r.state === 'hit' ? [{ source: r.source, rank, hits: r.items.filter((x) => x.score >= MIN_MATCH) }] : [])),
@@ -294,8 +294,10 @@ export function MigrationSearchScreen({
   /** Answered or not, still without a place: their covers go where the placeholders are. */
   const waiting = rows.filter((r) => r.state === 'loading' || (r.state !== 'none' && !shownIds.includes(r.id))).length;
   const emptyRows = rows.filter((r) => r.state === 'none' && r.result?.status === 'done');
-  const failedRows = rows.filter((r) => r.result?.status === 'error');
-  const pausedRows = rows.filter((r) => r.result?.status === 'paused');
+  /** Their site asks for a browser check: neither «no respondió» nor a pause that ends. */
+  const protectedRows = rows.filter((r) => (r.result?.status === 'paused' || r.result?.kind === 'blocked') && extensionHealth[r.id]?.protectedBySite);
+  const failedRows = rows.filter((r) => r.result?.status === 'error' && !protectedRows.includes(r));
+  const pausedRows = rows.filter((r) => r.result?.status === 'paused' && !protectedRows.includes(r));
   const withHits = rows.filter((r) => r.items.length > 0).length;
   /** Nobody said yes or no: it is not that the title is not there. */
   const unanswered = !searching && withHits === 0 && emptyRows.length === 0;
@@ -314,8 +316,8 @@ export function MigrationSearchScreen({
     input?.select();
   };
   const retryFailed = () => failedRows.forEach((r) => void retry(r.id));
-  const retryPaused = async () => {
-    for (const { source } of pausedRows) await retryPausedSource(source.id, () => retry(source.id, true));
+  const retryPaused = async (list = pausedRows) => {
+    for (const { source } of list) await retryPausedSource(source.id, () => retry(source.id, true));
   };
   // Back online: what failed for lack of connection is asked again by itself.
   const reconnect = useRef<() => void>(() => undefined);
@@ -333,7 +335,9 @@ export function MigrationSearchScreen({
   const noAnswer = offline
     ? 'Sin conexión a internet.'
     : failedRows.length === 0
-      ? 'Las fuentes están en pausa.'
+      ? pausedRows.length === 0
+        ? 'Las fuentes están protegidas por su web.'
+        : 'Las fuentes están en pausa.'
       : failedRows.every((r) => r.result?.kind === 'network')
         ? 'Las fuentes no respondieron. Puede que no haya conexión.'
         : 'Las fuentes no respondieron.';
@@ -404,12 +408,12 @@ export function MigrationSearchScreen({
                 Escribe el nombre para buscar
               </p>
             ) : unanswered ? (
-              <M3KaomojiEmpty message={noAnswer} action={{ label: 'Reintentar', icon: RefreshCw, onClick: () => (failedRows.length ? retryFailed() : void retryPaused()) }} />
+              <M3KaomojiEmpty message={noAnswer} action={{ label: 'Reintentar', icon: RefreshCw, onClick: () => (failedRows.length ? retryFailed() : void retryPaused([...pausedRows, ...protectedRows])) }} />
             ) : (
               <>
                 {!searching && withHits === 0 ? (
                   <M3KaomojiEmpty
-                    message={failedRows.length + pausedRows.length ? `Las fuentes que respondieron no tienen «${submitted}».` : `Ninguna fuente tiene «${submitted}».`}
+                    message={failedRows.length + pausedRows.length + protectedRows.length ? `Las fuentes que respondieron no tienen «${submitted}».` : `Ninguna fuente tiene «${submitted}».`}
                     action={{ label: 'Probar otro nombre', icon: Search, onClick: editQuery }}
                   />
                 ) : best ? (
@@ -446,7 +450,7 @@ export function MigrationSearchScreen({
                   {!prefs.onlyHits && Array.from({ length: Math.min(waiting, shown.length ? 1 : 3) }, (_, i) => <RowSkeleton key={i} />)}
 
                   {/* Sources without results, failed or paused: one compact line each, once the search ends. */}
-                  {!searching && (failedRows.length > 0 || pausedRows.length > 0 || (!prefs.onlyHits && emptyRows.length > 0)) && (
+                  {!searching && (failedRows.length > 0 || pausedRows.length > 0 || protectedRows.length > 0 || (!prefs.onlyHits && emptyRows.length > 0)) && (
                     <div className="mx-4 mt-3 flex flex-col overflow-hidden rounded-3xl bg-(--md-surface-container-low)">
                       {failedRows.length > 0 && (
                         <SummaryRow
@@ -467,6 +471,18 @@ export function MigrationSearchScreen({
                           detail={`${names(pausedRows)}. No se buscó en ellas para no saturarlas.`}
                           action={
                             <M3Button icon={RefreshCw} label="Reintentar ahora las fuentes en pausa" onClick={() => void retryPaused()}>
+                              Reintentar
+                            </M3Button>
+                          }
+                        />
+                      )}
+                      {protectedRows.length > 0 && (
+                        <SummaryRow
+                          icon={Shield}
+                          title={protectedRows.length === 1 ? '1 fuente protegida por su web' : `${protectedRows.length} fuentes protegidas por su web`}
+                          detail={names(protectedRows)}
+                          action={
+                            <M3Button icon={RefreshCw} label="Reintentar las fuentes protegidas por su web" onClick={() => void retryPaused(protectedRows)}>
                               Reintentar
                             </M3Button>
                           }

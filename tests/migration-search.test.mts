@@ -5,7 +5,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ROW_GRACE_MS, compareSources, pickMatch, placeRows, userLangs, type RowState } from '../src/lib/migrationSearch.ts';
+import { ROW_GRACE_MS, compareSources, pickMatch, placeRows, protectedLast, userLangs, type RowState } from '../src/lib/migrationSearch.ts';
 
 const src = (name: string, lang: string) => ({ id: `${name}-${lang}`, name, lang });
 const order = (list: Array<ReturnType<typeof src>>, pinned: string[], langs: string[]) => [...list].sort((a, b) => compareSources(a, b, { pinned, langs })).map((s) => s.id);
@@ -28,6 +28,11 @@ test('sources: regional variants go with their language, unknown languages last'
 });
 
 const match = (id: string, rank: number, covered: number, total = 13, score = 1) => ({ id, rank, score, coverage: { covered, total } });
+
+test('sources: those protected by their site are asked last, the rest keeps its order', () => {
+  const closed = new Set(['b', 'd']);
+  assert.deepEqual(protectedLast(['a', 'b', 'c', 'd', 'e'], (id) => closed.has(id)), ['a', 'c', 'e', 'b', 'd']);
+});
 
 test('best match: the source that has what was read beats the one with more priority', () => {
   assert.equal(pickMatch([match('plus', 0, 3), match('pill', 1, 13)])?.id, 'pill');

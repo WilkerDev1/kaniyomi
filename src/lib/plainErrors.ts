@@ -39,7 +39,8 @@ export function plainReason(err: unknown): string | null {
   }
   const known = KNOWN.find(([pattern]) => pattern.test(text));
   if (known) return known[1];
-  const { kind } = classifyError(err);
+  const { kind, reason } = classifyError(err);
+  if (reason === 'challenge') return 'la web de la fuente pide una verificación que Kaniyomi no se salta';
   if (kind === 'network') return 'no hay conexión o el servicio no responde';
   if (kind === 'blocked' || kind === 'cooldown') return 'el sitio ha limitado las peticiones. Vuelve a intentarlo más tarde';
   if (kind === 'server') return 'el servicio no funciona en este momento';

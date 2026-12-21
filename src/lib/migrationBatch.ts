@@ -16,13 +16,18 @@ import { reviewReason, type MatchResult, type MigrationMode, type MigrationSubje
 export interface SourceFailure {
   id: string;
   name: string;
-  /** `paused` and `offline` end by themselves, so the queue waits for them. */
-  kind: 'paused' | 'offline' | 'network' | 'error';
+  /** `paused` and `offline` end by themselves, so the queue waits for them. `protected` does not: only the user tries it again. */
+  kind: 'paused' | 'protected' | 'offline' | 'network' | 'error';
 }
 
-export function failureOf(source: { id: string; name: string }, err: unknown, health: Pick<SourceHealth, 'cooldownForSource'> = sourceHealth, offline = isBackgroundCut(err) || isDeviceOffline()): SourceFailure {
-  const { kind } = classifyError(err);
-  const paused = kind === 'cooldown' || Boolean(health.cooldownForSource(source.id));
+/** What is asked about the sources. */
+type Pauses = Pick<SourceHealth, 'cooldownForSource'> & Partial<Pick<SourceHealth, 'isProtected'>>;
+
+export function failureOf(source: { id: string; name: string }, err: unknown, health: Pauses = sourceHealth, offline = isBackgroundCut(err) || isDeviceOffline()): SourceFailure {
+  const { kind, reason } = classifyError(err);
+  const pause = health.cooldownForSource(source.id);
+  if ((reason ?? pause?.reason) === 'challenge' && health.isProtected?.(source.id)) return { id: source.id, name: source.name, kind: 'protected' };
+  const paused = kind === 'cooldown' || Boolean(pause);
   // Offline, an error in words nobody knows is also the connection; one with an answer of the site is not.
   return { id: source.id, name: source.name, kind: paused ? 'paused' : offline && (kind === 'network' || kind === 'other') ? 'offline' : kind === 'network' ? 'network' : 'error' };
 }
@@ -59,6 +64,7 @@ export function failureText(failures: readonly SourceFailure[]): string {
   const names = joined(failures.map((f) => f.name));
   const many = failures.length > 1;
   if (failures.every((f) => f.kind === 'paused')) return `${names} ${many ? 'están' : 'está'} en pausa`;
+  if (failures.every((f) => f.kind === 'protected')) return `${names} ${many ? 'están protegidas' : 'está protegida'} por su web`;
   return `${names} no ${many ? 'respondieron' : 'respondió'}`;
 }
 
@@ -221,10 +227,14 @@ export interface Hold {
   names: string[];
 }
 
-/** The hold of a title: every source it still has to ask is paused, or the device is offline. */
-export function holdOf(sources: readonly { id: string; name: string }[], health: Pick<SourceHealth, 'cooldownForSource'> = sourceHealth, offline = isDeviceOffline()): Hold | null {
+/**
+ * The hold of a title: every source it still has to ask is paused, or the device is offline. Nobody waits
+ * for those protected by their site, whose pause would end in another one.
+ */
+export function holdOf(all: readonly { id: string; name: string }[], health: Pauses = sourceHealth, offline = isDeviceOffline()): Hold | null {
+  if (all.length && offline) return { reason: 'offline', until: null, names: [] };
+  const sources = all.filter((s) => !health.isProtected?.(s.id));
   if (!sources.length) return null;
-  if (offline) return { reason: 'offline', until: null, names: [] };
   const pauses = sources.map((s) => ({ name: s.name, until: health.cooldownForSource(s.id)?.until }));
   if (pauses.some((p) => !p.until)) return null;
   // The first one back is enough to go on.

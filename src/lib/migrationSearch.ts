@@ -47,6 +47,12 @@ export function compareSources(
   );
 }
 
+/**
+ * The order in which they are asked: those protected by their site go last, so that the ones that do
+ * answer are not kept waiting. Their priority among the results is still their own.
+ */
+export const protectedLast = <T,>(list: readonly T[], isProtected: (item: T) => boolean): T[] => [...list.filter((x) => !isProtected(x)), ...list.filter(isProtected)];
+
 /* ═════════════════════ Best match ═════════════════════ */
 
 /** What decides between two results for the same title. */

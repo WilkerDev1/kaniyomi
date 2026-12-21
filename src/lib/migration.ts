@@ -39,7 +39,7 @@ import {
   type ChapterMapping,
   type Coverage,
 } from '@/lib/migrationMatch';
-import { byCoverage, compareSources, hasGoodCoverage, pickMatch } from '@/lib/migrationSearch';
+import { byCoverage, compareSources, hasGoodCoverage, pickMatch, protectedLast } from '@/lib/migrationSearch';
 
 export { CONFIDENT_MATCH, MIN_MATCH, SAME_TITLE, countChapters, findDuplicates, hasNewChapters, titleSimilarity, latestNumber, type Coverage } from '@/lib/migrationMatch';
 
@@ -1035,6 +1035,7 @@ async function bestDoubtful(subject: MigrationSubject, candidates: readonly Cand
  *   (`GOOD_COVERAGE`) wins, and the search stops there. If none has, every source was asked and
  *   `pickMatch` chooses among the confident ones (the title written another way). A title that is not
  *   confident is only returned when no source has a confident one.
+ * - Sources protected by their site are asked last, whatever their priority.
  * - `preferMoreChapters`: every source is searched (three at a time, one request per host at a
  *   time) and the confident match with most chapters wins; ties go to the coverage, then to the better title,
  *   then to priority.
@@ -1048,7 +1049,7 @@ export async function findMatch(subject: MigrationSubject, sources: readonly Ext
   const progress = await api().getProgressForMedia(subject.mediaId);
   const confident: Ranked[] = [];
   const doubtful: Candidate[] = [];
-  const queue = sources.map((source, rank) => ({ source, rank }));
+  const queue = protectedLast(sources.map((source, rank) => ({ source, rank })), ({ source }) => sourceHealth.isProtected(source.id));
   let found: Ranked | undefined;
   const failed = new Set<string>();
   const searchOpts: MatchOptions = {

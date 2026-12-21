@@ -5,7 +5,8 @@
  *
  * A site that asks to slow down, shows an anti-bot challenge or bans the address enters a *cooldown*,
  * and requests to it throw `HostCooldownError` without leaving the machine. Challenges are only
- * detected, never solved. After the cooldown one request goes first as a trial.
+ * detected, never solved. After the cooldown one request goes first as a trial, and the host is asked
+ * more slowly until it has answered well for a while.
  *
  * Rust owns the list: it sends every change through `sync()`, and hears about what is found here
  * through `onCooldown` / `onCleared`.
@@ -19,8 +20,13 @@ const HOUR = 60 * MINUTE;
 
 const MIN_COOLDOWN = 5 * SECOND;
 const MAX_COOLDOWN = 6 * HOUR;
+/** How long after its cooldown a host that was not tried again keeps its strikes, and its slower pace. */
+const STRIKE_MEMORY = 6 * HOUR;
 /** For a 429 without `Retry-After`, and for repeated plain 403 / 503. */
 const BACKOFF = [MINUTE, 2 * MINUTE, 5 * MINUTE, 15 * MINUTE, 30 * MINUTE];
+/** First pause and longest one: each block in a row doubles it. */
+const CHALLENGE = [10 * MINUTE, 2 * HOUR] as const;
+const BLOCKED = [30 * MINUTE, 6 * HOUR] as const;
 const SOFT_STRIKES = 3;
 const SOFT_WINDOW = MINUTE;
 
@@ -28,6 +34,10 @@ const MAX_CONCURRENT = 3;
 const REQUESTS = { max: 4, span: SECOND };
 /** MangaDex allows 40 calls a minute to `/at-home/server`. */
 const AT_HOME = { max: 30, span: MINUTE };
+/** Time between two requests to a host that warned, by how many times it did. See `SLOW_GAPS` in `host_guard.rs`. */
+const SLOW_GAPS = [500, 1000, 2000, 4000];
+/** Good answers in a row to go one step faster. */
+const RECOVER_AFTER = 20;
 
 const BODY_PREFIX = 4 * 1024;
 const BODY_TIMEOUT = 5 * SECOND;
@@ -37,6 +47,24 @@ const MAX_REDIRECTS = 10;
 const BAN_CODE = /\berror(?:[\s_:"'-]|code)*(?:1006|1007|1008|1106|1020)\b/i;
 const CHALLENGE_PAGE = /<title>\s*(?:just a moment|attention required)|cf-chl-|_cf_chl_opt|\/cdn-cgi\/challenge-platform\//i;
 const MEDIA_PATH = /\.(?:m3u8?|mp4|m4v|m4s|m4a|ts|webm|mkv|aac|vtt|srt|ass|key)$/i;
+
+/** For the test that compares them with the other runtimes. Images are not told apart here: extensions ask for pages. */
+export const LIMITS = {
+  minCooldown: MIN_COOLDOWN,
+  maxCooldown: MAX_COOLDOWN,
+  strikeMemory: STRIKE_MEMORY,
+  backoff: BACKOFF,
+  challenge: CHALLENGE,
+  blocked: BLOCKED,
+  softStrikes: SOFT_STRIKES,
+  softWindow: SOFT_WINDOW,
+  bodyPrefix: BODY_PREFIX,
+  documentsAtOnce: MAX_CONCURRENT,
+  requests: REQUESTS,
+  atHome: AT_HOME,
+  slowGaps: SLOW_GAPS,
+  recoverAfter: RECOVER_AFTER,
+};
 
 const describe: Record<CooldownReason, (host: string) => string> = {
   rate_limited: (host) => `${host} pidió ir más despacio. Kaniyomi hace una pausa antes de volver a intentarlo.`,
@@ -113,7 +141,7 @@ export function retryAfterMs(headers: Headers, now: number): number | undefined 
   return waits.length ? clamp(Math.max(...waits), MIN_COOLDOWN, MAX_COOLDOWN) : undefined;
 }
 
-function classify(url: URL, media: boolean, status: number, headers: Headers, body: string, now: number): Verdict {
+export function classify(url: URL, media: boolean, status: number, headers: Headers, body: string, now: number): Verdict {
   const has = (name: string, text: string) => Boolean(headers.get(name)?.toLowerCase().includes(text));
   const block = (reason: CooldownReason): Verdict => ({ kind: 'block', reason, wait: retryAfterMs(headers, now) });
   if (url.pathname.includes(EDGE_CHALLENGE) || (status >= 300 && status < 400 && has('location', EDGE_CHALLENGE))) {
@@ -202,6 +230,15 @@ interface Host {
   atHome: number[];
   suspicious: number[];
   breaker?: Breaker;
+  /** How much slower than usual it is asked, from 0 to `SLOW_GAPS.length`. */
+  slow: number;
+  /** Good answers since `slow` changed. */
+  answered: number;
+  /** When `slow` is forgotten. */
+  slowUntil: number;
+  lastStart: number;
+  /** It has answered well since this process started, so a challenge is about how it was asked. */
+  worked: boolean;
 }
 
 interface Permit {
@@ -243,6 +280,7 @@ export class HostGuard {
         current.until = until;
       } else {
         host.breaker = { until, reason, strikes, httpStatus, setAt: this.now(), sequence: ++this.sequence, trial: false };
+        if (reason === 'rate_limited') this.slowDown(host, strikes, until);
       }
     }
     this.changed();
@@ -251,6 +289,12 @@ export class HostGuard {
   /** Cooldowns in force. */
   cooldowns(): HostCooldown[] {
     return [...this.hosts.keys()].map((key) => this.active(key)).filter((cooldown) => cooldown !== undefined);
+  }
+
+  /** How much slower than usual a host is asked: 0 is the normal pace. */
+  slowness(key: string): number {
+    this.refresh(this.host(key));
+    return this.host(key).slow;
   }
 
   /**
@@ -274,7 +318,7 @@ export class HostGuard {
 
       let url = asked;
       let key = this.keyOf(url);
-      let permit = key ? await this.enter(key, url, signal) : undefined;
+      let permit = key ? await this.enter(key, url, media, signal) : undefined;
       try {
         let res = await nativeFetch(input, follow ? { ...init, redirect: 'manual' } : init);
         for (let redirects = 0; ; ) {
@@ -309,11 +353,11 @@ export class HostGuard {
             // Same host, same request: only its last answer counts.
             if (key) this.failIfPaused(key);
           } else {
-            if (key && permit) this.record(key, permit.sequence, { kind: 'open' }, status);
+            if (key && permit) this.record(key, permit.sequence, media, { kind: 'open' }, status);
             permit?.release();
             permit = undefined;
             key = nextKey;
-            if (key) permit = await this.enter(key, target, signal);
+            if (key) permit = await this.enter(key, target, media, signal);
           }
           url = target;
           res = await nativeFetch(url.href, { ...init, method, headers, body, signal, redirect: 'manual' });
@@ -335,20 +379,35 @@ export class HostGuard {
 
   private host(key: string): Host {
     let host = this.hosts.get(key);
-    if (!host) this.hosts.set(key, (host = { running: 0, starts: [], atHome: [], suspicious: [] }));
+    if (!host) this.hosts.set(key, (host = { running: 0, starts: [], atHome: [], suspicious: [], slow: 0, answered: 0, slowUntil: 0, lastStart: 0, worked: false }));
     return host;
   }
 
-  private active(key: string): HostCooldown | undefined {
-    const breaker = this.hosts.get(key)?.breaker;
-    if (!breaker) return undefined;
+  /** Forgets old strikes, and keeps up with changes of the clock. */
+  private refresh(host: Host): void {
     const now = this.now();
-    if (breaker.setAt > now) {
+    const { breaker } = host;
+    if (breaker && breaker.setAt > now) {
       // The clock was moved back: keep the pause at its intended length.
       breaker.until = now + clamp(breaker.until - breaker.setAt, 0, MAX_COOLDOWN);
       breaker.setAt = now;
     }
-    if (breaker.until <= now) return undefined;
+    if (breaker && now - breaker.until >= STRIKE_MEMORY) host.breaker = undefined;
+    if (now >= host.slowUntil) host.slow = 0;
+  }
+
+  /** At least `level` steps slower. The memory of it starts to count at `from`. */
+  private slowDown(host: Host, level: number, from: number): void {
+    host.slow = clamp(level, host.slow, SLOW_GAPS.length);
+    host.answered = 0;
+    host.slowUntil = from + STRIKE_MEMORY;
+  }
+
+  private active(key: string): HostCooldown | undefined {
+    const host = this.hosts.get(key);
+    if (host) this.refresh(host);
+    const breaker = host?.breaker;
+    if (!breaker || breaker.until <= this.now()) return undefined;
     const { until, reason, strikes, httpStatus } = breaker;
     return { host: key, until, reason, strikes, httpStatus, message: describe[reason](key) };
   }
@@ -360,7 +419,7 @@ export class HostGuard {
 
   // ─────────────────────────────────────────────────────────────────────────── admission
 
-  private async enter(key: string, url: URL, signal?: AbortSignal | null): Promise<Permit> {
+  private async enter(key: string, url: URL, media: boolean, signal?: AbortSignal | null): Promise<Permit> {
     const host = this.host(key);
     signal?.throwIfAborted();
     this.failIfPaused(key);
@@ -382,6 +441,15 @@ export class HostGuard {
     try {
       await this.pace(host.starts, REQUESTS, signal);
       this.failIfPaused(key);
+      if (trial) host.lastStart = this.now();
+      else if (host.slow && !media) {
+        const now = this.now();
+        // Never later than the queue can explain: the clock may have been moved back.
+        const gap = SLOW_GAPS[host.slow - 1];
+        host.lastStart = clamp(host.lastStart + gap, now, now + MAX_CONCURRENT * gap);
+        if (host.lastStart > now) await this.sleep(host.lastStart - now, signal ?? undefined);
+        this.failIfPaused(key);
+      }
     } catch (err) {
       release();
       throw err;
@@ -427,14 +495,15 @@ export class HostGuard {
     const verdict = classify(url, media, res.status, res.headers, body, this.now());
     const answered = this.keyOf(url);
     // The host we asked answered with a redirect; the result belongs to the one after it.
-    if (answered !== asked) this.record(asked, sequence, { kind: 'open' }, 302);
-    return answered ? this.record(answered, sequence, verdict, res.status) : undefined;
+    if (answered !== asked) this.record(asked, sequence, media, { kind: 'open' }, 302);
+    return answered ? this.record(answered, sequence, media, verdict, res.status) : undefined;
   }
 
-  private record(key: string, sequence: number, verdict: Verdict, status: number): HostCooldown | undefined {
+  private record(key: string, sequence: number, media: boolean, verdict: Verdict, status: number): HostCooldown | undefined {
     if (verdict.kind === 'neutral') return undefined;
     const now = this.now();
     const host = this.host(key);
+    this.refresh(host);
     const { breaker } = host;
     // Sent before the current cooldown started, so its result is old news. While one is in force that is
     // always so, even if Rust set it: only a request sent after it ends can tell something new.
@@ -443,10 +512,16 @@ export class HostGuard {
     if (verdict.kind === 'open') {
       if (late) return undefined;
       host.suspicious = [];
+      host.worked = true;
       if (breaker) {
         host.breaker = undefined;
+        // Those that waited for this trial do not go out all at once.
+        this.slowDown(host, 1, now);
         this.changed();
         this.options.onCleared?.(key);
+      } else if (host.slow && !media && ++host.answered >= RECOVER_AFTER) {
+        host.slow--;
+        host.answered = 0;
       }
       return undefined;
     }
@@ -466,15 +541,18 @@ export class HostGuard {
     host.suspicious = [];
     const strikes = (breaker?.strikes ?? 0) + 1;
     const backoff = BACKOFF[Math.min(strikes, BACKOFF.length) - 1];
-    const doubling = (first: number, cap: number) => Math.min(first * 2 ** (strikes - 1), cap);
+    const doubling = ([first, cap]: readonly [number, number]) => Math.min(first * 2 ** (strikes - 1), cap);
     const { reason } = verdict;
     let pause = backoff;
     if (verdict.kind === 'block') {
       if (reason === 'rate_limited') pause = verdict.wait ?? backoff;
-      else pause = Math.max(verdict.wait ?? 0, reason === 'challenge' ? doubling(10 * MINUTE, 2 * HOUR) : doubling(30 * MINUTE, 6 * HOUR));
+      else pause = Math.max(verdict.wait ?? 0, doubling(reason === 'challenge' ? CHALLENGE : BLOCKED));
     }
+    const until = now + clamp(pause, MIN_COOLDOWN, MAX_COOLDOWN);
+    // A site that refuses everyone from the first request does so at any pace.
+    if (verdict.kind === 'block' && (reason === 'rate_limited' || host.worked)) this.slowDown(host, host.slow + 1, until);
     host.breaker = {
-      until: now + clamp(pause, MIN_COOLDOWN, MAX_COOLDOWN),
+      until,
       setAt: now,
       sequence: ++this.sequence,
       reason,
