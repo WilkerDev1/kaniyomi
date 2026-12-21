@@ -20,7 +20,7 @@ import { followMigrations, type FollowInput } from '@/lib/migrationFollow';
 import { logReconciled, startRunLog, statusOf, type RunLog } from '@/lib/runLog';
 import { isBackgroundCut, throughCuts } from '@/lib/sourceHealth';
 import { onStorageFailure, writeStored } from '@/lib/storage';
-import { LOG_KEY, MARKS_KEY, clearLibraryFor, joinLibrary, libraryOfAnother, ownLibrary } from '@/lib/syncOwner';
+import { LOG_KEY, MARKS_KEY, clearLibraryFor, joinLibrary, keepWithLibrary, libraryOfAnother, ownLibrary } from '@/lib/syncOwner';
 import { cleanLibraryEntry, cleanProgressEntry, cleanRows, type LeftOutRow } from '@/lib/syncRows';
 import { OLD_SERVER_LIMITS, UPLOAD_LIMITS, uploadPlan } from '@/lib/syncUpload';
 import {
@@ -461,6 +461,7 @@ async function syncAll(trigger: Trigger): ReturnType<typeof wholeRound> {
   const peer = syncPeer();
   if (!peer) throw new Error('Inicia sesión para sincronizar.');
   await mustOwnLibrary(peer, trigger);
+  keepWithLibrary();
   const first = await wholeRound(peer, trigger);
   if (!(await followMigrations({ ...first.follow, manual: trigger === 'manual', peer }))) return first;
   const second = await wholeRound(peer, trigger);
@@ -821,6 +822,15 @@ async function autoSync(): Promise<void> {
   }
 }
 
+/** Also without syncing: whoever comes back after a change of account that was cut halfway reads with its own trackers. */
+function keepPersonalThings(): void {
+  try {
+    keepWithLibrary();
+  } catch (err) {
+    log.warn('sync', 'sync.personal_waiting', 'Los seguimientos y marcadores de esta cuenta esperan a que haya espacio', undefined, err);
+  }
+}
+
 let started = false;
 
 export function startAutoSync(): void {
@@ -853,9 +863,11 @@ export function startAutoSync(): void {
 
   // What is pending belongs to the account that found it.
   let account = currentAccount();
+  keepPersonalThings();
   subscribeSocial(() => {
     if (currentAccount() === account) return;
     account = currentAccount();
+    keepPersonalThings();
     lastSeen = null;
     heldBack = null;
     retryNow();

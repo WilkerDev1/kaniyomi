@@ -62,7 +62,7 @@ function Question({ about: { username, owner, titles } }: { about: OtherLibrary 
       <fieldset disabled={busy} className="mt-3 flex min-w-0 flex-col px-3">
         <legend className="sr-only">Qué hacer con la biblioteca de este dispositivo</legend>
         <Option checked={answer === 'replace'} onPick={() => setAnswer('replace')} title={`Usar solo lo de ${me}`}>
-          Se quitan de aquí la biblioteca y el historial de {them}. Antes se guarda una copia de seguridad en la app.
+          Se quitan de aquí la biblioteca y el historial de {them}, y antes se guarda una copia de seguridad en la app. Sus marcadores y su seguimiento esperan a que vuelva.
         </Option>
         <Option checked={answer === 'join'} onPick={() => setAnswer('join')} title="Unir las dos bibliotecas">
           Lo que hay aquí se añade también a la cuenta de {me}.

@@ -277,3 +277,202 @@ test('no room to write down the answer: nothing goes up, and it can be asked aga
   assert.equal((await settleLibrary('join')).ok, true);
   assert.deepEqual(sizes('u2'), [2, 25]);
 });
+
+/* ───────────── trackers and bookmarks ───────────── */
+
+const T = await import('../src/lib/trackerStore.ts');
+const B = await import('../src/lib/bookmarks.ts');
+const TRACKERS = 'kaniyomi:trackers.v1';
+const BOOKMARKS = 'kaniyomi:bookmarks.v1';
+
+/** What AniList and MyAnimeList are asked: whose token, and whether it writes in a list. `beforeAnswer` runs with each. */
+let asked: Array<{ token: string; writes: boolean }> = [];
+let beforeAnswer: (url: string) => void | Promise<void> = () => undefined;
+const withoutTrackers = g.fetch;
+g.fetch = async (url: string, init: Any = {}) => {
+  if (!/anilist\.co|myanimelist\.net/.test(url)) return withoutTrackers(url, init);
+  const token = String(init.headers?.Authorization ?? '').slice(7);
+  asked.push({ token, writes: /SaveMediaListEntry/.test(init.body ?? '') || init.method === 'PATCH' });
+  await beforeAnswer(url);
+  const json = (body: unknown) => new Response(JSON.stringify(body));
+  if (url.includes('oauth2/token')) return json({ access_token: /refresh/.test(init.body) ? 'mal-new' : 'mal-old', refresh_token: 'again', expires_in: /refresh/.test(init.body) ? 3600 : -1e9 });
+  if (url.includes('myanimelist')) return json({ id: 5, name: 'ana-mal', title: 'T' });
+  const entry = { id: 1, mediaId: 30, status: 'CURRENT', progress: 1, score: 0 };
+  return json({ data: { Viewer: { id: 9, name: token, siteUrl: '' }, Media: { id: 30, title: {}, mediaListEntry: null }, SaveMediaListEntry: entry } });
+};
+const link = (mediaId: string, provider: 'anilist' | 'mal' = 'anilist') => T.importTrackerBindings([{ provider, remoteId: 30, type: 'manga', localMediaId: mediaId }]);
+/** Logins, links and bookmarks in use, in one line. */
+const inUse = () => [T.getTrackerState().credentials.anilist?.accessToken, Object.keys(T.getTrackerState().bindings).join(), JSON.stringify(B.getBookmarks())];
+const NOTHING = [undefined, '', '{}'];
+const OF_ANA = ['ana', 'a::/m', '{"a::/m":["/a/3"]}'];
+
+/** As `meeting`, and u1 has a login, a link and a bookmark. */
+async function withThings() {
+  [asked, beforeAnswer] = [[], () => undefined];
+  const devices = await meeting();
+  const [one] = devices;
+  one.storage.items.delete(BOOKMARKS);
+  // The store also lives in memory, with what the tests before this one left to each account.
+  for (const user of ['u2', 'u1']) {
+    T.trackerKeeper.handOver('nobody', user);
+    T.disconnectTracker('anilist');
+    T.disconnectTracker('mal');
+    T.updateTrackerConfig({ malClientId: '' });
+    for (const id of Object.keys(T.getTrackerState().bindings)) for (const p of ['anilist', 'mal'] as const) T.unbindTracker(id, p);
+  }
+  await T.connectAniList('ana');
+  link('a::/m');
+  B.toggleChapterBookmark('a::/m', '/a/3');
+  assert.deepEqual(inUse(), OF_ANA);
+  return devices;
+}
+const chapterRead = () => T.handleProgressSaved({ mediaId: 'a::/m', itemNumber: 21, completed: true } as Any);
+const replace = async (d: Device) => {
+  assert.equal((await tryToSync(d)).asked, true);
+  assert.equal((await settleLibrary('replace')).ok, true);
+};
+
+test('«Usar solo lo de esta cuenta»: logins, links and bookmarks are put aside, and each account finds its own when it comes back', async () => {
+  const [one] = await withThings();
+  await replace(one);
+  assert.deepEqual(inUse(), NOTHING);
+  asked = [];
+  link('a::/m');
+  await chapterRead();
+  assert.deepEqual(asked, [], 'reading the same title does not reach the list of the other person');
+  assert.ok(!JSON.stringify(T.getTrackerState()).includes('ana'), 'nor a screen or a backup sees it');
+  T.unbindTracker('a::/m', 'anilist');
+  await T.connectAniList('luis');
+  link('c::/m');
+  B.toggleChapterBookmark('c::/m', '/c/1');
+
+  await other('u1');
+  await replace(one);
+  assert.deepEqual(inUse(), OF_ANA);
+  await other('u2');
+  await replace(one);
+  assert.deepEqual(inUse(), ['luis', 'c::/m', '{"c::/m":["/c/1"]}']);
+});
+
+test('«Unir», or the same person signing in again: everything stays, and what they had put aside comes back too', async () => {
+  const [one] = await withThings();
+  await other('u1');
+  await sync(one);
+  const before = [TRACKERS, BOOKMARKS].map((k) => one.storage.items.get(k));
+  Social.logout();
+  await signIn('u1');
+  await sync(one);
+  assert.deepEqual([TRACKERS, BOOKMARKS].map((k) => one.storage.items.get(k)), before, 'not a byte');
+
+  await other('u2');
+  await replace(one);
+  link('c::/m');
+  B.toggleChapterBookmark('c::/m', '/c/1');
+  await other('u1');
+  await replace(one);
+  await other('u2');
+  assert.equal((await tryToSync(one)).asked, true);
+  assert.equal((await settleLibrary('join')).ok, true);
+  assert.deepEqual([inUse()[0], ...inUse().slice(1).map((v) => [...String(v)].sort().join(''))], ['ana', ...['a::/m,c::/m', '{"a::/m":["/a/3"],"c::/m":["/c/1"]}'].map((v) => [...v].sort().join(''))]);
+  await chapterRead();
+  assert.equal(asked.at(-1)?.token, 'ana', 'and it goes on updating their list');
+});
+
+test('an empty library asks nothing, and the trackers of whoever left are not used either', async () => {
+  const [one] = await withThings();
+  await other('u1');
+  await api().removeFromLibrary('a::/m');
+  await api().clearHistory();
+  await other('u2');
+  await sync(one);
+  assert.deepEqual(inUse(), NOTHING);
+});
+
+test('nobody has synced here yet: what there is belongs to the first one who does', async () => {
+  const [one] = await withThings();
+  one.storage.items.delete('kaniyomi:sync.owner');
+  one.storage.items.delete('kaniyomi:sync.lastSync');
+  await sync(one);
+  assert.deepEqual(inUse(), OF_ANA);
+});
+
+test('the app closes at any point of the change: no login is ever in use for the other one, and none is lost', async () => {
+  for (const how of ['replace', 'join'] as const) {
+    const [one] = await withThings();
+    assert.equal((await tryToSync(one)).asked, true);
+    const { setItem, removeItem } = one.storage;
+    const moments: Array<Map<string, string>> = [];
+    const noted = <A extends string[]>(write: (...a: A) => void) => (...a: A) => (write(...a), void moments.push(new Map(one.storage.items)));
+    [one.storage.setItem, one.storage.removeItem] = [noted(setItem), noted(removeItem)];
+    assert.equal((await settleLibrary(how)).ok, true);
+    [one.storage.setItem, one.storage.removeItem] = [setItem, removeItem];
+    assert.ok(moments.length > 5, String(moments.length));
+    const distinct = [...new Map(moments.map((m) => [[TRACKERS, BOOKMARKS, 'kaniyomi:sync.owner'].map((k) => m.get(k)).join('\n'), m])).values()];
+    assert.ok(distinct.length >= 2, how);
+    for (const [i, items] of distinct.entries()) {
+      for (const back of ['u1', 'u2']) {
+        // As it finds the storage when it opens again, with `back` signed in.
+        one.storage.items = new Map(items);
+        const again = await import(`../src/lib/trackerStore.ts?${how}-${i}-${back}`);
+        const owner = JSON.parse(items.get('kaniyomi:sync.owner') as string).account.split('|')[1] as string;
+        for (const k of [again.trackerKeeper, B.bookmarkKeeper]) assert.equal(k.handOver(owner, back), true);
+        const found = [again.getTrackerState().credentials.anilist?.accessToken, Object.keys(B.getBookmarks()).join()];
+        // After joining they are of whoever has the library.
+        const theirs = how === 'join' && owner === 'u2' ? 'u2' : 'u1';
+        assert.deepEqual(found, back === theirs ? ['ana', 'a::/m'] : [undefined, ''], `${how}, moment ${i}, ${back} comes back`);
+      }
+    }
+    one.storage.items = new Map(moments.at(-1));
+  }
+});
+
+test('closed halfway, whoever comes back reads with their own trackers even without syncing', async () => {
+  const [one] = await withThings();
+  assert.equal((await tryToSync(one)).asked, true);
+  const { removeFromLibrary } = one.db.api;
+  one.db.api.removeFromLibrary = async () => Promise.reject(new Error('se cerró la app'));
+  await assert.rejects(settleLibrary('replace'), /se cerró/);
+  one.db.api.removeFromLibrary = removeFromLibrary;
+  assert.deepEqual(inUse(), NOTHING);
+  await other('u1');
+  (await import('../src/lib/syncOwner.ts')).keepWithLibrary();
+  assert.deepEqual(inUse(), OF_ANA);
+});
+
+test('an update on its way when the account changes: nothing else is sent, and the login renewed meanwhile is not lost', async () => {
+  const [one] = await withThings();
+  await other('u1');
+  T.updateTrackerConfig({ malClientId: 'x' });
+  T.startMalAuth();
+  await T.finishMalAuth('code');
+  link('a::/m', 'mal');
+  await other('u2');
+  assert.equal((await tryToSync(one)).asked, true);
+  asked = [];
+  // AniList is about to say what the list has, and MyAnimeList to renew an expired login.
+  let answer = () => undefined as void;
+  const waiting = new Promise<void>((r) => (answer = r));
+  beforeAnswer = () => waiting;
+  const update = chapterRead();
+  assert.equal((await settleLibrary('replace')).ok, true);
+  beforeAnswer = () => undefined;
+  answer();
+  assert.deepEqual(await update, []);
+  assert.ok(asked.length === 2 && asked.every((a) => !a.writes), JSON.stringify(asked));
+  assert.deepEqual(inUse(), NOTHING);
+  assert.deepEqual(T.getTrackerState().credentials, {});
+  await other('u1');
+  await replace(one);
+  assert.equal(T.getTrackerState().credentials.mal?.accessToken, 'mal-new', 'the old one no longer works');
+});
+
+test('no room to put them aside: nothing is removed nor changes hands, and it can be asked again', async () => {
+  const [one] = await withThings();
+  assert.equal((await tryToSync(one)).asked, true);
+  one.storage.quota = 0;
+  await assert.rejects(settleLibrary('replace'), /espacio/);
+  assert.deepEqual([titles(one), inUse()], ['a', OF_ANA]);
+  one.storage.quota = Infinity;
+  assert.equal((await settleLibrary('replace')).ok, true);
+  assert.deepEqual([titles(one), inUse()], ['c', NOTHING]);
+});

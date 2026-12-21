@@ -9,6 +9,7 @@ Cómo decide Kaniyomi qué versión conservar cuando dos dispositivos no coincid
 | HTTP y snapshot | `src/lib/socialClient.ts` |
 | Subida por partes | `src/lib/syncUpload.ts` |
 | Filas dañadas | `src/lib/syncRows.ts` |
+| Lo personal de cada cuenta en un mismo dispositivo | `src/lib/keeper.ts`, `src/lib/syncOwner.ts` |
 | Registros de migración: reglas y mudanza | `src/lib/migrationRecords.ts`, `src/lib/migrationFollow.ts` |
 
 Principio general: **nunca perder avance ni biblioteca en silencio, y preguntar solo si ninguna regla puede decidir.**
@@ -233,6 +234,14 @@ Si el servidor exige una más alta (`KANIYOMI_MIN_SYNC_PROTOCOL`), responde `426
 - **Usar solo lo de esta cuenta**: comprueba que la nube responde, guarda una copia «Al cambiar de cuenta» (aparte de las automáticas, que no la desplazan) y vacía biblioteca, historial y categorías. Antes de quitar la primera obra olvida baseline, fechas, tombstones, cola y migraciones de todas las cuentas: el dispositivo queda como recién instalado, y si la app se cierra a medias nada de lo que falta parece quitado por el usuario.
 - **Unir las dos bibliotecas**: como una primera sincronización. Lo que se quitó sin sesión iniciada, o el historial borrado mientras esperaba la pregunta, no se quita de la cuenta.
 - Sin biblioteca ni historial no hay nada que mezclar, y no pregunta.
+
+**Seguimientos y marcadores** (`keeper.ts`). Solo están en este dispositivo y son de una persona, así que van con la biblioteca:
+
+- Con «Usar solo lo de esta cuenta», o si la anterior no dejó nada, sus sesiones de AniList y MyAnimeList, los vínculos de las obras y los marcadores se apartan a su nombre y los de la cuenta que entra se ponen en uso. Al volver, cada una encuentra los suyos. Con «Unir» se quedan, y se les suma lo que esa cuenta tuviera apartado.
+- Lo que está en uso, de quién es y lo apartado comparten la misma clave de `localStorage`: el cambio es **una sola escritura**, antes de quitar la primera obra. Cerrar la app en cualquier punto nunca deja las sesiones de una cuenta en manos de otra, ni las pierde. Si no cabe, no se quita nada.
+- Una actualización que estaba en camino no envía ninguna petición más. Si MyAnimeList renovó la sesión mientras tanto, la nueva se guarda con la cuenta a la que pertenece.
+- La copia de seguridad y las pantallas solo ven lo que está en uso.
+- Mientras la pregunta sigue sin contestar, la biblioteca es de la primera cuenta y sus seguimientos siguen en uso.
 
 **Una migración o una restauración.** Las que escriben en la base se turnan (`databaseTurn`, `changeTurn`):
 

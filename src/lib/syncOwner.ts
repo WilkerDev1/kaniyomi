@@ -3,9 +3,12 @@
  * in it would upload the library of the first one to it: `sync.tsx` asks before that, and applies the answer with this.
  */
 import { rawApi } from '@/lib/api';
-import { getSession, mustBeSignedInAs, type SyncPeer } from '@/lib/socialClient';
+import { bookmarkKeeper } from '@/lib/bookmarks';
+import { journal } from '@/lib/journal';
+import { getSession, mustBeSignedInAs, syncPeer, type SyncPeer } from '@/lib/socialClient';
 import { writeStored } from '@/lib/storage';
 import { BASELINE_KEY, SYNC_STORAGE_KEYS, changeTurn, emptyAppliedLedger, forgetChanges, queuePendingOps, readPendingOps, readTombstones, saveAppliedLedger, writeSyncStorage, type PendingOp } from '@/lib/syncResolver';
+import { trackerKeeper } from '@/lib/trackerStore';
 
 const OWNER_KEY = 'kaniyomi:sync.owner';
 /** When each account last synced here: `{ [account]: { library?, history? } }`. */
@@ -29,6 +32,39 @@ function read<T>(key: string): T | null {
 const marks = () => read<Record<string, { library?: number; history?: number }>>(MARKS_KEY) ?? {};
 /** The same person may use two addresses of one server. */
 const userOf = (account: string) => account.slice(account.lastIndexOf('|') + 1);
+
+/* What is of a person and only this device has: it follows the library, so whoever reads here updates their own lists. */
+
+const KEEPERS = [trackerKeeper, bookmarkKeeper];
+const NO_ROOM = 'No queda espacio en este dispositivo para guardar la respuesta.';
+
+/** `job` for each store. `spare`: what can go if there is no room. */
+function eachKeeper(job: (keeper: (typeof KEEPERS)[number]) => boolean, spare: readonly string[] = [LOG_KEY]): void {
+  for (const keeper of KEEPERS) {
+    if (job(keeper) || spare.some((key) => writeStored(key, null) && job(keeper))) continue;
+    throw new Error(NO_ROOM);
+  }
+}
+
+/** The trackers and bookmarks in use are of `peer` from now on; those of `owner` wait for it to come back. */
+function handOver(owner: LibraryOwner, peer: SyncPeer, spare?: readonly string[]): void {
+  const [from, to] = [userOf(owner.account), userOf(peer.account)];
+  try {
+    eachKeeper((k) => k.handOver(from, to), spare);
+  } catch (err) {
+    KEEPERS.forEach((k) => k.handOver(from, from));
+    throw err;
+  }
+}
+
+/**
+ * The owner of the library is signed in: its trackers and bookmarks are in use. They are not only if the app closed
+ * while they were changing hands, or if some were put aside before joining two libraries.
+ */
+export function keepWithLibrary(): void {
+  const [owner, peer] = [libraryOwner(), syncPeer()];
+  if (owner && peer && userOf(owner.account) === userOf(peer.account)) handOver(owner, peer);
+}
 
 /** Null when nobody has synced here yet: what there is belongs to whoever does it first. */
 export function libraryOwner(): LibraryOwner | null {
@@ -61,7 +97,8 @@ export async function libraryOfAnother(peer: SyncPeer): Promise<{ owner: Library
   const { entries, unreadable, next } = await rawApi().getProgressPage();
   if (entries.length || unreadable.length || next !== null) return { owner, titles };
   mustBeSignedInAs(peer);
-  // Nothing of the other one is left, only what it removed.
+  // Nothing of the other one is left, only what it removed and what it cannot see from the library.
+  handOver(owner, peer);
   forgetSync();
   forgetDates();
   ownLibrary(peer);
@@ -83,7 +120,10 @@ const takesAway = (op: PendingOp, account: string) => op.account === account && 
 /** What is here goes to `peer` too, with the next sync, which joins both as a first one does: nothing is taken from either. */
 export function joinLibrary(peer: SyncPeer): void {
   mustBeSignedInAs(peer);
-  if (!ownLibrary(peer)) throw new Error('No queda espacio en este dispositivo para guardar la respuesta.');
+  // First, without a name on them: closed right here they are still of the first one, and after the next line of `peer`.
+  const owner = libraryOwner();
+  if (owner) eachKeeper((k) => k.leaveWithLibrary(userOf(owner.account)));
+  if (!ownLibrary(peer)) throw new Error(NO_ROOM);
   const { [peer.account]: _old, ...others } = marks();
   writeStored(MARKS_KEY, others);
   // What was removed without a session was not removed from this account.
@@ -92,14 +132,17 @@ export function joinLibrary(peer: SyncPeer): void {
   queuePendingOps([], readPendingOps().filter((op) => takesAway(op, peer.account)));
 }
 
-/** Leaves the device without library, history or categories, for those of `peer`. Extensions, downloads and settings stay. */
+/** Leaves the device without library, history or categories, for those of `peer`, and puts aside trackers and bookmarks. Extensions, downloads and settings stay. */
 export function clearLibraryFor(peer: SyncPeer): Promise<void> {
   return changeTurn(async () => {
     mustBeSignedInAs(peer);
-    // First: if the app closes halfway, nothing of what is missing counts as removed, and it asks again.
     const owner = libraryOwner();
+    // Before anything is removed: while there is something of the first one here, it asks again.
+    if (owner) handOver(owner, peer, [LOG_KEY, BASELINE_KEY]);
+    // If the app closes halfway, nothing of what is missing counts as removed.
     forgetSync();
     writeStored(OWNER_KEY, owner);
+    await journal?.flush(); // the database is on disk at once, and the storage is not
     const bridge = rawApi();
     for (const { mediaId } of await bridge.getLibrary()) await bridge.removeFromLibrary(mediaId);
     await bridge.clearHistory();
