@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { ArrowLeft, Heart, Search, Trash, X, type LucideIcon } from 'lucide-react';
 import type { MediaType, ProgressEntry } from '@shared/types';
@@ -9,7 +9,9 @@ import { useAsync } from '@/lib/hooks';
 import { HIDDEN_NSFW_HINT, formatPreferredDate, usePreferences } from '@/lib/preferences';
 import { cn } from '@/lib/cn';
 import { formatClock, formatNumber, itemShort } from '@/lib/format';
+import { fold, matchesFolded } from '@/lib/text';
 import { Cover } from '@/components/Cover';
+import { VirtualList } from '@/components/VirtualList';
 
 /* ───────────── Material 3 pieces shared by the «Más» sub-screens ───────────── */
 
@@ -298,16 +300,23 @@ export function HistoryView({ active = true, onBack }: SubScreenProps) {
   const library = useAsync(async () => new Set((await api().getLibrary()).map((e) => e.mediaId)), [dataVersion], active);
 
   const inTab = useMemo(() => (history.data ?? []).filter((h) => h.type === tab), [history.data, tab]);
-  const q = (query ?? '').trim().toLowerCase();
-  // Recomputed on every render so «Hoy» / «Ayer» stay right in a view that remains mounted.
-  const groups: Array<{ day: string; items: ProgressEntry[] }> = [];
-  for (const h of inTab) {
-    if (q && !h.mediaTitle.toLowerCase().includes(q) && !h.itemName.toLowerCase().includes(q)) continue;
-    const day = formatPreferredDate(h.updatedAt, prefs);
-    const last = groups[groups.length - 1];
-    if (last?.day === day) last.items.push(h);
-    else groups.push({ day, items: [h] });
-  }
+  const q = useMemo(() => fold((query ?? '').trim()), [query]);
+  // «Hoy» and «Ayer» change with the date, in a view that remains mounted.
+  const today = new Date().toDateString();
+  /** Day headings and entries, in one list. */
+  const rows = useMemo(() => {
+    const out: Array<string | ProgressEntry> = [];
+    let shown: string | undefined;
+    for (const h of inTab) {
+      if (!matchesFolded(q, h.mediaTitle, h.itemName)) continue;
+      const day = formatPreferredDate(h.updatedAt, prefs);
+      if (day !== shown) out.push((shown = day));
+      out.push(h);
+    }
+    return out;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [inTab, q, prefs, today]);
+  const kindOf = useCallback((i: number) => (typeof rows[i] === 'string' ? 'day' : 'entry'), [rows]);
 
   const remove = async (entry: ProgressEntry) => {
     history.setData((prev) => (prev ?? []).filter((h) => h.mediaId !== entry.mediaId || h.itemUrl !== entry.itemUrl));
@@ -406,7 +415,7 @@ export function HistoryView({ active = true, onBack }: SubScreenProps) {
         <M3Error message={history.error} onRetry={history.reload} />
       ) : !history.data ? (
         <M3Loading />
-      ) : groups.length === 0 ? (
+      ) : rows.length === 0 ? (
         q ? (
           <M3Empty face="(>_<)" message="No se encontraron resultados" />
         ) : (
@@ -414,12 +423,23 @@ export function HistoryView({ active = true, onBack }: SubScreenProps) {
         )
       ) : (
         <div className="pb-6">
-          {groups.map((g) => (
-            <section key={g.day}>
-              <h2 className="px-4 pt-4 pb-2 font-sans text-[14px] leading-5 font-bold tracking-normal text-[var(--md-on-surface-variant)]">{g.day}</h2>
-              {g.items.map((h) => (
+          <VirtualList
+            label="Historial"
+            count={rows.length}
+            estimate={84}
+            resetKey={`${tab}|${q}`}
+            kindOf={kindOf}
+            keyOf={(i) => {
+              const row = rows[i];
+              return typeof row === 'string' ? row : `${row.mediaId}|${row.itemUrl}`;
+            }}
+            renderItem={(i) => {
+              const h = rows[i];
+              if (typeof h === 'string') {
+                return <h2 className="px-4 pt-4 pb-2 font-sans text-[14px] leading-5 font-bold tracking-normal text-[var(--md-on-surface-variant)]">{h}</h2>;
+              }
+              return (
                 <HistoryRow
-                  key={`${h.mediaId}|${h.itemUrl}`}
                   entry={h}
                   canAdd={library.data !== undefined && !library.data.has(h.mediaId)}
                   adding={adding.has(h.mediaId)}
@@ -433,9 +453,9 @@ export function HistoryView({ active = true, onBack }: SubScreenProps) {
                   onAdd={() => void addToLibrary(h)}
                   onRemove={() => void remove(h)}
                 />
-              ))}
-            </section>
-          ))}
+              );
+            }}
+          />
         </div>
       )}
 

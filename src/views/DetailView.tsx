@@ -40,6 +40,7 @@ import { log, type LogContext } from '@/lib/diagnostics';
 import { formatNumber, itemNoun, itemShort, normalizeTs, sortItemsAsc, statusLabel } from '@/lib/format';
 import { HIDDEN_NSFW_HINT, formatPreferredDate, getPreferences, usePreferences, type ChapterSwipeAction } from '@/lib/preferences';
 import { useSocial } from '@/lib/socialClient';
+import { fold, matchesFolded } from '@/lib/text';
 import { normalizeTitle, type MissingExtensionIntervention } from '@/lib/syncResolver';
 import { useTrackers } from '@/lib/trackerStore';
 import { Cover } from '@/components/Cover';
@@ -345,7 +346,7 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
   const filtering = filters.unread !== 0 || filters.downloaded !== 0 || filters.bookmarked !== 0;
 
   const visible = useMemo(() => {
-    const q = (query ?? '').trim().toLowerCase();
+    const q = fold((query ?? '').trim());
     const list = ascending.filter((c) => {
       const downloaded = byItem.get(downloadKey(mediaId, c.url))?.status === 'completed';
       return (
@@ -353,7 +354,7 @@ export function DetailView({ target, downloadedOnly, onMigrate, onManageCategori
         matchesTri(filters.downloaded, downloaded) &&
         matchesTri(filters.unread, !progressByUrl.get(c.url)?.completed) &&
         matchesTri(filters.bookmarked, bookmarked.has(c.url)) &&
-        (!q || c.name.toLowerCase().includes(q) || formatNumber(c.number) === q)
+        (matchesFolded(q, c.name) || formatNumber(c.number) === q)
       );
     });
     if (sortBy === 'date') list.sort((a, b) => normalizeTs(a.dateUpload ?? 0) - normalizeTs(b.dateUpload ?? 0));

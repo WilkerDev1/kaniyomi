@@ -52,6 +52,7 @@ import { useApkInstallStage } from '@/lib/apkInstall';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { useAsync, useDismiss } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
+import { fold, matchesFolded } from '@/lib/text';
 import { useSwipeTabs } from '@/lib/swipeTabs';
 import { formatCount, hashHue, hostOf } from '@/lib/format';
 import { usePreference, usePreferences } from '@/lib/preferences';
@@ -1596,13 +1597,13 @@ export function ExtensionsPanel({
   const [limit, setLimit] = useState(PAGE);
   const [infoId, setInfoId] = useState<string | null>(null);
 
-  const q = query.trim().toLowerCase();
+  const q = fold(query.trim());
   useEffect(() => setLimit(PAGE), [q, enabledLangs, mediaType]);
 
   const own = useMemo(
     () =>
       extensions
-        .filter((e) => e.type === mediaType && (!q || e.name.toLowerCase().includes(q) || e.id.toLowerCase().includes(q) || e.baseUrl.toLowerCase().includes(q)))
+        .filter((e) => e.type === mediaType && matchesFolded(q, e.name, e.id, e.baseUrl))
         .sort(byName),
     [extensions, mediaType, q],
   );
@@ -1613,7 +1614,7 @@ export function ExtensionsPanel({
 
   const pending = useMemo(() => notInstalled(catalog.entries, extensions, nativeMatcher(extensions)), [catalog.entries, extensions]);
   const found = useMemo(
-    () => pending.filter((e) => !q || e.name.toLowerCase().includes(q) || e.pkg.toLowerCase().includes(q) || e.sources.some((s) => s.baseUrl.toLowerCase().includes(q))),
+    () => pending.filter((e) => matchesFolded(q, e.name, e.pkg, ...e.sources.map((s) => s.baseUrl))),
     [pending, q],
   );
 

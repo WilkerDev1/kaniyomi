@@ -20,7 +20,10 @@ import { getPreferences } from '@/lib/preferences';
 import { classifyError, hostGate, sourceHealth, type ErrorKind } from '@/lib/sourceHealth';
 import { startMigration, subjectFromEntry } from '@/lib/migration';
 import { cn } from '@/lib/cn';
+import { byTitle, reuseEntries, searchLibrary } from '@/lib/libraryQuery';
+import { fold } from '@/lib/text';
 import { Cover } from '@/components/Cover';
+import { VirtualList } from '@/components/VirtualList';
 import { M3ExtendedFab, M3KaomojiEmpty, m3Ripple } from '@/components/m3';
 import { ErrorState, Skeleton } from '@/components/ui';
 import { isEnabled, M3Button, M3IconButton, M3TopBar, RetryPausedButton, SectionHeader, SourceGlyph } from './ExtensionsView';
@@ -163,7 +166,7 @@ export function MigrateView({
   onLayer: (open: boolean) => void;
 }) {
   const { extensions, extensionsLoading, dataVersion } = useApp();
-  const library = useAsync(() => api().getLibrary(), [dataVersion], active);
+  const library = useAsync(() => api().getLibrary(), [dataVersion], active, reuseEntries);
   const [sortBy, setSortBy] = useStoredState<'name' | 'count'>('migrate.sortBy', 'name');
   const [ascending, setAscending] = useStoredState<boolean>('migrate.ascending', true);
   const [sourceId, setSourceId] = useState<string | null>(null);
@@ -323,23 +326,13 @@ function SourceList({ groups, onOpen }: { groups: SourceGroup[]; onOpen: (id: st
   );
 }
 
-/** Lower-case, without accents, for the title filter. */
-const fold = (s: string) =>
-  s
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase();
-
 function TitlesScreen({ group, onBack }: { group: SourceGroup; onBack: () => void }) {
   const { openDetail } = useApp();
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set());
 
-  const entries = useMemo(() => [...group.entries].sort((a, b) => a.title.localeCompare(b.title, 'es', { numeric: true })), [group.entries]);
-  const visible = useMemo(() => {
-    const q = fold(query.trim());
-    return q ? entries.filter((e) => fold(e.title).includes(q) || (e.author && fold(e.author).includes(q))) : entries;
-  }, [entries, query]);
+  const entries = useMemo(() => byTitle(group.entries), [group.entries]);
+  const visible = useMemo(() => searchLibrary(entries, fold(query.trim())), [entries, query]);
   // Read from `entries`, so titles that were migrated (and left the library) are not counted.
   const chosen = useMemo(() => entries.filter((e) => selected.has(e.mediaId)), [entries, selected]);
   const allVisibleSelected = visible.length > 0 && visible.every((e) => selected.has(e.mediaId));
@@ -353,11 +346,11 @@ function TitlesScreen({ group, onBack }: { group: SourceGroup; onBack: () => voi
     });
   const selectVisible = () => setSelected((prev) => new Set([...prev, ...visible.map((e) => e.mediaId)]));
   const clear = () => setSelected(new Set());
-  /** One title opens the search for it; several open mass migration. */
-  const migrate = (list: LibraryEntry[]) => {
-    startMigration(list.map(subjectFromEntry));
-    clear();
-  };
+  /**
+   * One title opens the search for it; several open mass migration. What was ticked stays for the way
+   * back: the titles that got migrated leave the list by themselves.
+   */
+  const migrate = (list: LibraryEntry[]) => startMigration(list.map(subjectFromEntry));
   const stop = (e: MouseEvent) => e.stopPropagation();
   const appear = useAppear(0, 'animate-slide-in-right');
   const ref = useRef<HTMLDivElement>(null);
@@ -390,16 +383,23 @@ function TitlesScreen({ group, onBack }: { group: SourceGroup; onBack: () => voi
         {visible.length === 0 ? (
           <M3KaomojiEmpty message={`Ningún título coincide con «${query.trim()}».`} action={{ label: 'Limpiar búsqueda', icon: X, onClick: () => setQuery('') }} />
         ) : (
-          <ul className="mx-auto w-full max-w-[920px]">
-            {visible.map((e) => {
+          <VirtualList
+            label="Títulos"
+            className="mx-auto w-full max-w-[920px]"
+            count={visible.length}
+            estimate={84}
+            resetKey={query.trim()}
+            arrowKeys
+            keyOf={(i) => visible[i].mediaId}
+            renderItem={(i) => {
+              const e = visible[i];
               const on = selected.has(e.mediaId);
               return (
                 // The checkbox is the keyboard / screen-reader control; the whole row is a bigger touch target for it.
-                <li
-                  key={e.mediaId}
+                <div
                   onClick={() => toggle(e.mediaId)}
                   className={cn(
-                    'flex cursor-pointer items-center gap-3 py-2 pr-1.5 pl-2 transition-colors duration-150 [contain-intrinsic-size:auto_84px] [content-visibility:auto] hover:bg-(--md-on-surface)/4',
+                    'flex cursor-pointer items-center gap-3 py-2 pr-1.5 pl-2 transition-colors duration-150 hover:bg-(--md-on-surface)/4',
                     on && 'bg-(--md-secondary-container)/60 hover:bg-(--md-secondary-container)/75',
                   )}
                 >
@@ -441,10 +441,10 @@ function TitlesScreen({ group, onBack }: { group: SourceGroup; onBack: () => voi
                   <span onClick={stop} className="contents">
                     <M3IconButton icon={ArrowRightLeft} label={`Migrar ${e.title}`} onClick={() => migrate([e])} />
                   </span>
-                </li>
+                </div>
               );
-            })}
-          </ul>
+            }}
+          />
         )}
       </div>
 

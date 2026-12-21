@@ -9,6 +9,7 @@ import type { AppSettings } from '@shared/types';
 import type { useApp } from '@/context/AppContext';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import type { Preferences } from '@/lib/preferences';
+import { fold } from '@/lib/text';
 import { ChoiceDialog, GroupHeader, InfoRow, Row, SliderRow, Spinner, SwitchRow, TextDialog } from './kit';
 
 export type SettingsSection =
@@ -281,12 +282,6 @@ export interface SearchHit {
   title: string;
   breadcrumb: string;
 }
-
-const fold = (s: string) =>
-  s
-    .normalize('NFD')
-    .replace(/[̀-ͯ]/g, '')
-    .toLowerCase();
 
 /** Every word must appear in the title, the description, the current value or the keywords. */
 export function searchSettings(screens: readonly ScreenDef[], ctx: SettingsCtx, query: string): SearchHit[] {

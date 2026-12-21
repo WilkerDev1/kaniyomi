@@ -56,6 +56,8 @@ import { classifyError, hostGate, isDeviceOffline, sourceHealth, stripCooldownPr
 import { writeRaw } from '@/lib/storage';
 import { startUpdateLog, type UpdateLog } from '@/lib/updateLog';
 import { Cover } from '@/components/Cover';
+import { VirtualList } from '@/components/VirtualList';
+import { reuseEntries } from '@/lib/libraryQuery';
 
 /* ═════════════════════════ Material 3 tokens ═════════════════════════ */
 
@@ -699,10 +701,25 @@ function nextRelease(known: KnownItems | undefined, now: number): number | undef
   return known.l + (Math.floor(since / known.i) + 1) * known.i * DAY;
 }
 
+/** From how many titles on their progress is read whole, in pages: a call for each one would be thousands. */
+const ALL_PROGRESS_FROM = 60;
+
+async function readAllProgress(mediaIds: string[]): Promise<Map<string, ProgressEntry[]>> {
+  const out = new Map<string, ProgressEntry[]>(mediaIds.map((id) => [id, []]));
+  let after: number | undefined;
+  do {
+    const page = await api().getProgressPage(after, 2000);
+    for (const entry of page.entries) out.get(entry.mediaId)?.push(entry);
+    after = page.next ?? undefined;
+  } while (after !== undefined);
+  return out;
+}
+
 /** All saved progress per title (the history endpoint only returns the latest row of each one). */
 export function useProgressMap(mediaIds: string[], version: number, enabled: boolean): Map<string, ProgressEntry[]> | undefined {
   return useAsync(
     async () => {
+      if (mediaIds.length >= ALL_PROGRESS_FROM) return readAllProgress(mediaIds);
       const out = new Map<string, ProgressEntry[]>();
       await runPool(mediaIds, 8, async (id) => {
         try {
@@ -1307,7 +1324,7 @@ export function UpdatesView({ active, onBack }: UpdatesViewProps) {
   const [scheduleOpen, setScheduleOpen] = useState(false);
   const [opening, setOpening] = useState<string | null>(null);
 
-  const library = useAsync(async () => api().getLibrary(), [dataVersion], active);
+  const library = useAsync(async () => api().getLibrary(), [dataVersion], active, reuseEntries);
   const { byItem, resolving } = useDownloads(active);
 
   const entries = useMemo(
@@ -1324,16 +1341,18 @@ export function UpdatesView({ active, onBack }: UpdatesViewProps) {
   );
   const progress = useProgressMap(useMemo(() => [...new Set(rows.map((r) => r.entry.mediaId))], [rows]), dataVersion, active);
 
-  const groups = useMemo(() => {
-    const out: Array<{ day: string; rows: typeof rows }> = [];
+  /** Day headings and items, in one list. */
+  const lines = useMemo(() => {
+    const out: Array<string | (typeof rows)[number]> = [];
+    let shown: string | undefined;
     rows.forEach((row) => {
       const day = formatPreferredDate(row.item.at);
-      const last = out[out.length - 1];
-      if (last?.day === day) last.rows.push(row);
-      else out.push({ day, rows: [row] });
+      if (day !== shown) out.push((shown = day));
+      out.push(row);
     });
     return out;
   }, [rows]);
+  const kindOf = useCallback((i: number) => (typeof lines[i] === 'string' ? 'day' : 'item'), [lines]);
 
   const toDetail = (e: LibraryEntry) => openDetail({ sourceId: e.sourceId, url: e.url, seed: seedOf(e) });
 
@@ -1394,39 +1413,47 @@ export function UpdatesView({ active, onBack }: UpdatesViewProps) {
         ) : (
           <div className="mx-auto max-w-[960px] pb-24">
             {last && <p className="px-4 pt-3 text-[12px] text-(--m-on-variant) italic">La biblioteca se actualizó {formatRelative(last)}</p>}
-            {groups.map((g) => (
-              <section key={g.day}>
-                <h2 className="px-4 pt-4 pb-2 font-sans text-[14px] font-semibold tracking-normal text-(--m-on-variant) first-letter:uppercase">{g.day}</h2>
-                <ul>
-                  {g.rows.map(({ item, entry }) => {
-                    const key = downloadKey(entry.mediaId, item.url);
-                    const saved = progress?.get(entry.mediaId)?.find((p) => p.itemUrl === item.url);
-                    return (
-                      <UpdateRow
-                        key={key}
-                        item={item}
-                        entry={entry}
-                        saved={saved}
-                        busy={opening === key}
-                        onOpen={() => void play(entry, item, saved)}
-                        onCover={() => toDetail(entry)}
-                        download={
-                          <DownloadButton
-                            task={byItem.get(key)}
-                            resolving={resolving.has(key)}
-                            onClick={() =>
-                              void toggleDownload({ ...seedOf(entry), sourceId: entry.sourceId, url: entry.url }, item).catch((err) =>
-                                toast(`No se pudo descargar: ${errorMessage(err)}`, 'error'),
-                              )
-                            }
-                          />
+            <VirtualList
+              label="Novedades"
+              count={lines.length}
+              estimate={64}
+              resetKey={tab}
+              kindOf={kindOf}
+              keyOf={(i) => {
+                const line = lines[i];
+                return typeof line === 'string' ? line : downloadKey(line.entry.mediaId, line.item.url);
+              }}
+              renderItem={(i) => {
+                const line = lines[i];
+                if (typeof line === 'string') {
+                  return <h2 className="px-4 pt-4 pb-2 font-sans text-[14px] font-semibold tracking-normal text-(--m-on-variant) first-letter:uppercase">{line}</h2>;
+                }
+                const { item, entry } = line;
+                const key = downloadKey(entry.mediaId, item.url);
+                const saved = progress?.get(entry.mediaId)?.find((p) => p.itemUrl === item.url);
+                return (
+                  <UpdateRow
+                    item={item}
+                    entry={entry}
+                    saved={saved}
+                    busy={opening === key}
+                    onOpen={() => void play(entry, item, saved)}
+                    onCover={() => toDetail(entry)}
+                    download={
+                      <DownloadButton
+                        task={byItem.get(key)}
+                        resolving={resolving.has(key)}
+                        onClick={() =>
+                          void toggleDownload({ ...seedOf(entry), sourceId: entry.sourceId, url: entry.url }, item).catch((err) =>
+                            toast(`No se pudo descargar: ${errorMessage(err)}`, 'error'),
+                          )
                         }
                       />
-                    );
-                  })}
-                </ul>
-              </section>
-            ))}
+                    }
+                  />
+                );
+              }}
+            />
           </div>
         )}
       </div>
@@ -1485,7 +1512,7 @@ function UpdateRow({
   const done = Boolean(saved?.completed);
   const resume = progressText(saved);
   return (
-    <li className={cn('flex h-16 items-center pr-1 pl-4', STATE_LAYER)}>
+    <div className={cn('flex h-16 items-center pr-1 pl-4', STATE_LAYER)}>
       <button type="button" onClick={onCover} aria-label={`Ver ${entry.title}`} className="shrink-0">
         <Cover url={entry.thumbnailUrl} headers={entry.headers} sourceId={entry.sourceId} title={entry.title} className="relative size-12 rounded-[4px]" />
       </button>
@@ -1504,7 +1531,7 @@ function UpdateRow({
       ) : (
         download
       )}
-    </li>
+    </div>
   );
 }
 

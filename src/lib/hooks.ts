@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type DependencyList } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type DependencyList } from 'react';
 import { errorMessage } from './api';
 import { writeRaw } from './storage';
 
@@ -10,8 +10,11 @@ export interface AsyncState<T> {
   setData: (updater: T | ((prev: T | undefined) => T)) => void;
 }
 
-/** Runs an async loader when deps change; ignores stale responses. */
-export function useAsync<T>(loader: () => Promise<T>, deps: DependencyList, enabled = true): AsyncState<T> {
+/**
+ * Runs an async loader when deps change; ignores stale responses. `keep` may return the previous
+ * value, or parts of it, when nothing changed: then what depends on it does not run again.
+ */
+export function useAsync<T>(loader: () => Promise<T>, deps: DependencyList, enabled = true, keep?: (prev: T | undefined, next: T) => T): AsyncState<T> {
   const [data, setDataState] = useState<T | undefined>(undefined);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState<boolean>(enabled);
@@ -25,7 +28,7 @@ export function useAsync<T>(loader: () => Promise<T>, deps: DependencyList, enab
     setError(null);
     loader()
       .then((res) => {
-        if (id === reqId.current) setDataState(res);
+        if (id === reqId.current) setDataState(keep ? (prev) => keep(prev, res) : res);
       })
       .catch((err) => {
         if (id === reqId.current) setError(errorMessage(err));
@@ -93,3 +96,11 @@ export function useDismiss(open: boolean, onClose: () => void) {
   }, [open, onClose]);
   return ref;
 }
+
+const onResize = (listener: () => void) => {
+  window.addEventListener('resize', listener);
+  return () => window.removeEventListener('resize', listener);
+};
+
+/** Width of the window, live: for what CSS breakpoints cannot decide alone. */
+export const useWindowWidth = (): number => useSyncExternalStore(onResize, () => window.innerWidth, () => 1280);
