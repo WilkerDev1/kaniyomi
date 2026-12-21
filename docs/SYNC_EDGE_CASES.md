@@ -248,7 +248,9 @@ Si el servidor exige una más alta (`KANIYOMI_MIN_SYNC_PROTOCOL`), responde `426
 
 **Una migración o una restauración.** Las que escriben en la base se turnan (`databaseTurn`, `changeTurn`):
 
-- Si algo cambió desde que la ronda leyó la base, no escribe: empieza de nuevo. La segunda vez lee y escribe dentro de su turno y sin usar la red, así que una migración masiva no la hace repetirse sin fin.
+- Si algo cambió desde que la ronda leyó la base, no escribe: empieza de nuevo. La segunda vez lee y escribe dentro de su turno y sin usar la red.
+- Mientras la ronda escribe cede el paso, entre una fila y otra, a la migración o restauración que espere: una primera descarga de 27.000 capítulos tarda medio minuto. Lo escrito vale, como en un corte (§7), y la ronda vuelve a leer la base antes de seguir. La segunda vez cede solo cuando ha escrito al menos 200 filas y tanto tiempo como tardó en leer, y sigue con la misma respuesta del servidor: así una migración masiva no la hace repetirse ni descargar sin fin.
+- Lo que un intento decidió o tuvo que preguntar se muestra al terminar, aunque el siguiente ya no lo encuentre porque la fila está escrita.
 - Una migración que tiene que esperar muestra «Esperando a que se guarden otros cambios…».
 
 **Leer un capítulo.** No espera a nadie. Las filas que hay que borrar se borran solo si siguen como se leyeron (`deleteProgressRows`, de 1.000 en 1.000), de modo que lo leído mientras tanto se queda.

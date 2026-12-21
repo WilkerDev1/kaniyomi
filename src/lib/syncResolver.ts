@@ -1596,6 +1596,7 @@ export function noteRestore({ at, mediaIds, libraryWasEmpty }: { at: number; med
 
 let turn: Promise<unknown> = Promise.resolve();
 let changes = 0;
+let waiting = 0;
 /** One at a time: a restore, a migration, or a sync that is writing. Never one inside another: it would wait for itself. */
 export function databaseTurn<T>(job: () => Promise<T>): Promise<T> {
   const run = turn.then(job);
@@ -1608,11 +1609,17 @@ export function databaseTurn<T>(job: () => Promise<T>): Promise<T> {
  */
 export function changeTurn<T>(job: () => Promise<T>): Promise<T> {
   changes++;
-  return databaseTurn(job);
+  waiting++;
+  return databaseTurn(() => {
+    waiting--;
+    return job();
+  });
 }
 export const restoreTurn = changeTurn;
 /** Restores and migrations asked for since the app started: what a sync read before the last one is old. */
 export const changesSoFar = (): number => changes;
+/** Whether one of them is waiting for its turn right now. The user is looking at it: a long download gives way. */
+export const isChangeWaiting = (): boolean => waiting > 0;
 
 /** What remains of a restore, or of joining two libraries, after a sync that left out a half, or that could not read some titles. */
 export function restoreLeft(op: PendingOp, synced: { library: boolean; history: boolean; unread: ReadonlySet<string> }): PendingOp[] {
