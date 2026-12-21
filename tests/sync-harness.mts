@@ -125,6 +125,9 @@ class Database {
       if (written) this.upsert(row, true, false);
       return { written, entry: { ...(this.progress.get(this.key(row)) as ProgressEntry) } };
     },
+    clearHistory: async (type?: string) => {
+      for (const [k, p] of this.progress) if (!type || p.type === type) this.progress.delete(k);
+    },
     deleteProgressIfUnchanged: async (id: string, url: string, updatedAt: number) => {
       const k = `${id}|${url}`;
       return this.progress.get(k)?.updatedAt === updatedAt && this.progress.delete(k);

@@ -599,6 +599,13 @@ setSyncAccountSource(syncAccount);
  */
 function syncAware(base: KaniyomiApi): Partial<KaniyomiApi> {
   return {
+    clearHistory: async (type) => {
+      const account = syncAccount();
+      const at = Date.now();
+      await base.clearHistory(type);
+      // Without a session it only means this device, like removing a single title from the history.
+      if (account) queuePendingOps((type ? [type] : (['manga', 'anime'] as const)).map((t) => ({ kind: 'progress-cleared', type: t, at, account })));
+    },
     removeFromLibrary: async (mediaId) => {
       await base.removeFromLibrary(mediaId);
       recordTombstone(mediaId, syncAccount());

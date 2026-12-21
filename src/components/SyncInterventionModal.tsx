@@ -317,6 +317,7 @@ const ORIGIN: Record<MissingExtensionIntervention['origin'], string> = {
   android: 'Viene de un dispositivo Android',
   desktop: 'Viene de un dispositivo con Anime Bridge',
   suwayomi: 'Viene de un dispositivo con Suwayomi',
+  backup: 'Viene de una copia de seguridad',
   unknown: 'Viene de otro dispositivo',
 };
 
@@ -324,14 +325,19 @@ const categoryLabel = (name: string) => (categoryName(name) === 'Default' ? 'Por
 
 function usedBy(titles: readonly string[]): string {
   if (titles.length === 1) return `«${titles[0]}» usa esta extensión`;
-  const shown = titles.slice(0, 2).map((t) => `«${t}»`);
-  const rest = titles.length - shown.length;
-  return `${formatCount(titles.length)} títulos usan esta extensión: ${rest ? `${shown.join(', ')} y ${formatCount(rest)} más` : shown.join(' y ')}`;
+  return `${formatCount(titles.length)} títulos usan esta extensión: ${someOf(titles.map((t) => `«${t}»`))}`;
+}
+
+/** «A, B y 3 más». */
+function someOf(names: readonly string[]): string {
+  const rest = names.length - 2;
+  return rest > 0 ? `${names.slice(0, 2).join(', ')} y ${formatCount(rest)} más` : names.join(' y ');
 }
 
 function describe(item: SyncInterventionItem): string {
   switch (item.kind) {
     case 'missing-extension':
+      if (item.sources) return `${formatCount(item.titles.length)} títulos de tu copia de seguridad las usan${item.sources.length ? `: ${someOf(item.sources)}` : ''}.`;
       return `${usedBy(item.titles)}. ${ORIGIN[item.origin]}.`;
     case 'category-conflict':
       return 'La cambiaste de categoría en dos dispositivos.';
@@ -451,7 +457,7 @@ function InterventionRow({ item, job, ...props }: { item: SyncInterventionItem; 
   );
   return (
     <section aria-label={item.title} aria-busy={working}>
-      <M3ListItem icon={ICONS[item.kind]} title={item.kind === 'missing-extension' ? `Falta ${item.extensionName}` : item.title} subtitle={describe(item)} className="px-2" />
+      <M3ListItem icon={ICONS[item.kind]} title={item.kind === 'missing-extension' ? `${item.sources ? 'Faltan' : 'Falta'} ${item.extensionName}` : item.title} subtitle={describe(item)} className="px-2" />
       <div className="flex flex-col gap-3 px-6 pb-4">
         {choices && <Comparison label={describe(item)} choices={choices} value={picked} disabled={working} onChange={setPicked} />}
         {item.kind === 'missing-extension' && item.hint && <p className="text-body-medium text-md-on-surface-variant">{item.hint}</p>}

@@ -14,6 +14,7 @@ import { api, errorMessage, hasDesktopBridge, onProgressSaved, rawApi, syncAccou
 import { cn } from '@/lib/cn';
 import { log } from '@/lib/diagnostics';
 import { formatCount, formatRelative, hostOf } from '@/lib/format';
+import { loadBackupSourceNames } from '@/lib/migration';
 import { logReconciled, startRunLog, statusOf, type RunLog } from '@/lib/runLog';
 import { onStorageFailure, writeStored } from '@/lib/storage';
 import {
@@ -43,9 +44,12 @@ import {
 } from '@/lib/socialClient';
 import {
   BASELINE_KEY,
+  appliedLedgerSize,
   buildSyncBaseline,
+  createSyncClock,
   isHistoryOp,
   progressKey,
+  pruneAppliedLedger,
   queuePendingOps,
   readAppliedLedger,
   readPendingOps,
@@ -58,6 +62,7 @@ import {
   restoredIds,
   saveAppliedLedger,
   saveTombstones,
+  type AppliedLedger,
   type AutoResolution,
   type PendingOp,
   type RemoteSyncState,
@@ -128,6 +133,7 @@ export const useSyncState = () => useSyncExternalStore(subscribe, getState, getS
 function setSyncPrefs(patch: Partial<SyncPrefs>): void {
   const prefs = { ...state.prefs, ...patch };
   writeStored(PREFS_KEY, prefs);
+  retryNow();
   lastSeen = null; // the half just switched on has to be compared again
   update({ prefs, syncError: null });
   if (prefs.auto) void autoSync();
@@ -236,11 +242,11 @@ async function attempt<T>(diary: RunLog, step: string, item: Parameters<RunLog['
  * Writes the plan in this device's database. `rawApi()` on purpose: none of this is new reading, so
  * trackers must not hear about it, nor are the deletions new ones.
  */
-async function applyPlan(plan: SyncPlan['local'], before: readonly ProgressEntry[], diary: RunLog): Promise<Received> {
+async function applyPlan(plan: SyncPlan['local'], before: readonly ProgressEntry[], applied: { ledger: AppliedLedger; dirty: boolean; clockIsSlow: boolean }, diary: RunLog): Promise<Received> {
   const bridge = rawApi();
   const got: Received = { library: 0, moved: 0, progress: 0, removed: 0 };
-  let ledger = readAppliedLedger();
   const rows: Array<{ saved: ProgressEntry; original: ProgressEntry }> = [];
+  const added: Array<{ saved: LibraryEntry; original: LibraryEntry }> = [];
   const stampBefore = new Map(before.map((p) => [progressKey(p), p.updatedAt]));
   try {
     for (const category of plan.createCategories) await attempt(diary, 'category', { category: category.name }, () => bridge.createCategory(category));
@@ -264,7 +270,7 @@ async function applyPlan(plan: SyncPlan['local'], before: readonly ProgressEntry
         bridge.addToLibrary({ id, sourceId, type, url, title, thumbnailUrl, author, status, headers }, category || undefined),
       );
       if (!saved) continue;
-      ledger = recordAppliedLibrary(ledger, saved.value, original);
+      added.push({ saved: saved.value, original });
       got.library++;
     }
     for (const { mediaId, category } of plan.setCategory) {
@@ -275,7 +281,8 @@ async function applyPlan(plan: SyncPlan['local'], before: readonly ProgressEntry
     }
   } finally {
     // Also after an interruption: rows without their original date would look like new reading.
-    if (rows.length || got.library) saveAppliedLedger(recordAppliedProgress(ledger, rows));
+    const { ledger, dirty, clockIsSlow } = applied;
+    if (rows.length || added.length || dirty) saveAppliedLedger(recordAppliedProgress(recordAppliedLibrary(ledger, added), rows, clockIsSlow));
   }
   return got;
 }
@@ -391,20 +398,26 @@ async function syncRound(trigger: 'manual' | 'auto'): Promise<Received & { pendi
       deletedMediaIds: withLibrary ? snapshot.deletedMediaIds : [],
       serverTime: snapshot.serverTime,
     };
+    const { skewed, offset } = createSyncClock(Date.now(), snapshot.serverTime);
+    const clockIsSlow = skewed && offset > 0;
+    const known = readAppliedLedger();
+    // A row that could not be read still needs its note.
+    const ledger = damaged.size || historyCut ? known : pruneAppliedLedger(known, data, clockIsSlow);
     const marks = readMarks(account);
     const baseline = withLibrary ? readBaseline(account) : null;
     const context = withLibrary ? await sourceContextFor(extensions).catch((err: unknown) => void diary.failed('source-context', {}, err)) : undefined;
+    const backupNames = [...local.library, ...(remote.library ?? [])].some((e) => e.sourceId.startsWith('backup:')) ? await loadBackupSourceNames() : undefined;
     step = 'reconcile';
     const reconcile = (catalog?: ExternalRepoExtension[]) =>
       reconcileSyncState(local, remote, {
         // Deletions depend on this date, so the library's one rules.
         lastSyncAt: withLibrary ? marks.library : marks.history,
         baseline,
-        applied: readAppliedLedger(),
+        applied: ledger,
         pendingOps: ops,
         deviceId: getDeviceId(),
         installedExtensions: extensions,
-        context: context && { ...context, catalog },
+        context: context && { ...context, catalog, backupNames },
         snoozed: readSnoozedInterventions(),
       });
     let result = reconcile();
@@ -421,7 +434,7 @@ async function syncRound(trigger: 'manual' | 'auto'): Promise<Received & { pendi
     logReconciled(diary, result);
 
     step = 'apply';
-    const got = await applyPlan(result.plan.local, data.progress, diary);
+    const got = await applyPlan(result.plan.local, data.progress, { ledger, dirty: appliedLedgerSize(ledger) < appliedLedgerSize(known), clockIsSlow }, diary);
     const repos = withLibrary ? data.externalRepos : [];
     if (withLibrary) {
       const here = new Set(repos.map((r) => r.url));
@@ -532,6 +545,7 @@ export async function runFullSync(): Promise<{ ok: boolean; text: string }> {
       got.remembered ? '' : 'Sin espacio para recordar lo sincronizado: algunos cambios pueden repetirse',
     ].filter(Boolean);
     outcome = { ok: true, text: parts.length ? parts.join(' · ') : 'Todo al día' };
+    retryNow();
     update({ outcome, lastSyncAt: Date.now(), syncError: null });
   } catch (e) {
     outcome = { ok: false, text: errorMessage(e) };
@@ -563,14 +577,32 @@ async function somethingToSync(): Promise<boolean> {
   return state.prefs.library && fingerprint(await rawApi().getLibrary()) !== lastSeen;
 }
 
+/** After a failure each attempt waits twice as long as the one before, up to this. */
+const MAX_RETRY_MS = 30 * 60_000;
+let failures = 0;
+let retryAt = 0;
+/** The next attempt does not wait: something that could have been the reason has changed. */
+function retryNow(): void {
+  failures = 0;
+  retryAt = 0;
+}
+function postpone(): void {
+  // A little less than whole minutes: the check every minute must not skip one.
+  retryAt = Date.now() + Math.min(LIBRARY_CHECK_MS * 2 ** failures, MAX_RETRY_MS) - 5_000;
+  failures = Math.min(failures + 1, 10);
+}
+
 async function autoSync(): Promise<void> {
-  if (!autoActive()) return;
+  // A clock set back must not leave it waiting for hours.
+  if (!autoActive() || (Date.now() < retryAt && retryAt - Date.now() <= MAX_RETRY_MS)) return;
   try {
     const got = await enqueue(async () => (autoActive() && (await somethingToSync()) ? syncRound('auto') : null));
     if (!got) return;
+    retryNow();
     update({ lastSyncAt: Date.now(), syncError: null });
     if (got.library || got.moved || got.progress || got.removed) appliedListeners.forEach((l) => l());
   } catch (e) {
+    postpone();
     update({ syncError: errorMessage(e) }); // everything stays pending for the next attempt
     if (e instanceof SocialApiError && e.unauthorized) void fetchMe().catch(() => undefined);
   }
@@ -596,8 +628,14 @@ export function startAutoSync(): void {
   window.setInterval(() => {
     if (!document.hidden) void autoSync();
   }, LIBRARY_CHECK_MS);
-  document.addEventListener('visibilitychange', () => void autoSync());
-  window.addEventListener('online', () => void autoSync());
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) retryAt = 0; // whoever comes back to the app expects it up to date
+    void autoSync();
+  });
+  window.addEventListener('online', () => {
+    retryNow();
+    void autoSync();
+  });
 
   // What is pending belongs to the account that found it.
   let account = currentAccount();
@@ -606,6 +644,7 @@ export function startAutoSync(): void {
     account = currentAccount();
     lastSeen = null;
     heldBack = null;
+    retryNow();
     clearSyncInterventions();
     writeStored(LOG_KEY, null);
     update({ log: [], lastSyncAt: 0, outcome: null, syncError: null });

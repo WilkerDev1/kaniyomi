@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import { ArrowLeft, Heart, Search, Trash, X, type LucideIcon } from 'lucide-react';
 import type { MediaType, ProgressEntry } from '@shared/types';
 import { useApp } from '@/context/AppContext';
-import { api, errorMessage } from '@/lib/api';
+import { api, errorMessage, syncAccount } from '@/lib/api';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { useAsync } from '@/lib/hooks';
 import { HIDDEN_NSFW_HINT, formatPreferredDate, usePreferences } from '@/lib/preferences';
@@ -441,7 +441,8 @@ export function HistoryView({ active = true, onBack }: SubScreenProps) {
 
       {confirmClear && (
         <M3Dialog title="Borrar historial" confirmLabel="Borrar" focusCancel onConfirm={() => void clear()} onClose={() => setConfirmClear(false)}>
-          ¿Seguro? Se perderá todo el historial de {tab}.
+          ¿Seguro? Se perderá todo el historial de {tab} y sus {tab === 'anime' ? 'episodios quedarán sin ver' : 'capítulos quedarán sin leer'}
+          {syncAccount() ? ', también en tus otros dispositivos' : ''}.
         </M3Dialog>
       )}
     </M3Screen>

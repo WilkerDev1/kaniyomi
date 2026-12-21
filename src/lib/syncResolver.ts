@@ -93,6 +93,8 @@ export interface SourceContext {
   animeBridgeBlocked?: 'login' | 'admin';
   /** Entries of the user's repositories: names, APK links and the package behind a bare source id. */
   catalog?: readonly ExternalRepoExtension[];
+  /** Names that restored backups gave to sources without an extension (`backup:<id>` → name). */
+  backupNames?: Readonly<Record<string, string>>;
 }
 
 export interface SyncReconcileMeta {
@@ -149,7 +151,9 @@ export interface MissingExtensionIntervention extends InterventionBase {
   pkg?: string;
   numericId?: string;
   /** Kind of device the source belongs to, worked out from its id. */
-  origin: 'android' | 'desktop' | 'suwayomi' | 'unknown';
+  origin: 'android' | 'desktop' | 'suwayomi' | 'backup' | 'unknown';
+  /** Names of the sources, when one notice covers several (those of a restored backup). */
+  sources?: string[];
   titles: string[];
   mediaIds: string[];
   /** Why there is no direct install, when there is none. */
@@ -419,7 +423,8 @@ const BUILT_INS: readonly BuiltInSource[] = [
 ];
 
 export interface ParsedSourceId {
-  family: 'apk-manga' | 'apk-anime' | 'suwayomi' | 'aniyomi-bridge' | 'native';
+  /** `backup`: restored from a Mihon or Aniyomi backup without its extension. Only its number is known. */
+  family: 'apk-manga' | 'apk-anime' | 'suwayomi' | 'aniyomi-bridge' | 'backup' | 'native';
   numericId?: string;
   pkg?: string;
 }
@@ -430,6 +435,8 @@ export function parseSourceId(sourceId: string): ParsedSourceId {
   if (apk) return { family: apk[1] as 'apk-manga' | 'apk-anime', pkg: apk[2], numericId: apk[3] };
   const bridged = /^(suwayomi|aniyomi-bridge)::?(?:(.+)::)?([^:]+)$/.exec(sourceId);
   if (bridged) return { family: bridged[1] as 'suwayomi' | 'aniyomi-bridge', pkg: bridged[2], numericId: bridged[3] };
+  const backup = /^backup:(-?\d+)$/.exec(sourceId);
+  if (backup) return { family: 'backup', numericId: backup[1] };
   return { family: 'native' };
 }
 
@@ -473,7 +480,7 @@ function extensionName(parsed: ParsedSourceId, sourceId: string, hit: CatalogHit
   if (hit) return cleanName(hit.source?.name || hit.ext.name);
   const raw = parsed.pkg?.split('.').at(-1) ?? (parsed.family === 'native' ? sourceId.replace(/-[a-z]{2,3}$/, '') : '');
   if (raw) return raw.charAt(0).toUpperCase() + raw.slice(1);
-  return `Fuente ${parsed.numericId}`;
+  return parsed.family === 'backup' ? 'una fuente de tu copia de seguridad' : `Fuente ${parsed.numericId}`;
 }
 
 /** What `installApkExtension` and the Anime bridge need from a repository entry. */
@@ -490,7 +497,7 @@ function missingExtension(
 ): MissingExtensionIntervention {
   const { isAndroid, suwayomiEnabled, suwayomiBlocked, animeBridgeEnabled, animeBridgeBlocked } = context;
   const pkg = parsed.pkg ?? hit?.ext.pkg;
-  const name = extensionName(parsed, entry.sourceId, hit);
+  const name = context.backupNames?.[entry.sourceId] ?? extensionName(parsed, entry.sourceId, hit);
   const actions: SyncInterventionAction[] = [];
 
   const apk = hit && hit.ext.pkg === pkg ? apkInstallInput(hit.ext) : undefined;
@@ -502,7 +509,8 @@ function missingExtension(
 
   let hint: string | undefined;
   if (actions.length === 0) {
-    if (parsed.family === 'native') hint = 'Es una extensión propia: impórtala desde Extensiones o busca la obra en otra fuente.';
+    if (parsed.family === 'backup' && !pkg) hint = 'Instala su extensión desde Extensiones o migra sus obras a otra fuente.';
+    else if (parsed.family === 'native') hint = 'Es una extensión propia: impórtala desde Extensiones o busca la obra en otra fuente.';
     else if (!pkg) hint = 'Ningún repositorio configurado incluye esta fuente. Añade el suyo en Extensiones para poder instalarla.';
     else if (entry.type === 'manga' && !suwayomiEnabled) hint = 'Para usar esta extensión en el ordenador, activa Suwayomi en Ajustes → Sincronización.';
     else if (entry.type === 'manga') hint = 'Para usar esta extensión en el ordenador, inicia sesión en Comunidad: la ejecuta Suwayomi en tu servidor.';
@@ -527,6 +535,7 @@ function missingExtension(
       parsed.family === 'apk-manga' || parsed.family === 'apk-anime' ? 'android'
       : parsed.family === 'aniyomi-bridge' ? 'desktop'
       : parsed.family === 'suwayomi' ? 'suwayomi'
+      : parsed.family === 'backup' ? 'backup'
       : 'unknown',
     titles: [entry.title],
     mediaIds: [],
@@ -593,16 +602,44 @@ export function resolveCrossDeviceSource(
   if (entry.type === 'manga' && context.suwayomiEnabled) {
     const noneListed = !installed.some((e) => parseSourceId(e.id).family === 'suwayomi');
     const down = context.suwayomiOnline === false || (context.suwayomiOnline === undefined && noneListed);
-    const dependsOnIt = parsed.family === 'suwayomi' || (context.suwayomiOnline === false && parsed.family === 'apk-manga' && !context.isAndroid);
+    const dependsOnIt = parsed.family === 'suwayomi' || (context.suwayomiOnline === false && (parsed.family === 'apk-manga' || parsed.family === 'backup') && !context.isAndroid);
     if (down && dependsOnIt) return unavailable('Suwayomi', context.suwayomiBlocked === 'login');
   }
   if (entry.type === 'anime' && context.animeBridgeEnabled) {
     const noneListed = !installed.some((e) => parseSourceId(e.id).family === 'aniyomi-bridge');
     const down = context.animeBridgeOnline === false || (context.animeBridgeOnline === undefined && noneListed);
-    const dependsOnIt = parsed.family === 'aniyomi-bridge' || (context.animeBridgeOnline === false && parsed.family === 'apk-anime' && !context.isAndroid);
+    const dependsOnIt = parsed.family === 'aniyomi-bridge' || (context.animeBridgeOnline === false && (parsed.family === 'apk-anime' || parsed.family === 'backup') && !context.isAndroid);
     if (down && dependsOnIt) return unavailable('Anime Bridge', context.animeBridgeBlocked === 'login');
   }
   return { status: 'missing', intervention: missingExtension(entry, parsed, hit, context) };
+}
+
+/** A backup may bring dozens of sources without an extension: one notice for all of the same type. */
+function groupBackupSources(items: readonly MissingExtensionIntervention[]): MissingExtensionIntervention[] {
+  const out = items.filter((i) => i.origin !== 'backup');
+  for (const type of ['manga', 'anime'] as const) {
+    const mine = items.filter((i) => i.origin === 'backup' && i.type === type);
+    if (mine.length < 2) {
+      out.push(...mine);
+      continue;
+    }
+    const titles = mine.flatMap((i) => i.titles);
+    out.push({
+      id: `missing:backup:${type}`,
+      kind: 'missing-extension',
+      type,
+      title: `${mine.length} extensiones`,
+      extensionName: `${mine.length} extensiones`,
+      sourceId: 'backup',
+      origin: 'backup',
+      sources: mine.flatMap((i) => (i.extensionName === extensionName({ family: 'backup' }, '', undefined) ? [] : [i.extensionName])),
+      titles,
+      mediaIds: mine.flatMap((i) => i.mediaIds),
+      hint: 'Instálalas desde Extensiones o migra sus obras a otra fuente.',
+      actions: [{ kind: 'migrate-search', label: 'Migrar', primary: true, query: titles[0] }],
+    });
+  }
+  return out;
 }
 
 /* ───────────────────────── 4 · categories ───────────────────────── */
@@ -677,6 +714,8 @@ export type PendingOp = PendingBase &
     | { kind: 'category-set'; mediaId: string; category: string }
     | { kind: 'progress'; entry: SyncProgressEntry }
     | { kind: 'progress-reset'; mediaId: string; itemUrl: string }
+    /** «Borrar historial»: everything read of this type until `at`, here and in the account. */
+    | { kind: 'progress-cleared'; type: MediaType }
     /* Migrations: one entry per title, however many chapters it has. */
     /** The title was added by a migration, which keeps its old date: for deletions it counts as added at `at`. */
     | { kind: 'library-carried'; mediaId: string }
@@ -721,6 +760,7 @@ const opTarget = (op: PendingOp) => {
   // Each migration keeps its own: a later one of the same title says nothing about the rows of the first.
   if (op.kind === 'progress-carried' || op.kind === 'progress-moved') return `${op.kind}|${op.mediaId}|${op.at}`;
   if (op.kind === 'restored') return `restored|${op.at}`;
+  if (op.kind === 'progress-cleared') return `${op.kind}|${op.type}`;
   return `${op.kind === 'category-set' ? 'category' : 'library'}|${op.kind === 'library-upsert' ? op.entry.mediaId : op.mediaId}`;
 };
 
@@ -744,6 +784,8 @@ function isPendingOp(v: unknown): v is PendingOp {
       return text(op.mediaId) && (op.except === undefined || Array.isArray(op.except));
     case 'progress-moved':
       return text(op.mediaId) && Array.isArray(op.items) && op.items.every((i) => Array.isArray(i) && text(i[0]) && num(i[1]) > 0);
+    case 'progress-cleared':
+      return isMediaType(op.type);
     case 'restored':
       return Array.isArray(op.ids) && op.ids.every((g) => Array.isArray(g) && typeof g[0] === 'string' && Array.isArray(g[1]) && g[1].every((r) => typeof r === 'string'));
     default:
@@ -823,6 +865,10 @@ export function applyPendingOps(state: LocalSyncState, queued: readonly PendingO
     library.set(mediaId, { ...current, addedAt: Math.max(num(current.addedAt), at) });
     if (num(tombstones.get(mediaId)?.deletedAt) < at) tombstones.delete(mediaId);
   };
+  const reset = (key: string, at: number) => {
+    const current = progress.get(key);
+    if (current && erases({ at }, current)) progress.set(key, { ...current, position: 0, completed: false, updatedAt: at, resetAt: at });
+  };
   // First of all: whether a deletion or a reset came before or after them depends on it.
   const restored = restoreDates(ops);
   markCarried(progress, ops, restored);
@@ -847,12 +893,8 @@ export function applyPendingOps(state: LocalSyncState, queued: readonly PendingO
     } else if (op.kind === 'progress') {
       const current = progress.get(progressKey(op.entry));
       progress.set(progressKey(op.entry), current && !op.decided ? mergeProgressEntries(current, op.entry) : op.entry);
-    } else {
-      const current = progress.get(progressKey(op));
-      if (current && erases(op, current)) {
-        progress.set(progressKey(op), { ...current, position: 0, completed: false, updatedAt: op.at, resetAt: op.at });
-      }
-    }
+    } else if (op.kind === 'progress-reset') reset(progressKey(op), op.at);
+    else for (const [key, p] of progress) if (p.type === op.type) reset(key, op.at);
   }
   return { ...state, library: [...library.values()], progress: [...progress.values()], tombstones: [...tombstones.values()] };
 }
@@ -919,10 +961,12 @@ export function reconcileSyncState(local: LocalSyncState, remote: RemoteSyncStat
       return [e.mediaId, { ...e, addedAt: restored(e.addedAt, seen?.[1] ?? 0), lastUpdatedAt: restored(e.lastUpdatedAt, seen?.[2] ?? 0) }];
     }),
   );
-  /** A date of this device's database in server time. */
+  const remoteStamp = new Map(validProgress(remote.progress).map((p) => [progressKey(p), p.updatedAt]));
+  /** A date of this device's database in server time. The rows it received keep the one they came with. */
   const stampOf = (key: string, ts: number) => {
     const seen = meta.applied?.progress?.[key];
-    return seen && ts === seen[0] ? clock.remote(seen[1]) : clock.local(ts);
+    if (seen && ts === seen[0]) return clock.remote(seen[1]);
+    return ts === remoteStamp.get(key) ? clock.remote(ts) : clock.local(ts);
   };
   const onClock = (p: SyncProgressEntry, at: (ts: number) => number) => ({
     ...(p.resetAt ? { resetAt: at(p.resetAt) } : null),
@@ -943,7 +987,6 @@ export function reconcileSyncState(local: LocalSyncState, remote: RemoteSyncStat
     progressKey,
     mergeProgressEntries,
   );
-  const remoteStamp = new Map(validProgress(remote.progress).map((p) => [progressKey(p), p.updatedAt]));
   const remoteLibraryStamp = new Map(validEntries(remote.library).map((e) => [e.mediaId, e.lastUpdatedAt]));
 
   /* ── 2 · deletions ── */
@@ -1061,9 +1104,15 @@ export function reconcileSyncState(local: LocalSyncState, remote: RemoteSyncStat
       addReset(key, { at: stampOf(key, updatedAt), moved: [clock.local(op.at), num(point)] });
     }
   }
+  /** The whole history of each type: one date for all its rows. */
+  const cleared = new Map(ops.flatMap((op) => (op.kind === 'progress-cleared' ? [[op.type, { at: clock.local(op.at) } as Reset] as const] : [])));
+  const resetsOf = (key: string, p: SyncProgressEntry): Reset[] => {
+    const all = cleared.get(p.type);
+    return [...(resets.get(key) ?? []), ...(all ? [all] : [])];
+  };
   /** The reset of `r` that applies, if any. One made by a migration also covers a later row that says nothing new. */
   const resetOf = (key: string, r: SyncProgressEntry): Reset | undefined =>
-    (resets.get(key) ?? [])
+    (isCleared(r) ? (resets.get(key) ?? []) : resetsOf(key, r))
       .map((reset): Reset => {
         const [at, point] = reset.moved ?? [0, 0];
         const known = reset.moved && r.updatedAt <= at && (point < 0 || (!r.completed && r.position <= point));
@@ -1078,10 +1127,10 @@ export function reconcileSyncState(local: LocalSyncState, remote: RemoteSyncStat
     const r = theirProgress.get(key);
     const reset = !l && r ? resetOf(key, r) : undefined;
     if (r && reset) l = { ...r, position: 0, completed: false, updatedAt: reset.at, resetAt: reset.at, moved: reset.moved, carriedAt: undefined, keptAt: undefined };
-    else if (l && !l.resetAt && resets.has(key)) {
+    else if (l && !l.resetAt) {
       // Started again after marking it as unread, or brought back by another migration.
-      const last = (resets.get(key) as Reset[]).reduce((a, b) => (b.at > a.at ? b : a));
-      l = { ...l, resetAt: last.at, moved: last.moved };
+      const last = resetsOf(key, l).reduce((a, b) => (b.at > a.at ? b : a), { at: 0 } as Reset);
+      if (last.at) l = { ...l, resetAt: last.at, moved: last.moved };
     }
     const decided = decidedProgress.has(key);
     const entry = l && r ? (decided ? { ...l, updatedAt: Math.max(l.updatedAt, r.updatedAt) } : mergeProgressEntries(l, r)) : ((l ?? r) as SyncProgressEntry);
@@ -1156,6 +1205,7 @@ export function reconcileSyncState(local: LocalSyncState, remote: RemoteSyncStat
   if (meta.context && meta.installedExtensions?.length) {
     const groups = new Map<string, LibraryEntry[]>();
     for (const e of merged.values()) groups.set(e.sourceId, [...(groups.get(e.sourceId) ?? []), e]);
+    const missing: MissingExtensionIntervention[] = [];
     for (const [sourceId, entries] of groups) {
       const resolution = resolveCrossDeviceSource(entries[0], meta.installedExtensions, meta.context);
       if (resolution.status === 'auto-mapped') {
@@ -1163,9 +1213,10 @@ export function reconcileSyncState(local: LocalSyncState, remote: RemoteSyncStat
         sourceMappings[sourceId] = { resolvedSourceId, lookup };
         log('source-mapped', `${reason} Se usará para ${entries.length === 1 ? `«${entries[0].title}»` : `${entries.length} obras sincronizadas`}.`);
       } else if (resolution.status === 'missing') {
-        interventions.push({ ...resolution.intervention, titles: entries.map((e) => e.title), mediaIds: entries.map((e) => e.mediaId) });
+        missing.push({ ...resolution.intervention, titles: entries.map((e) => e.title), mediaIds: entries.map((e) => e.mediaId) });
       }
     }
+    interventions.push(...groupBackupSources(missing));
   }
 
   const snoozed = new Set(meta.snoozed ?? []);
@@ -1199,17 +1250,48 @@ export function buildSyncBaseline(stored: readonly LibraryEntry[], unsettledMedi
 
 export const emptyAppliedLedger = (): AppliedLedger => ({ library: {}, progress: {} });
 
-/** Remembers the original dates of a row that was just written with `addToLibrary`. */
-export function recordAppliedLibrary(ledger: AppliedLedger, saved: LibraryEntry, original: LibraryEntry): AppliedLedger {
-  return { ...ledger, library: { ...ledger.library, [saved.mediaId]: [saved.addedAt, original.addedAt, original.lastUpdatedAt] } };
+/** Remembers the original dates of the rows that were just written with `addToLibrary`. */
+export function recordAppliedLibrary(ledger: AppliedLedger, rows: ReadonlyArray<{ saved: LibraryEntry; original: LibraryEntry }>): AppliedLedger {
+  const library = { ...ledger.library };
+  for (const { saved, original } of rows) library[saved.mediaId] = [saved.addedAt, original.addedAt, original.lastUpdatedAt];
+  return { ...ledger, library };
 }
 
-/** The same for a batch written with `saveProgress`. */
-export function recordAppliedProgress(ledger: AppliedLedger, rows: ReadonlyArray<{ saved: ProgressEntry; original: ProgressEntry }>): AppliedLedger {
+/** Whether a row stored with its original date needs writing down: a slow clock would move that date forward. */
+const needsNote = ([stored, original]: readonly [number, number], clockIsSlow: boolean) => stored !== original || clockIsSlow;
+
+/** The same for those written with `saveProgress`, which keeps the date they came with: only the exceptions are noted. */
+export function recordAppliedProgress(
+  ledger: AppliedLedger,
+  rows: ReadonlyArray<{ saved: ProgressEntry; original: ProgressEntry }>,
+  clockIsSlow = false,
+): AppliedLedger {
   const progress = { ...ledger.progress };
-  for (const { saved, original } of rows) progress[progressKey(saved)] = [saved.updatedAt, original.updatedAt];
+  for (const { saved, original } of rows) {
+    const dates = [saved.updatedAt, original.updatedAt] as [number, number];
+    if (needsNote(dates, clockIsSlow)) progress[progressKey(saved)] = dates;
+    else delete progress[progressKey(saved)];
+  }
   return { ...ledger, progress };
 }
+
+/**
+ * Leaves only the notes that still say something: those of rows that changed since, that are gone or that
+ * kept their date do not. Thousands of them would fill the storage. Give it everything the database holds.
+ */
+export function pruneAppliedLedger(ledger: AppliedLedger, stored: Pick<LocalSyncState, 'library' | 'progress'>, clockIsSlow: boolean): AppliedLedger {
+  const out = emptyAppliedLedger();
+  for (const e of stored.library) {
+    const seen = ledger.library[e.mediaId];
+    if (seen && (seen[0] === e.addedAt || seen[0] === e.lastUpdatedAt)) out.library[e.mediaId] = seen;
+  }
+  for (const p of stored.progress) {
+    const seen = ledger.progress[progressKey(p)];
+    if (seen && seen[0] === p.updatedAt && needsNote(seen, clockIsSlow)) out.progress[progressKey(p)] = seen;
+  }
+  return out;
+}
+export const appliedLedgerSize = (l: AppliedLedger): number => Object.keys(l.library).length + Object.keys(l.progress).length;
 
 /* ───────────────────────── user choices ───────────────────────── */
 

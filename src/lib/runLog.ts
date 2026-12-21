@@ -74,7 +74,7 @@ function describe(i: SyncInterventionItem): { message: string; context: LogConte
     case 'missing-extension':
       return {
         message: 'Falta la extensión de una fuente sincronizada',
-        context: { ...sourceContext(i.sourceId), 'source.name': i.extensionName, 'extension.pkg': i.pkg, 'extension.type': i.origin, 'media.title': i.title, count: i.mediaIds.length, reason: i.hint },
+        context: { ...sourceContext(i.sourceId), 'source.name': i.extensionName, 'extension.pkg': i.pkg, 'extension.type': i.origin, 'media.title': i.title, count: i.mediaIds.length, reason: i.sources?.length ? i.sources.slice(0, 40).join(', ') : i.hint },
       };
     case 'category-conflict':
       return { message: 'Categoría distinta en cada dispositivo', context: { 'media.id': i.mediaId, 'media.title': i.title, reason: `aquí «${i.local.category}», en el servidor «${i.remote.category}»` } };

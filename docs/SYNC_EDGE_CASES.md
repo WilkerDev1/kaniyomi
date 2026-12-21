@@ -41,6 +41,8 @@ Principio general: **nunca perder avance ni biblioteca en silencio, y preguntar 
 - `addedAt > deletedAt`: se volvió a añadir y se conserva. En otro caso sigue borrada, aunque se haya leído después en otro dispositivo. El historial no se borra.
 - El servidor compara con `lastUpdatedAt`, que también cambia al leer. Por eso el tombstone se envía con una fecha que no sea anterior a esa.
 
+«Borrar historial» encola un solo aviso, `progress-cleared`, con el tipo y la fecha: es un «no leído» para todas las filas de ese tipo hasta entonces, aquí y en la nube. El historial y las marcas de leído son **las mismas filas** en la base local, así que los capítulos también quedan sin leer, y así lo dice el diálogo. Lo que se lea después, en cualquier dispositivo, se conserva. Sin sesión solo afecta a este dispositivo.
+
 Protección contra vaciados:
 
 - La **primera sincronización** de una cuenta (sin `lastSyncAt`) solo añade: no envía ningún borrado.
@@ -60,6 +62,7 @@ Restaurar una copia de seguridad (`noteRestore`):
 1. La misma fuente instalada → `ready`.
 2. El mismo id numérico como APK, en Suwayomi (manga) o en el puente de Anime → `auto-mapped`.
 3. La fuente nativa del mismo sitio **y el mismo idioma** → `auto-mapped`. Una fuente de MangaDex en francés no se convierte en `mangadex-en`.
+   Una fuente `backup:<n>` (restaurada de una copia de Mihon o Aniyomi sin su extensión) se busca por ese mismo número. Si faltan varias, sale **un solo aviso** por tipo, con los nombres que traía la copia (`context.backupNames`).
 4. Suwayomi o Anime Bridge no responden → `deferred`. Sus fuentes desaparecen de la lista, pero eso no significa que falten. Sin sesión en Comunidad no se les pregunta, y el resultado lleva `login: true` para ofrecer «Iniciar sesión».
 5. Nada de lo anterior → `missing`, con las opciones posibles en este dispositivo.
 
@@ -101,6 +104,8 @@ Mientras el conflicto sigue abierto, la obra conserva su categoría local, no se
 - Se confirma **después** de que el servidor acepte el envío (`confirmPendingOps`). Lo que cambió mientras se enviaba sigue en la cola.
 - Sin `localStorage` (bloqueado o lleno), la cola dura lo que dure la sesión.
 
+- Si la sincronización automática falla, el siguiente intento espera el doble que el anterior (1, 2, 4… hasta 30 minutos). Se reintenta enseguida al recuperar la conexión, al volver a la app o con «Sincronizar ahora».
+
 ## 7. Orden de una sincronización
 
 ```ts
@@ -128,9 +133,11 @@ publishSyncInterventions(result.interventions);     // 5. preguntar lo que quede
 
 ## 8. Fechas que cambia la base local
 
-`addToLibrary` y `saveProgress` guardan siempre la hora actual. Sin corregirlo, recibir una obra parecería añadirla (y anularía un borrado anterior), y recibir un avance lo haría más nuevo que el real.
+`addToLibrary` guarda la hora actual. Sin corregirlo, recibir una obra parecería añadirla (y anularía un borrado anterior). `saveProgress` conserva la fecha recibida, salvo que la fila guardada sea más nueva.
 
 Tras cada escritura hay que llamar a `recordAppliedLibrary` o `recordAppliedProgress` y guardar el resultado con `saveAppliedLedger` (`kaniyomi:sync.applied`). La fecha original se usa mientras la fila no vuelva a cambiar.
+
+`localStorage` tiene unos 5 MB, así que solo se anota lo imprescindible: del avance, las filas que no conservaron su fecha y, con el reloj atrasado, todas (si no, la corrección del caso 1 las adelantaría). `pruneAppliedLedger` quita en cada sincronización las notas que ya no dicen nada.
 
 ## 9. Migrar a otra fuente
 
