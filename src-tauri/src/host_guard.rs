@@ -9,6 +9,12 @@
 //! others wait for its result. An answer that is not a block closes the breaker and forgets the
 //! strikes, another block opens it again for longer.
 //!
+//! A host that warned is then asked more slowly ([`Slowness`]) and gets back to normal little by little,
+//! as it answers well. Hosts that never warned are not affected.
+//!
+//! The rules and numbers are the same in `runtime/hostGuard.ts` and in the two `HostGuard.kt`. The tests of
+//! all of them read `tests/host-guard-vectors.json`.
+//!
 //! The user's own machines (loopback, LAN, the configured Suwayomi / sync server) are never limited.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -33,13 +39,22 @@ const MIN_COOLDOWN: i64 = 5 * SECOND;
 const MAX_COOLDOWN: i64 = 6 * HOUR;
 /// Shorter cooldowns are over before a restart matters.
 const PERSIST_OVER: i64 = MINUTE;
-/// How long after its cooldown a host that was not tried again keeps its strikes.
+/// How long after its cooldown a host that was not tried again keeps its strikes, and its slower pace.
 const STRIKE_MEMORY: i64 = 6 * HOUR;
 
 /// Backoff for a 429 without `Retry-After`, and for repeated plain 403 / 503.
 const BACKOFF: [i64; 5] = [MINUTE, 2 * MINUTE, 5 * MINUTE, 15 * MINUTE, 30 * MINUTE];
 const SOFT_STRIKES: usize = 3;
 const SOFT_WINDOW: i64 = MINUTE;
+
+/// Time between two requests for pages to a host that warned, by how many times it did. The normal pace is
+/// 4 a second; the last step is the slowest one, so a title still opens in a few seconds.
+const SLOW_GAPS: [Duration; 4] =
+    [Duration::from_millis(500), Duration::from_millis(1000), Duration::from_millis(2000), Duration::from_millis(4000)];
+/// Images go this many times faster than pages, or nobody could read. They also count that much less.
+const IMAGE_SPEED: u32 = 4;
+/// Pages in a row a host has to answer well to go one step faster.
+const RECOVER_AFTER: u32 = 20;
 
 /// How much of an error page is enough to recognise it.
 pub const BODY_PREFIX: usize = 4 * 1024;
@@ -263,8 +278,9 @@ fn is_local(url: &Url) -> bool {
 /// `Retry-After` as milliseconds from now: seconds or an HTTP date.
 fn parse_retry_after(value: &str, now: i64) -> Option<i64> {
     let value = value.trim();
-    if let Ok(secs) = value.parse::<u64>() {
-        return Some((secs.min(MAX_COOLDOWN as u64) as i64) * SECOND);
+    if !value.is_empty() && value.bytes().all(|digit| digit.is_ascii_digit()) {
+        // Too many digits for a number are still a very long wait.
+        return Some((value.parse::<u64>().unwrap_or(u64::MAX).min(MAX_COOLDOWN as u64) as i64) * SECOND);
     }
     let date = httpdate::parse_http_date(value).ok()?;
     let at = date.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64;
@@ -359,8 +375,15 @@ fn classify(class: TrafficClass, url: &Url, status: u16, headers: &HeaderMap, bo
     }
 }
 
-fn doubling(first: i64, cap: i64, strikes: u32) -> i64 {
-    first.saturating_mul(1 << strikes.saturating_sub(1).min(16)).min(cap)
+/// Length of the pause number `strikes` in a row when the site does not say it.
+fn backoff_of(reason: CooldownReason, strikes: u32) -> i64 {
+    let before = strikes.saturating_sub(1).min(16);
+    let doubling = |first: i64, cap: i64| (first << before).min(cap);
+    match reason {
+        CooldownReason::RateLimited => BACKOFF[(before as usize).min(BACKOFF.len() - 1)],
+        CooldownReason::Challenge => doubling(10 * MINUTE, 2 * HOUR),
+        CooldownReason::Blocked => doubling(30 * MINUTE, 6 * HOUR),
+    }
 }
 
 // ----------------------------------------------------------------------------- state
@@ -387,6 +410,51 @@ impl Window {
         };
         self.starts.push_back(at);
         at
+    }
+}
+
+/// How much slower than usual a host that warned is asked. Level 0 is the normal pace.
+#[derive(Default)]
+struct Slowness {
+    level: usize,
+    /// Good answers since the last change of level. A page is worth [`IMAGE_SPEED`] images.
+    credit: u32,
+    forget_at: i64,
+    /// Last start booked for pages and for images, which do not wait for each other.
+    last: [Option<Instant>; 2],
+}
+
+impl Slowness {
+    fn is_file(class: TrafficClass) -> bool {
+        matches!(class, TrafficClass::Image | TrafficClass::Download)
+    }
+
+    /// Goes to `level` if it was faster. `from` is when the memory of it starts to count.
+    fn raise_to(&mut self, level: usize, from: i64) {
+        self.level = level.clamp(self.level, SLOW_GAPS.len());
+        self.credit = 0;
+        self.forget_at = from + STRIKE_MEMORY;
+    }
+
+    fn answered(&mut self, class: TrafficClass) {
+        if self.level == 0 || class == TrafficClass::Media {
+            return;
+        }
+        self.credit += if Self::is_file(class) { 1 } else { IMAGE_SPEED };
+        if self.credit >= RECOVER_AFTER * IMAGE_SPEED {
+            self.level -= 1;
+            self.credit = 0;
+        }
+    }
+
+    /// Books the next start, which is `now` at the normal pace.
+    fn book(&mut self, class: TrafficClass, now: Instant) -> Instant {
+        if self.level == 0 || class == TrafficClass::Media {
+            return now;
+        }
+        let gap = SLOW_GAPS[self.level - 1] / if Self::is_file(class) { IMAGE_SPEED } else { 1 };
+        let last = &mut self.last[usize::from(Self::is_file(class))];
+        *last.insert(last.map_or(now, |last| now.max(last + gap)))
     }
 }
 
@@ -438,6 +506,9 @@ struct Host {
     at_home: Window,
     suspicious: VecDeque<i64>,
     breaker: Option<Breaker>,
+    slow: Slowness,
+    /// It has answered well since the app started, so a challenge is about how it was asked.
+    worked: bool,
 }
 
 impl Default for Host {
@@ -449,20 +520,44 @@ impl Default for Host {
             at_home: Window::new(30, Duration::from_secs(60)),
             suspicious: VecDeque::new(),
             breaker: None,
+            slow: Slowness::default(),
+            worked: false,
         }
     }
 }
 
 impl Host {
+    /// Forgets old strikes, and keeps up with changes of the clock.
+    fn refresh(&mut self, now: i64) {
+        if let Some(breaker) = self.breaker.as_mut() {
+            breaker.fix_clock(now);
+            if now - breaker.until >= STRIKE_MEMORY {
+                self.breaker = None;
+            }
+        }
+        if self.slow.level > 0 && now >= self.slow.forget_at {
+            self.slow = Slowness::default();
+        }
+    }
+
     /// Cooldown in force, if any.
     fn active(&mut self, host: &str, now: i64) -> Option<Cooldown> {
-        let breaker = self.breaker.as_mut()?;
-        breaker.fix_clock(now);
+        self.refresh(now);
+        let breaker = self.breaker.as_ref()?;
         (breaker.until > now).then(|| breaker.cooldown(host))
+    }
+
+    /// A pause that was learned from elsewhere (the disk, the extension host) starts here.
+    fn learn(&mut self, breaker: Breaker) {
+        if breaker.reason == CooldownReason::RateLimited {
+            self.slow.raise_to(breaker.strikes as usize, breaker.until);
+        }
+        self.breaker = Some(breaker);
     }
 
     fn is_idle(&self) -> bool {
         self.breaker.is_none()
+            && self.slow.level == 0
             && [&self.slots.document, &self.slots.image, &self.slots.download, &self.slots.probe]
                 .iter()
                 .all(|slots| Arc::strong_count(slots) == 1)
@@ -575,9 +670,8 @@ impl HostGuard {
             .lock()
             .iter_mut()
             .filter_map(|(host, state)| {
-                let breaker = state.breaker.as_mut()?;
-                breaker.fix_clock(now);
-                Some(breaker.cooldown(host))
+                state.refresh(now);
+                Some(state.breaker.as_ref()?.cooldown(host))
             })
             .collect();
         all.sort_by(|a, b| a.host.cmp(&b.host));
@@ -650,33 +744,47 @@ impl HostGuard {
         Ok(())
     }
 
+    /// The last step before sending: one trial after a pause, and then the pace the host allows.
     async fn admit(&self, key: &str, permit: &mut Permit) -> Result<(), Cooldown> {
+        let mut start = None;
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            {
+            let turn = {
                 let mut hosts = self.lock();
                 let host = hosts.entry(key.to_owned()).or_default();
                 if let Some(cooldown) = host.active(key, self.now()) {
                     return Err(cooldown);
                 }
+                let now = Instant::now();
                 match host.breaker.as_mut() {
                     Some(breaker) if permit.class != TrafficClass::Media => {
                         if !breaker.trial {
                             breaker.trial = true;
+                            host.slow.last = [Some(now); 2];
                             permit.trial.store(true, Ordering::SeqCst);
                             permit.sequence = self.next_sequence();
                             return Ok(());
                         }
+                        None
                     }
                     _ => {
-                        permit.sequence = self.next_sequence();
-                        return Ok(());
+                        let at = *start.get_or_insert_with(|| host.slow.book(permit.class, now));
+                        if at <= now {
+                            permit.sequence = self.next_sequence();
+                            return Ok(());
+                        }
+                        Some(at)
                     }
                 }
+            };
+            match turn {
+                Some(at) => {
+                    let _ = tokio::time::timeout_at(at, changed).await;
+                }
+                None => changed.await,
             }
-            changed.await;
         }
     }
 
@@ -695,10 +803,11 @@ impl HostGuard {
 
     // ------------------------------------------------------------------------- results
 
-    fn record(&self, key: &str, sequence: u64, verdict: Verdict, status: u16) -> Option<Cooldown> {
+    fn record(&self, key: &str, class: TrafficClass, sequence: u64, verdict: Verdict, status: u16) -> Option<Cooldown> {
         let now = self.now();
         let mut hosts = self.lock();
         let host = hosts.entry(key.to_owned()).or_default();
+        host.refresh(now);
         // Sent before the current cooldown started, so its result is old news.
         let late = host.breaker.as_ref().is_some_and(|breaker| breaker.sequence > sequence);
         let (reason, asked, suspicious) = match verdict {
@@ -708,7 +817,13 @@ impl HostGuard {
                     return None;
                 }
                 host.suspicious.clear();
-                host.breaker.take()?;
+                host.worked = true;
+                if host.breaker.take().is_none() {
+                    host.slow.answered(class);
+                    return None;
+                }
+                // Those that waited for this trial do not go out all at once.
+                host.slow.raise_to(1, now);
                 drop(hosts);
                 self.cleared(key, Some("online"), Some(status));
                 return None;
@@ -745,15 +860,18 @@ impl HostGuard {
         };
         host.suspicious.clear();
         let strikes = host.breaker.as_ref().map_or(0, |breaker| breaker.strikes).saturating_add(1);
-        let backoff = BACKOFF[(strikes as usize - 1).min(BACKOFF.len() - 1)];
         let pause = match reason {
-            _ if suspicious => backoff,
-            CooldownReason::RateLimited => asked.unwrap_or(backoff),
-            CooldownReason::Challenge => doubling(10 * MINUTE, 2 * HOUR, strikes).max(asked.unwrap_or(0)),
-            CooldownReason::Blocked => doubling(30 * MINUTE, 6 * HOUR, strikes).max(asked.unwrap_or(0)),
+            _ if suspicious => backoff_of(CooldownReason::RateLimited, strikes),
+            CooldownReason::RateLimited => asked.unwrap_or(backoff_of(reason, strikes)),
+            _ => backoff_of(reason, strikes).max(asked.unwrap_or(0)),
         };
+        let until = now + pause.clamp(MIN_COOLDOWN, MAX_COOLDOWN);
+        // A site that refuses everyone from the first request does so at any pace.
+        if !suspicious && (reason == CooldownReason::RateLimited || host.worked) {
+            host.slow.raise_to(host.slow.level + 1, until);
+        }
         let breaker = host.breaker.insert(Breaker {
-            until: now + pause.clamp(MIN_COOLDOWN, MAX_COOLDOWN),
+            until,
             set_at: now,
             sequence: self.next_sequence(),
             reason,
@@ -810,6 +928,7 @@ impl HostGuard {
             }
             if mode == ClearMode::Reset {
                 state.suspicious.clear();
+                state.slow = Slowness::default();
                 if state.breaker.take().is_some() {
                     cleared.push(key.clone());
                 }
@@ -843,7 +962,7 @@ impl HostGuard {
             return;
         }
         let previous = host.breaker.as_ref().map_or(0, |breaker| breaker.strikes);
-        let breaker = host.breaker.insert(Breaker {
+        let breaker = Breaker {
             until: cooldown.until.clamp(now + SECOND, now + MAX_COOLDOWN),
             set_at: now,
             sequence: self.next_sequence(),
@@ -851,8 +970,9 @@ impl HostGuard {
             strikes: cooldown.strikes.max(previous).max(1),
             http_status: cooldown.http_status,
             trial: false,
-        });
+        };
         let cooldown = breaker.cooldown(&key);
+        host.learn(breaker);
         drop(hosts);
         self.started(&cooldown);
     }
@@ -896,7 +1016,7 @@ impl HostGuard {
             };
             breaker.fix_clock(now);
             if now - breaker.until < STRIKE_MEMORY {
-                hosts.entry(key).or_default().breaker = Some(breaker);
+                hosts.entry(key).or_default().learn(breaker);
             }
         }
     }
@@ -976,11 +1096,11 @@ impl Permit {
         if answered != self.key {
             // The host we asked answered with a redirect; the result belongs to the one after it.
             if let Some(key) = &self.key {
-                guard.record(key, self.sequence, Verdict::Open, 302);
+                guard.record(key, self.class, self.sequence, Verdict::Open, 302);
             }
         }
         if let Some(key) = &answered {
-            cooldown = guard.record(key, self.sequence, verdict, status);
+            cooldown = guard.record(key, self.class, self.sequence, verdict, status);
         }
         self.release_trial();
         if cooldown.is_none() && (300..400).contains(&status) {
@@ -1064,6 +1184,11 @@ mod tests {
         pub(crate) fn advance(&self, ms: i64) {
             self.clock_skew.fetch_add(ms, Ordering::SeqCst);
             self.changed.notify_waiters();
+        }
+
+        /// The pace runs on the real clock: the tests of other things would only take longer.
+        pub(crate) fn forget_pace(&self) {
+            self.lock().values_mut().for_each(|host| host.slow = Slowness::default());
         }
     }
 
@@ -1564,6 +1689,194 @@ mod tests {
         assert!(guard.export().is_empty());
         guard.import(Cooldown { host: "127.0.0.1".into(), ..cooldown(guard.now() + MINUTE) });
         assert!(guard.export().is_empty());
+    }
+
+    // The rules every runtime shares.
+
+    fn vectors() -> serde_json::Value {
+        serde_json::from_str(include_str!("../../tests/host-guard-vectors.json")).unwrap()
+    }
+
+    fn list(value: &serde_json::Value) -> &[serde_json::Value] {
+        value.as_array().map_or(&[], Vec::as_slice)
+    }
+
+    fn class_of(row: &serde_json::Value) -> TrafficClass {
+        if row["class"] == "image" { Image } else { Document }
+    }
+
+    fn headers_of(row: &serde_json::Value, now: i64) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in row["headers"].as_object().into_iter().flatten() {
+            let value = value.as_str().unwrap();
+            let in_seconds = |start| Some(value.strip_prefix(start)?.strip_suffix('}')?.parse::<i64>().unwrap());
+            let at = |secs: i64| now / SECOND + secs;
+            let value = if let Some(secs) = in_seconds("{unix+") {
+                at(secs).to_string()
+            } else if let Some(secs) = in_seconds("{date+") {
+                httpdate::fmt_http_date(std::time::UNIX_EPOCH + Duration::from_secs(at(secs) as u64))
+            } else {
+                value.to_owned()
+            };
+            headers.insert(axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(), value.parse().unwrap());
+        }
+        headers
+    }
+
+    #[test]
+    fn the_limits_are_those_of_every_runtime() {
+        let host = Host::default();
+        let gaps: Vec<_> = SLOW_GAPS.iter().map(|gap| gap.as_millis() as u64).collect();
+        let window = |window: &Window| serde_json::json!({ "max": window.max, "span": window.span.as_millis() as u64 });
+        let own = serde_json::json!({
+            "minCooldown": MIN_COOLDOWN,
+            "maxCooldown": MAX_COOLDOWN,
+            "strikeMemory": STRIKE_MEMORY,
+            "persistOver": PERSIST_OVER,
+            "backoff": BACKOFF,
+            "challenge": [backoff_of(CooldownReason::Challenge, 1), backoff_of(CooldownReason::Challenge, 99)],
+            "blocked": [backoff_of(CooldownReason::Blocked, 1), backoff_of(CooldownReason::Blocked, 99)],
+            "softStrikes": SOFT_STRIKES,
+            "softWindow": SOFT_WINDOW,
+            "bodyPrefix": BODY_PREFIX,
+            "documentsAtOnce": host.slots.document.available_permits(),
+            "imagesAtOnce": host.slots.image.available_permits(),
+            "requests": window(&host.requests),
+            "atHome": window(&host.at_home),
+            "slowGaps": gaps,
+            "imageSpeed": IMAGE_SPEED,
+            "recoverAfter": RECOVER_AFTER,
+        });
+        assert_eq!(own, vectors()["limits"]);
+    }
+
+    #[test]
+    fn answers_mean_the_same_in_every_runtime() {
+        let now = 1_800_000_000_000;
+        for row in list(&vectors()["answers"]) {
+            let body = row["body"].as_str().unwrap_or_default().as_bytes();
+            let status = row["status"].as_u64().unwrap() as u16;
+            let verdict = classify(class_of(row), &url("https://site.example/a"), status, &headers_of(row, now), body, now);
+            let expected = match row["is"].as_str().unwrap() {
+                "open" => Verdict::Open,
+                "neutral" => Verdict::Neutral,
+                "suspicious" => Verdict::Suspicious(CooldownReason::parse(row["reason"].as_str().unwrap()).unwrap()),
+                reason => Verdict::Block(CooldownReason::parse(reason).unwrap(), row["wait"].as_i64()),
+            };
+            assert_eq!(verdict, expected, "{}", row["name"]);
+        }
+    }
+
+    impl HostGuard {
+        fn slowness(&self, key: &str) -> u64 {
+            self.lock().get_mut(key).map_or(0, |host| {
+                host.refresh(self.now());
+                host.slow.level as u64
+            })
+        }
+    }
+
+    // With the clock of tokio paused, waiting for a turn takes no time.
+    #[tokio::test(start_paused = true)]
+    async fn a_host_that_warns_goes_through_the_same_steps_in_every_runtime() {
+        for timeline in list(&vectors()["timelines"]) {
+            let guard = HostGuard::new(None);
+            let target = url(SITE);
+            for (index, step) in list(&timeline["steps"]).iter().enumerate() {
+                let at = format!("{}, step {index}", timeline["name"]);
+                guard.advance(step["after"].as_i64().unwrap_or(0));
+                match step["do"].as_str() {
+                    Some("trial") => guard.clear(None, ClearMode::Trial),
+                    Some(_) => guard.clear(None, ClearMode::Reset),
+                    None => {}
+                }
+                for _ in 0..step["times"].as_u64().unwrap_or(1) {
+                    let permit = guard.acquire(&target, class_of(step)).await.unwrap_or_else(|error| panic!("{at}: {error}"));
+                    let status = step["status"].as_u64().unwrap() as u16;
+                    let cooldown = permit.observe(&target, status, &headers_of(step, guard.now()), b"");
+                    let found = cooldown.map(|cooldown| (pause(&guard, &cooldown) * SECOND, u64::from(cooldown.strikes)));
+                    assert_eq!(found, step["pause"].as_i64().zip(step["strikes"].as_u64()), "{at}");
+                }
+                assert_eq!(Some(guard.slowness("site.test")), step["slow"].as_u64(), "{at}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_a_pause_one_goes_first_and_the_others_follow_at_the_pace_of_the_host() {
+        for row in list(&vectors()["paces"]) {
+            let (guard, target, class) = (HostGuard::new(None), url(SITE), class_of(row));
+            for _ in 0..row["warnings"].as_u64().unwrap() {
+                answer(&guard, class, SITE, 429, &[("retry-after", "60")], "").await.unwrap();
+                guard.advance(MINUTE + 1);
+            }
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let trial = guard.acquire(&target, class).await.unwrap();
+            let since = Instant::now();
+            let expected: Vec<_> = list(&row["starts"]).iter().map(|start| start.as_u64().unwrap()).collect();
+            let waiting: Vec<_> = expected
+                .iter()
+                .map(|_| {
+                    let (guard, target) = (guard.clone(), target.clone());
+                    tokio::spawn(async move {
+                        drop(guard.acquire(&target, class).await.unwrap());
+                        since.elapsed().as_millis() as u64
+                    })
+                })
+                .collect();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert!(waiting.iter().all(|task| !task.is_finished()), "{row}");
+            trial.observe(&target, 200, &HeaderMap::new(), b"");
+            let mut starts = Vec::new();
+            for task in waiting {
+                starts.push(task.await.unwrap());
+            }
+            starts.sort_unstable();
+            for (start, expected) in starts.iter().zip(&expected) {
+                assert!((*expected..expected + 5).contains(start), "{row}: {starts:?}");
+            }
+            // Playback goes on: a slow video stops.
+            let before = Instant::now();
+            for _ in 0..20 {
+                drop(guard.acquire(&target, Media).await.unwrap());
+            }
+            assert_eq!(before.elapsed(), Duration::ZERO);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_host_without_warnings_keeps_its_pace() {
+        let guard = HostGuard::new(None);
+        answer(&guard, Document, "https://other.test/", 429, &[], "").await.unwrap();
+        let started = Instant::now();
+        for _ in 0..4 {
+            answer(&guard, Document, SITE, 200, &[], "").await;
+        }
+        for _ in 0..200 {
+            answer(&guard, Image, SITE, 200, &[], "").await;
+        }
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(guard.slowness("site.test"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_pause_learned_from_elsewhere_also_slows_the_host_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = HostGuard::new(Some(dir.path()));
+        answer(&guard, Document, SITE, 429, &[("retry-after", "600")], "").await.unwrap();
+        assert_eq!(HostGuard::new(Some(dir.path())).slowness("site.test"), 1);
+
+        let paused = |host: &str, reason, strikes| Cooldown {
+            host: host.into(),
+            until: guard.now() + MINUTE,
+            reason,
+            strikes,
+            http_status: None,
+            message: None,
+        };
+        guard.import(paused("a.test", CooldownReason::RateLimited, 9));
+        guard.import(paused("b.test", CooldownReason::Challenge, 3));
+        assert_eq!((guard.slowness("a.test"), guard.slowness("b.test")), (4, 0));
     }
 
     #[tokio::test]
