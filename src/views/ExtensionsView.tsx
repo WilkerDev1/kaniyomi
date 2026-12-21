@@ -306,6 +306,7 @@ export function M3SearchBar({
   onBack,
   placeholder,
   autoFocus = true,
+  trailing,
 }: {
   value: string;
   onChange: (v: string) => void;
@@ -313,6 +314,7 @@ export function M3SearchBar({
   onBack: () => void;
   placeholder: string;
   autoFocus?: boolean;
+  trailing?: ReactNode;
 }) {
   const ref = useRef<HTMLInputElement>(null);
   useHeaderBack(ref, onBack);
@@ -353,6 +355,7 @@ export function M3SearchBar({
           }}
         />
       )}
+      {trailing}
     </form>
   );
 }

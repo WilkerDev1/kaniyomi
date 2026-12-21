@@ -391,6 +391,47 @@ impl SuwayomiClient {
         source_id.strip_prefix(SUWAYOMI_PREFIX).unwrap_or(source_id)
     }
 
+    /// Mihon FilterList of a Suwayomi source, serialized as `SourceFilterList`.
+    pub async fn get_source_filters(&self, base: &str, source_id: &str) -> Result<Value, String> {
+        let data = self
+            .gql(
+                base,
+                "query KaniyomiFilters($id: LongString!) {
+                   source(id: $id) {
+                     filters {
+                       __typename
+                       ... on HeaderFilter { name }
+                       ... on SeparatorFilter { name }
+                       ... on SelectFilter { name values default }
+                       ... on TextFilter { name textDefault: default }
+                       ... on CheckBoxFilter { name checkDefault: default }
+                       ... on TriStateFilter { name triDefault: default }
+                       ... on SortFilter { name values sortDefault: default { index ascending } }
+                       ... on GroupFilter {
+                         name
+                         filters {
+                           __typename
+                           ... on HeaderFilter { name }
+                           ... on SeparatorFilter { name }
+                           ... on SelectFilter { name values default }
+                           ... on TextFilter { name textDefault: default }
+                           ... on CheckBoxFilter { name checkDefault: default }
+                           ... on TriStateFilter { name triDefault: default }
+                           ... on SortFilter { name values sortDefault: default { index ascending } }
+                           ... on GroupFilter { name }
+                         }
+                       }
+                     }
+                   }
+                 }",
+                json!({ "id": Self::raw_source_id(source_id) }),
+                Duration::from_secs(20),
+            )
+            .await?;
+        let filters = data["source"]["filters"].as_array().cloned().unwrap_or_default();
+        Ok(Value::Array(filters.iter().map(suwayomi_filter_to_json).collect()))
+    }
+
     fn to_media_item(base: &str, source_id: &str, m: &Value) -> Value {
         let url = match &m["id"] {
             Value::String(s) => s.clone(),
@@ -430,10 +471,11 @@ impl SuwayomiClient {
         kind: &str,
         page: i64,
         query: Option<&str>,
+        filters: Option<&Value>,
     ) -> Result<Value, String> {
         let q = format!(
-            "mutation KaniyomiBrowse($source: LongString!, $type: FetchSourceMangaType!, $page: Int!, $query: String) {{
-               fetchSourceManga(input: {{ source: $source, type: $type, page: $page, query: $query }}) {{
+            "mutation KaniyomiBrowse($source: LongString!, $type: FetchSourceMangaType!, $page: Int!, $query: String, $filters: [FilterChangeInput!]) {{
+               fetchSourceManga(input: {{ source: $source, type: $type, page: $page, query: $query, filters: $filters }}) {{
                  hasNextPage
                  mangas {{ {MANGA_FIELDS} }}
                }}
@@ -443,7 +485,13 @@ impl SuwayomiClient {
             .gql(
                 base,
                 &q,
-                json!({ "source": Self::raw_source_id(source_id), "type": kind, "page": page.max(1), "query": query }),
+                json!({
+                    "source": Self::raw_source_id(source_id),
+                    "type": kind,
+                    "page": page.max(1),
+                    "query": query,
+                    "filters": filters.and_then(suwayomi_filter_changes),
+                }),
                 Duration::from_secs(45),
             )
             .await?;
@@ -567,6 +615,100 @@ impl SuwayomiClient {
         } else {
             Ok(json!({ "ok": false, "name": name, "error": "Suwayomi no confirmó la instalación de la extensión." }))
         }
+    }
+}
+
+fn suwayomi_filter_to_json(filter: &Value) -> Value {
+    let name = filter["name"].as_str().unwrap_or("").to_string();
+    match filter["__typename"].as_str().unwrap_or("") {
+        "HeaderFilter" => json!({ "type": "header", "name": name }),
+        "SeparatorFilter" => json!({ "type": "separator", "name": name }),
+        "SelectFilter" => json!({
+            "type": "select",
+            "name": name,
+            "values": filter["values"].as_array().cloned().unwrap_or_default(),
+            "state": filter["default"].as_i64().unwrap_or(0),
+        }),
+        "TextFilter" => json!({ "type": "text", "name": name, "state": filter["textDefault"].as_str().unwrap_or("") }),
+        "CheckBoxFilter" => json!({ "type": "checkbox", "name": name, "state": filter["checkDefault"].as_bool().unwrap_or(false) }),
+        "TriStateFilter" => json!({
+            "type": "tristate",
+            "name": name,
+            "state": match filter["triDefault"].as_str().unwrap_or("IGNORE") {
+                "INCLUDE" => 1,
+                "EXCLUDE" => 2,
+                _ => 0,
+            },
+        }),
+        "SortFilter" => json!({
+            "type": "sort",
+            "name": name,
+            "values": filter["values"].as_array().cloned().unwrap_or_default(),
+            "state": filter.get("sortDefault").cloned().filter(|v| !v.is_null()).map(|v| json!({
+                "index": v["index"].as_i64().unwrap_or(0),
+                "ascending": v["ascending"].as_bool().unwrap_or(true),
+            })),
+        }),
+        "GroupFilter" => json!({
+            "type": "group",
+            "name": name,
+            "state": filter["filters"].as_array().map(|a| a.iter().map(suwayomi_filter_to_json).collect::<Vec<_>>()).unwrap_or_default(),
+        }),
+        _ => json!({ "type": "header", "name": name }),
+    }
+}
+
+fn suwayomi_filter_changes(filters: &Value) -> Option<Value> {
+    let list = filters.as_array()?;
+    if list.is_empty() {
+        return None;
+    }
+    let mut changes = Vec::new();
+    for (position, filter) in list.iter().enumerate() {
+        changes.extend(suwayomi_one_change(position, filter));
+    }
+    Some(Value::Array(changes))
+}
+
+fn suwayomi_one_change(position: usize, filter: &Value) -> Vec<Value> {
+    match filter["type"].as_str().unwrap_or("") {
+        "select" => vec![json!({ "position": position, "selectState": filter["state"].as_i64().unwrap_or(0) })],
+        "text" => vec![json!({ "position": position, "textState": filter["state"].as_str().unwrap_or("") })],
+        "checkbox" => vec![json!({ "position": position, "checkBoxState": filter["state"].as_bool().unwrap_or(false) })],
+        "tristate" => vec![json!({
+            "position": position,
+            "triState": match filter["state"].as_i64().unwrap_or(0) {
+                1 => "INCLUDE",
+                2 => "EXCLUDE",
+                _ => "IGNORE",
+            },
+        })],
+        "sort" => {
+            if filter["state"].is_null() {
+                Vec::new()
+            } else {
+                vec![json!({
+                    "position": position,
+                    "sortState": {
+                        "index": filter["state"]["index"].as_i64().unwrap_or(0),
+                        "ascending": filter["state"]["ascending"].as_bool().unwrap_or(true),
+                    },
+                })]
+            }
+        }
+        "group" => filter["state"]
+            .as_array()
+            .map(|children| {
+                children
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(i, child)| {
+                        suwayomi_one_change(i, child).into_iter().map(move |change| json!({ "position": position, "groupChange": change }))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
     }
 }
 
@@ -746,7 +888,7 @@ mod tests {
         assert_eq!(metas[0]["sourceOrigin"], "suwayomi");
         assert_eq!(metas[0]["iconUrl"], format!("{base}/api/v1/extension/icon/x.png"));
 
-        let page = c.fetch_source_manga(&base, "suwayomi:2499283573021220255", "POPULAR", 1, None).await.unwrap();
+        let page = c.fetch_source_manga(&base, "suwayomi:2499283573021220255", "POPULAR", 1, None, None).await.unwrap();
         assert_eq!(page["hasNextPage"], true);
         assert_eq!(page["items"][0]["id"], "suwayomi:2499283573021220255::7");
         assert_eq!(page["items"][0]["status"], "HIATUS");

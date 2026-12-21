@@ -8,6 +8,7 @@ import type {
   MediaItem,
   MediaPage,
   MediaType,
+  SourceFilterList,
   VideoSource,
 } from '../../shared/types';
 
@@ -182,7 +183,11 @@ export abstract class KaniyomiBaseSource {
 
   abstract getPopular(page?: number): Promise<MediaPage>;
   abstract getLatest(page?: number): Promise<MediaPage>;
-  abstract search(query: string, page?: number): Promise<MediaPage>;
+  abstract search(query: string, page?: number, filters?: SourceFilterList): Promise<MediaPage>;
+  /** Mihon `getFilterList()`. Default: no structured filters. */
+  getFilterList(): SourceFilterList | Promise<SourceFilterList> {
+    return [];
+  }
   abstract getDetails(mediaUrl: string): Promise<MediaItem>;
   abstract getChaptersOrEpisodes(mediaUrl: string): Promise<ChapterOrEpisode[]>;
 }

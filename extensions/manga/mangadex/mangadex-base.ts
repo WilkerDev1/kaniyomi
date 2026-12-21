@@ -25,10 +25,14 @@
  * exactly what the MangaDex API rules ask API clients to do.
  */
 import {
+  Filter,
   KaniyomiMangaSource,
   cleanText,
+  findFilter,
+  mergeFilterList,
   normalizeStatus,
   parseChapterNumber,
+  triStateByName,
 } from '../../../packages/extension-sdk';
 import type {
   ChapterOrEpisode,
@@ -36,6 +40,7 @@ import type {
   MediaItem,
   MediaPage,
   MediaStatus,
+  SourceFilterList,
 } from '../../../shared/types';
 
 // ── Minimal typings for the parts of the MangaDex JSON we read ─────────────
@@ -104,6 +109,20 @@ interface MdAtHome {
 
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 const PAGE_SIZE = 20;
+const MD_GENRES: Array<[en: string, es: string, id: string]> = [
+  ['Action', 'Acción', '391b0423-d847-456f-aff0-8b0cfc03066b'],
+  ['Adventure', 'Aventura', '87cc87cd-a395-47af-b27a-93258283bbc6'],
+  ['Comedy', 'Comedia', '4d32cc48-9f00-4cca-9b5a-a839f0764984'],
+  ['Drama', 'Drama', 'b9af3a63-f058-46de-a9a0-e0c13906197a'],
+  ['Fantasy', 'Fantasía', 'cdc58593-87dd-415e-bbc0-2ec27bf404cc'],
+  ['Horror', 'Horror', 'cdad7e68-1419-41dd-bdce-27753074a640'],
+  ['Mystery', 'Misterio', 'ee968100-4191-4968-93d3-f82d72be7e46'],
+  ['Romance', 'Romance', '423e2eae-a7a2-4a8b-ac03-a8351462d71d'],
+  ['Sci-Fi', 'Ciencia ficción', '256c8bd9-4904-4360-bf4f-508a76d67183'],
+  ['Slice of Life', 'Recuentos de la vida', 'e5301a23-ebd9-49dd-a0cb-2add944c7fe9'],
+  ['Sports', 'Deportes', '69964a64-2f90-4d33-beeb-f3ed2875eb4c'],
+  ['Thriller', 'Thriller', '07251805-a27e-4d59-b488-f0bfbec15168'],
+];
 const FEED_LIMIT = 500; // maximum allowed by /manga/{id}/feed
 const MAX_FEED_REQUESTS = 20; // safety net: 20 × 500 = 10 000 chapters
 
@@ -209,9 +228,9 @@ export abstract class MangaDexBaseSource extends KaniyomiMangaSource {
       limit: PAGE_SIZE,
       offset,
       'includes[]': ['cover_art'],
-      'contentRating[]': this.contentRatings,
       'availableTranslatedLanguage[]': this.mdLanguages,
       hasAvailableChapters: 'true',
+      'contentRating[]': extra['contentRating[]'] ?? this.contentRatings,
       ...extra,
     });
     const json = await this.fetchJson<MdCollection<MdManga>>(`${this.apiUrl}/manga?${query}`);
@@ -233,14 +252,53 @@ export abstract class MangaDexBaseSource extends KaniyomiMangaSource {
     return this.fetchMangaList(page, { 'order[latestUploadedChapter]': 'desc' });
   }
 
+  override getFilterList(): SourceFilterList {
+    const es = this.lang === 'es';
+    const t = (en: string, spanish: string) => (es ? spanish : en);
+    return [
+      Filter.Sort(t('Sort', 'Orden'), [t('Relevance', 'Relevancia'), t('Latest', 'Recientes'), t('Follows', 'Seguidores'), t('Rating', 'Valoración'), t('Title', 'Título')], { index: 0, ascending: false }),
+      Filter.Select(t('Status', 'Estado'), [t('Any', 'Cualquiera'), t('Ongoing', 'En curso'), t('Completed', 'Completado'), t('Hiatus', 'En pausa'), t('Cancelled', 'Cancelado')]),
+      Filter.Select(t('Demographic', 'Demografía'), [t('Any', 'Cualquiera'), 'Shounen', 'Shoujo', 'Seinen', 'Josei']),
+      Filter.Select(t('Content rating', 'Clasificación'), [t('Safe + suggestive', 'Seguro + sugerente'), t('Safe', 'Seguro'), t('Suggestive', 'Sugerente'), t('Erotica', 'Erótico'), t('Pornographic', 'Pornográfico')]),
+      Filter.Text(t('Year', 'Año')),
+      Filter.Group(t('Genres', 'Géneros'), MD_GENRES.map(([en, spanish]) => Filter.TriState(t(en, spanish)))),
+    ];
+  }
+
   /** Mihon: searchMangaRequest → `title=` full-text search ordered by relevance. */
-  async search(query: string, page = 1): Promise<MediaPage> {
+  async search(query: string, page = 1, filters?: SourceFilterList): Promise<MediaPage> {
     // Pasting a MangaDex link/UUID jumps straight to that title (Mihon does this too).
     const uuid = UUID_RE.exec(query)?.[0];
     if (uuid) {
       return { items: [await this.getDetails(uuid)], hasNextPage: false };
     }
-    return this.fetchMangaList(page, { title: query.trim(), 'order[relevance]': 'desc' });
+    const applied = mergeFilterList(this.getFilterList(), filters);
+    const extra: Record<string, string | string[]> = {};
+    if (query.trim()) extra.title = query.trim();
+    const sort = findFilter(applied, 'sort');
+    const orderKeys = ['relevance', 'latestUploadedChapter', 'followedCount', 'rating', 'title'] as const;
+    const order = orderKeys[sort?.state?.index ?? 0] ?? (query.trim() ? 'relevance' : 'followedCount');
+    extra[`order[${order}]`] = sort?.state?.ascending ? 'asc' : 'desc';
+    const status = findFilter(applied, 'select', this.lang === 'es' ? 'Estado' : 'Status');
+    const statuses = ['', 'ongoing', 'completed', 'hiatus', 'cancelled'];
+    if (status && statuses[status.state]) extra['status[]'] = statuses[status.state];
+    const demo = findFilter(applied, 'select', this.lang === 'es' ? 'Demografía' : 'Demographic');
+    const demos = ['', 'shounen', 'shoujo', 'seinen', 'josei'];
+    if (demo && demos[demo.state]) extra['publicationDemographic[]'] = demos[demo.state];
+    const rating = findFilter(applied, 'select', this.lang === 'es' ? 'Clasificación' : 'Content rating');
+    if (rating?.state === 1) extra['contentRating[]'] = ['safe'];
+    if (rating?.state === 2) extra['contentRating[]'] = ['suggestive'];
+    if (rating?.state === 3) extra['contentRating[]'] = ['erotica'];
+    if (rating?.state === 4) extra['contentRating[]'] = ['pornographic'];
+    const year = findFilter(applied, 'text')?.state.trim() ?? '';
+    if (/^\d{4}$/.test(year)) extra.year = year;
+    const genres = triStateByName(applied, this.lang === 'es' ? 'Géneros' : 'Genres');
+    const idOf = (name: string) => MD_GENRES.find(([en, es]) => en === name || es === name)?.[2];
+    const included = genres.include.map(idOf).filter((id): id is string => Boolean(id));
+    const excluded = genres.exclude.map(idOf).filter((id): id is string => Boolean(id));
+    if (included.length) extra['includedTags[]'] = included;
+    if (excluded.length) extra['excludedTags[]'] = excluded;
+    return this.fetchMangaList(page, extra);
   }
 
   /** Mihon: mangaDetailsRequest + mangaDetailsParse. */

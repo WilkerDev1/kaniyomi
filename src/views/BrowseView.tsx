@@ -10,7 +10,8 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowRight, CircleHelp, Filter, Pin, RefreshCw, Search, Settings } from 'lucide-react';
-import type { ExtensionMeta, MediaItem, MediaType } from '@shared/types';
+import type { ExtensionMeta, MediaItem, MediaType, SourceFilterList } from '@shared/types';
+import { SourceFilterSheet, activeFilterCount, cloneFilterList } from '@/components/SourceFilterSheet';
 import { useApp } from '@/context/AppContext';
 import { api, errorMessage } from '@/lib/api';
 import { isTypingTarget, useAsync, useStoredState } from '@/lib/hooks';
@@ -403,10 +404,13 @@ function CatalogScreen({
   const [query, setQuery] = useState(initialQuery);
   const [submitted, setSubmitted] = useState(initialQuery);
   const [list, setList] = useState<ListState>(EMPTY);
+  const [filters, setFilters] = useState<SourceFilterList>([]);
+  const [filterOpen, setFilterOpen] = useState(false);
   const reqId = useRef(0);
   const scrollRef = useRef<HTMLDivElement>(null);
   const sentinelRef = useRef<HTMLDivElement>(null);
-  const idle = tab === 'search' && !submitted;
+  const filterCount = activeFilterCount(filters);
+  const idle = tab === 'search' && !submitted && filterCount === 0;
   const tabs: Array<{ value: CatalogTab; label: string }> = [
     { value: 'popular', label: 'Populares' },
     ...(source.supportsLatest ? [{ value: 'latest' as const, label: 'Últimos' }] : []),
@@ -420,7 +424,11 @@ function CatalogScreen({
       setList((prev) => ({ ...(page === 1 ? EMPTY : prev), loading: true, error: null }));
       try {
         const res =
-          tab === 'search' ? await api().search(source.id, submitted, page) : tab === 'latest' ? await api().getLatest(source.id, page) : await api().getPopular(source.id, page);
+          tab === 'search' || filterCount > 0
+            ? await api().search(source.id, submitted, page, filters)
+            : tab === 'latest'
+              ? await api().getLatest(source.id, page)
+              : await api().getPopular(source.id, page);
         if (id !== reqId.current) return;
         setList((prev) => {
           const seen = new Set(prev.items.map((i) => i.id));
@@ -432,8 +440,26 @@ function CatalogScreen({
         if (id === reqId.current) setList((prev) => ({ ...prev, loading: false, error: errorMessage(err) }));
       }
     },
-    [source.id, tab, submitted],
+    [source.id, tab, submitted, filters, filterCount],
   );
+
+  useEffect(() => {
+    let alive = true;
+    void api()
+      .getSourceFilters(source.id)
+      .then((list) => {
+        if (!alive) return;
+        const next = Array.isArray(list) ? list : [];
+        setFilters(next);
+      })
+      .catch(() => {
+        if (!alive) return;
+        setFilters([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [source.id]);
 
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: 0 });
@@ -463,7 +489,25 @@ function CatalogScreen({
   return (
     <div className="absolute inset-0 z-[7] flex flex-col overflow-x-clip bg-(--md-surface)" inert={inert}>
       {tab === 'search' ? (
-        <M3SearchBar value={query} onChange={setQuery} onSubmit={setSubmitted} onBack={onBack} autoFocus={!initialQuery} placeholder={`Buscar en ${source.name}…`} />
+        <M3SearchBar
+          value={query}
+          onChange={setQuery}
+          onSubmit={setSubmitted}
+          onBack={onBack}
+          autoFocus={!initialQuery}
+          placeholder={`Buscar en ${source.name}…`}
+          trailing={
+            filters.length > 0 ? (
+              <M3IconButton
+                icon={Filter}
+                label="Filtrar"
+                active={filterCount > 0}
+                className={filterCount > 0 ? '[&_svg]:fill-current' : undefined}
+                onClick={() => setFilterOpen(true)}
+              />
+            ) : undefined
+          }
+        />
       ) : (
         <M3TopBar
           title={source.name}
@@ -474,6 +518,16 @@ function CatalogScreen({
           }
           onBack={onBack}
         >
+          {filters.length > 0 && (
+            <M3IconButton
+              icon={Filter}
+              size={20}
+              label="Filtrar"
+              active={filterCount > 0}
+              className={filterCount > 0 ? '[&_svg]:fill-current' : undefined}
+              onClick={() => setFilterOpen(true)}
+            />
+          )}
           <M3IconButton icon={RefreshCw} size={20} label="Recargar" spinning={list.loading} disabled={list.loading} onClick={() => void fetchPage(1)} />
           {menu.length > 0 && <M3Menu items={menu} />}
         </M3TopBar>
@@ -531,6 +585,15 @@ function CatalogScreen({
           </>
         )}
       </div>
+      <SourceFilterSheet
+        open={filterOpen}
+        filters={filters}
+        onClose={() => setFilterOpen(false)}
+        onApply={(next) => {
+          setFilters(cloneFilterList(next));
+          setTab('search');
+        }}
+      />
     </div>
   );
 }

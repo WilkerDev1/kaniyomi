@@ -1,6 +1,8 @@
-import { KaniyomiMangaSource, cleanText, parseChapterNumber, parseDate, type CheerioAPI } from '../../packages/extension-sdk';
+import { Filter, KaniyomiMangaSource, cleanText, findFilter, mergeFilterList, parseChapterNumber, parseDate, type CheerioAPI } from '../../packages/extension-sdk';
 import { delay } from '../../packages/extension-sdk/base';
-import type { ChapterOrEpisode, MangaPageImage, MediaItem, MediaPage } from '../../shared/types';
+import type { ChapterOrEpisode, MangaPageImage, MediaItem, MediaPage, SourceFilterList } from '../../shared/types';
+
+const WEBTOON_GENRES = ['drama', 'fantasy', 'comedy', 'action', 'slice_of_life', 'romance', 'super_hero', 'sci_fi', 'thriller', 'horror'];
 
 const PAGE_SIZE = 30;
 /** 10 episodes each, far more than the longest series. Only stops a pagination that never ends. */
@@ -41,7 +43,15 @@ export class WebtoonEnSource extends KaniyomiMangaSource {
     return this.listing(await this.fetchHtml(`${this.baseUrl}/en/dailySchedule`), 'a._originals_title_a', page);
   }
 
-  async search(query: string, page = 1): Promise<MediaPage> {
+  getFilterList(): SourceFilterList {
+    return [Filter.Select('Genre', ['Any', 'Drama', 'Fantasy', 'Comedy', 'Action', 'Slice of life', 'Romance', 'Superhero', 'Sci-fi', 'Thriller', 'Horror'])];
+  }
+
+  async search(query: string, page = 1, filters?: SourceFilterList): Promise<MediaPage> {
+    const genre = WEBTOON_GENRES[(findFilter(mergeFilterList(this.getFilterList(), filters), 'select', 'Genre')?.state ?? 1) - 1];
+    if (!query.trim() && genre) {
+      return this.listing(await this.fetchHtml(`${this.baseUrl}/en/genres/${genre}`), 'a._card_item, a.genre_title_a, a', page);
+    }
     if (!query.trim()) return this.getPopular(page);
     const url = `${this.baseUrl}/en/search?keyword=${encodeURIComponent(query.trim())}`;
     return this.listing(await this.fetchHtml(url), 'a._card_item', page);

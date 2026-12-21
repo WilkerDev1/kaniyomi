@@ -14,7 +14,7 @@ export interface CustomExtensionRecord {
 }
 
 export type MobileExtensionRuntime = Pick<KaniyomiApi,
-  'getPopular' | 'getLatest' | 'search' | 'getDetails' | 'getChaptersOrEpisodes' |
+  'getPopular' | 'getLatest' | 'search' | 'getSourceFilters' | 'getDetails' | 'getChaptersOrEpisodes' |
   'getMangaPages' | 'getAnimeVideos'
 > & {
   listExtensions(): ExtensionMeta[];
@@ -127,7 +127,8 @@ export function createMobileExtensionRuntime(getProxyBaseUrl: () => string): Mob
       .map(({ id, baseUrl }) => ({ id, baseUrl })),
     getPopular: (sourceId, page) => run(sourceId, (source) => source.getPopular(page)),
     getLatest: (sourceId, page) => run(sourceId, (source) => source.getLatest(page)),
-    search: (sourceId, query, page) => run(sourceId, (source) => source.search(query, page)),
+    search: (sourceId, query, page, filters) => run(sourceId, (source) => source.search(query, page, filters)),
+    getSourceFilters: (sourceId) => run(sourceId, async (source) => (await source.getFilterList()) ?? []),
     getDetails: (sourceId, mediaUrl) => run(sourceId, (source) => source.getDetails(mediaUrl)),
     getChaptersOrEpisodes: (sourceId, mediaUrl) =>
       run(sourceId, (source) => source.getChaptersOrEpisodes(mediaUrl)),

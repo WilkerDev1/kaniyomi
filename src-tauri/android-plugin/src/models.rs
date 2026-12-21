@@ -170,12 +170,12 @@ pub struct InstallApkExtensionResponse {
 }
 
 /// Payload sent to the Kotlin `apkSourceCall` command.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApkSourceCallRequest {
     /// An [`ApkSourceMeta::id`].
     pub source_id: String,
-    /// `popular`, `latest`, `search`, `details`, `chapters`, `pages` or `videos`.
+    /// `popular`, `latest`, `search`, `filters`, `details`, `chapters`, `pages` or `videos`.
     pub action: String,
     #[serde(default)]
     pub params: ApkSourceCallParams,
@@ -191,7 +191,7 @@ impl ApkSourceCallRequest {
 }
 
 /// Arguments of a source call. Each action reads only its own.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApkSourceCallParams {
     /// `popular`, `latest`, `search`. Starts at 1, the default.
@@ -209,6 +209,9 @@ pub struct ApkSourceCallParams {
     /// `videos`: the `url` of a `ChapterOrEpisode`, unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub episode_url: Option<String>,
+    /// `search`: serialized Mihon/Aniyomi FilterList. Absent keeps the source defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filters: Option<serde_json::Value>,
 }
 
 /// Wrapper the Kotlin side needs because it can only answer with an object.

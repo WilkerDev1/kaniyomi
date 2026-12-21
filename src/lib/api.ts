@@ -62,6 +62,7 @@ const SOURCE_METHODS = [
   'getPopular',
   'getLatest',
   'search',
+  'getSourceFilters',
   'getDetails',
   'getChaptersOrEpisodes',
   'getMangaPages',

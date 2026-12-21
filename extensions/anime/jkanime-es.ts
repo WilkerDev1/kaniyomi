@@ -26,10 +26,10 @@
  *  - "Popular" = `/top/` (ranking, una sola página). "Latest" = portada.
  *  - La búsqueda `/buscar/<q>/` devuelve todo en una página.
  */
-import { KaniyomiAnimeSource, cleanText, normalizeStatus, type CheerioAPI } from '../../packages/extension-sdk';
+import { Filter, KaniyomiAnimeSource, cleanText, findFilter, mergeFilterList, normalizeStatus, type CheerioAPI } from '../../packages/extension-sdk';
 import { delay, mapLimit } from '../../packages/extension-sdk/base';
 import * as cheerio from 'cheerio';
-import type { ChapterOrEpisode, MediaItem, MediaPage, VideoSource } from '../../shared/types';
+import type { ChapterOrEpisode, MediaItem, MediaPage, SourceFilterList, VideoSource } from '../../shared/types';
 import { extractAll, hlsSources, type EmbedRef } from '../extractors';
 
 interface JkEpisodePage {
@@ -92,7 +92,15 @@ export class JkAnimeEsSource extends KaniyomiAnimeSource {
     return { items, hasNextPage: false };
   }
 
-  async search(query: string): Promise<MediaPage> {
+  getFilterList(): SourceFilterList {
+    return [Filter.Select('Género', ['Cualquiera', 'Acción', 'Aventura', 'Comedia', 'Drama', 'Fantasía', 'Romance', 'Ciencia ficción'])];
+  }
+
+  async search(query: string, _page = 1, filters?: SourceFilterList): Promise<MediaPage> {
+    const genre = ['', 'accion', 'aventura', 'comedia', 'drama', 'fantasia', 'romance', 'ciencia-ficcion'][findFilter(mergeFilterList(this.getFilterList(), filters), 'select', 'Género')?.state ?? 0];
+    if (!query.trim() && genre) {
+      return { items: this.parseAnimeItems(await this.fetchHtml(`${this.baseUrl}/genero/${genre}/`)), hasNextPage: false };
+    }
     const slug = encodeURIComponent(query.trim().replace(/\s+/g, '_'));
     return { items: this.parseAnimeItems(await this.fetchHtml(`${this.baseUrl}/buscar/${slug}/`)), hasNextPage: false };
   }

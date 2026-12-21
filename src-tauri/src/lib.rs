@@ -773,7 +773,7 @@ async fn get_popular(app: tauri::AppHandle, state: tauri::State<'_, AppState>, s
         let s = state.settings()?;
         return state
             .suwayomi
-            .fetch_source_manga(&s.suwayomi_url, &source_id, "POPULAR", i64::from(page), None)
+            .fetch_source_manga(&s.suwayomi_url, &source_id, "POPULAR", i64::from(page), None, None)
             .await;
     }
     if is_aniyomi_bridge_source_id(&source_id) {
@@ -800,7 +800,7 @@ async fn get_latest(app: tauri::AppHandle, state: tauri::State<'_, AppState>, so
         let s = state.settings()?;
         return state
             .suwayomi
-            .fetch_source_manga(&s.suwayomi_url, &source_id, "LATEST", i64::from(page), None)
+            .fetch_source_manga(&s.suwayomi_url, &source_id, "LATEST", i64::from(page), None, None)
             .await;
     }
     if is_aniyomi_bridge_source_id(&source_id) {
@@ -820,28 +820,55 @@ async fn search(
     source_id: String,
     query: Option<String>,
     page: Option<f64>,
+    filters: Option<Value>,
 ) -> CmdResult<Value> {
     let page = page_or_default(page);
     let query = query.unwrap_or_default();
     if is_apk_source_id(&source_id) {
-        let params = ApkSourceCallParams { page: Some(page), query: Some(query), ..Default::default() };
+        let params = ApkSourceCallParams { page: Some(page), query: Some(query), filters, ..Default::default() };
         return apk_source_call(&app, &state, source_id, "search", params).await;
     }
     if native_sources::is_native_rust_source(&source_id) {
-        return native_sources::search(&state.http, &source_id, &query, page).await;
+        return native_sources::search(&state.http, &source_id, &query, page, filters.as_ref()).await;
     }
     if is_suwayomi_source_id(&source_id) {
         let s = state.settings()?;
         return state
             .suwayomi
-            .fetch_source_manga(&s.suwayomi_url, &source_id, "SEARCH", i64::from(page), Some(&query))
+            .fetch_source_manga(&s.suwayomi_url, &source_id, "SEARCH", i64::from(page), Some(&query), filters.as_ref())
             .await;
     }
     if is_aniyomi_bridge_source_id(&source_id) {
         let s = state.settings()?;
-        return state.aniyomi.search(&s.anime_bridge_url, &s.anime_bridge_token, &source_id, &query, page).await;
+        return state
+            .aniyomi
+            .search(&s.anime_bridge_url, &s.anime_bridge_token, &source_id, &query, page, filters.as_ref())
+            .await;
     }
-    host_op(&state, "search", json!({ "sourceId": source_id, "query": query, "page": page })).await
+    host_op(&state, "search", json!({ "sourceId": source_id, "query": query, "page": page, "filters": filters })).await
+}
+
+#[tauri::command]
+async fn get_source_filters(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    source_id: String,
+) -> CmdResult<Value> {
+    if is_apk_source_id(&source_id) {
+        return apk_source_call(&app, &state, source_id, "filters", ApkSourceCallParams::default()).await;
+    }
+    if native_sources::is_native_rust_source(&source_id) {
+        return native_sources::get_filters(&source_id);
+    }
+    if is_suwayomi_source_id(&source_id) {
+        let s = state.settings()?;
+        return state.suwayomi.get_source_filters(&s.suwayomi_url, &source_id).await;
+    }
+    if is_aniyomi_bridge_source_id(&source_id) {
+        let s = state.settings()?;
+        return state.aniyomi.get_filters(&s.anime_bridge_url, &s.anime_bridge_token, &source_id).await;
+    }
+    host_op(&state, "getSourceFilters", json!({ "sourceId": source_id })).await
 }
 
 #[tauri::command]
@@ -1039,7 +1066,7 @@ async fn backend_source_test(app: tauri::AppHandle, state: tauri::State<'_, AppS
             "latest" => get_latest(app.clone(), state.clone(), source_id.clone(), Some(1.0)).await?,
             "search" => {
                 let query = p.query.clone().filter(|query| !query.trim().is_empty());
-                search(app.clone(), state.clone(), source_id.clone(), query.or_else(|| Some("one piece".into())), Some(1.0)).await?
+                search(app.clone(), state.clone(), source_id.clone(), query.or_else(|| Some("one piece".into())), Some(1.0), None).await?
             }
             "details" | "chapters" => {
                 let url = match target {
@@ -2101,6 +2128,7 @@ pub fn run() {
             get_popular,
             get_latest,
             search,
+            get_source_filters,
             get_details,
             get_chapters_or_episodes,
             get_manga_pages,

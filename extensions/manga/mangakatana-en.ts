@@ -35,7 +35,10 @@ import {
   type CheerioAPI,
 } from '../../packages/extension-sdk';
 import * as cheerio from 'cheerio';
-import type { ChapterOrEpisode, MangaPageImage, MediaItem, MediaPage } from '../../shared/types';
+import type { ChapterOrEpisode, MangaPageImage, MediaItem, MediaPage, SourceFilterList } from '../../shared/types';
+import { Filter, findFilter, mergeFilterList, triStateByName } from '../../packages/extension-sdk';
+
+const KATANA_GENRES = ['Action', 'Adventure', 'Comedy', 'Drama', 'Fantasy', 'Horror', 'Mystery', 'Romance', 'Sci-Fi', 'Slice of Life', 'Sports', 'Thriller'];
 
 export class MangaKatanaEnSource extends KaniyomiMangaSource {
   readonly id = 'mangakatana-en';
@@ -88,7 +91,27 @@ export class MangaKatanaEnSource extends KaniyomiMangaSource {
     return this.parseList(await this.fetchHtml(`${this.baseUrl}/latest/page/${page}`));
   }
 
-  async search(query: string, page = 1): Promise<MediaPage> {
+  getFilterList(): SourceFilterList {
+    return [
+      Filter.Select('Order', ['Latest', 'Popular', 'Title']),
+      Filter.Select('Status', ['Any', 'Ongoing', 'Completed']),
+      Filter.Group('Genres', KATANA_GENRES.map((name) => Filter.TriState(name))),
+    ];
+  }
+
+  async search(query: string, page = 1, filters?: SourceFilterList): Promise<MediaPage> {
+    const applied = mergeFilterList(this.getFilterList(), filters);
+    const genres = triStateByName(applied, 'Genres');
+    if (!query.trim() && (genres.include.length || (findFilter(applied, 'select', 'Status')?.state ?? 0) > 0 || (findFilter(applied, 'select', 'Order')?.state ?? 0) > 0)) {
+      const order = ['latest', 'numc', 'title'][findFilter(applied, 'select', 'Order')?.state ?? 0] ?? 'latest';
+      const params = new URLSearchParams({ filter: '1', order });
+      for (const g of genres.include) params.append('include[]', g.toLowerCase());
+      for (const g of genres.exclude) params.append('exclude[]', g.toLowerCase());
+      const status = findFilter(applied, 'select', 'Status')?.state ?? 0;
+      if (status === 1) params.set('status', 'ongoing');
+      if (status === 2) params.set('status', 'completed');
+      return this.parseList(await this.fetchHtml(`${this.baseUrl}/manga/page/${page}?${params}`));
+    }
     const params = new URLSearchParams({ search: query.trim(), search_by: 'book_name' });
     // Use `request` (not fetchHtml) so we can see the final URL after redirects.
     const res = await this.request(`${this.baseUrl}/page/${page}?${params}`, {

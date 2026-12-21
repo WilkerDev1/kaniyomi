@@ -54,6 +54,63 @@ export interface MediaPage {
   hasNextPage: boolean;
 }
 
+/** Mihon `Filter.TriState`: 0 ignore, 1 include, 2 exclude. */
+export type TriStateValue = 0 | 1 | 2;
+
+export interface SourceFilterHeader {
+  type: 'header';
+  name: string;
+}
+export interface SourceFilterSeparator {
+  type: 'separator';
+  name: string;
+}
+export interface SourceFilterSelect {
+  type: 'select';
+  name: string;
+  values: string[];
+  state: number;
+}
+export interface SourceFilterText {
+  type: 'text';
+  name: string;
+  state: string;
+}
+export interface SourceFilterCheckBox {
+  type: 'checkbox';
+  name: string;
+  state: boolean;
+}
+export interface SourceFilterTriState {
+  type: 'tristate';
+  name: string;
+  state: TriStateValue;
+}
+export interface SourceFilterGroup {
+  type: 'group';
+  name: string;
+  state: SourceFilter[];
+}
+export interface SourceFilterSort {
+  type: 'sort';
+  name: string;
+  values: string[];
+  state: { index: number; ascending: boolean } | null;
+}
+
+/** Serialized Mihon/Aniyomi `FilterList`. Position is identity: names may repeat. */
+export type SourceFilter =
+  | SourceFilterHeader
+  | SourceFilterSeparator
+  | SourceFilterSelect
+  | SourceFilterText
+  | SourceFilterCheckBox
+  | SourceFilterTriState
+  | SourceFilterGroup
+  | SourceFilterSort;
+
+export type SourceFilterList = SourceFilter[];
+
 export interface ChapterOrEpisode {
   id: string;
   sourceId: string;
@@ -482,7 +539,9 @@ export interface KaniyomiApi {
   // Source operations (unified Manga & Anime)
   getPopular(sourceId: string, page?: number): Promise<MediaPage>;
   getLatest(sourceId: string, page?: number): Promise<MediaPage>;
-  search(sourceId: string, query: string, page?: number): Promise<MediaPage>;
+  search(sourceId: string, query: string, page?: number, filters?: SourceFilterList): Promise<MediaPage>;
+  /** Mihon/Aniyomi `getFilterList()`. Empty when the source has no structured filters. */
+  getSourceFilters(sourceId: string): Promise<SourceFilterList>;
   getDetails(sourceId: string, mediaUrl: string): Promise<MediaItem>;
   getChaptersOrEpisodes(sourceId: string, mediaUrl: string): Promise<ChapterOrEpisode[]>;
   getMangaPages(sourceId: string, chapterUrl: string): Promise<MangaPageImage[]>;

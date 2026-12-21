@@ -569,7 +569,12 @@ async function op(method: string, p: Record<string, any>): Promise<unknown> {
     case 'getLatest':
       return requireFn(e, 'getLatest')(pageArg(p.page));
     case 'search':
-      return requireFn(e, 'search')(String(p.query ?? ''), pageArg(p.page));
+      return requireFn(e, 'search')(String(p.query ?? ''), pageArg(p.page), p.filters);
+    case 'getSourceFilters': {
+      const fn = e.source.getFilterList;
+      if (typeof fn !== 'function') return [];
+      return (await fn.call(e.source)) ?? [];
+    }
     case 'getDetails':
       return requireFn(e, 'getDetails')(String(p.mediaUrl ?? ''));
     case 'getChaptersOrEpisodes':
@@ -688,6 +693,7 @@ async function handle(method: string, params: Record<string, any>): Promise<unkn
     case 'getPopular':
     case 'getLatest':
     case 'search':
+    case 'getSourceFilters':
     case 'getDetails':
     case 'getChaptersOrEpisodes':
     case 'getMangaPages':

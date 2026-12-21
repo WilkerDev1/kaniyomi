@@ -28,14 +28,20 @@
  * la extensión se declara `nsfw = false`.
  */
 import {
+  Filter,
   KaniyomiMangaSource,
   cleanText,
+  findFilter,
+  mergeFilterList,
   normalizeStatus,
   parseChapterNumber,
+  triStateByName,
   withRetry,
   type HttpRequestOptions,
 } from '../../packages/extension-sdk';
-import type { ChapterOrEpisode, MangaPageImage, MediaItem, MediaPage } from '../../shared/types';
+import type { ChapterOrEpisode, MangaPageImage, MediaItem, MediaPage, SourceFilterList } from '../../shared/types';
+
+const MW_GENRES = ['Accion', 'Aventura', 'Comedia', 'Drama', 'Fantasia', 'Romance', 'Recuentos de la vida', 'Sobrenatural', 'Misterio', 'Horror', 'Deportes', 'Psicologico'];
 
 // ── JSON shapes (sólo los campos que usamos) ─────────────────────────────
 
@@ -135,17 +141,35 @@ export class ManhwaWebEsSource extends KaniyomiMangaSource {
   }
 
   /** Listado común para popular / recientes / búsqueda. */
-  private async library(page: number, order: LibraryOrder, query = ''): Promise<MediaPage> {
+  override getFilterList(): SourceFilterList {
+    return [
+      Filter.Sort('Orden', ['Popularidad', 'Creación', 'Alfabético'], { index: 0, ascending: false }),
+      Filter.Select('Estado', ['Cualquiera', 'En curso', 'Completado', 'Pausado', 'Cancelado']),
+      Filter.Select('Tipo', ['Cualquiera', 'Manhwa', 'Manhua', 'Manga']),
+      Filter.Select('Demografía', ['Cualquiera', 'Shonen', 'Shojo', 'Seinen', 'Josei']),
+      Filter.Group('Géneros', MW_GENRES.map((name) => Filter.TriState(name))),
+    ];
+  }
+
+  private async library(page: number, order: LibraryOrder, query = '', filters?: SourceFilterList): Promise<MediaPage> {
+    const applied = mergeFilterList(this.getFilterList(), filters);
+    const sort = findFilter(applied, 'sort');
+    const orders: LibraryOrder[] = ['popularidad', 'creacion', 'alfabetico'];
+    const orderItem = filters ? (orders[sort?.state?.index ?? 0] ?? order) : order;
+    const estado = ['', 'ongoing', 'completed', 'hiatus', 'cancelled'][findFilter(applied, 'select', 'Estado')?.state ?? 0] ?? '';
+    const tipo = ['', 'manhwa', 'manhua', 'manga'][findFilter(applied, 'select', 'Tipo')?.state ?? 0] ?? '';
+    const demografia = ['', 'shonen', 'shojo', 'seinen', 'josei'][findFilter(applied, 'select', 'Demografía')?.state ?? 0] ?? '';
+    const genres = triStateByName(applied, 'Géneros');
     const params = new URLSearchParams({
       buscar: query,
-      estado: '',
-      tipo: '',
+      estado,
+      tipo,
       erotico: 'no',
-      demografia: '',
-      order_item: order,
-      order_dir: order === 'alfabetico' ? 'asc' : 'desc',
+      demografia,
+      order_item: orderItem,
+      order_dir: sort?.state ? (sort.state.ascending ? 'asc' : 'desc') : orderItem === 'alfabetico' ? 'asc' : 'desc',
       page: String(Math.max(1, page) - 1), // la API cuenta desde 0
-      generes: '',
+      generes: genres.include.join(','),
     });
     const json = await this.fetchJson<MwLibraryResponse>(`${this.apiUrl}/manhwa/library?${params}`);
     return {
@@ -165,8 +189,8 @@ export class ManhwaWebEsSource extends KaniyomiMangaSource {
     return this.library(page, 'creacion');
   }
 
-  async search(query: string, page = 1): Promise<MediaPage> {
-    return this.library(page, 'popularidad', query.trim());
+  async search(query: string, page = 1, filters?: SourceFilterList): Promise<MediaPage> {
+    return this.library(page, 'popularidad', query.trim(), filters);
   }
 
   /** Devuelve el id que funcionó (para mantener URLs estables) + el JSON. */

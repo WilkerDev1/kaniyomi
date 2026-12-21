@@ -400,7 +400,23 @@ export function createMockApi(): KaniyomiApi {
 
     async getPopular(sourceId, page = 1) { await wait(); assertMockConfigured(sourceId); return pageOf(sourceId, page); },
     async getLatest(sourceId, page = 1) { await wait(); assertMockConfigured(sourceId); return pageOf(sourceId, page, 9); },
-    async search(sourceId, query, page = 1) { await wait(); assertMockConfigured(sourceId); return pageOf(sourceId, page, 0, query); },
+    async search(sourceId, query, page = 1, _filters) { await wait(); assertMockConfigured(sourceId); return pageOf(sourceId, page, 0, query); },
+    async getSourceFilters(_sourceId) {
+      await wait(80);
+      return [
+        { type: 'header', name: 'Filtros' },
+        { type: 'select', name: 'Estado', values: ['Cualquiera', 'En curso', 'Completado'], state: 0 },
+        { type: 'sort', name: 'Orden', values: ['Popularidad', 'Título', 'Recientes'], state: { index: 0, ascending: false } },
+        { type: 'group', name: 'Géneros', state: [
+          { type: 'tristate', name: 'Acción', state: 0 },
+          { type: 'tristate', name: 'Aventura', state: 0 },
+          { type: 'tristate', name: 'Comedia', state: 0 },
+          { type: 'tristate', name: 'Drama', state: 0 },
+          { type: 'tristate', name: 'Fantasía', state: 0 },
+          { type: 'tristate', name: 'Romance', state: 0 },
+        ] },
+      ];
+    },
     async getDetails(sourceId, mediaUrl) {
       await wait(250);
       const it = makeItem(sourceId, idxFromUrl(mediaUrl));

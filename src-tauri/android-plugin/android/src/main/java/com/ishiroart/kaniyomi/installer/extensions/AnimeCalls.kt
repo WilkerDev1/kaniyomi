@@ -58,8 +58,13 @@ internal class AnimeCalls(private val items: ItemStore) {
         "search" -> list(
             sourceId,
             source,
-            source.getSearchAnime(params.page(), params.optString("query").trim(), source.getFilterList()),
+            source.getSearchAnime(
+                params.page(),
+                params.optString("query").trim(),
+                FilterJson.applyAnime(source.getFilterList(), params.optJSONArray("filters")),
+            ),
         )
+        "filters" -> FilterJson.fromAnime(source.getFilterList())
         "details" -> {
             val url = params.requireText("mediaUrl")
             calls.shared("details\n$sourceId\n$url") {

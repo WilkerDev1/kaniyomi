@@ -80,8 +80,11 @@
     // Source operations (unified Manga & Anime)
     getPopular: function (sourceId, page) { return invoke('get_popular', { sourceId: sourceId, page: page }); },
     getLatest: function (sourceId, page) { return invoke('get_latest', { sourceId: sourceId, page: page }); },
-    search: function (sourceId, query, page) {
-      return invoke('search', { sourceId: sourceId, query: query == null ? '' : String(query), page: page });
+    search: function (sourceId, query, page, filters) {
+      return invoke('search', { sourceId: sourceId, query: query == null ? '' : String(query), page: page, filters: filters == null ? null : filters });
+    },
+    getSourceFilters: function (sourceId) {
+      return invoke('get_source_filters', { sourceId: sourceId });
     },
     getDetails: function (sourceId, mediaUrl) { return invoke('get_details', { sourceId: sourceId, mediaUrl: mediaUrl }); },
     getChaptersOrEpisodes: function (sourceId, mediaUrl) {

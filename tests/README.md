@@ -34,6 +34,14 @@ It runs `packages/mobile-runtime/proxyFetch.ts` against a fake `POST /fetch`, wi
 drops `Set-Cookie` as browsers do. Responses with several cookies must not fail, and extensions must be
 able to read each cookie.
 
+## Source filters (offline, ~1 s)
+
+```sh
+npx tsx tests/source-filters.test.mts
+```
+
+Mihon FilterList merge (select + tristate groups) and that every built-in source exposes `getFilterList()`.
+
 ## Source settings (offline, ~1 s)
 
 ```sh

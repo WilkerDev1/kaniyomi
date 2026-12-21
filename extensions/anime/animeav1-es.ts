@@ -17,8 +17,8 @@
  * EN: SvelteKit site → we read the page data JSON instead of scraping HTML.
  *     Episodes may have SUB and DUB (Latin-American Spanish) embeds.
  */
-import { KaniyomiAnimeSource, cleanText } from '../../packages/extension-sdk';
-import type { ChapterOrEpisode, MediaItem, MediaPage, MediaStatus, VideoSource } from '../../shared/types';
+import { Filter, KaniyomiAnimeSource, cleanText, findFilter, mergeFilterList } from '../../packages/extension-sdk';
+import type { ChapterOrEpisode, MediaItem, MediaPage, MediaStatus, SourceFilterList, VideoSource } from '../../shared/types';
 import { extractAll, type EmbedRef } from '../extractors';
 import { fetchSvelteKitData } from './lib/sveltekit';
 
@@ -101,8 +101,29 @@ export class AnimeAv1EsSource extends KaniyomiAnimeSource {
     return { items, hasNextPage: false };
   }
 
-  search(query: string, page = 1): Promise<MediaPage> {
-    return this.catalog({ search: query }, page);
+  getFilterList(): SourceFilterList {
+    return [
+      Filter.Select('Orden', ['Popular', 'Recientes', 'Valoración']),
+      Filter.Select('Estado', ['Cualquiera', 'En emisión', 'Finalizado']),
+      Filter.Select('Tipo', ['Cualquiera', 'TV', 'Película', 'OVA', 'Especial']),
+      Filter.Select('Género', ['Cualquiera', 'Acción', 'Aventura', 'Comedia', 'Drama', 'Fantasía', 'Romance', 'Ciencia ficción']),
+    ];
+  }
+
+  search(query: string, page = 1, filters?: SourceFilterList): Promise<MediaPage> {
+    const applied = mergeFilterList(this.getFilterList(), filters);
+    const params: Record<string, string> = {};
+    if (query.trim()) params.search = query.trim();
+    const order = ['popular', 'latest', 'score'][findFilter(applied, 'select', 'Orden')?.state ?? 0];
+    if (order) params.order = order;
+    const status = findFilter(applied, 'select', 'Estado')?.state ?? 0;
+    if (status === 1) params.status = '1';
+    if (status === 2) params.status = '0';
+    const type = ['', 'tv', 'movie', 'ova', 'special'][findFilter(applied, 'select', 'Tipo')?.state ?? 0];
+    if (type) params.type = type;
+    const genre = ['', 'accion', 'aventura', 'comedia', 'drama', 'fantasia', 'romance', 'ciencia-ficcion'][findFilter(applied, 'select', 'Género')?.state ?? 0];
+    if (genre) params.genre = genre;
+    return this.catalog(params, page);
   }
 
   // ── Detalles y episodios ─────────────────────────────────────────────────

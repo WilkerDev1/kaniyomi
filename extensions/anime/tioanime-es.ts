@@ -22,8 +22,8 @@
  *    (`/directorio?p=N`, más recientes primero) y "Latest" = "Últimos Episodios"
  *    de la portada, convertidos a su anime.
  */
-import { KaniyomiAnimeSource, cleanText, normalizeStatus, type CheerioAPI } from '../../packages/extension-sdk';
-import type { ChapterOrEpisode, MediaItem, MediaPage, VideoSource } from '../../shared/types';
+import { Filter, KaniyomiAnimeSource, cleanText, findFilter, mergeFilterList, normalizeStatus, type CheerioAPI } from '../../packages/extension-sdk';
+import type { ChapterOrEpisode, MediaItem, MediaPage, SourceFilterList, VideoSource } from '../../shared/types';
 import { extractAll } from '../extractors';
 
 export class TioAnimeEsSource extends KaniyomiAnimeSource {
@@ -67,9 +67,25 @@ export class TioAnimeEsSource extends KaniyomiAnimeSource {
     return { items, hasNextPage: false };
   }
 
-  async search(query: string, page = 1): Promise<MediaPage> {
-    const url = `${this.baseUrl}/directorio?q=${encodeURIComponent(query)}&p=${page}`;
-    return this.parseDirectory(await this.fetchHtml(url), page);
+  getFilterList(): SourceFilterList {
+    return [
+      Filter.Select('Estado', ['Cualquiera', 'En emisión', 'Finalizado']),
+      Filter.Select('Tipo', ['Cualquiera', 'TV', 'Película', 'OVA', 'Especial']),
+      Filter.Select('Género', ['Cualquiera', 'Acción', 'Aventura', 'Comedia', 'Drama', 'Fantasía', 'Romance']),
+    ];
+  }
+
+  async search(query: string, page = 1, filters?: SourceFilterList): Promise<MediaPage> {
+    const applied = mergeFilterList(this.getFilterList(), filters);
+    const params = new URLSearchParams({ q: query, p: String(page) });
+    const status = findFilter(applied, 'select', 'Estado')?.state ?? 0;
+    if (status === 1) params.set('estado', '1');
+    if (status === 2) params.set('estado', '2');
+    const type = ['', 'tv', 'movie', 'ova', 'special'][findFilter(applied, 'select', 'Tipo')?.state ?? 0];
+    if (type) params.set('tipo', type);
+    const genre = ['', 'accion', 'aventura', 'comedia', 'drama', 'fantasia', 'romance'][findFilter(applied, 'select', 'Género')?.state ?? 0];
+    if (genre) params.set('genero', genre);
+    return this.parseDirectory(await this.fetchHtml(`${this.baseUrl}/directorio?${params}`), page);
   }
 
   /** `/directorio` card list: <ul class="animes"><article class="anime"><a href="/anime/slug">… */

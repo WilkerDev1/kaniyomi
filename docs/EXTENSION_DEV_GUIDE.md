@@ -323,14 +323,18 @@ Parte siempre de `network.client`. Un `OkHttpClient()` nuevo se queda sin HostGu
 
 ## 6. Filtros de contenido
 
-### 6.1 Qué hay y qué no en v0.4.0
+### 6.1 Filtros estructurados
 
-> **Kaniyomi todavía no tiene filtros estructurados.** El contrato es `search(query: string, page?: number)`: la app envía texto, y no hay panel de géneros ni casillas.
->
-> - **Extensiones TypeScript:** reciben solo el texto. Puedes interpretar filtros escritos en él, como se explica a continuación.
-> - **Extensiones APK:** Kaniyomi llama a la búsqueda con `getFilterList()` en su **estado inicial**. Los filtros de la extensión existen, pero el usuario aún no puede cambiarlos.
+Kaniyomi expone el `FilterList` de Mihon/Aniyomi:
 
-El diseño siguiente funciona hoy, sin cambiar la app: un pequeño lenguaje dentro de la búsqueda.
+- `getFilterList()` en la extensión, y `getSourceFilters(sourceId)` en la API.
+- `search(sourceId, query, page?, filters?)`. Sin `filters`, la búsqueda sigue funcionando como antes.
+- Tipos: `header`, `separator`, `select`, `text`, `checkbox`, `tristate` (`0` ignorar, `1` incluir, `2` excluir), `group` y `sort`.
+- En Explorar, el botón **Filtrar** abre la hoja y **Aplicar** vuelve a buscar.
+
+Las extensiones de Keiyoushi y Yuzono reciben esos mismos filtros a través de Suwayomi, del Anime Bridge y del runtime APK de Android.
+
+El lenguaje de texto siguiente sigue valiendo para una extensión que prefiera leer filtros dentro de la consulta.
 
 ```
 solo leveling genero:accion -genero:romance estado:completo año:2021 orden:valoracion

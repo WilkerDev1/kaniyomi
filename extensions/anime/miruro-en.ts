@@ -25,9 +25,11 @@
  *    (`this.cursors`), exactly like Aniyomi sources keep state between calls.
  *  - "Latest" = currently airing shows sorted by popularity (`status=RELEASING`).
  */
-import { KaniyomiAnimeSource, cleanText } from '../../packages/extension-sdk';
+import { Filter, KaniyomiAnimeSource, cleanText, findFilter, mergeFilterList, triStateByName } from '../../packages/extension-sdk';
 import { delay, mapLimit } from '../../packages/extension-sdk/base';
-import type { ChapterOrEpisode, MediaItem, MediaPage, MediaStatus, SubtitleTrack, VideoSource } from '../../shared/types';
+import type { ChapterOrEpisode, MediaItem, MediaPage, MediaStatus, SourceFilterList, SubtitleTrack, VideoSource } from '../../shared/types';
+
+const MIRURO_GENRES = ['Action', 'Adventure', 'Comedy', 'Drama', 'Fantasy', 'Horror', 'Mystery', 'Romance', 'Sci-Fi', 'Slice of Life', 'Sports', 'Thriller'];
 import { hlsSources, label } from '../extractors';
 import { fetchSvelteKitData } from './lib/sveltekit';
 
@@ -170,8 +172,30 @@ export class MiruroEnSource extends KaniyomiAnimeSource {
     return this.listing({ sort: '-popularity', status: 'RELEASING' }, page);
   }
 
-  search(query: string, page = 1): Promise<MediaPage> {
-    return this.listing({ q: query }, page);
+  getFilterList(): SourceFilterList {
+    return [
+      Filter.Sort('Sort', ['Popularity', 'Score', 'Newest'], { index: 0, ascending: false }),
+      Filter.Select('Status', ['Any', 'Releasing', 'Finished', 'Not yet released', 'Cancelled', 'Hiatus']),
+      Filter.Select('Format', ['Any', 'TV', 'Movie', 'OVA', 'ONA', 'Special']),
+      Filter.Group('Genres', MIRURO_GENRES.map((name) => Filter.TriState(name))),
+    ];
+  }
+
+  search(query: string, page = 1, filters?: SourceFilterList): Promise<MediaPage> {
+    const applied = mergeFilterList(this.getFilterList(), filters);
+    const params: Record<string, string> = {};
+    if (query.trim()) params.q = query.trim();
+    const sort = findFilter(applied, 'sort');
+    const keys = ['popularity', 'score', 'startDate'];
+    const key = keys[sort?.state?.index ?? 0] ?? 'popularity';
+    params.sort = `${sort?.state?.ascending ? '' : '-'}${key}`;
+    const status = ['', 'RELEASING', 'FINISHED', 'NOT_YET_RELEASED', 'CANCELLED', 'HIATUS'][findFilter(applied, 'select', 'Status')?.state ?? 0];
+    if (status) params.status = status;
+    const format = ['', 'TV', 'MOVIE', 'OVA', 'ONA', 'SPECIAL'][findFilter(applied, 'select', 'Format')?.state ?? 0];
+    if (format) params.format = format;
+    const genres = triStateByName(applied, 'Genres').include;
+    if (genres.length) params.genres = genres.join(',');
+    return this.listing(params, page);
   }
 
   // ── Watch page data (details + episodes + sources in one payload) ────────

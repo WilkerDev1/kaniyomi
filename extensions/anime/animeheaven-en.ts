@@ -1,5 +1,5 @@
-import { KaniyomiAnimeSource, cleanText, parseChapterNumber, parseDate, type CheerioAPI } from '../../packages/extension-sdk';
-import type { ChapterOrEpisode, MediaItem, MediaPage, VideoSource } from '../../shared/types';
+import { Filter, KaniyomiAnimeSource, cleanText, findFilter, mergeFilterList, parseChapterNumber, parseDate, type CheerioAPI } from '../../packages/extension-sdk';
+import type { ChapterOrEpisode, MediaItem, MediaPage, SourceFilterList, VideoSource } from '../../shared/types';
 
 const PAGE_SIZE = 30;
 const EPISODE_KEY = /^[a-f\d]{32}$/i;
@@ -36,7 +36,13 @@ export class AnimeHeavenEnSource extends KaniyomiAnimeSource {
     return this.listing(await this.fetchHtml(`${this.baseUrl}/new.php`), page);
   }
 
-  async search(query: string, page = 1): Promise<MediaPage> {
+  getFilterList(): SourceFilterList {
+    return [Filter.Select('Genre', ['Any', 'Action', 'Adventure', 'Comedy', 'Drama', 'Fantasy', 'Romance'])];
+  }
+
+  async search(query: string, page = 1, filters?: SourceFilterList): Promise<MediaPage> {
+    const genre = ['', 'Action', 'Adventure', 'Comedy', 'Drama', 'Fantasy', 'Romance'][findFilter(mergeFilterList(this.getFilterList(), filters), 'select', 'Genre')?.state ?? 0];
+    if (!query.trim() && genre) return this.listing(await this.fetchHtml(`${this.baseUrl}/tags.php?tag=${encodeURIComponent(genre)}`), page);
     if (!query.trim()) return this.getPopular(page);
     const url = `${this.baseUrl}/search.php?s=${encodeURIComponent(query.trim())}`;
     return this.listing(await this.fetchHtml(url), page);

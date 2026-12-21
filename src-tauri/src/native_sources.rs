@@ -181,8 +181,23 @@ pub async fn get_latest(http: &reqwest::Client, source_id: &str, page: u32) -> R
 }
 
 /// Title search → `MediaPage`. MangaDex also accepts a pasted title URL or UUID.
-pub async fn search(http: &reqwest::Client, source_id: &str, query: &str, page: u32) -> Result<Value, String> {
-    engine().search(http, source_id, query, page).await
+pub async fn search(
+    http: &reqwest::Client,
+    source_id: &str,
+    query: &str,
+    page: u32,
+    filters: Option<&Value>,
+) -> Result<Value, String> {
+    engine().search(http, source_id, query, page, filters).await
+}
+
+/// Mihon-style FilterList for a native source.
+pub fn get_filters(source_id: &str) -> Result<Value, String> {
+    let src = source(source_id)?;
+    Ok(match src.site {
+        Site::MangaDex => md_filter_list(src.lang == "es"),
+        Site::MangaPlus => json!([]),
+    })
 }
 
 /// Full metadata of one title → `MediaItem`.
@@ -289,6 +304,7 @@ impl NativeSourceEngine {
         source_id: &str,
         query: &str,
         page: u32,
+        filters: Option<&Value>,
     ) -> Result<Value, String> {
         let src = source(source_id)?;
         match src.site {
@@ -297,8 +313,9 @@ impl NativeSourceEngine {
                     let item = self.md_details(http, src, &id).await?;
                     return Ok(json!({ "items": [item], "hasNextPage": false }));
                 }
-                self.md_list(http, src, page, &[("title", query.trim()), ("order[relevance]", "desc")])
-                    .await
+                let extra = md_search_params(query, filters);
+                let borrowed: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                self.md_list(http, src, page, &borrowed).await
             }
             Site::MangaPlus => {
                 let catalog = self.mp_catalog(http, src).await?;
@@ -394,11 +411,13 @@ impl NativeSourceEngine {
             ("limit", limit.as_str()),
             ("offset", offset_param.as_str()),
             ("includes[]", "cover_art"),
-            // Erotica / pornographic titles are excluded: these sources are not flagged nsfw.
-            ("contentRating[]", "safe"),
-            ("contentRating[]", "suggestive"),
             ("hasAvailableChapters", "true"),
         ];
+        // Erotica / pornographic titles stay out unless the caller asked for a rating.
+        if !extra.iter().any(|(k, _)| *k == "contentRating[]") {
+            params.push(("contentRating[]", "safe"));
+            params.push(("contentRating[]", "suggestive"));
+        }
         params.extend(src.md_languages.iter().map(|l| ("availableTranslatedLanguage[]", *l)));
         params.extend_from_slice(extra);
         md_parse_list(src, &self.md_json(http, "manga", &params).await?, offset)
@@ -1045,6 +1064,108 @@ fn mp_parse_catalog(src: &SourceDef, body: &[u8]) -> Result<Vec<Value>, String> 
     Ok(mp_localized_titles(src, &mp_view(src, body, 25)?.descend(&[1, 2])?))
 }
 
+const MD_GENRES: &[(&str, &str, &str)] = &[
+    ("Action", "Acción", "391b0423-d847-456f-aff0-8b0cfc03066b"),
+    ("Adventure", "Aventura", "87cc87cd-a395-47af-b27a-93258283bbc6"),
+    ("Comedy", "Comedia", "4d32cc48-9f00-4cca-9b5a-a839f0764984"),
+    ("Drama", "Drama", "b9af3a63-f058-46de-a9a0-e0c13906197a"),
+    ("Fantasy", "Fantasía", "cdc58593-87dd-415e-bbc0-2ec27bf404cc"),
+    ("Horror", "Horror", "cdad7e68-1419-41dd-bdce-27753074a640"),
+    ("Mystery", "Misterio", "ee968100-4191-4968-93d3-f82d72be7e46"),
+    ("Romance", "Romance", "423e2eae-a7a2-4a8b-ac03-a8351462d71d"),
+    ("Sci-Fi", "Ciencia ficción", "256c8bd9-4904-4360-bf4f-508a76d67183"),
+    ("Slice of Life", "Recuentos de la vida", "e5301a23-ebd9-49dd-a0cb-2add944c7fe9"),
+    ("Sports", "Deportes", "69964a64-2f90-4d33-beeb-f3ed2875eb4c"),
+    ("Thriller", "Thriller", "07251805-a27e-4d59-b488-f0bfbec15168"),
+];
+
+fn md_filter_list(spanish: bool) -> Value {
+    let t = |en: &'static str, es: &'static str| -> &'static str { if spanish { es } else { en } };
+    json!([
+        { "type": "sort", "name": t("Sort", "Orden"), "values": [t("Relevance", "Relevancia"), t("Latest", "Recientes"), t("Follows", "Seguidores"), t("Rating", "Valoración"), t("Title", "Título")], "state": { "index": 0, "ascending": false } },
+        { "type": "select", "name": t("Status", "Estado"), "values": [t("Any", "Cualquiera"), t("Ongoing", "En curso"), t("Completed", "Completado"), t("Hiatus", "En pausa"), t("Cancelled", "Cancelado")], "state": 0 },
+        { "type": "select", "name": t("Demographic", "Demografía"), "values": [t("Any", "Cualquiera"), "Shounen", "Shoujo", "Seinen", "Josei"], "state": 0 },
+        { "type": "select", "name": t("Content rating", "Clasificación"), "values": [t("Safe + suggestive", "Seguro + sugerente"), t("Safe", "Seguro"), t("Suggestive", "Sugerente"), t("Erotica", "Erótico"), t("Pornographic", "Pornográfico")], "state": 0 },
+        { "type": "text", "name": t("Year", "Año"), "state": "" },
+        { "type": "group", "name": t("Genres", "Géneros"), "state": MD_GENRES.iter().map(|(en, es, _)| json!({ "type": "tristate", "name": t(en, es), "state": 0 })).collect::<Vec<_>>() },
+    ])
+}
+
+fn md_search_params(query: &str, filters: Option<&Value>) -> Vec<(String, String)> {
+    let mut extra = Vec::new();
+    if !query.trim().is_empty() {
+        extra.push(("title".into(), query.trim().into()));
+    }
+    let mut order = if query.trim().is_empty() { "order[followedCount]" } else { "order[relevance]" };
+    let mut ascending = false;
+    if let Some(list) = filters.and_then(Value::as_array) {
+        for filter in list {
+            match filter["type"].as_str().unwrap_or("") {
+                "sort" => {
+                    if let Some(state) = filter["state"].as_object() {
+                        order = match state.get("index").and_then(Value::as_i64).unwrap_or(0) {
+                            1 => "order[latestUploadedChapter]",
+                            2 => "order[followedCount]",
+                            3 => "order[rating]",
+                            4 => "order[title]",
+                            _ => {
+                                if query.trim().is_empty() {
+                                    "order[followedCount]"
+                                } else {
+                                    "order[relevance]"
+                                }
+                            }
+                        };
+                        ascending = state.get("ascending").and_then(Value::as_bool).unwrap_or(false);
+                    }
+                }
+                "select" => {
+                    let state = filter["state"].as_i64().unwrap_or(0);
+                    let name = filter["name"].as_str().unwrap_or("");
+                    if name == "Status" || name == "Estado" {
+                        if let Some(status) = ["", "ongoing", "completed", "hiatus", "cancelled"].get(state as usize).copied().filter(|s| !s.is_empty()) {
+                            extra.push(("status[]".into(), status.into()));
+                        }
+                    } else if name == "Demographic" || name == "Demografía" {
+                        if let Some(demo) = ["", "shounen", "shoujo", "seinen", "josei"].get(state as usize).copied().filter(|s| !s.is_empty()) {
+                            extra.push(("publicationDemographic[]".into(), demo.into()));
+                        }
+                    } else if name == "Content rating" || name == "Clasificación" {
+                        match state {
+                            1 => extra.push(("contentRating[]".into(), "safe".into())),
+                            2 => extra.push(("contentRating[]".into(), "suggestive".into())),
+                            3 => extra.push(("contentRating[]".into(), "erotica".into())),
+                            4 => extra.push(("contentRating[]".into(), "pornographic".into())),
+                            _ => {}
+                        }
+                    }
+                }
+                "text" => {
+                    let year = filter["state"].as_str().unwrap_or("").trim();
+                    if year.len() == 4 && year.chars().all(|c| c.is_ascii_digit()) {
+                        extra.push(("year".into(), year.into()));
+                    }
+                }
+                "group" => {
+                    if let Some(children) = filter["state"].as_array() {
+                        for (i, child) in children.iter().enumerate() {
+                            let Some((_, _, id)) = MD_GENRES.get(i) else { continue };
+                            match child["state"].as_i64().unwrap_or(0) {
+                                1 => extra.push(("includedTags[]".into(), (*id).into())),
+                                2 => extra.push(("excludedTags[]".into(), (*id).into())),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    extra.push((order.into(), if ascending { "asc" } else { "desc" }.into()));
+    extra
+}
+
 fn filter_catalog(catalog: &[Value], query: &str) -> Vec<Value> {
     let keyword = search_key(query.trim());
     let matches = |item: &Value, key: &str| search_key(item[key].as_str().unwrap_or_default()).contains(&keyword);
@@ -1626,12 +1747,12 @@ mod tests {
         assert_eq!(popular["hasNextPage"], true);
         let latest = engine.get_latest(&http, id, 2).await.unwrap();
         assert_eq!(latest["items"][0]["title"], "order[latestUploadedChapter]");
-        let found = engine.search(&http, id, " uno & dos ", 2).await.unwrap();
+        let found = engine.search(&http, id, " uno & dos ", 2, None).await.unwrap();
         assert_eq!(found["items"][0]["title"], "order[relevance]");
 
         let details = engine.get_details(&http, id, &format!("{MD_BASE}/title/{MANGA}")).await.unwrap();
         assert_eq!(details["author"], "Ana, Beto");
-        let pasted = engine.search(&http, id, &format!("{MD_BASE}/title/{MANGA}/x"), 1).await.unwrap();
+        let pasted = engine.search(&http, id, &format!("{MD_BASE}/title/{MANGA}/x"), 1, None).await.unwrap();
         assert_eq!(pasted, json!({ "items": [details], "hasNextPage": false }));
 
         let pages = engine.get_manga_pages(&http, id, &format!("{MD_BASE}/chapter/{CHAPTER}")).await.unwrap();
@@ -1949,9 +2070,9 @@ mod tests {
         assert_eq!(latest.unwrap()["items"][0]["title"], "Tres");
         assert_eq!(hits.load(Ordering::SeqCst), 2, "concurrent callers share one request");
 
-        assert_eq!(engine.search(&http, id, " pokemon ", 1).await.unwrap()["items"][0]["title"], "Pokémon");
-        assert_eq!(engine.search(&http, id, "JOSE", 1).await.unwrap()["items"][0]["title"], "Otro");
-        assert_eq!(engine.search(&http, id, "nada", 1).await.unwrap()["items"], json!([]));
+        assert_eq!(engine.search(&http, id, " pokemon ", 1, None).await.unwrap()["items"][0]["title"], "Pokémon");
+        assert_eq!(engine.search(&http, id, "JOSE", 1, None).await.unwrap()["items"][0]["title"], "Otro");
+        assert_eq!(engine.search(&http, id, "nada", 1, None).await.unwrap()["items"], json!([]));
         assert_eq!(hits.load(Ordering::SeqCst), 3);
         assert_eq!(sessions.lock().unwrap().len(), 1);
     }
@@ -2073,7 +2194,7 @@ mod tests {
         assert!(popular["items"].as_array().unwrap().len() >= 5, "{popular}");
         let latest = get_latest(&http, source_id, 1).await.unwrap();
         assert!(!latest["items"].as_array().unwrap().is_empty());
-        let found = search(&http, source_id, query, 1).await.unwrap();
+        let found = search(&http, source_id, query, 1, None).await.unwrap();
         assert!(!found["items"].as_array().unwrap().is_empty(), "no results for {query}");
 
         // Licensed titles may legitimately have no readable chapters, so try a few.

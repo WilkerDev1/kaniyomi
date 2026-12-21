@@ -32,8 +32,13 @@ internal class MangaCalls(private val items: ItemStore, private val images: ApkI
         "search" -> list(
             sourceId,
             source,
-            source.getSearchManga(params.page(), params.optString("query").trim(), source.getFilterList()),
+            source.getSearchManga(
+                params.page(),
+                params.optString("query").trim(),
+                FilterJson.applyManga(source.getFilterList(), params.optJSONArray("filters")),
+            ),
         )
+        "filters" -> FilterJson.fromManga(source.getFilterList())
         "details" -> details(sourceId, source, params.requireText("mediaUrl"))
         "chapters" -> chapters(sourceId, source, params.requireText("mediaUrl"))
         "pages" -> pages(sourceId, source, params.requireText("chapterUrl"))

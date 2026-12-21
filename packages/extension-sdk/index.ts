@@ -29,6 +29,7 @@ export {
 export type { AnyKaniyomiSource, CheerioAPI, HttpRequestOptions } from './base';
 // …and `export *` so anything added to base.ts later is re-exported automatically.
 export * from './base';
+export * from './filters';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // parseChapterNumber

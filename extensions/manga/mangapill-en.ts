@@ -23,13 +23,19 @@
  *    attach that header to covers (`MediaItem.headers`) and pages.
  */
 import {
+  Filter,
   KaniyomiMangaSource,
   cleanText,
+  findFilter,
+  mergeFilterList,
   normalizeStatus,
   parseChapterNumber,
+  triStateByName,
   type CheerioAPI,
 } from '../../packages/extension-sdk';
-import type { ChapterOrEpisode, MangaPageImage, MediaItem, MediaPage } from '../../shared/types';
+import type { ChapterOrEpisode, MangaPageImage, MediaItem, MediaPage, SourceFilterList } from '../../shared/types';
+
+const PILL_GENRES = ['Action', 'Adventure', 'Comedy', 'Drama', 'Fantasy', 'Horror', 'Mystery', 'Romance', 'Sci-Fi', 'Slice of Life', 'Sports', 'Thriller'];
 
 export class MangapillEnSource extends KaniyomiMangaSource {
   readonly id = 'mangapill-en';
@@ -105,9 +111,26 @@ export class MangapillEnSource extends KaniyomiMangaSource {
     return { items: this.parseCards($), hasNextPage: false };
   }
 
+  override getFilterList(): SourceFilterList {
+    return [
+      Filter.Select('Type', ['Any', 'Manga', 'Manhwa', 'Manhua', 'One-Shot', 'Doujinshi', 'Novel']),
+      Filter.Select('Status', ['Any', 'Publishing', 'Finished', 'On Hiatus', 'Discontinued']),
+      Filter.Group('Genres', PILL_GENRES.map((name) => Filter.TriState(name))),
+    ];
+  }
+
   /** Mihon: searchMangaRequest → GET /search?q=…&page=N */
-  async search(query: string, page = 1): Promise<MediaPage> {
-    const params = new URLSearchParams({ q: query.trim(), type: '', status: '', page: String(page) });
+  async search(query: string, page = 1, filters?: SourceFilterList): Promise<MediaPage> {
+    const applied = mergeFilterList(this.getFilterList(), filters);
+    const types = ['', 'manga', 'manhwa', 'manhua', 'one-shot', 'doujinshi', 'novel'];
+    const statuses = ['', 'publishing', 'finished', 'on-hiatus', 'discontinued'];
+    const params = new URLSearchParams({
+      q: query.trim(),
+      type: types[findFilter(applied, 'select', 'Type')?.state ?? 0] ?? '',
+      status: statuses[findFilter(applied, 'select', 'Status')?.state ?? 0] ?? '',
+      page: String(page),
+    });
+    for (const genre of triStateByName(applied, 'Genres').include) params.append('genre', genre);
     const $ = await this.fetchHtml(`${this.baseUrl}/search?${params}`);
     const hasNextPage = $('a.btn').filter((_, a) => cleanText($(a).text()) === 'Next').length > 0;
     return { items: this.parseCards($), hasNextPage };
