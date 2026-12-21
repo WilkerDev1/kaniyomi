@@ -212,7 +212,7 @@ Cada petición lleva `?protocol=<n>` (`SYNC_PROTOCOL` en `socialClient.ts` y en 
 Si el servidor exige una más alta (`KANIYOMI_MIN_SYNC_PROTOCOL`), responde `426` antes de leer o guardar nada:
 
 - La app muestra **un** aviso por sesión, «Actualiza Kaniyomi para seguir sincronizando», con el botón «Actualizar». Nunca durante un capítulo o un episodio.
-- La sincronización queda en pausa: lo intenta cada hora, y enseguida al volver a la app o con «Sincronizar ahora».
+- La sincronización queda en pausa: lo intenta cada hora, al volver a la app (como mucho una vez por minuto) y con «Sincronizar ahora».
 - Todo lo demás funciona igual y los cambios se quedan en la cola. No se cierra la sesión.
 - La 0.4.2 recibe el mismo texto como error, no pierde nada y al actualizar sube todo lo pendiente, también sus migraciones (`tests/sync-server.test.mts`).
 

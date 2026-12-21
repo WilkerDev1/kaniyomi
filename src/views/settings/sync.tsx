@@ -757,7 +757,8 @@ export function startAutoSync(): void {
     if (!document.hidden) void autoSync();
   }, LIBRARY_CHECK_MS);
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && !state.outdated) retryAt = 0; // whoever comes back to the app expects it up to date
+    // Whoever comes back to the app expects it up to date. An outdated one only gets the same answer: once a minute.
+    if (!document.hidden && (!state.outdated || Date.now() - (retryAt - OUTDATED_RETRY_MS) >= LIBRARY_CHECK_MS)) retryAt = 0;
     void autoSync();
   });
   window.addEventListener('online', () => {

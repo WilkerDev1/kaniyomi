@@ -299,24 +299,32 @@ test('S5: cleared without a session, it does not empty the account signed in to 
   for (const d of [one, two]) assert.equal(done(d, 'a'), 20, d.name);
 });
 
-/* ───────────── S7 ───────────── */
+/* ───────────── the automatic sync ───────────── */
 
-test('S7: an upload that fails is tried again less and less often, and at once when the connection is back', async () => {
+/** It starts once per app: what it listens to is kept for both tests. */
+let everyMinute = () => {};
+let online = () => {};
+let comesBack = () => {};
+const idle = () => new Promise((r) => setTimeout(r, 15));
+async function automatic() {
   const { startAutoSync, syncScreen } = await import('../src/views/settings/sync.tsx');
-  const [one] = await world();
-  await add(one, 'a');
-  await sync(one);
   const [realTimeout, realInterval] = [g.setTimeout, g.setInterval];
-  let everyMinute = () => {};
-  let online = () => {};
   g.addEventListener = (name: string, job: () => void) => name === 'online' && (online = job);
+  g.document.addEventListener = (name: string, job: () => void) => name === 'visibilitychange' && (comesBack = job);
   Object.assign(g, { setTimeout: () => 0, setInterval: (job: () => void) => ((everyMinute = job), 0) });
   startAutoSync();
   Object.assign(g, { setTimeout: realTimeout, setInterval: realInterval });
   const auto = (syncScreen.build({ settings: null, app: {} } as Any) as Any[]).flatMap((s) => s.items ?? s.rows ?? []).find((r) => r?.title === 'Sincronización automática');
-  const idle = () => new Promise((r) => realTimeout(r, 15));
   auto.onChange(true);
   await idle();
+  return auto as { onChange: (on: boolean) => void };
+}
+
+test('S7: an upload that fails is tried again less and less often, and at once when the connection is back', async () => {
+  const [one] = await world();
+  await add(one, 'a');
+  await sync(one);
+  const auto = await automatic();
   cloud.maxBody = 0;
   await read(one, 'a', 1, 1);
   const realFetch = g.fetch;
@@ -341,6 +349,46 @@ test('S7: an upload that fails is tried again less and less often, and at once w
     await minutes(1);
     assert.equal(attempts, before + 1, 'after it works, every minute again');
   } finally {
+    auto.onChange(false);
+    g.fetch = realFetch;
+  }
+});
+
+test('L5: an app the server no longer accepts asks every hour, and on coming back to it, at most once a minute', async () => {
+  const [one] = await world();
+  await add(one, 'a');
+  await sync(one);
+  const auto = await automatic();
+  const realFetch = g.fetch;
+  let attempts = 0;
+  g.fetch = (url: string, init: Any) => ((attempts += url.includes('/snapshot') ? 1 : 0), realFetch(url, init));
+  const back = async (after: number) => {
+    later(after);
+    comesBack();
+    await idle();
+    return attempts;
+  };
+  try {
+    cloud.minProtocol = 99;
+    await read(one, 'a', 1, 1);
+    later(60_000);
+    everyMinute();
+    await idle();
+    assert.equal(attempts, 1);
+    for (let i = 0; i < 30; i++) {
+      later(60_000);
+      everyMinute();
+    }
+    await idle();
+    assert.equal(attempts, 1, 'left open, it waits an hour');
+    assert.equal(await back(0), 2, 'on coming back it asks');
+    assert.equal(await back(5_000), 2, 'not each time the screen is looked at');
+    assert.equal(await back(60_000), 3);
+    cloud.minProtocol = 0;
+    assert.equal(await back(60_000), 4);
+    assert.equal(cloud.progress.size, 1, 'and goes on where it was');
+  } finally {
+    cloud.minProtocol = 0;
     auto.onChange(false);
     g.fetch = realFetch;
   }
