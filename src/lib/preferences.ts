@@ -14,6 +14,7 @@ import { useCallback, useSyncExternalStore } from 'react';
 import type { AppSettings, NativePlayRequest } from '@shared/types';
 import { normalizeTs } from './format';
 import type { ReaderBuffer } from './pageQueue';
+import { writeStored } from './storage';
 
 /* ───────────────────────── types ───────────────────────── */
 
@@ -552,11 +553,7 @@ function emit(): void {
 }
 
 function persist(): void {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(current));
-  } catch {
-    /* storage blocked — keep in memory */
-  }
+  writeStored(STORAGE_KEY, current); // when it fails, they last until the app closes
 }
 
 if (typeof window !== 'undefined') {

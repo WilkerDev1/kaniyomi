@@ -34,6 +34,7 @@ import {
 import { getProxyBaseUrl, hasDesktopBridge } from './api';
 import { log } from './diagnostics';
 import { stripCooldownPrefix } from './sourceHealth';
+import { writeStored } from './storage';
 
 const STORE_KEY = 'kaniyomi:trackers.v1';
 
@@ -165,11 +166,7 @@ const listeners = new Set<() => void>();
 
 function setState(patch: Partial<TrackerState>): void {
   state = { ...state, ...patch };
-  try {
-    localStorage.setItem(STORE_KEY, JSON.stringify(state));
-  } catch {
-    /* storage blocked */
-  }
+  writeStored(STORE_KEY, state); // logged when it does not fit: links and sessions would be lost
   listeners.forEach((l) => l());
 }
 

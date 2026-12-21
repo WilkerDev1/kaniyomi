@@ -6,6 +6,7 @@
  * right now, so the detail screen, the reader and other windows can never overwrite each other.
  */
 import { useSyncExternalStore } from 'react';
+import { writeStored } from './storage';
 
 export type Bookmarks = Readonly<Record<string, readonly string[]>>;
 
@@ -54,11 +55,7 @@ export function isChapterBookmarked(mediaId: string, chapterUrl: string): boolea
 export function toggleChapterBookmark(mediaId: string, chapterUrl: string): boolean {
   const { [mediaId]: mine = [], ...others } = getBookmarks();
   const next = mine.includes(chapterUrl) ? mine.filter((u) => u !== chapterUrl) : [...mine, chapterUrl];
-  try {
-    localStorage.setItem(KEY, JSON.stringify(next.length ? { ...others, [mediaId]: next } : others));
-  } catch {
-    return false;
-  }
+  if (!writeStored(KEY, next.length ? { ...others, [mediaId]: next } : others)) return false;
   listeners.forEach((l) => l());
   return true;
 }
@@ -73,11 +70,7 @@ export function copyChapterBookmarks(fromMediaId: string, toMediaId: string, url
   const copied = (all[fromMediaId] ?? []).filter((url) => urlMap.has(url));
   if (!copied.length) return [];
   const next = [...new Set([...(all[toMediaId] ?? []), ...copied.map((url) => urlMap.get(url)!)])];
-  try {
-    localStorage.setItem(KEY, JSON.stringify({ ...all, [toMediaId]: next }));
-  } catch {
-    return [];
-  }
+  if (!writeStored(KEY, { ...all, [toMediaId]: next })) return [];
   listeners.forEach((l) => l());
   return copied;
 }
@@ -87,11 +80,7 @@ export function removeChapterBookmarks(mediaId: string, urls?: readonly string[]
   const { [mediaId]: mine = [], ...others } = getBookmarks();
   if (!mine.length) return;
   const left = urls ? mine.filter((u) => !urls.includes(u)) : [];
-  try {
-    localStorage.setItem(KEY, JSON.stringify(left.length ? { ...others, [mediaId]: left } : others));
-  } catch {
-    return;
-  }
+  if (!writeStored(KEY, left.length ? { ...others, [mediaId]: left } : others)) return;
   listeners.forEach((l) => l());
 }
 

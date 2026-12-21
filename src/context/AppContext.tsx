@@ -30,6 +30,7 @@ import { sortItemsAsc } from '@/lib/format';
 import { getPreferences, usePreference } from '@/lib/preferences';
 import { animeBridgeTokenFor, suwayomiTokenFor, useSocial } from '@/lib/socialClient';
 import { isDeviceOffline, MANUAL_PING_GAP_MS, sourceHealth } from '@/lib/sourceHealth';
+import { failingStorageKeys, onStorageFailure } from '@/lib/storage';
 import type { SettingsSection } from '@/views/settings/model';
 import { customSuwayomiToken, onSyncApplied, setSyncWatching } from '@/views/settings/sync';
 
@@ -273,6 +274,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setToasts((t) => [...t.slice(-3), { id, tone, message }]);
     window.setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), tone === 'error' ? 6000 : 3500);
   }, []);
+  // Said once: links to trackers, bookmarks or sync state would otherwise vanish without a word.
+  useEffect(() => {
+    let told = false;
+    const tell = () => {
+      if (told) return;
+      told = true;
+      toast('No queda espacio para los datos de la app. Los últimos cambios pueden perderse al cerrarla', 'error');
+    };
+    if (failingStorageKeys().length) tell();
+    return onStorageFailure(tell);
+  }, [toast]);
   const dismissToast = useCallback((id: number) => setToasts((t) => t.filter((x) => x.id !== id)), []);
 
   const refreshExtensions = useCallback(

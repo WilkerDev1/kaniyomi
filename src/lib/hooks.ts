@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type DependencyList } from 'react';
 import { errorMessage } from './api';
+import { writeRaw } from './storage';
 
 export interface AsyncState<T> {
   data: T | undefined;
@@ -56,11 +57,7 @@ export function useStoredState<T>(key: string, initial: T): [T, (v: T) => void] 
   const set = useCallback(
     (v: T) => {
       setValue(v);
-      try {
-        localStorage.setItem(`kaniyomi:${key}`, JSON.stringify(v));
-      } catch {
-        /* ignore */
-      }
+      writeRaw(`kaniyomi:${key}`, JSON.stringify(v));
     },
     [key],
   );
