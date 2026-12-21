@@ -33,6 +33,7 @@ import {
   latestNumber,
   mapChapterUrls,
   mapChapters,
+  needsOldList,
   smartQueries,
   titleSimilarity,
   type ChapterMapping,
@@ -311,6 +312,9 @@ export interface MigrationPlan {
  */
 export const PLAN_READ_TIMEOUT = 45_000;
 
+/** The old source may be gone, and here it only clears up a doubt: the user does not wait long for it. */
+const DOUBT_TIMEOUT = 10_000;
+
 /** `promise`, or an error after `ms` or as soon as `signal` aborts. */
 export function withDeadline<T>(promise: Promise<T>, ms: number, signal?: AbortSignal, message = 'La fuente tardó demasiado en responder'): Promise<T> {
   if (signal?.aborted) return Promise.reject(new Error('Cancelado'));
@@ -352,7 +356,8 @@ export async function planMigration(subject: MigrationSubject, result: MediaItem
   const missing = (event: string, message: string, sourceId: string, err: unknown) => {
     if (!signal?.aborted) logMissing(event, message, subject, sourceId, err);
   };
-  const [details, chapters, progress, downloadIds, oldChapters] = await Promise.all([
+  const readOld = () => gated(subject.sourceId, () => api().getChaptersOrEpisodes(subject.sourceId, subject.url), signal);
+  const [details, chapters, progress, downloadIds, bookmarkChapters] = await Promise.all([
     limit(gated(result.sourceId, () => api().getDetails(result.sourceId, result.url), signal)).catch((err: unknown) => {
       missing('details_failed', 'La nueva fuente no dio los detalles del título', result.sourceId, err);
       return null;
@@ -368,7 +373,7 @@ export async function planMigration(subject: MigrationSubject, result: MediaItem
       }),
     // Bookmarks are bare URLs: the old source's list says which chapter each one is, if it still answers.
     bookmarked.length
-      ? limit(gated(subject.sourceId, () => api().getChaptersOrEpisodes(subject.sourceId, subject.url), signal)).catch((err: unknown) => {
+      ? limit(readOld()).catch((err: unknown) => {
           oldSourceFailed = true;
           missing('old_source_failed', 'La fuente anterior no dio sus capítulos: algunos marcadores pueden quedarse', subject.sourceId, err);
           return [] as ChapterOrEpisode[];
@@ -378,6 +383,13 @@ export async function planMigration(subject: MigrationSubject, result: MediaItem
     log.error('migration', 'migration.plan_failed', 'No se pudo preparar la migración', { ...sourceContext(result.sourceId), 'media.id': subject.mediaId, 'media.title': subject.title }, err);
     throw err;
   });
+  const oldChapters =
+    bookmarkChapters.length || oldSourceFailed || !needsOldList(progress, chapters)
+      ? bookmarkChapters
+      : await withDeadline(readOld(), Math.min(DOUBT_TIMEOUT, opts.timeoutMs ?? DOUBT_TIMEOUT), signal).catch((err: unknown) => {
+          missing('old_source_failed', 'La fuente anterior no dio sus capítulos: los números de sus tomos se toman como seguidos', subject.sourceId, err);
+          return [] as ChapterOrEpisode[];
+        });
   if (signal?.aborted) throw new Error('Cancelado');
   const target: MediaItem = {
     ...result,

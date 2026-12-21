@@ -351,6 +351,38 @@ test('plan: chapters a screen already has are not read again', async () => {
   }
 });
 
+test('plan: the list of the old source is asked for when only it can tell what a number means (Codex)', async () => {
+  const api = rawApi();
+  const { getChaptersOrEpisodes: read, getProgressForMedia: progress } = api;
+  const oldList = [1, 2].flatMap((v) => [1, 2, 3, 4, 5, 6, 7, 8].map((n) => ({ ...chapter(n), url: `/old/${v}/${n}`, name: `Tomo ${v} Capítulo ${n}` })));
+  const saved = (volume: number, n: number) => [row({ mediaId: 'old::/v', itemUrl: `/old/${volume}/${n}`, itemName: `Tomo ${volume} Capítulo ${n}`, itemNumber: n, completed: true })];
+  const subject = M.subjectFromMedia({ id: 'old::/v', sourceId: 'old', type: 'manga', url: '/v', title: 'Título' });
+  const result: MediaItem = { id: 'new::/v', sourceId: 'new', type: 'manga', url: '/v', title: 'Título' };
+  const known = range(1, 16).map(chapter);
+  let asked = 0;
+  let gone = false;
+  api.getChaptersOrEpisodes = async () => {
+    asked++;
+    if (gone) throw new Error('ya no existe');
+    return oldList;
+  };
+  const planned = async (rows: ProgressEntry[]) => {
+    asked = 0;
+    api.getProgressForMedia = async () => rows;
+    const { mapping } = await M.planMigration(subject, result, undefined, { chapters: known });
+    return [asked, mapping.matched, mapping.moves.length];
+  };
+  try {
+    assert.deepEqual(await planned(saved(2, 3)), [1, 0, 0], 'it is not chapter 3 of the work, so it stays where it is');
+    assert.deepEqual(await planned(saved(1, 3)), [0, 1, 3], 'there is no doubt in the first volume');
+    assert.deepEqual(await planned([row({ itemName: 'Capítulo 3', itemNumber: 3, completed: true })]), [0, 1, 3]);
+    gone = true;
+    assert.deepEqual(await planned(saved(2, 12)), [1, 1, 12], 'without it, numbers that go on, as most sources do');
+  } finally {
+    Object.assign(api, { getChaptersOrEpisodes: read, getProgressForMedia: progress });
+  }
+});
+
 test('plan: a read that never answers ends in an error, and Cancelar ends it at once (B2)', async () => {
   const api = rawApi();
   const progress = api.getProgressForMedia;

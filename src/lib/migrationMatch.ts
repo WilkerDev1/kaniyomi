@@ -857,6 +857,20 @@ export function mapChapters(
   };
 }
 
+/** Volumes hardly ever have more chapters: past it, a number counts from the beginning of the work. */
+const LONGER_THAN_A_VOLUME = 20;
+
+/**
+ * Whether only the list of the old source can tell if its numbers start again in each volume: «Tomo 2 Capítulo 3» is
+ * all that was read, and the new source does not show it either (see `chapterResolver`).
+ */
+export function needsOldList(progress: readonly ProgressEntry[], target: readonly ChapterOrEpisode[]): boolean {
+  const from = identifyAll(progress);
+  const later = from.ids.filter((id) => id.kind === 'm' && id.sure && id.volume !== undefined && id.volume > 1);
+  if (!later.length || from.volumes === 'restart' || later.some((id) => id.n > LONGER_THAN_A_VOLUME)) return false;
+  return identifyAll(target).volumes !== 'restart';
+}
+
 /**
  * The saved chapters that would not survive the migration, one row each, given the rows the new title
  * now stands for (`represented`, by item URL). A finished chapter is only safe if a finished row of it is.
