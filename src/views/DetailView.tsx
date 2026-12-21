@@ -31,6 +31,7 @@ import {
 import type { ChapterOrEpisode, DownloadTask, ExtensionMeta, LibraryEntry, MediaItem, MediaStatus, MediaType, ProgressEntry } from '@shared/types';
 import { useApp, type DetailTarget } from '@/context/AppContext';
 import { api, errorMessage, sourceContext } from '@/lib/api';
+import { missingAdvice, resolveSavedSource } from '@/lib/backupSource';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { toggleChapterBookmark, useBookmarks } from '@/lib/bookmarks';
 import { useAsync, useStoredState } from '@/lib/hooks';
@@ -39,7 +40,7 @@ import { log, type LogContext } from '@/lib/diagnostics';
 import { formatNumber, itemNoun, itemShort, normalizeTs, sortItemsAsc, statusLabel } from '@/lib/format';
 import { HIDDEN_NSFW_HINT, formatPreferredDate, getPreferences, usePreferences, type ChapterSwipeAction } from '@/lib/preferences';
 import { useSocial } from '@/lib/socialClient';
-import { normalizeTitle, resolveCrossDeviceSource, type MissingExtensionIntervention } from '@/lib/syncResolver';
+import { normalizeTitle, type MissingExtensionIntervention } from '@/lib/syncResolver';
 import { useTrackers } from '@/lib/trackerStore';
 import { Cover } from '@/components/Cover';
 import { requestSyncIntervention } from '@/components/SyncInterventionModal';
@@ -147,8 +148,8 @@ async function findEquivalent(target: DetailTarget, extensions: readonly Extensi
   const type = target.seed?.type ?? (/anime|aniyomi/.test(target.sourceId) ? 'anime' : 'manga');
   const saved = { sourceId: target.sourceId, url: target.url, title, type };
   const context = await sourceContextFor(extensions);
-  let found = resolveCrossDeviceSource(saved, extensions, context);
-  if (found.status === 'missing') found = resolveCrossDeviceSource(saved, extensions, { ...context, catalog: await loadRepoEntries(type).catch(() => []) });
+  let found = resolveSavedSource(saved, extensions, context);
+  if (found.status === 'missing') found = resolveSavedSource(saved, extensions, { ...context, catalog: await loadRepoEntries(type).catch(() => []) });
 
   if (found.status === 'ready') return { status: 'mapped', sourceId: found.resolvedSourceId, url: target.url };
   const bridge = type === 'anime' ? 'Anime Bridge' : 'Suwayomi';
@@ -161,9 +162,7 @@ async function findEquivalent(target: DetailTarget, extensions: readonly Extensi
     if (!target.sourceId.startsWith('backup:')) return { status: 'missing', intervention };
     const restored = (await loadBackupSourceNames())[target.sourceId];
     const name = restored ?? knownSourceName(target.sourceId) ?? target.sourceId.replace(/^backup:/, '');
-    // A backup only names the source: there is no package to import, so point to migrating instead.
-    const hint = `Esta obra viene de una copia de seguridad y ${name} no está instalada. Instala su extensión o mígrala a otra fuente.`;
-    return { status: 'missing', intervention: { ...intervention, title: name, extensionName: name, hint } };
+    return { status: 'missing', intervention: { ...intervention, title: name, extensionName: name, hint: missingAdvice(intervention, name) } };
   }
 
   const sourceId = found.resolvedSourceId;

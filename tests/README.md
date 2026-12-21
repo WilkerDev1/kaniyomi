@@ -50,7 +50,8 @@ npx tsx tests/restore.test.mts
 
 A `.json` or `.tachibk` copy over what is already here: dates, finished chapters, positions, categories, bookmarks and links to
 trackers are joined and never lost without saying so, also with a full storage or when the restore stops halfway. How two
-progress rows join is in `restore-progress-vectors.json`, which `db.rs` reads as well.
+progress rows join is in `restore-progress-vectors.json`, which `db.rs` reads as well. Also how a title whose source was not
+installed opens with its extension later (`src/lib/backupSource.ts`).
 
 ## Dates (offline, ~1 s)
 

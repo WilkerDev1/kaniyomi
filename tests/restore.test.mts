@@ -66,6 +66,7 @@ const { log } = await import('../src/lib/diagnostics.ts');
 const Backup = await import('../src/lib/backup.ts');
 const Bookmarks = await import('../src/lib/bookmarks.ts');
 const Trackers = await import('../src/lib/trackerStore.ts');
+const { missingAdvice, resolveSavedSource } = await import('../src/lib/backupSource.ts');
 const { restoreTachibk } = await import('../src/views/settings/backups.ts');
 
 let logged: DiagnosticsEntryInput[] = [];
@@ -289,4 +290,54 @@ test('a file that cannot be read says so', async () => {
   await empty();
   const broken = { size: 1, text: async () => Promise.reject(Object.assign(new Error('The requested file could not be read'), { name: 'NotReadableError' })) } as unknown as Blob;
   await assert.rejects(Backup.restoreBackupFile(broken, 'x.json', async () => undefined), /^Error: No se pudo leer el archivo/);
+});
+
+/* ───────────── R6: titles whose source was not installed when they were restored ───────────── */
+
+const PC = { isAndroid: false, suwayomiEnabled: true, animeBridgeEnabled: true, suwayomiOnline: true, animeBridgeOnline: true };
+const PHONE = { isAndroid: true, suwayomiEnabled: false };
+const extension = (id: string, type = 'manga') => ({ id, name: id, type, lang: 'es', version: '1', baseUrl: '', supportsLatest: true }) as never;
+const saved = (type = 'manga') => ({ sourceId: 'backup:-691', type, title: 'Uno', url: '/m/1' }) as never;
+const catalogOf = (type = 'manga') => [{ repoId: '', repoName: '', name: 'Olympus', pkg: 'x.es.olympus', apk: 'a.apk', apkUrl: 'https://h/a.apk', lang: 'es', version: '1', code: 1, nsfw: false, type, sources: [{ name: 'Olympus', lang: 'es', id: '-691', baseUrl: '' }] }] as never;
+
+test('a title of a copy opens with the extension that has its exact source id, once installed', () => {
+  for (const [type, id, lookup] of [
+    ['manga', 'apk-manga::x.es.olympus::-691', 'url'],
+    ['manga', 'suwayomi:-691', 'title'],
+    ['anime', 'apk-anime::x.es.olympus::-691', 'url'],
+    ['anime', 'aniyomi-bridge::-691', 'url'],
+  ] as const) {
+    const found = resolveSavedSource(saved(type), [extension(id, type)], PC) as { status: string; resolvedSourceId: string; lookup: string };
+    assert.deepEqual([found.status, found.resolvedSourceId, found.lookup], ['auto-mapped', id, lookup]);
+  }
+  // Another source of the same package, another kind, or a similar id is not it.
+  for (const [id, type] of [['apk-manga::x.es.olympus::691', 'manga'], ['apk-anime::x.es.olympus::-691', 'anime'], ['apk-manga::x.es.olympus::-6912', 'manga']]) {
+    assert.equal(resolveSavedSource(saved(), [extension(id, type)], PC).status, 'missing', id);
+  }
+  // Ids that are not of a copy are looked up as always.
+  assert.equal(resolveSavedSource({ ...(saved() as object), sourceId: 'mangadex-es' } as never, [extension('mangadex-es')], PC).status, 'ready');
+});
+
+test('without it, the advice is only what works', () => {
+  const missing = (context: object) => {
+    const found = resolveSavedSource(saved(), [extension('mangadex-es')], context as never);
+    assert.equal(found.status, 'missing');
+    return found.status === 'missing' ? found.intervention : (undefined as never);
+  };
+  const known = missing({ ...PHONE, catalog: catalogOf() });
+  assert.deepEqual(known.actions.map((a) => a.kind), ['install-apk', 'migrate-search']);
+  assert.deepEqual([known.pkg, known.sourceId, known.id], ['x.es.olympus', 'backup:-691', 'missing:backup:-691']);
+  assert.match(missingAdvice(known, 'Olympus'), /^Esta obra viene de una copia y Olympus no está instalada\. Instala su extensión y se abrirá aquí con tu progreso, o cámbiala de fuente$/);
+
+  // In no repository: there is nothing to install yet, and no package to make up.
+  const unknown = missing({ ...PHONE, catalog: [] });
+  assert.deepEqual(unknown.actions.map((a) => [a.kind, a.primary]), [['migrate-search', true]]);
+  assert.equal(unknown.pkg, undefined);
+  assert.match(missingAdvice(unknown, 'Olympus'), /Ninguno de tus repositorios tiene su extensión/);
+  assert.doesNotMatch(JSON.stringify(unknown), /::-::/);
+
+  // A PC without a server: what is missing first is the server.
+  const pc = missing({ isAndroid: false, suwayomiEnabled: false, catalog: catalogOf() });
+  assert.deepEqual(pc.actions.map((a) => a.kind), ['migrate-search']);
+  assert.match(missingAdvice(pc, 'Olympus'), /activa Suwayomi/);
 });
