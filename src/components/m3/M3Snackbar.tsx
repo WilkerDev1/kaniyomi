@@ -12,7 +12,10 @@ export interface M3SnackbarProps {
   className?: string;
 }
 
-/** `inverse-surface` bar, 12px above the navigation bar (or the gesture pill without one). */
+/** The box at the bottom of the app where snackbars go (see `Toasts`). */
+export const M3_MESSAGES_ID = 'm3-messages';
+
+/** `inverse-surface` bar, 12px above whatever is at the bottom: the navigation bar, an action bar or the gesture pill. */
 export function M3Snackbar({ open, message, onClose, action, duration = 4000, className }: M3SnackbarProps) {
   const close = useRef(onClose);
   useEffect(() => {
@@ -25,8 +28,9 @@ export function M3Snackbar({ open, message, onClose, action, duration = 4000, cl
   }, [open, duration, message]);
 
   if (!open) return null;
+  const host = document.getElementById(M3_MESSAGES_ID);
   return createPortal(
-    <div className="pointer-events-none fixed inset-x-3 bottom-[calc(12px+var(--m3-nav-height)+var(--m3-safe-bottom))] z-[90] flex justify-center">
+    <div className={host ? 'contents' : 'm3-messages pointer-events-none fixed inset-x-3 z-[90] flex justify-center'}>
       <div
         role="status"
         className={cn(
@@ -50,6 +54,6 @@ export function M3Snackbar({ open, message, onClose, action, duration = 4000, cl
         )}
       </div>
     </div>,
-    document.body,
+    host ?? document.body,
   );
 }

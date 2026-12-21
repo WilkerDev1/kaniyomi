@@ -878,7 +878,7 @@ export function Snackbar({
     <div
       role="status"
       className={cn(
-        'absolute inset-x-3 bottom-3 z-30 mx-auto flex min-h-12 max-w-[600px] animate-fade-up items-center gap-3 rounded-[4px] bg-(--m-inverse) py-1 pr-2 pl-4 text-[14px] text-(--m-on-inverse) shadow-lg',
+        'm3-view-snackbar absolute inset-x-3 bottom-3 z-30 mx-auto flex min-h-12 max-w-[600px] animate-fade-up items-center gap-3 rounded-[4px] bg-(--m-inverse) py-1 pr-2 pl-4 text-[14px] text-(--m-on-inverse) shadow-lg',
         className,
       )}
     >
@@ -1560,7 +1560,7 @@ export function ExtendedFab({ icon: Icon = Plus, label, onClick, className }: { 
       type="button"
       onClick={onClick}
       className={cn(
-        'absolute z-20 flex items-center gap-3 rounded-2xl bg-(--m-primary-container) px-5 py-3.5 text-[14px] leading-7 font-medium text-(--m-on-primary-container) shadow-lg transition-[filter] hover:brightness-110',
+        'm3-fab absolute z-20 flex items-center gap-3 rounded-2xl bg-(--m-primary-container) px-5 py-3.5 text-[14px] leading-7 font-medium text-(--m-on-primary-container) shadow-lg transition-[filter] hover:brightness-110',
         className,
       )}
     >

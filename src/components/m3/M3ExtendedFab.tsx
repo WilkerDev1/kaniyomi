@@ -24,7 +24,7 @@ export function M3ExtendedFab({ icon: Icon, label, onClick, expanded = true, dis
       onPointerDown={m3Ripple}
       onClick={onClick}
       className={cn(
-        'm3-state-layer inline-flex h-14 items-center rounded-2xl bg-md-primary-container px-4 text-label-large text-md-on-primary-container shadow-lg shadow-black/30 disabled:opacity-38',
+        'm3-fab m3-state-layer inline-flex h-14 items-center rounded-2xl bg-md-primary-container px-4 text-label-large text-md-on-primary-container shadow-lg shadow-black/30 disabled:opacity-38',
         position === 'fixed' &&
           'fixed right-[calc(16px+var(--m3-safe-right))] bottom-[calc(16px+var(--m3-nav-height)+var(--m3-safe-bottom))] z-30',
         className,
