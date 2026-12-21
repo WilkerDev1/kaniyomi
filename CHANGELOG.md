@@ -6,6 +6,8 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y e
 
 ## [Sin publicar]
 
+## [0.5.0] - 2026-12-21
+
 ### Añadido
 
 - **«Migrar», rehecho.** Desde un título, la biblioteca o un aviso de sincronización se abre directamente la búsqueda de ese título en las fuentes de tus idiomas, con la mejor coincidencia arriba.

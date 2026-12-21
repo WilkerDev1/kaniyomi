@@ -217,7 +217,7 @@ export default class TintaRoja extends KaniyomiMangaSource {
 `;
 
 export function createMockApi(): KaniyomiApi {
-  const diagnostics = createMockDiagnostics('0.4.2');
+  const diagnostics = createMockDiagnostics('0.5.0');
   let settings: AppSettings = {
     preferredLangs: ['es', 'en'],
     readerMode: 'vertical',
@@ -343,7 +343,7 @@ export function createMockApi(): KaniyomiApi {
 
   const api: KaniyomiApi = {
     async getAppInfo() {
-      return { name: 'Kaniyomi', version: '0.4.2', platform: 'web-preview', proxyBaseUrl: '', userExtensionsDir: settings.userExtensionsDir };
+      return { name: 'Kaniyomi', version: '0.5.0', platform: 'web-preview', proxyBaseUrl: '', userExtensionsDir: settings.userExtensionsDir };
     },
     async getSettings() { return settings; },
     async updateSettings(patch) { settings = { ...settings, ...patch }; return settings; },
@@ -799,7 +799,7 @@ export function createMockApi(): KaniyomiApi {
       const narrow = typeof window !== 'undefined' && window.matchMedia?.('(max-width: 839px)').matches;
       return {
         available: true,
-        currentVersion: '0.4.2',
+        currentVersion: '0.5.0',
         latestVersion: '0.5.0',
         releaseName: 'Kaniyomi v0.5.0 — Marea alta',
         publishedAt: new Date(Date.now() - 2 * 86_400_000).toISOString(),

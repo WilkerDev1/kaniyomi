@@ -81,6 +81,19 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.5.0" date="2026-12-21" type="stable">
+      <url type="details">https://github.com/WilkerDev1/kaniyomi/releases/tag/v0.5.0</url>
+      <description>
+        <ul>
+          <li>Migrate, redone: search the title directly in your sources and choose what to bring along</li>
+          <li>Migrate many titles at once, with the doubtful ones set aside for review</li>
+          <li>Sync works with libraries of thousands of titles and resumes after a connection cut</li>
+          <li>Signing in with another account asks before joining the libraries</li>
+          <li>Damaged backups restore everything that can still be read</li>
+          <li>Diagnostic logs of the last two days, exportable as JSON</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.4.2" date="2026-12-08" type="stable">
       <url type="details">https://github.com/WilkerDev1/kaniyomi/releases/tag/v0.4.2</url>
       <description>
