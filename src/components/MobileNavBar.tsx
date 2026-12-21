@@ -5,20 +5,29 @@ import { NAV_BAR_IDS, useNavDestinations, type NavControl } from './m3';
 export interface MobileNavBarProps extends NavControl {
   /** Dot on «Más»; defaults to "an app update is available". */
   moreBadge?: boolean;
+  /**
+   * Out of sight and out of reach, but still in the page: Android's accessibility tree can miss a bar that
+   * is removed and added again. `invisible` and not `hidden`, so its boxes stay the same.
+   */
+  hidden?: boolean;
 }
 
 /**
  * Bottom navigation: Anime · Manga · Comunidad · Explorar · Más.
  * 80px plus the gesture-pill inset. `.m3-nav-bar` is what sets `--m3-nav-height`,
- * so FABs and snackbars clear the bar exactly while it is mounted.
+ * so FABs and messages clear the bar exactly while it is shown.
  */
-export function MobileNavBar({ moreBadge, ...control }: MobileNavBarProps) {
+export function MobileNavBar({ moreBadge, hidden = false, ...control }: MobileNavBarProps) {
   const { updateInfo } = useApp();
   const { items, active, select } = useNavDestinations(NAV_BAR_IDS, control);
   const badge = moreBadge ?? Boolean(updateInfo?.available);
 
   return (
-    <nav aria-label="Navegación principal" className="m3-nav-bar m3-safe-bottom relative z-30 shrink-0 bg-md-surface-container">
+    <nav
+      aria-label="Navegación principal"
+      inert={hidden}
+      className={cn('m3-nav-bar m3-safe-bottom shrink-0 bg-md-surface-container', hidden ? 'invisible fixed inset-x-0 bottom-0 -z-10' : 'relative z-30')}
+    >
       <div className="m3-safe-x mx-auto flex h-20 max-w-[640px]">
         {items.map(({ id, label, icon: Icon, activeIcon: ActiveIcon }) => {
           const selected = id === active;

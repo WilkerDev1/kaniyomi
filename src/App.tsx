@@ -216,8 +216,10 @@ function Shell() {
               </section>
             );
           })}
-          {detail && (
-            <section ref={detailRef} className="absolute inset-0 z-10 bg-canvas" inert={migrationCovers}>
+          {/* Always mounted, like the navigation bar and the migration screens: only what is inside comes and goes.
+              Android's accessibility tree can miss a landmark that is removed and added again. */}
+          <section ref={detailRef} className={cn('absolute inset-0 z-10', detail ? 'bg-canvas' : 'invisible')} inert={!detail || migrationCovers}>
+            {detail && (
               <DetailView
                 key={`${detail.sourceId}::${detail.url}`}
                 target={detail}
@@ -226,12 +228,12 @@ function Shell() {
                 onMigrate={(media, entry) => (returnToBatchRow() ? app.closeDetail() : startMigration(subjectFromMedia(media, entry)))}
                 onManageCategories={manageCategories}
               />
-            </section>
-          )}
+            )}
+          </section>
           <MigrationHost />
         </main>
       </div>
-      {isMobile && !detail && !migrating && !reader && !player && <MobileNavBar />}
+      {isMobile && <MobileNavBar hidden={Boolean(detail || migrating || reader || player)} />}
 
       <Suspense
         fallback={

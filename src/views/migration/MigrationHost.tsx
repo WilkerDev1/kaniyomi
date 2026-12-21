@@ -79,18 +79,16 @@ export function MigrationHost() {
   const reduced = useReducedMotion();
   const [displayed, setDisplayed] = useState<MigrationRequest | null>(request);
   const [entered, setEntered] = useState(false);
-  if (request && request !== displayed) {
-    setDisplayed(request);
-    if (!displayed) setEntered(false);
-  }
+  if (request && request !== displayed) setDisplayed(request);
   const leaving = !request && displayed !== null;
   useEffect(() => {
     if (!leaving) return;
-    const t = window.setTimeout(() => setDisplayed(null), reduced ? 0 : EXIT_MS);
+    const t = window.setTimeout(() => {
+      setDisplayed(null);
+      setEntered(false);
+    }, reduced ? 0 : EXIT_MS);
     return () => window.clearTimeout(t);
   }, [leaving, reduced]);
-
-  if (!displayed) return null;
 
   const migrated = (outcome: MigrationOutcome) => {
     closeMigration();
@@ -99,19 +97,21 @@ export function MigrationHost() {
     openDetail({ sourceId: outcome.target.sourceId, url: outcome.target.url, seed: outcome.target });
   };
 
+  // The section itself stays: Android's accessibility tree can be left empty when a layer that had it all is removed.
   return (
     <section
       aria-label="Migrar"
-      inert={leaving}
+      inert={!displayed || leaving}
       onAnimationEnd={(e) => e.target === e.currentTarget && setEntered(true)}
       className={cn(
-        'absolute inset-0 z-20 bg-(--md-surface) text-(--md-on-surface) transition-[opacity,translate] duration-[180ms] ease-m3-standard',
-        !entered && 'animate-slide-in-right',
+        'absolute inset-0 z-20 text-(--md-on-surface)',
+        displayed ? 'bg-(--md-surface) transition-[opacity,translate] duration-[180ms] ease-m3-standard' : 'invisible',
+        displayed && !entered && 'animate-slide-in-right',
         leaving && 'pointer-events-none translate-x-6 opacity-0',
         preview && 'hidden',
       )}
     >
-      {displayed.kind === 'single' ? (
+      {!displayed ? null : displayed.kind === 'single' ? (
         <MigrationSearchScreen key={displayed.nonce} subject={displayed.subject} initialQuery={displayed.query} onClose={closeMigration} onMigrated={migrated} />
       ) : (
         <BatchMigrationScreen key={displayed.nonce} subjects={displayed.subjects} onClose={closeMigration} active={!preview && !leaving} />
