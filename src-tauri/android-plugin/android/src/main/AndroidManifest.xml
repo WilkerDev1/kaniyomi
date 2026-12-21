@@ -17,8 +17,9 @@
         tools:ignore="QueryAllPackagesPermission" />
 
     <!--
-        Release builds forbid cleartext HTTP. This config lifts that for loopback only, so the
-        player can open streams served by Kaniyomi's own proxy (http://127.0.0.1).
+        Release builds forbid cleartext HTTP. This config lifts that for loopback, so the
+        player can open streams served by Kaniyomi's own proxy (http://127.0.0.1), and for the names
+        of a home network, where a server of one's own usually has no certificate.
     -->
     <application android:networkSecurityConfig="@xml/kaniyomi_network_security">
         <!--

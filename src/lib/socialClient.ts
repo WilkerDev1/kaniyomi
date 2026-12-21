@@ -354,10 +354,21 @@ function requestLogger(base: string, path: string, method: string, sentChars: nu
   };
 }
 
+/** In step with `kaniyomi_network_security.xml`, which cannot name a range of addresses. */
+export const PLAIN_HTTP_NAMES = ['127.0.0.1', 'localhost', 'naski', 'local', 'lan', 'home', 'home.arpa', 'internal', 'ts.net'];
+export const PLAIN_HTTP_HINT = 'Android no permite conectar por http:// con esta dirección. Usa https:// o el nombre del equipo, como servidor.local.';
+
+/** Whether the Android app refuses `base` by itself, without asking the network. */
+export function plainHttpBlocked(base: string, android = /android/i.test(globalThis.navigator?.userAgent ?? '')): boolean {
+  const host = /^http:\/\/([^/:]+)/i.exec(base)?.[1].toLowerCase();
+  return android && host !== undefined && !PLAIN_HTTP_NAMES.some((name) => host === name || host.endsWith(`.${name}`));
+}
+
 /** Nobody answered, for the user. The technical part is in the log (`diary.offline`). */
 export function noAnswer(base: string, timedOut: boolean, offline = isDeviceOffline()): string {
   if (offline) return 'Sin conexión a internet. Revisa el wifi o los datos móviles.';
   if (timedOut) return 'El servidor no respondió a tiempo. Revisa tu conexión o inténtalo más tarde.';
+  if (plainHttpBlocked(base)) return PLAIN_HTTP_HINT;
   // Whoever chose the server can do something about it.
   return base === DEFAULT_SYNC_SERVER_URL
     ? 'No se pudo conectar con el servidor. Revisa tu conexión o inténtalo más tarde.'
