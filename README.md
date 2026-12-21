@@ -112,6 +112,7 @@ Otros scripts útiles: `npm run typecheck`, `npm run test:sync` (Sync Server) y 
 - 🔐 [Publicación y firma de releases](docs/RELEASE_AND_SIGNING.md): claves locales offline, GitHub Actions CI/CD, verificación Ed25519/APK e instalación por plataforma.
 - 📘 [Guía de desarrollo de extensiones](docs/EXTENSION_DEV_GUIDE.md): de Mihon/Aniyomi (Kotlin) a Kaniyomi (TypeScript), con filtros, ajustes y un ejemplo completo con tests.
 - 🛡️ [HostGuard y límites por sitio](docs/HOST_GUARD_AND_RATE_LIMITING.md): salud pasiva de las fuentes, políticas de pausa, descargas y actualización de la biblioteca.
+- 💾 [Copias de seguridad](docs/BACKUP_FORMAT.md): qué guarda cada opción, campos del `.tachibk` y copias de Aniyomi, Mihon y Anikku.
 - 🤖 [Manual de mantenimiento para agentes](docs/AGENT_MAINTENANCE_GUIDE.md): reglas, diagnóstico de fuentes rotas, cambios de dominio y verificación obligatoria.
 - 🗺️ [Auditoría de Aniyomi y hoja de ruta hacia Rust](docs/ANIYOMI_AUDIT_AND_RUST_ROADMAP.md).
 - 🗄️ [Sync Server y Comunidad](sync-server/README.md): API REST, Docker Compose y despliegue.
