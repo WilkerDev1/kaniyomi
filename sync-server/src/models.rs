@@ -117,6 +117,9 @@ impl ExternalRepoConfig {
 pub struct MediaTombstone {
     pub media_id: String,
     pub deleted_at: i64,
+    /// When the user removed it. `deleted_at` may be later: it also has to win over the last update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed_at: Option<i64>,
 }
 
 /// Tombstone for an external repo removed on some device.
@@ -139,6 +142,8 @@ pub enum TombstoneInput {
         #[serde(default, alias = "deleted_at")]
         #[serde(rename = "deletedAt")]
         deleted_at: Option<i64>,
+        #[serde(default, rename = "removedAt")]
+        removed_at: Option<i64>,
     },
 }
 
@@ -146,7 +151,14 @@ impl TombstoneInput {
     pub fn resolve(&self, now: i64) -> (String, i64) {
         match self {
             TombstoneInput::Id(id) => (id.clone(), now),
-            TombstoneInput::Full { id, deleted_at } => (id.clone(), deleted_at.unwrap_or(now)),
+            TombstoneInput::Full { id, deleted_at, .. } => (id.clone(), deleted_at.unwrap_or(now)),
+        }
+    }
+
+    pub fn removed_at(&self) -> Option<i64> {
+        match self {
+            TombstoneInput::Id(_) => None,
+            TombstoneInput::Full { removed_at, .. } => removed_at.filter(|at| *at > 0),
         }
     }
 }
@@ -160,6 +172,10 @@ pub struct SyncPush {
     pub external_repos: Vec<ExternalRepoConfig>,
     pub deleted_media_ids: Vec<TombstoneInput>,
     pub deleted_repo_ids: Vec<TombstoneInput>,
+    /// «This title is now that one» (`src/lib/migrationRecords.ts`). Checked one by one in `db::merge_migrations`.
+    pub migrations: Vec<Value>,
+    /// Titles of `library` that are no news for friends: migrated from another source or restored from a backup.
+    pub quiet_media_ids: Vec<String>,
     /// Informational only (logged).
     pub device_id: Option<String>,
 }
@@ -173,11 +189,15 @@ pub struct Snapshot {
     pub external_repos: Vec<ExternalRepoConfig>,
     pub deleted_media_ids: Vec<MediaTombstone>,
     pub deleted_repo_ids: Vec<RepoTombstone>,
+    /// Always there, even empty: it tells the app that this server keeps them.
+    #[serde(default)]
+    pub migrations: Vec<Value>,
     /// Server cursor (unix ms). Pass it back as `?since=` for the next delta.
     pub server_time: i64,
 }
 
-/// `GET /api/sync/changes?since=` response.
+/// `GET /api/sync/changes?since=` response, as `Db::changes_json` writes it.
+#[cfg(test)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Changes {
@@ -195,7 +215,7 @@ pub struct EntityStats {
     pub inserted: u64,
     pub updated: u64,
     pub unchanged: u64,
-    /// Incoming record was older than the server copy (server won the conflict).
+    /// Incoming record was older than the server copy (server won the conflict), or not valid.
     pub stale: u64,
     /// Tombstones that removed a live record.
     pub deleted: u64,
@@ -207,6 +227,7 @@ pub struct MergeStats {
     pub library: EntityStats,
     pub progress: EntityStats,
     pub external_repos: EntityStats,
+    pub migrations: EntityStats,
     /// Total conflicts resolved in favour of the server copy.
     pub conflicts: u64,
     /// Timestamps more than `MAX_FUTURE_SKEW_MS` in the future that were clamped.
@@ -220,6 +241,14 @@ pub struct PushResult {
     #[serde(flatten)]
     pub snapshot: Snapshot,
     pub stats: MergeStats,
+}
+
+/// `POST /api/sync/push?reply=stats` response: what the server has is not sent back.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushSummary {
+    pub stats: MergeStats,
+    pub server_time: i64,
 }
 
 pub const BACKUP_FORMAT: &str = "kaniyomi-sync-backup";
@@ -243,6 +272,8 @@ pub struct Backup {
     pub progress: Vec<ProgressEntry>,
     #[serde(default)]
     pub external_repos: Vec<ExternalRepoConfig>,
+    #[serde(default)]
+    pub migrations: Vec<Value>,
 }
 
 fn default_backup_format() -> String {

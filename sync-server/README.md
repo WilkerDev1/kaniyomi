@@ -98,8 +98,25 @@ Para no usarlo, deja `ANIYOMI_BRIDGE_URL=` vacío en `.env` y arranca solo los d
 
 ```bash
 cd ~/kaniyomi-sync && git pull   # o vuelve a hacer rsync
+docker compose stop kaniyomi-sync && cp -a data "data.$(date +%F)"   # copia en frío, por si acaso
 docker compose up -d --build
 ```
+
+La base se actualiza sola al arrancar y conserva los datos. La versión 4 solo añade una tabla (`title_migrations`),
+así que se puede volver a la imagen anterior con la misma carpeta `data`: ignora esa tabla, y al actualizar de nuevo sigue ahí.
+
+### Exigir una versión mínima de la app
+
+`KANIYOMI_MIN_SYNC_PROTOCOL` decide qué versiones pueden **sincronizar**. Por defecto, todas. Orden para subirlo:
+
+1. Publica la app nueva. Funciona igual con el servidor de antes.
+2. Actualiza el servidor. Las apps antiguas siguen sincronizando.
+3. Cuando quieras cortar a las antiguas, pon `KANIYOMI_MIN_SYNC_PROTOCOL=2` en `.env` y ejecuta `docker compose up -d kaniyomi-sync`.
+   Compruébalo: `curl -s localhost:8787/api/health` muestra `"syncProtocol":{"current":2,"min":2}`.
+
+Para desactivarlo, `KANIYOMI_MIN_SYNC_PROTOCOL=0` y el mismo comando; no hay que construir nada. La app antigua recibe `426` con
+«Actualiza Kaniyomi para seguir sincronizando», no pierde nada y sube lo pendiente al actualizarse. Iniciar sesión, Comunidad, los
+mirrors, los puentes y buscar actualizaciones le siguen funcionando.
 
 ### Permisos
 
@@ -152,9 +169,9 @@ Los JSON siguen exactamente `shared/types.ts` (`LibraryEntry`, `ProgressEntry`, 
 
 | Método | Ruta | Auth | Descripción |
 |---|---|---|---|
-| GET | `/api/health` | no | `{ ok, service, version, uptimeSecs }` |
-| GET | `/api/sync/snapshot` | sí | Estado completo: `{ library, progress, externalRepos, deletedMediaIds, deletedRepoIds, serverTime }` |
-| POST | `/api/sync/push` | sí | Fusiona (LWW + tombstones) y devuelve snapshot canónico + `stats` |
+| GET | `/api/health` | no | `{ ok, service, version, uptimeSecs, syncProtocol: { current, min } }` |
+| GET | `/api/sync/snapshot` | sí | Estado completo: `{ library, progress, externalRepos, deletedMediaIds, deletedRepoIds, migrations, serverTime }` |
+| POST | `/api/sync/push` | sí | Fusiona (LWW + tombstones) y devuelve snapshot canónico + `stats`. Con `?reply=stats`, solo `{ stats, serverTime }` |
 | GET | `/api/sync/changes?since=<ms>` | sí | Delta incremental desde el cursor `since` |
 | GET | `/api/backup/export` | sí | Descarga `kaniyomi-backup-<ms>.json` |
 | POST | `/api/backup/import?mode=merge\|replace` | sí | Restaura un backup |
@@ -163,6 +180,9 @@ Los JSON siguen exactamente `shared/types.ts` (`LibraryEntry`, `ProgressEntry`, 
 | GET | `/mirror/<repo>/<fichero>` | no* | Ficheros cacheados (`index.pb`, `index.min.json`, `repo.json`, `apk/…`, `icon/…`) |
 | * | `/suwayomi/api/graphql`, `/suwayomi/api/v1/*` | sí | Suwayomi |
 | * | `/aniyomi/api/*` | sí | Puente de anime ([rutas](anime-bridge/README.md#api)). `/aniyomi` a secas equivale a `/aniyomi/api/health` |
+
+Las rutas `/api/sync/*` llevan `?protocol=2` (sin él, 1). Si es menor que `KANIYOMI_MIN_SYNC_PROTOCOL`, responden
+`426 { ok: false, error, code: "client_outdated", protocol, minProtocol }` antes de mirar la sesión o el contenido.
 
 Todas las rutas `sync`/`backup` operan **solo sobre los datos del usuario autenticado**.
 
@@ -225,8 +245,11 @@ POST /api/sync/push
   "library": [ /* LibraryEntry[] */ ],
   "progress": [ /* ProgressEntry[] */ ],
   "externalRepos": [ /* ExternalRepoConfig[] */ ],
-  "deletedMediaIds": ["mangadex-en::/title/x", { "mediaId": "…", "deletedAt": 1733400000000 }],
-  "deletedRepoIds":  ["repo-id"]
+  // removedAt: cuándo se quitó de verdad, si deletedAt tuvo que ser posterior para ganar
+  "deletedMediaIds": ["mangadex-en::/title/x", { "mediaId": "…", "deletedAt": 1733400000000, "removedAt": 1733300000000 }],
+  "deletedRepoIds":  ["repo-id"],
+  "migrations": [{ "id": "…", "from": "fuente-a::/x", "to": "fuente-b::/x", "at": 1733400000000 }],
+  "quietMediaIds": ["fuente-b::/x"]     // obras de `library` que no son novedad para los amigos
 }
 ```
 
@@ -237,6 +260,7 @@ Todos los campos son opcionales, así que se pueden enviar deltas parciales. Res
   "library":       { "received": 2, "inserted": 1, "updated": 0, "unchanged": 0, "stale": 1, "deleted": 1 },
   "progress":      { … },
   "externalRepos": { … },
+  "migrations":    { … },    // "stale": las que no son válidas
   "conflicts": 1,            // registros entrantes más viejos que los del servidor
   "clampedTimestamps": 0     // timestamps del futuro (> 5 min) recortados
 }
@@ -252,6 +276,9 @@ Todos los campos son opcionales, así que se pueden enviar deltas parciales. Res
   **no lo resucita**; volver a añadirlo después del borrado (con timestamp mayor) sí.
   Una cadena sin `deletedAt` cuenta como borrada "ahora" (hora del servidor).
 - **Empate** (mismo timestamp y contenido distinto): gana el último en llegar.
+- **Migraciones:** solo se añaden; la primera con un `id` no cambia. Se validan una a una (`id` ≤ 64, títulos ≤ 2.048 y registro
+  ≤ 8.192 caracteres) y las que no valen se descartan sin parar el resto. Se guardan 5.000 o 4 MB por usuario. Qué significan juntas lo
+  deciden las apps ([caso 9](../docs/SYNC_EDGE_CASES.md#9-migrar-a-otra-fuente)).
 - **Relojes rotos:** los timestamps a más de 5 minutos en el futuro se recortan a `ahora + 5 min`.
 
 ### Delta sync
@@ -333,6 +360,7 @@ El índice se genera en cada petición, así que no hace falta reiniciar nada. T
 | `KANIYOMI_CUSTOM_EXTENSIONS_DIR` | `/data/custom-extensions` | Carpeta de extensiones propias |
 | `KANIYOMI_SUWAYOMI_URL` | `http://suwayomi:4567` (compose) | Puente autenticado `https://<servidor>/suwayomi` → Suwayomi (solo `/api/graphql` y `/api/v1/*`, exige sesión Kaniyomi). Vacío = desactivado |
 | `KANIYOMI_MAX_BODY_MB` | `32` | Tamaño máximo de push/import |
+| `KANIYOMI_MIN_SYNC_PROTOCOL` | `0` | Protocolo mínimo para sincronizar (`0` = todas las apps, `2` = desde la versión con registros de migración). Un valor no válido cuenta como `0`; uno mayor que el del servidor, como el del servidor |
 | `KANIYOMI_WORKER_THREADS` | `2` | Hilos de Tokio |
 | `KANIYOMI_DATA_DIR` | `/data` | Carpeta de datos (dentro del contenedor) |
 | `KANIYOMI_LISTEN` | `0.0.0.0:8787` | Dirección de escucha (dentro del contenedor) |
@@ -362,7 +390,7 @@ Estructura:
 src/main.rs     arranque, configuración por env, apagado limpio, subcomando `healthcheck`
 src/api.rs        rutas axum, CORS, mapeo de errores + tests end-to-end
 src/auth.rs       sesiones Bearer por usuario + token legacy, Argon2id, código de invitación
-src/db.rs         SQLite (WAL), migración v1→v2, motor LWW/tombstones por usuario + reloj de revisiones
+src/db.rs         SQLite (WAL), migraciones v1→v4, motor LWW/tombstones por usuario + reloj de revisiones, snapshot en JSON fila a fila
 src/social.rs     esquema y consultas sociales (usuarios, amigos, actividad, grupos, watch party)
 src/social_api.rs rutas sociales + tests end-to-end (aislamiento, amigos, grupos…)
 src/error.rs      errores HTTP tipados (4xx) que atraviesan anyhow

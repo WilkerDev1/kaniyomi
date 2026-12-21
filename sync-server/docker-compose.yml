@@ -41,6 +41,8 @@ services:
       # Same for anime: https://<server>/aniyomi → the kaniyomi-anime-bridge service below.
       ANIYOMI_BRIDGE_URL: ${ANIYOMI_BRIDGE_URL-http://kaniyomi-anime-bridge:4568}
       KANIYOMI_MAX_BODY_MB: ${KANIYOMI_MAX_BODY_MB:-32}
+      # Oldest app that can sync (0 = all). See README: "Exigir una versión mínima de la app".
+      KANIYOMI_MIN_SYNC_PROTOCOL: ${KANIYOMI_MIN_SYNC_PROTOCOL:-0}
       KANIYOMI_WORKER_THREADS: ${KANIYOMI_WORKER_THREADS:-2}
       RUST_LOG: ${RUST_LOG:-info}
       TZ: ${TZ:-UTC}
