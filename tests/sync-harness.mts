@@ -58,6 +58,13 @@ export const setNow = (ms: number) => void (now = ms);
 /** Chapters each source lists. Empty: none of them answers. */
 export const site = new Map<string, ChapterOrEpisode[]>();
 
+/** As the core: a row that fails does not stop the others. */
+export async function byRow<I>(rows: readonly I[], write: (row: I) => Promise<Any>): Promise<Any[]> {
+  const out: Any[] = [];
+  for (const row of rows) out.push(await write(row).then((saved) => ({ saved }), (e: Any) => ({ error: String(e?.message ?? e) })));
+  return out;
+}
+
 class Database {
   library = new Map<string, LibraryEntry>();
   progress = new Map<string, ProgressEntry>();
@@ -118,6 +125,14 @@ class Database {
     },
     setLibraryCategory: async (id: string, category: string) => Object.assign(this.library.get(id) as LibraryEntry, { category }),
     removeFromLibrary: async (id: string) => void this.library.delete(id),
+    // The core does each of these in one go. Here they go one by one through the calls above, which the tests watch and stop.
+    addLibraryRows: (rows: Any[]) => byRow(rows, (r) => this.api.addToLibrary(r.item, r.category, r.addedAt, r.lastUpdatedAt)),
+    saveProgressRows: (entries: Any[]) => byRow(entries, (e) => this.api.saveProgress(e)),
+    clearLibrary: async () => {
+      for (const id of [...this.library.keys()]) await this.api.removeFromLibrary(id);
+      await this.api.clearHistory();
+      for (const { id } of await this.api.listCategories()) await this.api.deleteCategory(id);
+    },
     /** What Kaniyomi 0.4.2 used instead of the pages: the last row of each title, newest first. */
     getHistory: async (limit = 100, type?: string) => {
       const last = new Map<string, ProgressEntry>();

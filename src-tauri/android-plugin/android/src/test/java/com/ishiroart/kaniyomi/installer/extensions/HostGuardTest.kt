@@ -1,13 +1,28 @@
 package com.ishiroart.kaniyomi.installer.extensions
 
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import okhttp3.Cache
 import okhttp3.Dns
+import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
 import okio.GzipSink
 import okio.buffer
@@ -28,10 +43,36 @@ import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 
 private const val MINUTE = 60_000L
+
+/** A clock for waits. By itself nobody waits: each sleep moves it. With [manual], only [advance] does. */
+private class FakeTicks(private val manual: Boolean = false) {
+    private var time = 0L
+
+    @Synchronized
+    fun now() = time
+
+    @Synchronized
+    fun sleep(ms: Long) {
+        if (!manual) time += ms
+        val until = time + if (manual) ms else 0
+        while (time < until) (this as Object).wait()
+    }
+
+    /** Until everybody waits for the clock, or has nothing left to do. */
+    fun settle() = Thread.sleep(150)
+
+    @Synchronized
+    fun advance(ms: Long) {
+        time += ms
+        (this as Object).notifyAll()
+    }
+}
 
 /** Real OkHttp calls to a local server that the guard sees as a site on the internet. */
 class HostGuardTest {
@@ -43,7 +84,10 @@ class HostGuardTest {
     @Volatile
     private var time = start
     private val server = MockWebServer()
-    private var guard = HostGuard(now = { time }, maxPerSecond = 1000)
+    private val ticks = FakeTicks()
+    private var guard = guard(ticks)
+
+    private fun guard(ticks: FakeTicks) = HostGuard(now = { time }, ticks = ticks::now, sleep = ticks::sleep)
     private val host get() = "site.example:${server.port}"
 
     @Before
@@ -131,9 +175,7 @@ class HostGuardTest {
         val cases = listOf(
             response(403, "cf-mitigated" to "challenge", "Server" to "cloudflare", "Content-Type" to "text/html", body = "Just a moment..."),
             response(503, "cf-mitigated" to "challenge"),
-            response(403, "Server" to "cloudflare", "Content-Type" to "text/html; charset=UTF-8"),
-            // OkHttp would repeat this one at once.
-            response(503, "Server" to "cloudflare", "Retry-After" to "0"),
+            response(403, "Server" to "cloudflare", "Content-Type" to "text/html; charset=UTF-8", body = "<title>Attention Required!</title>"),
             response(302, "Location" to "/edge/challenge?to=x"),
         )
         for ((sent, case) in cases.withIndex()) {
@@ -144,6 +186,11 @@ class HostGuardTest {
             assertEquals(sent + 1, server.requestCount)
             guard.reset(host)
         }
+        // OkHttp would repeat this one at once.
+        answer(503, "Server" to "cloudflare", "Retry-After" to "0")
+        assertEquals(time + 5_000, refused().until)
+        assertEquals(cases.size + 1, server.requestCount)
+        guard.reset(host)
         for (minutes in listOf(10, 20, 40, 80, 120, 120)) {
             server.enqueue(cases[0])
             assertEquals(time + minutes * MINUTE, refused().until)
@@ -233,17 +280,15 @@ class HostGuardTest {
         refused()
         guard.grantTrial("www.SITE.example:${server.port}")
         answer(500)
-        get().close()
-        assertEquals(1, refused().strikes) // Used up, and nothing learned.
-
-        guard.grantTrial(null)
+        get().close() // Nothing learned: the next one is the trial too.
+        assertEquals(emptyList<HostCooldown>(), guard.cooldowns())
         answer(429)
         assertEquals(2, refused().strikes)
         assertEquals(3, server.requestCount)
         refused()
 
         guard.grantTrial(host)
-        guard.requireAvailable("http://$host/") // Asking does not use it.
+        guard.requireAvailable("http://$host/")
         answer(200)
         assertPasses(200)
         assertEquals(4, server.requestCount)
@@ -265,12 +310,10 @@ class HostGuardTest {
 
     @Test
     fun `what is in the cache uses neither the rate nor the trial`() {
-        val guard = HostGuard(now = { time }, maxPerSecond = 1)
         val client = client(guard).cache(Cache(folder.newFolder(), 1L shl 20)).build()
         answer(200, "Cache-Control" to "max-age=3600", body = "x")
-        val begin = System.nanoTime()
         repeat(20) { get("/cached", client = client).use { it.body.string() } }
-        assertTrue(System.nanoTime() - begin < TimeUnit.SECONDS.toNanos(1))
+        assertEquals(0L, ticks.now())
         assertEquals(1, server.requestCount)
 
         answer(429)
@@ -286,22 +329,17 @@ class HostGuardTest {
         server.dispatcher = object : mockwebserver3.Dispatcher() {
             override fun dispatch(request: mockwebserver3.RecordedRequest) = response(200)
         }
-        val client = client(HostGuard(maxPerSecond = 4)).build()
-        fun seconds(count: Int, path: String): Double {
-            val begin = System.nanoTime()
-            repeat(count) { get(path, client = client).close() }
-            return (System.nanoTime() - begin) / 1e9
-        }
-        assertTrue(seconds(12, "/1.jpg") < 0.9)
-        val paced = seconds(9, "/page")
-        assertTrue("$paced", paced in 2.0..3.5)
+        repeat(12) { get("/$it.jpg").close() }
+        assertEquals(0L, ticks.now())
+        repeat(9) { get("/page").close() }
+        assertEquals(2_000L, ticks.now())
     }
 
     @Test
     fun `few requests at once reach a host, and those waiting stop with the cooldown`() {
         val now = AtomicInteger()
         val most = AtomicInteger()
-        val full = CountDownLatch(5)
+        val full = CountDownLatch(3)
         val finish = CountDownLatch(1)
         server.dispatcher = object : mockwebserver3.Dispatcher() {
             override fun dispatch(request: mockwebserver3.RecordedRequest): MockResponse {
@@ -318,8 +356,8 @@ class HostGuardTest {
         Thread.sleep(200)
         finish.countDown()
         for (error in errors) assertTrue(error.get(10, TimeUnit.SECONDS) is HostCooldownException)
-        assertEquals(5, most.get())
-        assertEquals(5, server.requestCount)
+        assertEquals(3, most.get())
+        assertEquals(3, server.requestCount)
         assertEquals(1, guard.cooldowns().single().strikes)
     }
 
@@ -328,14 +366,19 @@ class HostGuardTest {
         server.dispatcher = object : mockwebserver3.Dispatcher() {
             override fun dispatch(request: mockwebserver3.RecordedRequest) = response(200)
         }
-        val guard = HostGuard(maxConcurrent = 1, maxPerSecond = 1000)
         val inner = client(guard).build()
         val outer = client(guard).addNetworkInterceptor { chain ->
             get("/token", client = inner).close()
             chain.proceed(chain.request())
         }.callTimeout(5, TimeUnit.SECONDS).build()
         get(client = outer).use { assertEquals(200, it.code) }
+        // Also when the outer one is the trial, which nobody else may join.
+        guard.persistTo(File(folder.root, "cooldowns.json").apply { writeText(savedCooldown(until = time - 1)) })
+        get(client = outer).use { assertEquals(200, it.code) }
     }
+
+    private fun savedCooldown(until: Long, reason: String = "rate_limited", strikes: Int = 1) =
+        """[{"host":"$host","since":${until - 10 * MINUTE},"until":$until,"reason":"$reason","strikes":$strikes}]"""
 
     @Test
     fun `the user's own network is never limited`() {
@@ -358,6 +401,7 @@ class HostGuardTest {
             "http://site.example:443/" to "site.example:443",
             "https://api.mangadex.org/manga" to "mangadex.org",
             "https://uploads.mangadex.org/covers" to "mangadex.org",
+            "http://api.mangadex.org:8080/" to "mangadex.org",
             "https://notmangadex.org/" to "notmangadex.org",
             "https://172.32.0.1/" to "172.32.0.1",
             "https://8.8.8.8/" to "8.8.8.8",
@@ -377,7 +421,7 @@ class HostGuardTest {
         answer(429, "Retry-After" to "600")
         val saved = refused()
 
-        fun restart() = HostGuard(now = { time }).also { it.persistTo(file) }
+        fun restart() = guard(FakeTicks()).also { it.persistTo(file) }
         time += MINUTE
         assertEquals(listOf(saved), restart().cooldowns())
         time -= 100 * 24 * 60 * MINUTE
@@ -400,5 +444,202 @@ class HostGuardTest {
                 "$host ha recibido demasiadas peticiones y pide esperar. Vuelve a intentarlo en 2 min",
             describeExtensionError(RuntimeException("wrapped", IOException(error.message, error))),
         )
+    }
+
+    @Test
+    fun `nobody is told when to come back to a site that asks for a verification`() {
+        answer(403, "cf-mitigated" to "challenge")
+        val error = assertThrows(HostCooldownException::class.java) { get() }
+        assertEquals("$host está protegido por su web con una comprobación anti-bots, que Kaniyomi no intenta saltarse", error.message)
+    }
+
+    // ── The rules every runtime shares ──────────────────────────────────────
+
+    private val vectors by lazy { Json.parseToJsonElement(File("../../../tests/host-guard-vectors.json").readText()).jsonObject }
+
+    private fun JsonObject.text(key: String) = get(key)?.jsonPrimitive?.contentOrNull
+    private fun JsonObject.number(key: String) = get(key)?.jsonPrimitive?.longOrNull
+    private fun JsonObject.rows(key: String) = getValue(key).jsonArray.map { it.jsonObject }
+    private val JsonObject.traffic get() = if (text("class") == "image") Traffic.IMAGE else Traffic.DOCUMENT
+    private val JsonObject.path get() = if (traffic == Traffic.IMAGE) "/1.jpg" else "/a"
+
+    /** `{unix+N}` and `{date+N}` are N seconds from now. */
+    private fun JsonObject.headers(): Array<Pair<String, String>> = get("headers")?.jsonObject.orEmpty().map { (name, json) ->
+        val value = json.jsonPrimitive.content
+        val (kind, seconds) = Regex("""\{(unix|date)\+(\d+)\}""").matchEntire(value)?.destructured ?: return@map name to value
+        val at = Instant.ofEpochMilli(time).plusSeconds(seconds.toLong())
+        name to if (kind == "unix") "${at.epochSecond}" else DateTimeFormatter.RFC_1123_DATE_TIME.format(at.atZone(ZoneOffset.UTC))
+    }.toTypedArray()
+
+    @Test
+    fun `the limits are those of every runtime`() {
+        fun window(max: Int, span: Long) = buildJsonObject { put("max", max); put("span", span) }
+        fun list(values: List<Long>) = JsonArray(values.map(::JsonPrimitive))
+        val own = buildJsonObject {
+            put("minCooldown", GuardLimits.MIN_COOLDOWN)
+            put("maxCooldown", GuardLimits.MAX_COOLDOWN)
+            put("strikeMemory", GuardLimits.STRIKE_MEMORY)
+            put("persistOver", GuardLimits.PERSIST_OVER)
+            put("backoff", list(GuardLimits.BACKOFF))
+            put("challenge", list(GuardLimits.CHALLENGE))
+            put("blocked", list(GuardLimits.BLOCKED))
+            put("softStrikes", GuardLimits.SOFT_STRIKES)
+            put("softWindow", GuardLimits.SOFT_WINDOW)
+            put("bodyPrefix", GuardLimits.BODY_PREFIX)
+            put("documentsAtOnce", GuardLimits.DOCUMENTS_AT_ONCE)
+            put("imagesAtOnce", GuardLimits.IMAGES_AT_ONCE)
+            put("requests", window(GuardLimits.REQUESTS, GuardLimits.REQUESTS_SPAN))
+            put("atHome", window(GuardLimits.AT_HOME, GuardLimits.AT_HOME_SPAN))
+            put("slowGaps", list(GuardLimits.SLOW_GAPS))
+            put("imageSpeed", GuardLimits.IMAGE_SPEED)
+            put("recoverAfter", GuardLimits.RECOVER_AFTER)
+        }
+        // As text: 5 and 5L are the same number.
+        fun JsonObject.sorted() = toSortedMap().toString()
+        assertEquals(vectors.getValue("limits").jsonObject.sorted(), own.sorted())
+    }
+
+    @Test
+    fun `answers mean the same in every runtime`() {
+        for (row in vectors.rows("answers")) {
+            val response = Response.Builder()
+                .request(Request.Builder().url("https://site.example${row.path}").build())
+                .protocol(Protocol.HTTP_1_1).message("").code(row.number("status")!!.toInt())
+                .headers(Headers.headersOf(*row.headers().flatMap { it.toList() }.toTypedArray()))
+                .body(row.text("body").orEmpty().toResponseBody())
+                .build()
+            fun reason(id: String?) = CooldownReason.entries.single { it.id == id }
+            val expected = when (val kind = row.text("is")) {
+                "open" -> HostGuard.Verdict.Open
+                "neutral" -> HostGuard.Verdict.Neutral
+                "suspicious" -> HostGuard.Verdict.Suspicious(reason(row.text("reason")))
+                else -> HostGuard.Verdict.Block(reason(kind), row.number("wait"))
+            }
+            assertEquals(row.text("name"), expected, guard.classify(row.traffic, response))
+        }
+    }
+
+    @Test
+    fun `a host that warns goes through the same steps in every runtime`() {
+        for (timeline in vectors.rows("timelines")) {
+            guard = guard(ticks)
+            val client = client().build()
+            for ((index, step) in timeline.rows("steps").withIndex()) {
+                val at = "${timeline.text("name")}, step $index"
+                time += step.number("after") ?: 0
+                when (step.text("do")) {
+                    "trial" -> guard.grantTrial(null)
+                    "reset" -> guard.reset(null)
+                }
+                repeat(step.number("times")?.toInt() ?: 1) {
+                    answer(step.number("status")!!.toInt(), *step.headers())
+                    val cooldown = try {
+                        get(step.path, client = client).close()
+                        null
+                    } catch (e: HostCooldownException) {
+                        e.cooldown
+                    }
+                    assertEquals(at, step.number("pause") to step.number("strikes"), cooldown?.let { it.until - time } to cooldown?.strikes?.toLong())
+                }
+                assertEquals(at, step.number("slow")!!.toInt(), guard.slowness(host))
+            }
+        }
+    }
+
+    @Test
+    fun `after a pause one goes first and the others follow at the pace of the host`() {
+        for (row in vectors.rows("paces")) {
+            val ticks = FakeTicks(manual = true)
+            guard = guard(ticks)
+            val client = client().build()
+            val arrived = LinkedBlockingQueue<Long>()
+            val answer = CompletableFuture<MockResponse>()
+            server.dispatcher = object : mockwebserver3.Dispatcher() {
+                override fun dispatch(request: mockwebserver3.RecordedRequest): MockResponse {
+                    if (request.url.encodedPath.startsWith("/first")) return response(429, "Retry-After" to "60")
+                    arrived.add(ticks.now())
+                    return answer.get(10, TimeUnit.SECONDS)
+                }
+            }
+            repeat(row.number("warnings")!!.toInt()) {
+                assertThrows(HostCooldownException::class.java) { get("/first${row.path}", client = client) }
+                time += MINUTE
+                ticks.advance(MINUTE)
+            }
+            val begin = ticks.now()
+            val starts = row.getValue("starts").jsonArray.map { it.jsonPrimitive.long }
+            val calls = List(starts.size + 1) { CompletableFuture.runAsync { get(row.path, client = client).close() } }
+            assertEquals(begin, arrived.poll(10, TimeUnit.SECONDS))
+            // The trial has not answered, so nobody else goes.
+            assertNull("$row", arrived.poll(100, TimeUnit.MILLISECONDS))
+            answer.complete(response(200))
+            ticks.settle()
+            for (start in starts) {
+                ticks.advance(begin + start - 1 - ticks.now())
+                assertNull("$row, before $start", arrived.poll(60, TimeUnit.MILLISECONDS))
+                ticks.advance(1)
+                assertEquals("$row", begin + start, arrived.poll(10, TimeUnit.SECONDS))
+            }
+            for (call in calls) call.get(10, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test
+    fun `a host without warnings keeps its pace, and a video always`() {
+        server.dispatcher = object : mockwebserver3.Dispatcher() {
+            override fun dispatch(request: mockwebserver3.RecordedRequest) = response(if (request.url.encodedPath == "/bad") 429 else 200)
+        }
+        refused("/bad", "other.example")
+        repeat(4) { get("/page").close() }
+        repeat(50) { get("/$it.jpg").close() }
+        assertEquals(0L, ticks.now())
+        assertEquals(1, guard.slowness("other.example:${server.port}"))
+
+        time += MINUTE
+        repeat(5) { get("/$it.ts", "other.example").close() }
+        assertEquals(0L, ticks.now())
+    }
+
+    @Test
+    fun `chapters of MangaDex have their own budget, which does not stop the rest`() {
+        server.dispatcher = object : mockwebserver3.Dispatcher() {
+            override fun dispatch(request: mockwebserver3.RecordedRequest) = response(200)
+        }
+        val ticks = FakeTicks(manual = true)
+        guard = guard(ticks)
+        val client = client().build()
+        fun ask(path: String) = CompletableFuture.runAsync { get(path, "api.mangadex.org", client).close() }
+        repeat(30) {
+            if (it % 4 == 0) ticks.advance(1_000)
+            ask("/at-home/server/$it").get(10, TimeUnit.SECONDS)
+        }
+        val first = 1_000L
+        ticks.advance(1_000)
+        val waiting = ask("/at-home/server/30")
+        ask("/manga").get(10, TimeUnit.SECONDS)
+        ticks.advance(first + MINUTE - 1 - ticks.now())
+        assertThrows(TimeoutException::class.java) { waiting.get(300, TimeUnit.MILLISECONDS) }
+        ticks.advance(1)
+        waiting.get(10, TimeUnit.SECONDS)
+    }
+
+    @Test
+    fun `a redirect inside a host does not count as a good answer`() {
+        for (strikes in 1..2) {
+            answer(302, "Location" to "/es/")
+            answer(403, "cf-mitigated" to "challenge")
+            val cooldown = refused()
+            assertEquals(strikes, cooldown.strikes)
+            time = cooldown.until
+        }
+    }
+
+    @Test
+    fun `a cooldown read from the disk also slows the host down`() {
+        val file = File(folder.root, "cooldowns.json")
+        for ((reason, slow) in listOf("rate_limited" to 4, "challenge" to 0)) {
+            file.writeText(savedCooldown(time + MINUTE, reason, strikes = 9))
+            assertEquals(slow, guard(FakeTicks()).also { it.persistTo(file) }.slowness(host))
+        }
     }
 }

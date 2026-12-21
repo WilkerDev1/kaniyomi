@@ -35,6 +35,7 @@ import {
   RefreshCw,
   Search,
   Settings,
+  Shield,
   ShieldCheck,
   Smartphone,
   Trash2,
@@ -653,12 +654,14 @@ export function CooldownCard({ source, onRetry, className }: { source: Pick<Exte
   const until = health?.status === 'cooldown' ? health.cooldownUntil : undefined;
   const now = usePauseClock(until);
   if (!until) return null;
+  const blocked = health?.protectedBySite;
+  const Icon = blocked ? Shield : Hourglass;
   return (
-    <section aria-label={`${source.name} en pausa`} className={cn('flex gap-4 rounded-2xl bg-(--md-surface-container-high) p-4 text-left', className)}>
-      <Hourglass size={24} aria-hidden className="mt-0.5 shrink-0 text-(--md-primary)" />
+    <section aria-label={blocked ? `${source.name}, protegida por su web` : `${source.name} en pausa`} className={cn('flex gap-4 rounded-2xl bg-(--md-surface-container-high) p-4 text-left', className)}>
+      <Icon size={24} aria-hidden className="mt-0.5 shrink-0 text-(--md-primary)" />
       <div className="min-w-0 flex-1">
-        <p className="text-[16px] leading-6 font-medium text-(--md-on-surface) tabular-nums">En pausa · {formatPause(until, now)}</p>
-        <p className="mt-0.5 text-[14px] leading-5 break-words text-(--md-on-surface-variant)">{cooldownExplanation(source.name, health?.cooldownReason)}</p>
+        <p className="text-[16px] leading-6 font-medium text-(--md-on-surface) tabular-nums">{blocked ? 'Protegida por su web' : `En pausa · ${formatPause(until, now)}`}</p>
+        <p className="mt-0.5 text-[14px] leading-5 break-words text-(--md-on-surface-variant)">{cooldownExplanation(source.name, health?.cooldownReason, blocked)}</p>
         <div className="mt-3 flex flex-wrap items-center gap-x-1 gap-y-2">
           <RetryPausedButton source={source} onRetry={onRetry} />
           {/^https?:/i.test(source.baseUrl) && (
@@ -2161,11 +2164,11 @@ export function RepoManagerDialog({ open, onClose }: { open: boolean; onClose: (
       {repos.error && <p className="mb-3">{repos.error}</p>}
       <ul className="-mx-2 flex flex-col">
         {(repos.data ?? []).map((repo) => (
-          <li key={repo.id} className="flex min-h-14 items-center gap-3 px-2">
+          <li key={repo.id} className="flex min-h-14 items-center gap-3 px-2 py-1">
             {repo.type === 'manga' ? <BookOpen size={19} className="shrink-0" /> : <Clapperboard size={19} className="shrink-0" />}
             <span className="flex min-w-0 flex-1 flex-col leading-snug">
               <span className="truncate text-(--md-on-surface)">{repo.name}</span>
-              <span className="truncate text-[12px]">{repo.url}</span>
+              <span className="line-clamp-2 text-[12px] break-all">{repo.url}</span>
             </span>
             {confirmId === repo.id ? (
               <M3Button variant="danger" label={`Confirmar: quitar ${repo.name}`} onClick={() => void remove(repo)}>

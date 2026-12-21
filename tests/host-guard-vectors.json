@@ -1,0 +1,165 @@
+{
+  "about": "Rules of HostGuard that every runtime has to follow. Read by host_guard.rs, HostGuardTest.kt (Android plugin; the anime bridge checks that its HostGuard.kt is the same) and host-guard.test.mts. Times are in milliseconds. In headers, {unix+N} is the UNIX second N seconds from now and {date+N} the same as an HTTP date.",
+  "limits": {
+    "minCooldown": 5000,
+    "maxCooldown": 21600000,
+    "strikeMemory": 21600000,
+    "persistOver": 60000,
+    "backoff": [60000, 120000, 300000, 900000, 1800000],
+    "challenge": [600000, 7200000],
+    "blocked": [1800000, 21600000],
+    "softStrikes": 3,
+    "softWindow": 60000,
+    "bodyPrefix": 4096,
+    "documentsAtOnce": 3,
+    "imagesAtOnce": 5,
+    "requests": { "max": 4, "span": 1000 },
+    "atHome": { "max": 30, "span": 60000 },
+    "slowGaps": [500, 1000, 2000, 4000],
+    "imageSpeed": 4,
+    "recoverAfter": 20
+  },
+  "answers": [
+    { "name": "200", "status": 200, "is": "open" },
+    { "name": "404", "status": 404, "is": "open" },
+    { "name": "401", "status": 401, "is": "open" },
+    { "name": "an ordinary redirect", "status": 302, "headers": { "Location": "/login" }, "is": "open" },
+    { "name": "500", "status": 500, "is": "neutral" },
+    { "name": "502 of Cloudflare", "status": 502, "headers": { "Server": "cloudflare", "Content-Type": "text/html" }, "is": "neutral" },
+
+    { "name": "429", "status": 429, "is": "rate_limited" },
+    { "name": "429 of an image", "class": "image", "status": 429, "is": "rate_limited" },
+    { "name": "429 in seconds", "status": 429, "headers": { "Retry-After": "120" }, "is": "rate_limited", "wait": 120000 },
+    { "name": "429 with a date", "status": 429, "headers": { "Retry-After": "{date+300}" }, "is": "rate_limited", "wait": 300000 },
+    { "name": "429 with a date that passed", "status": 429, "headers": { "Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT" }, "is": "rate_limited", "wait": 5000 },
+    { "name": "429 that does not wait", "status": 429, "headers": { "Retry-After": "0" }, "is": "rate_limited", "wait": 5000 },
+    { "name": "429 for days", "status": 429, "headers": { "Retry-After": "999999" }, "is": "rate_limited", "wait": 21600000 },
+    { "name": "429 with too many digits", "status": 429, "headers": { "Retry-After": "99999999999999999999999" }, "is": "rate_limited", "wait": 21600000 },
+    { "name": "429 with words", "status": 429, "headers": { "Retry-After": "soon" }, "is": "rate_limited" },
+    { "name": "429 of MangaDex", "status": 429, "headers": { "X-RateLimit-Retry-After": "{unix+90}" }, "is": "rate_limited", "wait": 90000 },
+    { "name": "both headers, the second is longer", "status": 429, "headers": { "Retry-After": "10", "X-RateLimit-Retry-After": "{unix+90}" }, "is": "rate_limited", "wait": 90000 },
+    { "name": "both headers, the first is longer", "status": 429, "headers": { "Retry-After": "600", "X-RateLimit-Retry-After": "{unix+90}" }, "is": "rate_limited", "wait": 600000 },
+    { "name": "503 with Retry-After", "status": 503, "headers": { "Retry-After": "30" }, "is": "rate_limited", "wait": 30000 },
+    { "name": "503 with Retry-After, of an image", "class": "image", "status": 503, "headers": { "Retry-After": "30" }, "is": "rate_limited", "wait": 30000 },
+
+    { "name": "challenge header", "status": 403, "headers": { "cf-mitigated": "challenge" }, "is": "challenge" },
+    { "name": "challenge header in an image", "class": "image", "status": 403, "headers": { "cf-mitigated": "challenge" }, "is": "challenge" },
+    { "name": "challenge header with another status", "status": 401, "headers": { "cf-mitigated": "challenge" }, "is": "challenge" },
+    { "name": "challenge that asks to wait", "status": 403, "headers": { "cf-mitigated": "challenge", "Retry-After": "1200" }, "is": "challenge", "wait": 1200000 },
+    { "name": "Just a moment", "status": 503, "body": "<html><title>Just a moment...</title>", "is": "challenge" },
+    { "name": "Attention Required", "status": 403, "headers": { "Server": "cloudflare", "Content-Type": "text/html" }, "body": "<title>Attention Required! | Cloudflare</title>", "is": "challenge" },
+    { "name": "challenge script", "status": 503, "headers": { "Content-Type": "text/html" }, "body": "<script src=\"/cdn-cgi/challenge-platform/h/b\">", "is": "challenge" },
+    { "name": "redirect to the edge challenge", "status": 302, "headers": { "Location": "https://site.example/edge/challenge?to=%2F" }, "is": "challenge" },
+
+    { "name": "banned address", "status": 403, "body": "error code: 1006", "is": "blocked" },
+    { "name": "firewall rule, with tags", "status": 403, "headers": { "Server": "cloudflare", "Content-Type": "text/html" }, "body": "<span class=\"cf-error-type\">Error</span> <span class=\"cf-error-code\">1020</span>", "is": "blocked" },
+    { "name": "banned address in JSON", "status": 403, "headers": { "Content-Type": "application/json" }, "body": "{\"error_code\":1020}", "is": "blocked" },
+    { "name": "banned address in an image", "class": "image", "status": 403, "body": "error code: 1020", "is": "blocked" },
+    { "name": "banned for an hour", "status": 403, "headers": { "Retry-After": "3600" }, "body": "error code: 1006", "is": "blocked", "wait": 3600000 },
+
+    { "name": "plain 403", "status": 403, "is": "suspicious", "reason": "blocked" },
+    { "name": "plain 503", "status": 503, "is": "suspicious", "reason": "rate_limited" },
+    { "name": "login behind Cloudflare", "status": 403, "headers": { "Server": "cloudflare", "Content-Type": "application/json" }, "body": "{\"message\":\"login required\"}", "is": "suspicious", "reason": "blocked" },
+    { "name": "JSON that names a challenge", "status": 403, "headers": { "Content-Type": "application/json" }, "body": "{\"message\":\"see <title>Just a moment\"}", "is": "suspicious", "reason": "blocked" },
+    { "name": "page of the site behind Cloudflare", "status": 403, "headers": { "Server": "cloudflare", "Content-Type": "text/html" }, "body": "<title>Members only</title>", "is": "suspicious", "reason": "blocked" },
+    { "name": "maintenance behind Cloudflare", "status": 503, "headers": { "Server": "cloudflare", "Content-Type": "text/html" }, "body": "<html><title>Maintenance</title>", "is": "suspicious", "reason": "rate_limited" },
+    { "name": "a number that is not a ban", "status": 403, "body": "error code: 10201", "is": "suspicious", "reason": "blocked" },
+    { "name": "image without its Referer", "class": "image", "status": 403, "headers": { "Server": "cloudflare", "Content-Type": "text/html" }, "body": "<b>Error</b> <i>1011</i> Hotlinking", "is": "neutral" },
+    { "name": "image that is not there now", "class": "image", "status": 503, "is": "neutral" }
+  ],
+  "timelines": [
+    {
+      "name": "each 429 in a row waits longer and slows the host down, up to a limit",
+      "steps": [
+        { "status": 200, "slow": 0 },
+        { "status": 429, "pause": 60000, "strikes": 1, "slow": 1 },
+        { "after": 60001, "status": 429, "pause": 120000, "strikes": 2, "slow": 2 },
+        { "after": 120001, "status": 429, "pause": 300000, "strikes": 3, "slow": 3 },
+        { "after": 300001, "status": 429, "pause": 900000, "strikes": 4, "slow": 4 },
+        { "after": 900001, "status": 429, "pause": 1800000, "strikes": 5, "slow": 4 },
+        { "after": 1800001, "status": 200, "slow": 4 },
+        { "status": 429, "pause": 60000, "strikes": 1, "slow": 4 }
+      ]
+    },
+    {
+      "name": "twenty good pages in a row for each step back to normal",
+      "steps": [
+        { "status": 429, "pause": 60000, "strikes": 1, "slow": 1 },
+        { "after": 60001, "status": 429, "pause": 120000, "strikes": 2, "slow": 2 },
+        { "after": 120001, "status": 200, "slow": 2 },
+        { "status": 200, "times": 19, "slow": 2 },
+        { "status": 404, "slow": 1 },
+        { "status": 200, "times": 19, "slow": 1 },
+        { "status": 500, "slow": 1 },
+        { "status": 200, "slow": 0 }
+      ]
+    },
+    {
+      "name": "an image is worth a quarter of a page",
+      "steps": [
+        { "class": "image", "status": 429, "pause": 60000, "strikes": 1, "slow": 1 },
+        { "class": "image", "after": 60001, "status": 200, "slow": 1 },
+        { "class": "image", "status": 200, "times": 76, "slow": 1 },
+        { "status": 200, "slow": 0 }
+      ]
+    },
+    {
+      "name": "a challenge from the first request is not about the pace",
+      "steps": [
+        { "status": 403, "headers": { "cf-mitigated": "challenge" }, "pause": 600000, "strikes": 1, "slow": 0 },
+        { "after": 600001, "status": 403, "headers": { "cf-mitigated": "challenge" }, "pause": 1200000, "strikes": 2, "slow": 0 },
+        { "after": 1200001, "status": 200, "slow": 1 },
+        { "status": 403, "headers": { "cf-mitigated": "challenge" }, "pause": 600000, "strikes": 1, "slow": 2 }
+      ]
+    },
+    {
+      "name": "a challenge that asks for more time gets it",
+      "steps": [
+        { "status": 403, "headers": { "cf-mitigated": "challenge", "Retry-After": "30" }, "pause": 600000, "strikes": 1, "slow": 0 },
+        { "after": 600001, "status": 403, "headers": { "cf-mitigated": "challenge", "Retry-After": "7200" }, "pause": 7200000, "strikes": 2, "slow": 0 }
+      ]
+    },
+    {
+      "name": "plain errors need three in a minute, and say nothing about the pace",
+      "steps": [
+        { "status": 403, "slow": 0 },
+        { "status": 503, "slow": 0 },
+        { "after": 60000, "status": 403, "slow": 0 },
+        { "status": 403, "slow": 0 },
+        { "status": 200, "slow": 0 },
+        { "status": 403, "slow": 0 },
+        { "status": 403, "slow": 0 },
+        { "status": 403, "pause": 60000, "strikes": 1, "slow": 0 },
+        { "after": 60001, "status": 403, "pause": 120000, "strikes": 2, "slow": 0 },
+        { "after": 120001, "status": 200, "slow": 1 }
+      ]
+    },
+    {
+      "name": "strikes and pace are forgotten six hours after the pause",
+      "steps": [
+        { "status": 429, "pause": 60000, "strikes": 1, "slow": 1 },
+        { "after": 60001, "status": 429, "pause": 120000, "strikes": 2, "slow": 2 },
+        { "after": 21720001, "status": 200, "slow": 0 },
+        { "status": 429, "pause": 60000, "strikes": 1, "slow": 1 }
+      ]
+    },
+    {
+      "name": "a trial keeps the strikes and a reset forgets everything",
+      "steps": [
+        { "status": 429, "pause": 60000, "strikes": 1, "slow": 1 },
+        { "do": "trial", "status": 429, "pause": 120000, "strikes": 2, "slow": 2 },
+        { "do": "reset", "status": 200, "slow": 0 },
+        { "status": 429, "pause": 60000, "strikes": 1, "slow": 1 }
+      ]
+    }
+  ],
+  "paces": [
+    { "about": "Starts of the requests after the trial that reopened the host, in milliseconds since it", "warnings": 1, "starts": [500, 1000, 1500] },
+    { "warnings": 2, "starts": [1000, 2000] },
+    { "warnings": 3, "starts": [2000, 4000] },
+    { "warnings": 4, "starts": [4000, 8000] },
+    { "warnings": 5, "starts": [4000, 8000] },
+    { "class": "image", "warnings": 1, "starts": [125, 250, 375, 500] },
+    { "class": "image", "warnings": 4, "starts": [1000, 2000, 3000] }
+  ]
+}

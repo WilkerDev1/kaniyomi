@@ -16,8 +16,9 @@
 //! isLegacy (default true) -       500 = false        -
 //! ```
 //!
-//! App / source preferences, bundled APKs and custom player buttons have no Kaniyomi equivalent
-//! and are skipped.
+//! App / source preferences, bundled APKs and custom player buttons of those apps have no Kaniyomi
+//! equivalent and are skipped. What only Kaniyomi has goes in the fields 7000-7007, which the
+//! others skip: see `docs/BACKUP_FORMAT.md`.
 //!
 //! Things a caller has to know about the data itself:
 //!  - `categories` of an entry holds the **`order`** of its categories, not an index or an id.
@@ -32,6 +33,7 @@ use std::io::{Read, Write};
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
+use serde_json::Value as Json;
 
 // ---------------------------------------------------------------------------
 // Public model
@@ -55,6 +57,24 @@ pub struct ParsedBackup {
     pub anime_sources: BTreeMap<i64, String>,
     pub manga_extension_repos: Vec<ParsedBackupExtensionRepo>,
     pub anime_extension_repos: Vec<ParsedBackupExtensionRepo>,
+    // From here on, only in the copies of Kaniyomi.
+    /// Epoch milliseconds; 0 when it is not known.
+    #[serde(skip)]
+    pub created_at: i64,
+    /// Settings of the app, as the renderer keeps them.
+    #[serde(skip)]
+    pub settings: Option<Json>,
+    /// `{ <source id>: { name, values } }`, without passwords.
+    #[serde(skip)]
+    pub source_settings: Option<Json>,
+    #[serde(skip)]
+    pub logins: Option<Logins>,
+    /// Name the user saw of each source, by its Kaniyomi id.
+    #[serde(skip)]
+    pub source_labels: BTreeMap<String, String>,
+    /// It has settings of another app, which mean nothing here.
+    #[serde(skip)]
+    pub foreign_settings: bool,
     /// Categories, sources and repositories that could not be read (never encoded).
     #[serde(skip)]
     pub warnings: Vec<BackupWarning>,
@@ -71,6 +91,154 @@ impl ParsedBackup {
             self.faults.iter().filter(|f| f.anime == anime && f.item.is_none()).map(|f| f.title_index).collect();
         (0..).filter(move |i| !unreadable.contains(i))
     }
+
+    /// Drops everything the user did not pick, before writing a copy or restoring it. Only the
+    /// titles that are not in the library are left to the caller: taking them out would move the
+    /// [`ParsedBackup::file_positions`] of the others.
+    pub fn keep_only(&mut self, parts: BackupParts) {
+        let parts = parts.normalized();
+        if !parts.library {
+            self.manga.clear();
+            self.anime.clear();
+            self.manga_sources.clear();
+            self.anime_sources.clear();
+            self.source_labels.clear();
+            self.faults.clear();
+        }
+        self.manga.iter_mut().for_each(|m| keep_of_manga(m, parts));
+        self.anime.iter_mut().for_each(|a| keep_of_anime(a, parts));
+        self.faults.retain(|f| match f.step {
+            _ if f.item.is_none() => true,
+            "tracking" => parts.tracking,
+            _ => parts.progress,
+        });
+        if !parts.categories {
+            self.manga_categories.clear();
+            self.anime_categories.clear();
+        }
+        if !parts.repos {
+            self.manga_extension_repos.clear();
+            self.anime_extension_repos.clear();
+        }
+        self.settings = self.settings.take().filter(|_| parts.settings);
+        self.source_settings = self.source_settings.take().filter(|_| parts.source_settings);
+        self.logins = self.logins.take().filter(|_| parts.logins);
+        self.warnings.retain(|w| match w.kind {
+            WarningKind::Category => parts.categories,
+            WarningKind::Source => parts.library,
+            WarningKind::Repository => parts.repos,
+            WarningKind::Settings => parts.settings || parts.source_settings || parts.logins,
+        });
+    }
+}
+
+/// What the user picks to save in a copy, or to recover from one. The renderer has the same in
+/// `src/lib/backupParts.ts`.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BackupParts {
+    pub library: bool,
+    /// Chapters and episodes with their date: progress and history are the same thing here.
+    pub progress: bool,
+    /// Titles that were read and are not in the library.
+    pub outside: bool,
+    pub bookmarks: bool,
+    pub tracking: bool,
+    pub categories: bool,
+    pub repos: bool,
+    pub settings: bool,
+    pub source_settings: bool,
+    pub logins: bool,
+}
+
+impl BackupParts {
+    /// When nobody picked: all but the logins.
+    pub const USUAL: Self = Self {
+        library: true,
+        progress: true,
+        outside: true,
+        bookmarks: true,
+        tracking: true,
+        categories: true,
+        repos: true,
+        settings: true,
+        source_settings: true,
+        logins: false,
+    };
+
+    /// Without those that need another one that is not picked.
+    pub fn normalized(self) -> Self {
+        let progress = self.progress && self.library;
+        Self {
+            progress,
+            outside: self.outside && progress,
+            bookmarks: self.bookmarks && self.library,
+            tracking: self.tracking && self.library,
+            ..self
+        }
+    }
+}
+
+/// Accounts of trackers and passwords of sources. Never printed, not even by mistake.
+#[derive(Clone, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct Logins(pub Json);
+
+impl std::fmt::Debug for Logins {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Logins(…)")
+    }
+}
+
+const LOGIN_KINDS: [&str; 3] = ["anilist", "mal", "sources"];
+
+impl Logins {
+    /// Only of what Kaniyomi knows how to restore. None when there is nothing left.
+    pub fn new(value: Json) -> Option<Self> {
+        let Json::Object(mut map) = value else { return None };
+        map.retain(|kind, v| LOGIN_KINDS.contains(&kind.as_str()) && v.as_object().is_some_and(|o| !o.is_empty()));
+        clean(Json::Object(map), false).map(Self)
+    }
+
+    /// Which there are, and nothing of them.
+    pub fn kinds(&self) -> Vec<String> {
+        LOGIN_KINDS.iter().filter(|kind| self.0.get(**kind).is_some()).map(|kind| (*kind).to_owned()).collect()
+    }
+}
+
+/// Never in a copy, picked or not: the lock of the app, the session of the Kaniyomi account, the
+/// keys of this device and cookies.
+fn is_forbidden(key: &str) -> bool {
+    ["cookie", "applock", "session", "deviceid", "suwayomitoken", "animebridgetoken", "synctoken"].iter().any(|k| key.contains(k))
+}
+
+/// Allowed only among the logins.
+fn is_secret(key: &str) -> bool {
+    ["pass", "pwd", "token", "secret", "apikey", "opds", "contraseña", "contrasena", "clave", "credential"].iter().any(|k| key.contains(k))
+}
+
+/// The renderer already leaves these keys out: this is the second lock, both when writing a copy
+/// and when reading one. None when it is not an object or nothing is left.
+pub fn clean(mut value: Json, without_secrets: bool) -> Option<Json> {
+    fn walk(value: &mut Json, without_secrets: bool) {
+        match value {
+            Json::Object(map) => {
+                map.retain(|key, v| {
+                    // The id of a source: «secretscans» is no secret.
+                    if v.get("values").is_some_and(Json::is_object) {
+                        return true;
+                    }
+                    let key = normalize_name(key);
+                    !is_forbidden(&key) && !(without_secrets && is_secret(&key))
+                });
+                map.values_mut().for_each(|v| walk(v, without_secrets));
+            }
+            Json::Array(list) => list.iter_mut().for_each(|v| walk(v, without_secrets)),
+            _ => {}
+        }
+    }
+    walk(&mut value, without_secrets);
+    value.as_object().is_some_and(|map| !map.is_empty()).then_some(value)
 }
 
 /// Something of a backup that is not a title and could not be read.
@@ -86,6 +254,7 @@ pub enum WarningKind {
     Category,
     Source,
     Repository,
+    Settings,
 }
 
 /// What the user reads of `warnings`, one line for each kind.
@@ -97,6 +266,7 @@ pub fn describe_warnings(warnings: &[BackupWarning]) -> Vec<String> {
             1 => Some(format!("No se pudo leer 1 {one} de la copia")),
             n => Some(format!("No se pudieron leer {n} {many} de la copia")),
         })
+        .chain(warnings.iter().any(|w| w.kind == WarningKind::Settings).then(|| "No se pudieron leer los ajustes de la copia".to_owned()))
         .collect()
 }
 
@@ -363,6 +533,34 @@ macro_rules! default_entry {
 }
 default_entry!(ParsedBackupManga, chapters);
 default_entry!(ParsedBackupAnime, episodes);
+
+macro_rules! entry_pruner {
+    ($fn:ident, $ty:ident, $items:ident, $unread:expr) => {
+        fn $fn(m: &mut $ty, parts: BackupParts) {
+            if !parts.bookmarks {
+                m.$items.iter_mut().for_each(|item| item.bookmark = false);
+            }
+            if !parts.progress {
+                // A bookmark needs its chapter, as if it had never been opened.
+                m.$items.retain(|item| item.bookmark);
+                m.$items.iter_mut().for_each($unread);
+                m.history.clear();
+            }
+            if !parts.tracking {
+                m.tracking.clear();
+            }
+            if !parts.categories {
+                m.categories.clear();
+            }
+        }
+    };
+}
+entry_pruner!(keep_of_manga, ParsedBackupManga, chapters, |c| {
+    (c.read, c.last_page_read, c.last_modified_at) = (false, 0, 0);
+});
+entry_pruner!(keep_of_anime, ParsedBackupAnime, episodes, |e| {
+    (e.seen, e.last_second_seen, e.total_seconds, e.last_modified_at) = (false, 0, 0, 0);
+});
 
 impl From<ParsedBackupTracking> for ParsedBackupAnimeTracking {
     fn from(t: ParsedBackupTracking) -> Self {
@@ -872,6 +1070,18 @@ const MAX_BASE64_BYTES: usize = 64 * 1024 * 1024;
 
 /// Private field holding `"kaniyomi"` in our own exports. Other apps skip unknown fields.
 const FIELD_KANIYOMI_MARKER: u32 = 7000;
+const FIELD_CREATED_AT: u32 = 7001;
+/// JSON objects from here to 7004.
+const FIELD_SETTINGS: u32 = 7002;
+const FIELD_SOURCE_SETTINGS: u32 = 7003;
+const FIELD_LOGINS: u32 = 7004;
+/// Repositories go apart from those of the other apps (106 and 505): they decide which extensions
+/// to trust by the signing key, and Kaniyomi does not know it.
+const FIELD_MANGA_REPO: u32 = 7005;
+const FIELD_ANIME_REPO: u32 = 7006;
+const FIELD_SOURCE_LABELS: u32 = 7007;
+const FIELD_FIRST_PRIVATE: u64 = FIELD_KANIYOMI_MARKER as u64;
+const FIELD_LAST_PRIVATE: u64 = FIELD_SOURCE_LABELS as u64;
 
 /// Every top-level field of any supported layout; a file with none of them is not a backup.
 fn is_known_field(field: u64) -> bool {
@@ -949,6 +1159,33 @@ impl Collector {
     }
 }
 
+/// Reads the fields that only Kaniyomi writes.
+fn decode_private(out: &mut ParsedBackup, c: &mut Collector, field: u32, v: Value) {
+    let json = |c: &mut Collector, without_secrets: bool| {
+        let read = v.bytes("settings").and_then(|buf| serde_json::from_slice::<Json>(buf).map_err(|e| e.to_string()));
+        match read {
+            Ok(value) => clean(value, without_secrets),
+            Err(error) => {
+                c.failed.push(BackupWarning { kind: WarningKind::Settings, error });
+                None
+            }
+        }
+    };
+    match field {
+        FIELD_CREATED_AT => out.created_at = v.int("createdAt").unwrap_or(0).max(0),
+        FIELD_SETTINGS => out.settings = json(c, true),
+        FIELD_SOURCE_SETTINGS => out.source_settings = json(c, true),
+        FIELD_LOGINS => out.logins = json(c, false).and_then(Logins::new),
+        FIELD_MANGA_REPO => out.manga_extension_repos.extend(c.decode(WarningKind::Repository, v, decode_extension_repo)),
+        FIELD_ANIME_REPO => out.anime_extension_repos.extend(c.decode(WarningKind::Repository, v, decode_extension_repo)),
+        // Without them the sources are still there: nothing to tell the user.
+        FIELD_SOURCE_LABELS => {
+            out.source_labels = v.bytes("labels").ok().and_then(|buf| serde_json::from_slice(buf).ok()).unwrap_or_default();
+        }
+        _ => {}
+    }
+}
+
 /// Decodes a backup, gzip-compressed or plain, in any of the layouts described in the module docs.
 pub fn decode_backup_bytes(raw: &[u8]) -> Result<ParsedBackup, String> {
     let unzipped;
@@ -991,8 +1228,11 @@ pub fn decode_backup_bytes(raw: &[u8]) -> Result<ParsedBackup, String> {
 
     let mut out = ParsedBackup { format: format.into(), ..Default::default() };
     let mut c = Collector::default();
+    let ours = format == FORMAT_KANIYOMI;
     for (field, v) in fields {
         match (field, legacy) {
+            (FIELD_FIRST_PRIVATE..=FIELD_LAST_PRIVATE, _) if ours => decode_private(&mut out, &mut c, field as u32, v),
+            (104 | 105, _) => out.foreign_settings = true,
             (1, _) => out.manga.extend(c.title(false, v, decode_manga)),
             (2, _) => out.manga_categories.extend(c.decode(WarningKind::Category, v, decode_category)),
             (101, _) => out.manga_sources.extend(c.decode(WarningKind::Source, v, decode_source)),
@@ -1191,6 +1431,23 @@ fn encode_sources<'a>(
     }
 }
 
+fn encode_private(w: &mut Writer, b: &ParsedBackup) {
+    w.req_str(FIELD_KANIYOMI_MARKER, FORMAT_KANIYOMI);
+    w.int(FIELD_CREATED_AT, b.created_at);
+    let logins = b.logins.clone().and_then(|l| Logins::new(l.0)).map(|l| l.0);
+    let labels = serde_json::to_value(&b.source_labels).ok().filter(|_| !b.source_labels.is_empty());
+    for (field, json) in [
+        (FIELD_SETTINGS, b.settings.clone().and_then(|v| clean(v, true))),
+        (FIELD_SOURCE_SETTINGS, b.source_settings.clone().and_then(|v| clean(v, true))),
+        (FIELD_LOGINS, logins),
+        (FIELD_SOURCE_LABELS, labels),
+    ] {
+        if let Some(json) = json {
+            w.req_str(field, &json.to_string());
+        }
+    }
+}
+
 fn encode_proto(b: &ParsedBackup) -> Vec<u8> {
     let mut w = Writer::default();
     for m in &b.manga {
@@ -1200,8 +1457,9 @@ fn encode_proto(b: &ParsedBackup) -> Vec<u8> {
         w.message(2, |w| encode_category(w, c));
     }
     encode_sources(&mut w, 101, &b.manga_sources, b.manga.iter().map(|m| (m.source_id, &m.source_name)));
+    let ours = b.format == FORMAT_KANIYOMI;
     for e in &b.manga_extension_repos {
-        w.message(106, |w| encode_extension_repo(w, e));
+        w.message(if ours { FIELD_MANGA_REPO } else { 106 }, |w| encode_extension_repo(w, e));
     }
 
     // A manga-only "mihon" backup stays free of Aniyomi fields.
@@ -1219,11 +1477,11 @@ fn encode_proto(b: &ParsedBackup) -> Vec<u8> {
         }
         encode_sources(&mut w, 503, &b.anime_sources, b.anime.iter().map(|a| (a.source_id, &a.source_name)));
         for e in &b.anime_extension_repos {
-            w.message(505, |w| encode_extension_repo(w, e));
+            w.message(if ours { FIELD_ANIME_REPO } else { 505 }, |w| encode_extension_repo(w, e));
         }
     }
-    if b.format == FORMAT_KANIYOMI {
-        w.req_str(FIELD_KANIYOMI_MARKER, FORMAT_KANIYOMI);
+    if ours {
+        encode_private(&mut w, b);
     }
     w.0
 }
@@ -1605,8 +1863,7 @@ mod tests {
                 extension_list_url: s("https://example.org/list.pb"),
                 ..Default::default()
             }],
-            warnings: vec![],
-            faults: vec![],
+            ..Default::default()
         }
     }
 
@@ -2025,5 +2282,175 @@ mod tests {
         }
         assert_eq!(back("backup:1998944621602463790", false), "mangaplus-en");
         assert_eq!(map_kaniyomi_to_source("suwayomi:123"), (123, None));
+    }
+
+    // ------------------------------------------------------------ what only Kaniyomi writes
+
+    /// Everything the renderer must never send, as if it had.
+    const FORBIDDEN: [&str; 7] = ["pin-hash", "suwayomi-key", "bridge-key", "session-id", "sync-key", "a-cookie", "device-1"];
+
+    fn careless_settings() -> Json {
+        serde_json::json!({
+            "preferences": { "themeMode": "light", "appLockPin": "pin-hash", "appLockEnabled": true, "syncToken": "sync-key", "deviceId": "device-1" },
+            "settings": { "downloadLimit": 3, "suwayomiToken": "suwayomi-key", "animeBridgeToken": "bridge-key", "list": [{ "Cookies": "a-cookie" }] },
+            "sessionId": "session-id",
+        })
+    }
+
+    #[test]
+    fn what_must_never_travel_does_not_travel() {
+        let source = |values: Json| serde_json::json!({ "apk-manga::org.secretscans::1": { "name": "Secret Scans", "values": values } });
+        let values = serde_json::json!({ "lang": "es", "api_key": "a-secret", "smb_pwd": "a-secret", "userPass": "a-secret", "Contraseña": "a-secret", "Cookie": "a-cookie" });
+        let mut backup = ParsedBackup {
+            format: FORMAT_KANIYOMI.into(),
+            settings: Some(careless_settings()),
+            source_settings: Some(source(values.clone())),
+            logins: Some(Logins(serde_json::json!({
+                "anilist": { "credentials": { "accessToken": "a-secret" } },
+                "sources": source(values.clone()),
+                "kaniyomi": { "password": "session-id" },
+                "mal": {},
+            }))),
+            ..Default::default()
+        };
+        // Whatever wrote the file: the same with one made elsewhere.
+        let text = |b: &ParsedBackup| String::from_utf8_lossy(&encode_proto(b)).into_owned();
+        for forbidden in FORBIDDEN {
+            assert!(!text(&backup).contains(forbidden), "{forbidden}");
+        }
+        let decoded = decode_backup_bytes(&encode_proto(&backup)).unwrap();
+        assert_eq!(decoded.settings, Some(serde_json::json!({ "preferences": { "themeMode": "light" }, "settings": { "downloadLimit": 3, "list": [{}] } })));
+        assert_eq!(decoded.source_settings, Some(source(serde_json::json!({ "lang": "es" }))));
+        let logins = decoded.logins.unwrap();
+        assert_eq!(logins.kinds(), ["anilist", "sources"]);
+        let mut without_cookie = values;
+        without_cookie.as_object_mut().unwrap().remove("Cookie");
+        assert_eq!(logins.0["sources"], source(without_cookie));
+
+        assert!(text(&backup).contains("a-secret"), "picked, they are there");
+        backup.keep_only(BackupParts::USUAL);
+        assert!(!text(&backup).contains("a-secret"));
+        assert!(decode_backup_bytes(&encode_proto(&backup)).unwrap().logins.is_none());
+    }
+
+    #[test]
+    fn a_made_up_file_cannot_bring_what_is_forbidden() {
+        let bytes = proto(|w| {
+            w.req_int(500, 0);
+            w.req_str(FIELD_KANIYOMI_MARKER, FORMAT_KANIYOMI);
+            w.req_str(FIELD_SETTINGS, &careless_settings().to_string());
+            w.req_str(FIELD_LOGINS, r#"{"kaniyomi":{"token":"sync-key"}}"#);
+        });
+        let decoded = decode_backup_bytes(&bytes).unwrap();
+        let settings = decoded.settings.unwrap().to_string();
+        assert!(FORBIDDEN.iter().all(|f| !settings.contains(f)), "{settings}");
+        assert_eq!(decoded.logins, None);
+    }
+
+    /// Kaniyomi does not know the key of its repositories, and the other apps trust by it.
+    #[test]
+    fn our_repositories_are_not_given_to_the_other_apps() {
+        let backup = ParsedBackup { format: FORMAT_KANIYOMI.into(), ..sample_backup() };
+        let bytes = encode_proto(&backup);
+        let mut r = Reader::new(&bytes);
+        let mut fields = std::collections::BTreeSet::new();
+        while let Some((field, _)) = r.next_field().unwrap() {
+            fields.insert(field);
+        }
+        assert_eq!(fields.into_iter().collect::<Vec<_>>(), [1, 2, 101, 500, 501, 502, 503, 7000, 7005, 7006]);
+        assert_eq!(decode_backup_bytes(&bytes).unwrap(), backup);
+    }
+
+    #[test]
+    fn damaged_settings_do_not_lose_the_library() {
+        let bytes = proto(|w| {
+            w.message(1, |w| encode_manga(w, &sample_manga()));
+            w.req_str(FIELD_KANIYOMI_MARKER, FORMAT_KANIYOMI);
+            w.req_str(FIELD_SETTINGS, "{ broken");
+        });
+        let decoded = decode_backup_bytes(&bytes).unwrap();
+        assert_eq!((decoded.manga.len(), decoded.settings), (1, None));
+        assert_eq!(describe_warnings(&decoded.warnings), ["No se pudieron leer los ajustes de la copia"]);
+    }
+
+    // One file as each app writes it, by its field numbers (docs/BACKUP_FORMAT.md).
+
+    fn preference(w: &mut Writer) {
+        w.req_str(1, "pref_theme_mode_key");
+        w.message(2, |w| {
+            w.req_str(1, "eu.kanade.tachiyomi.data.backup.models.StringPreferenceValue");
+            w.message(2, |w| w.req_str(1, "DARK"));
+        });
+    }
+
+    fn inspect(bytes: &[u8]) -> crate::models::BackupContents {
+        crate::backup_contents::contents(&decode_backup_bytes(bytes).unwrap(), &Default::default())
+    }
+
+    fn common(w: &mut Writer) {
+        w.message(1, |w| encode_manga(w, &ParsedBackupManga { source_id: 77, url: "/m".into(), title: "M".into(), ..Default::default() }));
+        w.message(2, |w| encode_category(w, &category("Leyendo", 0, 0)));
+        w.message(101, |w| source_record(w, "Dead Scans", 77));
+        w.message(104, preference);
+        w.message(105, |w| {
+            w.req_str(1, "source_77");
+            w.message(2, preference);
+        });
+        w.message(106, |w| encode_extension_repo(w, &sample_backup().manga_extension_repos[0]));
+    }
+
+    #[test]
+    fn a_file_of_mihon_says_what_it_has() {
+        let found = inspect(&proto(common));
+        assert_eq!((found.format.as_str(), found.manga, found.anime, found.categories, found.repos), (FORMAT_MIHON, 1, 0, 1, 1));
+        assert!(found.foreign_settings && !found.settings && found.logins.is_empty() && found.source_settings == 0);
+        assert_eq!(found.created_at, None);
+        assert_eq!((found.sources[0].source_id.as_str(), found.sources[0].name.as_str(), found.sources[0].titles), ("backup:77", "Dead Scans", 1));
+    }
+
+    #[test]
+    fn a_file_of_aniyomi_says_what_it_has() {
+        let found = inspect(&proto(|w| {
+            common(w);
+            w.req_int(500, 0);
+            w.message(501, |w| encode_anime(w, &ParsedBackupAnime { source_id: 88, url: "/a".into(), title: "A".into(), ..Default::default() }));
+            w.message(502, |w| encode_category(w, &category("Viendo", 0, 0)));
+            // Aniyomi leaves the name empty when it does not have the extension.
+            w.message(503, |w| source_record(w, "", 88));
+            w.message(504, |w| {
+                w.req_str(1, "eu.kanade.tachiyomi.extension.es.x");
+                w.bytes(2, &[1, 2, 3]);
+            });
+            w.message(505, |w| encode_extension_repo(w, &sample_backup().anime_extension_repos[0]));
+            w.message(506, |w| w.req_str(1, "Botón"));
+        }));
+        assert_eq!((found.format.as_str(), found.manga, found.anime, found.categories, found.repos), (FORMAT_ANIYOMI, 1, 1, 2, 2));
+        assert_eq!(found.sources.iter().find(|s| s.source_id == "backup:88").unwrap().name, "", "the screen gives it a readable one");
+    }
+
+    #[test]
+    fn a_file_of_anikku_says_what_it_has() {
+        // It keeps the episodes as chapters, and has searches (600) and feeds (610) of its own.
+        let found = inspect(&proto(|w| {
+            w.req_int(500, 0);
+            w.message(501, |w| {
+                w.req_int(1, 88);
+                w.req_str(2, "/a");
+                w.req_str(3, "A");
+                w.message(16, |w| encode_chapter(w, &ParsedBackupChapter { url: "/e1".into(), name: "1".into(), read: true, ..Default::default() }));
+                w.req_int(600, 4);
+                w.req_str(805, "extra");
+            });
+            w.message(502, |w| {
+                encode_category(w, &category("Viendo", 0, 0));
+                w.req_int(900, 1);
+            });
+            w.message(503, |w| source_record(w, "Some Anime", 88));
+            w.message(104, preference);
+            w.message(600, |w| w.req_str(1, "search"));
+            w.message(610, |w| w.req_int(1, 88));
+        }));
+        assert_eq!((found.format.as_str(), found.manga, found.anime, found.progress, found.categories), (FORMAT_ANIYOMI, 0, 1, 1, 1));
+        assert_eq!(found.sources[0].name, "Some Anime");
     }
 }

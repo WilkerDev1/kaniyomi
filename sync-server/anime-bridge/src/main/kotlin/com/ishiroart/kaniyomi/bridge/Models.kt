@@ -4,7 +4,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
 /** Keep in sync with `version` in build.gradle.kts. */
-const val VERSION = "0.1.0"
+const val VERSION = "0.2.0"
 
 /** Prefix of the source ids that clients see. The rest is the id that the extension computes. */
 const val SOURCE_PREFIX = "aniyomi-bridge::"

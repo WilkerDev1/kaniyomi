@@ -8,10 +8,11 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::backup::{
-    self, BackupFault, FaultItem, ParsedBackup, ParsedBackupAnime, ParsedBackupCategory, ParsedBackupChapter, ParsedBackupEpisode,
+    self, BackupFault, BackupParts, FaultItem, ParsedBackup, ParsedBackupAnime, ParsedBackupCategory, ParsedBackupChapter, ParsedBackupEpisode,
     ParsedBackupExtensionRepo, ParsedBackupHistory, ParsedBackupManga, ParsedBackupTracking, RowFault,
 };
 use crate::diagnostics::restore::Finding;
@@ -493,6 +494,17 @@ impl Database {
             .map(|_| ())
     }
 
+    /// Library, history and categories, all or nothing. For the library of another account.
+    pub fn clear_library(&self) -> DbResult<()> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            for table in ["library", "progress", "categories"] {
+                tx.execute(&format!("DELETE FROM {table}"), [])?;
+            }
+            tx.commit()
+        })
+    }
+
     pub fn is_in_library(&self, media_id: &str) -> DbResult<bool> {
         self.with(|c| {
             c.query_row(
@@ -821,12 +833,18 @@ impl Database {
 
     /// `installed`: extensions of this device, so that a title goes straight to its own.
     pub fn restore_backup_with(&self, parsed: &ParsedBackup, installed: &InstalledSources) -> DbResult<BackupRestoreSummary> {
-        self.restore_reporting(parsed, installed, &mut crate::diagnostics::restore::log_fault)
+        self.restore_reporting(parsed, installed, true, &mut crate::diagnostics::restore::log_fault)
     }
 
-    /// `report` hears of every title and row left out, and with `true` of the fault that stopped
-    /// the restore.
-    fn restore_reporting(&self, parsed: &ParsedBackup, installed: &InstalledSources, report: &mut dyn FnMut(&BackupFault, bool)) -> DbResult<BackupRestoreSummary> {
+    /// Restores what the user picked. `parsed` loses the rest, so that it cannot be written.
+    pub fn restore_backup_parts(&self, parsed: &mut ParsedBackup, parts: BackupParts, installed: &InstalledSources) -> DbResult<BackupRestoreSummary> {
+        parsed.keep_only(parts);
+        self.restore_reporting(parsed, installed, parts.normalized().outside, &mut crate::diagnostics::restore::log_fault)
+    }
+
+    /// `outside`: also the titles that are not in the library. `report` hears of every title and row
+    /// left out, and with `true` of the fault that stopped the restore.
+    fn restore_reporting(&self, parsed: &ParsedBackup, installed: &InstalledSources, outside: bool, report: &mut dyn FnMut(&BackupFault, bool)) -> DbResult<BackupRestoreSummary> {
         let guard = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let tx = guard.unchecked_transaction().map_err(|e| restore_stopped(&e))?;
         let library_was_empty = !tx
@@ -840,8 +858,12 @@ impl Database {
                 format: parsed.format.clone(),
                 warnings: backup::describe_warnings(&parsed.warnings),
                 library_was_empty,
+                settings: parsed.settings.clone(),
+                source_settings: parsed.source_settings.clone(),
+                logins: parsed.logins.clone(),
                 ..Default::default()
             },
+            outside,
             unsaved_categories: 0,
             other_category: Finding::default(),
             several_categories: Finding::default(),
@@ -877,13 +899,23 @@ impl Database {
         Ok(summary)
     }
 
-    /// `bookmarks`: those the renderer keeps, chapters by media id. Returns also how many of them
-    /// are left out, because nothing is known of their title.
-    pub fn export_to_parsed_backup(&self, bookmarks: &HashMap<String, Vec<String>>) -> DbResult<(ParsedBackup, usize)> {
+    /// A copy with what the user picked. `renderer`: what only the renderer keeps. Returns also how
+    /// many bookmarks are left out, because nothing is known of their title.
+    pub fn export_to_parsed_backup(&self, renderer: RendererData, parts: BackupParts) -> DbResult<(ParsedBackup, usize)> {
+        let parts = parts.normalized();
+        let bookmarks = if parts.bookmarks { renderer.bookmarks } else { HashMap::new() };
+        let mut tracking: HashMap<String, Vec<RestoredTracking>> = HashMap::new();
+        for link in renderer.tracking {
+            tracking.entry(link.local_media_id.clone()).or_default().push(link);
+        }
         self.with(|c| {
             let tx = c.unchecked_transaction()?;
             let mut backup = ParsedBackup {
                 format: backup::FORMAT_KANIYOMI.into(),
+                created_at: now_ms(),
+                settings: renderer.settings,
+                source_settings: renderer.source_settings,
+                logins: renderer.logins.and_then(backup::Logins::new),
                 ..Default::default()
             };
             let mut category_orders = HashMap::new();
@@ -925,10 +957,28 @@ impl Database {
                 }
             }
             let unknown = bookmarks.iter().filter(|(id, _)| !titles.contains_key(*id)).map(|(_, urls)| urls.len()).sum();
+            let mut names = read_backup_source_names(&tx)?;
+            names.extend(renderer.source_names);
             for (media_id, (library, progress)) in titles {
-                let bookmarks = bookmarks.get(&media_id).map(Vec::as_slice).unwrap_or_default();
-                export_backup_title(&mut backup, &mut category_orders, library, progress, bookmarks);
+                if library.is_none() && !parts.outside {
+                    continue;
+                }
+                let source = library.as_ref().map(|e| &e.source_id).or(progress.first().map(|p| &p.source_id));
+                if let Some((id, name)) = source.and_then(|id| names.get_key_value(id)) {
+                    backup.source_labels.insert(id.clone(), name.clone());
+                }
+                let more = MoreOfTitle {
+                    bookmarks: bookmarks.get(&media_id).map(Vec::as_slice).unwrap_or_default(),
+                    tracking: tracking.remove(&media_id).unwrap_or_default(),
+                    source_name: source.and_then(|id| names.get(id)).cloned(),
+                };
+                export_backup_title(&mut backup, &mut category_orders, library, progress, more);
             }
+            for repo in Self::repos(&tx)? {
+                let list = if repo.media_type == "anime" { &mut backup.anime_extension_repos } else { &mut backup.manga_extension_repos };
+                list.push(ParsedBackupExtensionRepo { url: repo.url, name: repo.name, ..Default::default() });
+            }
+            backup.keep_only(parts);
             tx.commit()?;
             Ok((backup, unknown))
         })
@@ -949,12 +999,13 @@ impl Database {
     }
 
     pub fn list_external_repos(&self) -> DbResult<Vec<ExternalRepoConfig>> {
-        self.with(|c| {
-            let mut stmt =
-                c.prepare("SELECT * FROM external_repos ORDER BY added_at ASC, name ASC")?;
-            let rows = stmt.query_map([], Self::row_to_repo)?;
-            rows.collect()
-        })
+        self.with(Self::repos)
+    }
+
+    fn repos(c: &Connection) -> rusqlite::Result<Vec<ExternalRepoConfig>> {
+        let mut stmt = c.prepare("SELECT * FROM external_repos ORDER BY added_at ASC, name ASC")?;
+        let rows = stmt.query_map([], Self::row_to_repo)?;
+        rows.collect()
     }
 
     pub fn get_external_repo(&self, id: &str) -> DbResult<Option<ExternalRepoConfig>> {
@@ -1242,7 +1293,7 @@ fn backup_time(time: i64, now: i64) -> i64 {
     }
 }
 
-fn is_default_category(name: &str) -> bool {
+pub(crate) fn is_default_category(name: &str) -> bool {
     matches!(name, "" | "Default" | "Por defecto")
 }
 
@@ -1345,6 +1396,8 @@ struct Restore<'a> {
     installed: &'a InstalledSources,
     now: i64,
     summary: BackupRestoreSummary,
+    /// Also the titles that are not in the library.
+    outside: bool,
     unsaved_categories: usize,
     /// Titles that were in another category here, and stay in it.
     other_category: Finding,
@@ -1383,9 +1436,10 @@ impl Restore<'_> {
         }
         let mut lost_rows = |anime: bool, index: usize| rows.remove(&(anime, index)).unwrap_or_default();
 
+        let outside = self.outside;
         let manga_categories = self.categories("manga", &parsed.manga_categories)?;
         let anime_categories = self.categories("anime", &parsed.anime_categories)?;
-        for (manga, index) in parsed.manga.iter().zip(parsed.file_positions(false)) {
+        for (manga, index) in parsed.manga.iter().zip(parsed.file_positions(false)).filter(|(m, _)| outside || m.favorite) {
             let title = TitleToRestore {
                 anime: false,
                 index,
@@ -1415,7 +1469,7 @@ impl Restore<'_> {
             });
             self.title(title, chapters, &lost_rows(false, index))?;
         }
-        for (anime, index) in parsed.anime.iter().zip(parsed.file_positions(true)) {
+        for (anime, index) in parsed.anime.iter().zip(parsed.file_positions(true)).filter(|(a, _)| outside || a.favorite) {
             let title = TitleToRestore {
                 anime: true,
                 index,
@@ -1485,15 +1539,14 @@ impl Restore<'_> {
     /// Repositories of extensions the copy has and this device does not.
     fn repositories(&mut self, media_type: &str, repos: &[ParsedBackupExtensionRepo]) -> rusqlite::Result<()> {
         for repo in repos {
-            let Some((url, format)) = repo_index_url(repo) else { continue };
-            let folder = |url: &str| url.rsplit_once('/').map_or("", |(folder, _)| folder).to_ascii_lowercase();
+            let own = self.summary.format == backup::FORMAT_KANIYOMI;
+            let Some((url, format)) = repo_index_url(repo, own) else { continue };
             let here: Vec<String> = self
                 .conn
                 .prepare_cached("SELECT url FROM external_repos WHERE type = ?1")?
                 .query_map([media_type], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
-            // The same one, whichever of its indexes it is.
-            if here.iter().any(|known| folder(known) == folder(&url)) {
+            if here.iter().any(|known| same_repository(known, &url)) {
                 continue;
             }
             let host = url::Url::parse(&url).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_default();
@@ -1728,12 +1781,44 @@ fn count_categories(names: &HashMap<i64, &str>, orders: &[i64]) -> usize {
     orders.iter().filter_map(|order| names.get(order)).collect::<HashSet<_>>().len()
 }
 
-const TRACKER_MAL: i32 = 1;
-const TRACKER_ANILIST: i32 = 2;
+pub(crate) const TRACKER_MAL: i32 = 1;
+pub(crate) const TRACKER_ANILIST: i32 = 2;
+
+/// The inverse of [`restored_tracking`], so that the other apps understand it too.
+fn exported_tracking(link: &RestoredTracking) -> Option<ParsedBackupTracking> {
+    let sync_id = match link.provider.as_str() {
+        "mal" => TRACKER_MAL,
+        "anilist" => TRACKER_ANILIST,
+        _ => return None,
+    };
+    let anime = link.media_type == "anime";
+    let status = match link.status.as_deref() {
+        Some("CURRENT") if anime => 11,
+        Some("CURRENT") => 1,
+        Some("COMPLETED") => 2,
+        Some("PAUSED") => 3,
+        Some("DROPPED") => 4,
+        Some("PLANNING") => (if sync_id == TRACKER_MAL { 6 } else { 5 }) + if anime { 10 } else { 0 },
+        _ => 0,
+    };
+    let site = if sync_id == TRACKER_MAL { "https://myanimelist.net" } else { "https://anilist.co" };
+    Some(ParsedBackupTracking {
+        sync_id,
+        media_id: link.remote_id,
+        tracking_url: format!("{site}/{}/{}", link.media_type, link.remote_id),
+        title: link.title.clone(),
+        last_chapter_read: link.last_progress,
+        total_chapters: link.total_count.unwrap_or(0),
+        score: link.score.unwrap_or(0.0) * if sync_id == TRACKER_ANILIST { 10.0 } else { 1.0 },
+        status,
+        ..Default::default()
+    })
+    .filter(|t| t.media_id > 0)
+}
 
 /// The link of a copy as the app keeps it; none for the trackers it does not have, or without the
 /// id of the title there.
-fn restored_tracking(title: &BackupTitle, t: &ParsedBackupTracking) -> Option<RestoredTracking> {
+pub(crate) fn restored_tracking(title: &BackupTitle, t: &ParsedBackupTracking) -> Option<RestoredTracking> {
     let provider = match t.sync_id {
         TRACKER_MAL => "mal",
         TRACKER_ANILIST => "anilist",
@@ -1765,15 +1850,28 @@ fn restored_tracking(title: &BackupTitle, t: &ParsedBackupTracking) -> Option<Re
     })
 }
 
-/// Address of the index of a repository of extensions, and its format. Mihon keeps its folder.
-fn repo_index_url(repo: &ParsedBackupExtensionRepo) -> Option<(String, &'static str)> {
+/// Whether two addresses are of one repository, whichever of its usual indexes each one is. Any other file of a folder
+/// (`manga-a.json`, `manga-b.json`) is a repository of its own.
+fn same_repository(a: &str, b: &str) -> bool {
+    let split = |url: &str| {
+        let url = url.to_ascii_lowercase();
+        let (folder, file) = url.rsplit_once('/').unwrap_or(("", &url));
+        let usual = matches!(file, "index.min.json" | "index.json" | "repo.json" | "index.pb" | "index.pb.gz");
+        (folder.to_owned(), if usual { String::new() } else { file.to_owned() })
+    };
+    split(a) == split(b)
+}
+
+/// Address of the index of a repository of extensions, and its format. Mihon keeps its folder; a copy of
+/// Kaniyomi (`own`) keeps the very address, whatever its name.
+pub(crate) fn repo_index_url(repo: &ParsedBackupExtensionRepo, own: bool) -> Option<(String, &'static str)> {
     let url = repo.extension_list_url.as_deref().filter(|u| !u.trim().is_empty()).unwrap_or(&repo.url).trim();
     let parsed = url::Url::parse(url).ok().filter(|u| matches!(u.scheme(), "http" | "https"))?;
-    match parsed.path().rsplit('.').next() {
-        Some("json") => Some((url.into(), "json")),
-        Some("pb") => Some((url.into(), "pb")),
-        _ => Some((format!("{}/index.min.json", url.trim_end_matches('/')), "json")),
+    let path = parsed.path().to_ascii_lowercase();
+    if own || [".json", ".pb", ".pb.gz"].iter().any(|end| path.ends_with(end)) {
+        return Some((url.into(), crate::repo_parsers::guess_repo_format(url)));
     }
+    Some((format!("{}/index.min.json", url.trim_end_matches('/')), "json"))
 }
 
 fn backup_category_name<'a>(names: &HashMap<i64, &'a str>, orders: &[i64]) -> &'a str {
@@ -1823,7 +1921,7 @@ fn read_backup_source_names(conn: &Connection) -> rusqlite::Result<BTreeMap<Stri
     Ok(raw.and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default())
 }
 
-fn backup_identity(
+pub(crate) fn backup_identity(
     id: i64,
     name: Option<&str>,
     url: &str,
@@ -1876,7 +1974,7 @@ fn absolute_backup_url(source_id: &str, raw: &str) -> String {
     resolved.into()
 }
 
-struct BackupTitle<'a> {
+pub(crate) struct BackupTitle<'a> {
     source_id: String,
     url: String,
     media_id: String,
@@ -1886,7 +1984,7 @@ struct BackupTitle<'a> {
 }
 
 impl<'a> BackupTitle<'a> {
-    fn new(source_id: String, url: String, media_type: &'a str, title: &'a str, thumbnail: Option<&'a str>) -> Self {
+    pub(crate) fn new(source_id: String, url: String, media_type: &'a str, title: &'a str, thumbnail: Option<&'a str>) -> Self {
         let media_id = format!("{source_id}::{url}");
         Self {
             source_id,
@@ -2061,13 +2159,36 @@ fn upsert_backup_progress(conn: &Connection, item: &ProgressEntry) -> rusqlite::
     Ok(())
 }
 
+/// What only the renderer keeps of what goes in a copy.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RendererData {
+    /// Bookmarked chapters by media id.
+    pub bookmarks: HashMap<String, Vec<String>>,
+    pub tracking: Vec<RestoredTracking>,
+    pub settings: Option<Value>,
+    pub source_settings: Option<Value>,
+    pub logins: Option<Value>,
+    /// Names of the sources by id, to say them where they are not installed.
+    pub source_names: BTreeMap<String, String>,
+}
+
+/// What a title has apart from its rows in the database.
+struct MoreOfTitle<'a> {
+    bookmarks: &'a [String],
+    tracking: Vec<RestoredTracking>,
+    source_name: Option<String>,
+}
+
 fn export_backup_title(
     backup: &mut ParsedBackup,
     category_orders: &mut HashMap<(String, String), i64>,
     library: Option<LibraryEntry>,
     progress: Vec<ProgressEntry>,
-    bookmarks: &[String],
+    more: MoreOfTitle<'_>,
 ) {
+    let bookmarks = more.bookmarks;
+    let tracking = more.tracking.iter().filter_map(exported_tracking);
     // Bookmarked and never opened: there is no more than the address.
     let mut unopened: Vec<&String> = bookmarks.iter().filter(|url| !progress.iter().any(|p| p.item_url == **url)).collect();
     unopened.sort();
@@ -2097,6 +2218,8 @@ fn export_backup_title(
     } else {
         backup::map_kaniyomi_to_source(source)
     };
+    // One that came in another copy: its number says nothing, but that copy named it.
+    let source_name = source_name.or_else(|| more.source_name.filter(|_| source.starts_with(backup::BACKUP_SOURCE_PREFIX)));
     let history = progress
         .iter()
         .map(|entry| ParsedBackupHistory {
@@ -2149,6 +2272,7 @@ fn export_backup_title(
             date_added,
             categories,
             history,
+            tracking: tracking.map(Into::into).collect(),
             favorite: library.is_some(),
             episodes: progress
                 .iter()
@@ -2188,6 +2312,7 @@ fn export_backup_title(
             date_added,
             categories,
             history,
+            tracking: tracking.collect(),
             favorite: library.is_some(),
             chapters: progress
                 .iter()
@@ -2233,6 +2358,19 @@ mod tests {
         assert_eq!(db.add_to_library_at(&item, None, Some(5), None).unwrap().added_at, 1_000);
         let other = json!({ "id": "s::/b", "sourceId": "s", "type": "manga", "url": "/b", "title": "B" });
         assert!(db.add_to_library_at(&other, None, Some(i64::MAX), Some(i64::MAX)).unwrap().added_at < i64::MAX);
+    }
+
+    #[test]
+    fn clearing_the_library_leaves_nothing_of_the_other_account() {
+        let db = db();
+        db.create_category("Leyendo", "manga").unwrap();
+        let item = json!({ "id": "s::/1", "sourceId": "s", "type": "manga", "url": "/1", "title": "Uno" });
+        db.add_to_library(&item, Some("Leyendo")).unwrap();
+        db.with(|c| c.execute("INSERT INTO progress (media_id, source_id, type, media_title, media_url, item_url, item_name, item_number, position, total, completed, updated_at) VALUES ('s::/1','s','manga','Uno','/1','/c/1','1',1,1,2,0,5)", [])).unwrap();
+        db.clear_library().unwrap();
+        assert!(db.get_library().unwrap().is_empty());
+        assert!(db.get_history(None, None).unwrap().is_empty());
+        assert!(db.list_categories(None).unwrap().is_empty());
     }
 
     #[test]
@@ -2285,6 +2423,15 @@ mod tests {
         db.restore_parsed_backup(&later).unwrap();
         assert_eq!(db.get_backup_source_names().unwrap().len(), 3);
         db.get_settings().unwrap();
+    }
+
+    #[test]
+    fn the_reader_starts_with_one_page_from_right_to_left_and_keeps_what_was_chosen() {
+        let db = Database::open_in_memory(AppSettings::defaults("x".into())).unwrap();
+        let reader = || db.get_settings().map(|s| (s.reader_mode, s.reader_direction)).unwrap();
+        assert_eq!(reader(), ("single".into(), "rtl".into()));
+        db.update_settings(&json!({ "readerMode": "vertical" })).unwrap();
+        assert_eq!(reader(), ("vertical".into(), "rtl".into()));
     }
 
     #[test]
@@ -2914,7 +3061,7 @@ mod tests {
         );
         assert_eq!(db.get_progress_for_media(anime_id).unwrap(), vec![anime]);
 
-        let snapshot = db.export_to_parsed_backup(&HashMap::new()).unwrap().0;
+        let snapshot = db.export_to_parsed_backup(RendererData::default(), BackupParts::USUAL).unwrap().0;
         let decoded = backup::decode_backup_bytes(&backup::encode_backup_bytes(&snapshot).unwrap()).unwrap();
         assert_eq!(decoded.format, backup::FORMAT_KANIYOMI);
         assert_eq!(decoded.manga[0].categories, [42]);
@@ -2963,7 +3110,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let exported = original.export_to_parsed_backup(&HashMap::new()).unwrap().0;
+        let exported = original.export_to_parsed_backup(RendererData::default(), BackupParts::USUAL).unwrap().0;
         let decoded = backup::decode_backup_bytes(&backup::encode_backup_bytes(&exported).unwrap()).unwrap();
         let restored = db();
         restored.restore_parsed_backup(&decoded).unwrap();
@@ -3243,7 +3390,7 @@ mod tests {
         parsed.faults = vec![BackupFault { title_index: 1, title: "Two".into(), source_id: Some(77), step: "decode", error: "truncated".into(), ..Default::default() }];
         let mut seen = Vec::new();
         let summary = db
-            .restore_reporting(&parsed, &InstalledSources::new(), &mut |f, fatal| seen.push((f.title.clone(), f.title_index, f.step, f.item.as_ref().map(|i| i.index), f.source_id, fatal)))
+            .restore_reporting(&parsed, &InstalledSources::new(), true, &mut |f, fatal| seen.push((f.title.clone(), f.title_index, f.step, f.item.as_ref().map(|i| i.index), f.source_id, fatal)))
             .unwrap();
         let at = |title: &str, index, step, item| (title.to_owned(), index, step, item, Some(77), false);
         assert_eq!(
@@ -3445,7 +3592,7 @@ mod tests {
             ("backup:77::/1".to_owned(), vec!["/c2".to_owned(), "/c9".to_owned()]),
             ("gone::/x".to_owned(), vec!["/c1".to_owned(), "/c2".to_owned()]),
         ]);
-        let (copy, unknown) = db.export_to_parsed_backup(&bookmarks).unwrap();
+        let (copy, unknown) = db.export_to_parsed_backup(RendererData { bookmarks, ..Default::default() }, BackupParts::USUAL).unwrap();
         assert_eq!(unknown, 2);
         let decoded = backup::decode_backup_bytes(&backup::encode_backup_bytes(&copy).unwrap()).unwrap();
         let other = Database::open_in_memory(AppSettings::defaults("/tmp/x".into())).unwrap();
@@ -3496,10 +3643,212 @@ mod tests {
         let title = |i: usize| backup_title(&format!("/{i}"), &if i % 50 == 0 { format!("bad {i}") } else { format!("Title {i}") }, &["/c1", "/c2", "/bad", "/c4"]);
         let parsed = backup_of((0..10_000).map(title).collect());
         let started = std::time::Instant::now();
-        let summary = db.restore_reporting(&parsed, &InstalledSources::new(), &mut |_, _| {}).unwrap();
+        let summary = db.restore_reporting(&parsed, &InstalledSources::new(), true, &mut |_, _| {}).unwrap();
         println!("10,000 titles, 40,000 chapters: {:?}", started.elapsed());
         assert_eq!((summary.manga_count, summary.skipped_titles, summary.skipped_items), (9_800, 200, 9_800));
         assert_eq!(summary.skipped.len(), MAX_SKIPPED);
         assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+    }
+
+    // ------------------------------------------------------------ what the user picks
+
+    const NOTHING: BackupParts = BackupParts {
+        library: false,
+        progress: false,
+        outside: false,
+        bookmarks: false,
+        tracking: false,
+        categories: false,
+        repos: false,
+        settings: false,
+        source_settings: false,
+        logins: false,
+    };
+
+    /// A copy with one of each.
+    fn full_copy() -> ParsedBackup {
+        let mut one = backup_title("/1", "One", &["/c1", "/c2"]);
+        one.categories = vec![1];
+        one.chapters[1].bookmark = true;
+        one.chapters.push(ParsedBackupChapter { url: "/c9".into(), bookmark: true, ..Default::default() });
+        one.history = vec![ParsedBackupHistory { url: "/old".into(), last_read: 3_000, ..Default::default() }];
+        one.tracking = vec![ParsedBackupTracking { sync_id: 1, media_id: 13, status: 1, ..Default::default() }];
+        let mut read = backup_title("/2", "Only read", &["/c1"]);
+        read.favorite = false;
+        read.chapters[0].bookmark = true;
+        let mut parsed = backup_of(vec![read, one]);
+        parsed.format = backup::FORMAT_KANIYOMI.into();
+        parsed.manga_extension_repos = vec![ParsedBackupExtensionRepo { url: "https://example.org/repo/index.min.json".into(), name: "Mine".into(), ..Default::default() }];
+        parsed.settings = Some(json!({ "preferences": { "themeMode": "light" } }));
+        parsed.source_settings = Some(json!({ "apk-manga::x::1": { "name": "X", "values": { "lang": "es" } } }));
+        parsed.logins = backup::Logins::new(json!({ "mal": { "credentials": { "accessToken": "the-token" } } }));
+        parsed
+    }
+
+    #[test]
+    fn a_repository_comes_back_with_the_very_address_it_had() {
+        let from = db();
+        let urls = ["https://a.example/index.pb.gz", "https://b.example/store?list=all", "https://c.example/INDEX.JSON", "https://d.example/manga-a.json", "https://d.example/manga-b.json"];
+        for url in urls {
+            from.add_external_repo(url, url, "manga", crate::repo_parsers::guess_repo_format(url)).unwrap();
+        }
+        let (copy, _) = from.export_to_parsed_backup(RendererData::default(), BackupParts { repos: true, ..NOTHING }).unwrap();
+        let to = db();
+        assert_eq!(to.restore_parsed_backup(&copy).unwrap().repos_count, urls.len());
+        let all = |db: &Database| db.list_external_repos().unwrap().into_iter().map(|r| (r.url, r.format)).collect::<BTreeMap<_, _>>();
+        assert_eq!(all(&to), all(&from));
+        assert!(same_repository("https://a.example/repo/index.pb", "https://a.example/repo/index.min.json"));
+        // Another app keeps the folder, except when the address already names an index.
+        let foreign = |url: &str| repo_index_url(&ParsedBackupExtensionRepo { url: url.into(), ..Default::default() }, false).unwrap();
+        assert_eq!(foreign("https://a.example/index.pb.gz"), ("https://a.example/index.pb.gz".into(), "pb"));
+        assert_eq!(foreign("https://a.example/repo/"), ("https://a.example/repo/index.min.json".into(), "json"));
+    }
+
+    /// What a restore changed: titles with their category, rows of progress, categories, new
+    /// repositories, bookmarks and links.
+    type Changes = (Vec<(String, String)>, usize, usize, usize, usize, usize);
+
+    fn restore_only(copy: &ParsedBackup, parts: BackupParts) -> (Changes, BackupRestoreSummary) {
+        let db = db();
+        let summary = db.restore_backup_parts(&mut copy.clone(), parts, &InstalledSources::new()).unwrap();
+        let titles = db.get_library().unwrap().into_iter().map(|e| (e.title, e.category)).collect();
+        let rows: i64 = db.with(|c| c.query_row("SELECT COUNT(*) FROM progress", [], |r| r.get(0))).unwrap();
+        let repos = db.list_external_repos().unwrap().len() - DEFAULT_REPOS.len();
+        let bookmarks = summary.bookmarks.iter().map(|(_, urls)| urls.len()).sum();
+        ((titles, rows as usize, db.list_categories(None).unwrap().len(), repos, bookmarks, summary.tracking.len()), summary)
+    }
+
+    #[test]
+    fn a_restore_writes_only_what_was_picked() {
+        let copy = full_copy();
+        let one = |category: &str| vec![("One".to_owned(), category.to_owned())];
+        let library = BackupParts { library: true, ..NOTHING };
+        let cases = [
+            (NOTHING, (vec![], 0, 0, 0, 0, 0)),
+            (library, (one("Default"), 0, 0, 0, 0, 0)),
+            (BackupParts { progress: true, ..library }, (one("Default"), 3, 0, 0, 0, 0)),
+            (BackupParts { progress: true, outside: true, ..library }, (one("Default"), 4, 0, 0, 0, 0)),
+            (BackupParts { bookmarks: true, ..library }, (one("Default"), 0, 0, 0, 2, 0)),
+            (BackupParts { tracking: true, ..library }, (one("Default"), 0, 0, 0, 0, 1)),
+            (BackupParts { categories: true, ..library }, (one("Leyendo"), 0, 1, 0, 0, 0)),
+            (BackupParts { categories: true, ..NOTHING }, (vec![], 0, 1, 0, 0, 0)),
+            (BackupParts { repos: true, ..NOTHING }, (vec![], 0, 0, 1, 0, 0)),
+            // They need the library, whoever asks.
+            (BackupParts { progress: true, outside: true, bookmarks: true, tracking: true, ..NOTHING }, (vec![], 0, 0, 0, 0, 0)),
+            (BackupParts::USUAL, (one("Leyendo"), 4, 1, 1, 3, 1)),
+        ];
+        for (parts, expected) in cases {
+            let (changes, summary) = restore_only(&copy, parts);
+            assert_eq!(changes, expected, "{parts:?}");
+            assert_eq!(summary.restored_ids.is_empty(), !parts.library, "{parts:?}");
+            assert_eq!(summary.settings.is_some(), parts.settings);
+            assert_eq!(summary.source_settings.is_some(), parts.source_settings);
+            assert_eq!(summary.logins, None, "{parts:?}");
+        }
+        let (changes, summary) = restore_only(&copy, BackupParts { settings: true, source_settings: true, logins: true, ..NOTHING });
+        assert_eq!(changes, (vec![], 0, 0, 0, 0, 0));
+        assert!(summary.settings.is_some() && summary.source_settings.is_some() && summary.logins.is_some());
+        assert!(!format!("{summary:?}").contains("the-token"), "not even in a log");
+    }
+
+    /// What is damaged in a part nobody asked for is not worth a notice, nor stops the rest.
+    #[test]
+    fn the_damage_of_what_was_not_picked_is_not_said() {
+        let db = refusing_bad_rows();
+        let mut copy = backup_of(vec![backup_title("/1", "bad One", &[])]);
+        copy.warnings = vec![backup::BackupWarning { kind: backup::WarningKind::Source, error: "x".into() }];
+        copy.faults = vec![BackupFault { step: "decode", title_index: 1, ..Default::default() }];
+        let summary = db.restore_backup_parts(&mut copy.clone(), BackupParts { categories: true, ..NOTHING }, &InstalledSources::new()).unwrap();
+        assert_eq!((summary.categories_count, summary.skipped_titles, summary.warnings.len()), (1, 0, 0));
+        let mut copy = backup_of(vec![backup_title("/1", "One", &["/c1"])]);
+        copy.faults = ["chapter", "tracking"].map(|step| BackupFault { step, item: Some(FaultItem::default()), ..Default::default() }).to_vec();
+        let summary = db.restore_backup_parts(&mut copy, BackupParts { library: true, tracking: true, ..NOTHING }, &InstalledSources::new()).unwrap();
+        assert_eq!((summary.skipped_items, summary.skipped_chapters), (1, 0));
+    }
+
+    /// A library with one of each, and what the renderer adds to its copies.
+    fn library_to_copy() -> (Database, impl Fn() -> RendererData) {
+        let db = db();
+        db.restore_parsed_backup(&full_copy()).unwrap();
+        let link = |id: &str, provider: &str, media_type: &str, status: &str| RestoredTracking {
+            local_media_id: id.into(),
+            provider: provider.into(),
+            remote_id: 13,
+            media_type: media_type.into(),
+            title: "One".into(),
+            total_count: Some(20),
+            last_progress: 7.0,
+            status: Some(status.into()),
+            score: Some(8.5),
+        };
+        let renderer = move || RendererData {
+            bookmarks: HashMap::from([("backup:77::/1".into(), vec!["/c2".into(), "/c9".into()]), ("backup:77::/2".into(), vec!["/c1".into()])]),
+            tracking: vec![link("backup:77::/1", "anilist", "manga", "PLANNING"), link("backup:77::/1", "mal", "manga", "PAUSED")],
+            settings: Some(json!({ "preferences": { "themeMode": "light" } })),
+            source_settings: Some(json!({ "apk-manga::x::1": { "name": "X", "values": { "lang": "es" } } })),
+            logins: Some(json!({ "anilist": { "credentials": { "accessToken": "the-token" } } })),
+            source_names: BTreeMap::from([("not-used".into(), "Not used".into())]),
+        };
+        (db, renderer)
+    }
+
+    #[test]
+    fn a_copy_has_only_what_was_picked_and_brings_it_back() {
+        let (db, renderer) = library_to_copy();
+        let copy = |parts| {
+            let (parsed, _) = db.export_to_parsed_backup(renderer(), parts).unwrap();
+            backup::decode_backup_bytes(&backup::encode_backup_bytes(&parsed).unwrap()).unwrap()
+        };
+        let library = BackupParts { library: true, ..NOTHING };
+        let count = |parts| {
+            let c = crate::backup_contents::contents(&copy(parts), &InstalledSources::new());
+            assert!(c.created_at.is_some());
+            (c.manga, c.outside, c.progress, c.bookmarks, c.tracking, c.categories, c.repos, c.settings, c.source_settings, c.logins.len())
+        };
+        let repos = DEFAULT_REPOS.len() + 1;
+        for (parts, expected) in [
+            (library, (1, 0, 0, 0, 0, 0, 0, false, 0, 0)),
+            (BackupParts { progress: true, ..library }, (1, 0, 3, 0, 0, 0, 0, false, 0, 0)),
+            (BackupParts { progress: true, outside: true, ..library }, (1, 1, 4, 0, 0, 0, 0, false, 0, 0)),
+            (BackupParts { bookmarks: true, ..library }, (1, 0, 0, 2, 0, 0, 0, false, 0, 0)),
+            (BackupParts { tracking: true, ..library }, (1, 0, 0, 0, 2, 0, 0, false, 0, 0)),
+            (BackupParts { categories: true, ..NOTHING }, (0, 0, 0, 0, 0, 1, 0, false, 0, 0)),
+            (BackupParts { repos: true, ..NOTHING }, (0, 0, 0, 0, 0, 0, repos, false, 0, 0)),
+            (BackupParts { settings: true, ..NOTHING }, (0, 0, 0, 0, 0, 0, 0, true, 0, 0)),
+            (BackupParts { source_settings: true, ..NOTHING }, (0, 0, 0, 0, 0, 0, 0, false, 1, 0)),
+            (BackupParts { logins: true, ..NOTHING }, (0, 0, 0, 0, 0, 0, 0, false, 0, 1)),
+            (BackupParts::USUAL, (1, 1, 4, 3, 2, 1, repos, true, 1, 0)),
+        ] {
+            assert_eq!(count(parts), expected, "{parts:?}");
+        }
+        let everything = copy(BackupParts { logins: true, ..BackupParts::USUAL });
+        let (changes, summary) = restore_only(&everything, BackupParts { logins: true, ..BackupParts::USUAL });
+        assert_eq!(changes, (vec![("One".to_owned(), "Leyendo".to_owned())], 4, 1, 1, 3, 2));
+        assert_eq!(summary.logins.unwrap().0["anilist"]["credentials"]["accessToken"], "the-token");
+        let links: Vec<_> = summary.tracking.iter().map(|t| (t.provider.as_str(), t.remote_id, t.status.as_deref(), t.score, t.last_progress, t.total_count)).collect();
+        assert_eq!(links, [("anilist", 13, Some("PLANNING"), Some(8.5), 7.0, Some(20)), ("mal", 13, Some("PAUSED"), Some(8.5), 7.0, Some(20))]);
+        // The name another copy gave to a source that is not here is not lost on the way.
+        assert_eq!(everything.manga[0].source_name.as_deref(), Some("Dead Scans"));
+        assert_eq!(everything.source_labels, BTreeMap::from([("backup:77".to_owned(), "Dead Scans".to_owned())]));
+    }
+
+    #[test]
+    fn a_link_to_a_tracker_survives_the_trip() {
+        for media_type in ["manga", "anime"] {
+            for provider in ["mal", "anilist"] {
+                for status in ["CURRENT", "COMPLETED", "PAUSED", "DROPPED", "PLANNING"] {
+                    let link = RestoredTracking {
+                        local_media_id: "s::/1".into(),
+                        provider: provider.into(),
+                        remote_id: 5,
+                        media_type: media_type.into(),
+                        status: Some(status.into()),
+                        ..Default::default()
+                    };
+                    let title = BackupTitle::new("s".into(), "/1".into(), media_type, "", None);
+                    assert_eq!(restored_tracking(&title, &exported_tracking(&link).unwrap()), Some(link));
+                }
+            }
+        }
     }
 }

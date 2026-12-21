@@ -23,7 +23,7 @@ use anyhow::{Context, Result};
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
 use axum::extract::{Request, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -227,8 +227,8 @@ pub struct Authenticator {
 }
 
 /// Extracts the token from `Authorization: Bearer <token>`.
-fn bearer(req: &Request) -> Option<&str> {
-    let v = req.headers().get(header::AUTHORIZATION)?.to_str().ok()?;
+pub fn bearer(headers: &HeaderMap) -> Option<&str> {
+    let v = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     let (scheme, rest) = v.split_once(' ')?;
     scheme.eq_ignore_ascii_case("bearer").then(|| rest.trim())
 }
@@ -265,13 +265,13 @@ impl Authenticator {
 
 /// axum middleware: `route_layer(from_fn_with_state(Arc<Authenticator>, require_user))`.
 pub async fn require_user(State(auth): State<Arc<Authenticator>>, req: Request, next: Next) -> Response {
-    let user = auth.resolve(bearer(&req)).await;
+    let user = auth.resolve(bearer(req.headers())).await;
     authorize(req, next, user, "Missing or invalid 'Authorization: Bearer <token>' header (session token or KANIYOMI_SYNC_TOKEN)").await
 }
 
 /// Requires a registered account's session regardless of the server's sync auth mode.
 pub async fn require_session(State(auth): State<Arc<Authenticator>>, req: Request, next: Next) -> Response {
-    let user = match bearer(&req) {
+    let user = match bearer(req.headers()) {
         Some(token) => auth.resolve_session(token).await,
         None => None,
     };

@@ -9,7 +9,7 @@ import { classifyError } from './sourceHealth';
 const NAMES = /«[^»]*»|“[^”]*”/g;
 const SPANISH = /[áéíóúñ¿¡]|\b(?:el|la|los|las|de|del|un|una|en|que|se|es|para|por|con|sin|su|sus|ya|hay)\b/i;
 const TECHNICAL =
-  /https?:|\bHTTP\b|\b(?:the|is|of|to|at|was|not|and|from|failed|failure|invalid|unable|cannot|could|unexpected|unknown|missing|exception|undefined|null|os error|denied|refused|timed?|timeout|database|sql\w*|disk|panicked|status|locked|code|token|json\.parse)\b|\w+Error\b|[{}<>[\]]|\w::\w|\b0x[\da-f]+\b/i;
+  /https?:|\bHTTP\b|\b(?:the|is|of|to|at|was|not|and|from|failed|failure|invalid|unable|cannot|could|unexpected|unknown|missing|exception|undefined|null|os error|denied|refused|timed?|timeout|database|sql\w*|disk|panicked|status|locked|code|token|json\.parse)\b|\w+Error\b|[{}<>[\]]|\w::\w|\/data\/|\b0x[\da-f]+\b/i;
 /** ENOSPC, EACCES: capitals, unlike «estaban». */
 const ERRNO = /\bE[A-Z]{4,}\b/;
 
@@ -39,7 +39,8 @@ export function plainReason(err: unknown): string | null {
   }
   const known = KNOWN.find(([pattern]) => pattern.test(text));
   if (known) return known[1];
-  const { kind } = classifyError(err);
+  const { kind, reason } = classifyError(err);
+  if (reason === 'challenge') return 'la web de la fuente pide una verificación que Kaniyomi no se salta';
   if (kind === 'network') return 'no hay conexión o el servicio no responde';
   if (kind === 'blocked' || kind === 'cooldown') return 'el sitio ha limitado las peticiones. Vuelve a intentarlo más tarde';
   if (kind === 'server') return 'el servicio no funciona en este momento';

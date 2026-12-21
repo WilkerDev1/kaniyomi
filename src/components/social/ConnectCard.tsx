@@ -4,6 +4,8 @@ import { useApp } from '@/context/AppContext';
 import {
   DEFAULT_SYNC_SERVER_URL,
   LAN_SYNC_SERVER_URL,
+  PLAIN_HTTP_HINT,
+  plainHttpBlocked,
   SocialApiError,
   checkServerHealth,
   login,
@@ -213,7 +215,7 @@ function ServerDisclosure({ url, onChange }: { url: string; onChange: (url: stri
             autoCapitalize="none"
             spellCheck={false}
             placeholder={DEFAULT_SYNC_SERVER_URL}
-            error={health === 'down' ? 'Este servidor no responde' : undefined}
+            error={health !== 'down' ? undefined : plainHttpBlocked(server) ? PLAIN_HTTP_HINT : 'Este servidor no responde'}
             support={health === 'ok' ? 'Servidor en línea' : 'Comprobando…'}
           />
           <div className="flex gap-2">

@@ -6,6 +6,37 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y e
 
 ## [Sin publicar]
 
+## [0.5.1] - 2026-12-21
+
+### Añadido
+
+- **Elige qué guardar en una copia de seguridad**: biblioteca, progreso, marcadores, seguimiento, categorías, repositorios, ajustes de la app, ajustes de las fuentes e inicios de sesión. Kaniyomi recuerda la elección.
+- **Elige qué restaurar.** Al abrir una copia de Kaniyomi, Aniyomi, Mihon o Anikku ves de qué app y de qué día es, qué contiene y qué fuentes te faltan, antes de cambiar nada.
+- **Los inicios de sesión solo se guardan si los marcas**, y la opción empieza siempre desactivada.
+
+### Cambiado
+
+- **El lector empieza en página única y de derecha a izquierda** en todos los títulos, con la página entera a la vista. Si ya elegiste otro modo, se conserva.
+- **Kaniyomi se adapta al ritmo de cada web**: si una fuente avisa de demasiadas peticiones, va más despacio y se recupera poco a poco.
+- **«Protegida por su web»** distingue las fuentes que piden una comprobación de las que están caídas. Al migrar se consultan al final.
+- **Buscar para migrar ya no espera** a que terminen las descargas de esa misma web.
+
+### Corregido
+
+- **En Android, las copias y las exportaciones ya se guardan de verdad.** Kaniyomi pregunta dónde guardar el archivo; antes decía que estaba creado y no aparecía en el dispositivo.
+- **Cambiar de cuenta con una biblioteca grande** es mucho más rápido, y los títulos conservan la fecha en que los añadiste.
+- **Un cambio de cuenta interrumpido** continúa solo al volver a abrir la app, y la biblioteca avisa de que está llegando.
+- **Al migrar**, un piloto o una antología ya no se toman por la obra normal, y la lista enseña el título nuevo cuando no es idéntico.
+- **Los avisos se ven** también con un diálogo abierto.
+- **Dos cuentas en un dispositivo**: AniList, MyAnimeList y los marcadores van con la cuenta de cada persona. Al unir las bibliotecas nadie escribe en la lista de otro.
+- **Cerrar sesión** también retira en el servidor el acceso de ese dispositivo.
+- **Las categorías** conservan su orden, y las ocultas y vacías no se pierden, al volver a una cuenta.
+- **Estadísticas** cuenta todos los capítulos y episodios, no solo el último de cada obra.
+- **«Red local» en Android** ya conecta por `http://` con el nombre del equipo.
+- **«Restablecer las preferencias»** también devuelve el modo y el sentido de lectura a los de fábrica.
+- **Los repositorios de una copia** vuelven con su dirección exacta, también los que terminan en `.pb.gz`.
+- **Texto grande**: el título de un campo ya no tapa lo que se escribe, y «Más», la barra inferior, las pestañas y los diálogos en horizontal se leen enteros.
+
 ## [0.5.0] - 2026-12-21
 
 ### Añadido

@@ -84,7 +84,8 @@ export type SyncBaseline = Readonly<Record<string, readonly [updatedAt: number, 
  * saves them; without this, merely receiving a title would look like adding or reading it.
  */
 export interface AppliedLedger {
-  library: Record<string, [localStamp: number, addedAt: number, lastUpdatedAt: number]>;
+  /** `localUpdated` is written only when it is not `localAdded`. */
+  library: Record<string, [localAdded: number, addedAt: number, lastUpdatedAt: number, localUpdated?: number]>;
   progress: Record<string, [localStamp: number, updatedAt: number]>;
 }
 
@@ -762,6 +763,8 @@ export type PendingOp = PendingBase &
      * One entry for all of them, by the part of the id they share. `half`: the only one still to be synced.
      */
     | { kind: 'restored'; ids: ReadonlyArray<readonly [shared: string, rest: readonly string[]]>; half?: 'library' | 'history' }
+    /** «Unir las dos bibliotecas»: what is here until `at` goes to the account, but it is no news for its friends. */
+    | { kind: 'joined'; half?: 'library' | 'history' }
   );
 
 /** Titles of a restore, each under what its id shares with others (its source): thousands fit in little space. */
@@ -778,10 +781,10 @@ const groupIds = (mediaIds: Iterable<string>): Array<[string, string[]]> => {
 };
 export const restoredIds = (op: Extract<PendingOp, { kind: 'restored' }>): string[] => op.ids.flatMap(([shared, rest]) => rest.map((r) => shared + r));
 
-/** When each title was last restored from a backup, among the queued changes. */
-function restoreDates(ops: readonly PendingOp[]): Map<string, number> {
+/** When each title was last restored from a backup, among the queued changes. `withProgress`: only if its progress came too. */
+function restoreDates(ops: readonly PendingOp[], withProgress = false): Map<string, number> {
   const dates = new Map<string, number>();
-  for (const op of ops) if (op.kind === 'restored') for (const id of restoredIds(op)) dates.set(id, Math.max(op.at, dates.get(id) ?? 0));
+  for (const op of ops) if (op.kind === 'restored' && !(withProgress && op.half === 'library')) for (const id of restoredIds(op)) dates.set(id, Math.max(op.at, dates.get(id) ?? 0));
   return dates;
 }
 
@@ -795,6 +798,7 @@ const opTarget = (op: PendingOp) => {
   if (op.kind === 'progress-carried' || op.kind === 'progress-moved') return `${op.kind}|${op.mediaId}|${op.at}`;
   if (op.kind === 'restored') return `restored|${op.at}`;
   if (op.kind === 'progress-cleared') return `${op.kind}|${op.type}`;
+  if (op.kind === 'joined') return op.kind;
   return `${op.kind === 'category-set' ? 'category' : 'library'}|${op.kind === 'library-upsert' ? op.entry.mediaId : op.mediaId}`;
 };
 
@@ -820,6 +824,8 @@ function isPendingOp(v: unknown): v is PendingOp {
       return text(op.mediaId) && Array.isArray(op.items) && op.items.every((i) => Array.isArray(i) && text(i[0]) && num(i[1]) > 0);
     case 'progress-cleared':
       return isMediaType(op.type);
+    case 'joined':
+      return true;
     case 'restored':
       return Array.isArray(op.ids) && op.ids.every((g) => Array.isArray(g) && typeof g[0] === 'string' && Array.isArray(g[1]) && g[1].every((r) => typeof r === 'string'));
     default:
@@ -842,6 +848,8 @@ export function enqueuePendingOps(queue: readonly PendingOp[], ops: readonly Pen
       // Only the last restore of a title counts.
       const again = new Set(restoredIds(op));
       for (const [k, old] of next) {
+        // One without its progress says nothing about the progress that an earlier one brought.
+        if (old.kind === 'restored' && op.half === 'library' && old.half !== 'library') continue;
         if (old.kind !== 'restored' || old.account !== op.account || old.at >= op.at) continue;
         const left = restoredIds(old).filter((id) => !again.has(id));
         if (left.length) next.set(k, { ...old, ids: groupIds(left) });
@@ -905,10 +913,10 @@ export function applyPendingOps(state: LocalSyncState, queued: readonly PendingO
   };
   // First of all: whether a deletion or a reset came before or after them depends on it.
   const restored = restoreDates(ops);
-  markCarried(progress, ops, restored);
+  markCarried(progress, ops, restoreDates(ops, true));
   for (const [mediaId, at] of restored) addedSince(mediaId, at);
   for (const op of ops) {
-    if (op.kind === 'progress-carried' || op.kind === 'progress-moved' || op.kind === 'restored') continue;
+    if (op.kind === 'progress-carried' || op.kind === 'progress-moved' || op.kind === 'restored' || op.kind === 'joined') continue;
     if (op.kind === 'library-carried') {
       addedSince(op.mediaId, op.at);
     } else if (op.kind === 'library-upsert') {
@@ -979,7 +987,10 @@ export function reconcileSyncState(local: LocalSyncState, remote: RemoteSyncStat
     const minutes = Math.round(Math.abs(clock.offset) / 60_000);
     log('clock-skew', `El reloj de este dispositivo va ${plural(minutes, 'minuto', 'minutos')} ${clock.offset > 0 ? 'atrasado' : 'adelantado'}; las fechas se ajustaron a la hora del servidor.`);
   }
-  if (ops.length) log('pending-ops', `Se ${ops.length === 1 ? 'recuperó' : 'recuperaron'} ${plural(ops.length, 'cambio hecho', 'cambios hechos')} sin conexión.`);
+  const queued = ops.filter((op) => op.kind !== 'joined').length;
+  if (queued) log('pending-ops', `Se ${queued === 1 ? 'recuperó' : 'recuperaron'} ${plural(queued, 'cambio hecho', 'cambios hechos')} sin conexión.`);
+  /** What was here when two libraries were joined goes up without becoming news. It changes nothing of what wins. */
+  const joinedAt = clock.local(Math.max(0, ...ops.flatMap((op) => (op.kind === 'joined' ? [op.at] : []))));
 
   /* Everything on the server's clock. `rawLibrary` / `rawProgress` say what the database holds. */
   const rawLibrary = new Map(validEntries(local.library).map((e) => [e.mediaId, e]));
@@ -991,8 +1002,8 @@ export function reconcileSyncState(local: LocalSyncState, remote: RemoteSyncStat
   const mine = new Map(
     validEntries(opState.library).map((e) => {
       const seen = meta.applied?.library?.[e.mediaId];
-      const restored = (ts: number, original: number) => (seen && ts === seen[0] ? clock.remote(original) : clock.local(ts));
-      return [e.mediaId, { ...e, addedAt: restored(e.addedAt, seen?.[1] ?? 0), lastUpdatedAt: restored(e.lastUpdatedAt, seen?.[2] ?? 0) }];
+      const restored = (ts: number, stamp: number | undefined, original: number) => (ts === stamp ? clock.remote(original) : clock.local(ts));
+      return [e.mediaId, { ...e, addedAt: restored(e.addedAt, seen?.[0], seen?.[1] ?? 0), lastUpdatedAt: restored(e.lastUpdatedAt, seen?.[3] ?? seen?.[0], seen?.[2] ?? 0) }];
     }),
   );
   const remoteStamp = new Map(validProgress(remote.progress).map((p) => [progressKey(p), p.updatedAt]));
@@ -1192,7 +1203,7 @@ export function reconcileSyncState(local: LocalSyncState, remote: RemoteSyncStat
     }
   }
 
-  plan.push.quietMediaIds = plan.push.library.filter((e) => e.addedAt <= (cameBack.get(e.mediaId) ?? 0)).map((e) => e.mediaId);
+  plan.push.quietMediaIds = plan.push.library.filter((e) => e.addedAt <= Math.max(joinedAt, cameBack.get(e.mediaId) ?? 0)).map((e) => e.mediaId);
 
   const categories = mergeCategories(local.categories, remote.categories, [...merged.values()]);
   // Without the local list there is no telling which ones are missing.
@@ -1250,7 +1261,9 @@ export function reconcileSyncState(local: LocalSyncState, remote: RemoteSyncStat
     const entry = l && r ? (decided ? { ...l, updatedAt: Math.max(l.updatedAt, r.updatedAt) } : mergeProgressEntries(l, r)) : ((l ?? r) as SyncProgressEntry);
 
     if (l && (!r || !sameProgress(entry, r))) {
-      plan.push.progress.push({ ...entry, updatedAt: Math.max(entry.updatedAt, remoteStamp.get(key) ?? 0), ...(meta.deviceId ? { deviceId: meta.deviceId } : null) });
+      const updatedAt = Math.max(entry.updatedAt, remoteStamp.get(key) ?? 0);
+      const joined = updatedAt <= joinedAt && !isCleared(entry);
+      plan.push.progress.push({ ...entry, updatedAt, ...(joined ? { carriedAt: Math.max(joinedAt, num(entry.carriedAt)) } : null), ...(meta.deviceId ? { deviceId: meta.deviceId } : null) });
     }
     const here = rawProgress.get(key);
     if (isCleared(entry)) {
@@ -1368,7 +1381,10 @@ export const emptyAppliedLedger = (): AppliedLedger => ({ library: {}, progress:
 /** Remembers the original dates of the rows that were just written with `addToLibrary`. */
 export function recordAppliedLibrary(ledger: AppliedLedger, rows: ReadonlyArray<{ saved: LibraryEntry; original: LibraryEntry }>): AppliedLedger {
   const library = { ...ledger.library };
-  for (const { saved, original } of rows) library[saved.mediaId] = [saved.addedAt, original.addedAt, original.lastUpdatedAt];
+  for (const { saved, original } of rows) {
+    const dates = [saved.addedAt, original.addedAt, original.lastUpdatedAt] as const;
+    library[saved.mediaId] = saved.lastUpdatedAt === saved.addedAt ? [...dates] : [...dates, saved.lastUpdatedAt];
+  }
   return { ...ledger, library };
 }
 
@@ -1398,7 +1414,7 @@ export function pruneAppliedLedger(ledger: AppliedLedger, stored: Pick<LocalSync
   const out = emptyAppliedLedger();
   for (const e of stored.library) {
     const seen = ledger.library[e.mediaId];
-    if (seen && (seen[0] === e.addedAt || seen[0] === e.lastUpdatedAt)) out.library[e.mediaId] = seen;
+    if (seen && (seen[0] === e.addedAt || (seen[3] ?? seen[0]) === e.lastUpdatedAt)) out.library[e.mediaId] = seen;
   }
   for (const p of stored.progress) {
     const seen = ledger.progress[progressKey(p)];
@@ -1571,13 +1587,14 @@ export const BASELINE_KEY = 'kaniyomi:sync.baseline';
  * the next sync. What was read or removed after `at`, here or elsewhere, still wins. Works without a session.
  * A restore that writes row by row calls it before the first one, with all of them: the app may close halfway. At the
  * end it calls what this returns, which leaves the queue without that note, and then again with what was restored.
+ * `half: 'library'`: the user left the progress of the copy out, so that of here did not come back from anywhere.
  */
-export function noteRestore({ at, mediaIds, libraryWasEmpty }: { at: number; mediaIds: readonly string[]; libraryWasEmpty: boolean }): () => void {
+export function noteRestore({ at, mediaIds, libraryWasEmpty, half }: { at: number; mediaIds: readonly string[]; libraryWasEmpty: boolean; half?: 'library' }): () => void {
   // What was agreed with the server says nothing about a database that started again from an old copy.
   if (libraryWasEmpty) writeRaw(BASELINE_KEY, null);
   const ids = groupIds(mediaIds.filter(text));
   if (!ids.length) return () => undefined;
-  const note: PendingOp = { kind: 'restored', at: num(at) || Date.now(), account: currentAccount(), ids };
+  const note: PendingOp = { kind: 'restored', at: num(at) || Date.now(), account: currentAccount(), ids, ...(half && { half }) };
   // Those of earlier restores lose the titles of this one, and have to get them back if it brings nothing.
   const earlier = readPendingOps().filter((op) => op.kind === 'restored' && op.at < note.at);
   queuePendingOp(note);
@@ -1586,6 +1603,7 @@ export function noteRestore({ at, mediaIds, libraryWasEmpty }: { at: number; med
 
 let turn: Promise<unknown> = Promise.resolve();
 let changes = 0;
+let waiting = 0;
 /** One at a time: a restore, a migration, or a sync that is writing. Never one inside another: it would wait for itself. */
 export function databaseTurn<T>(job: () => Promise<T>): Promise<T> {
   const run = turn.then(job);
@@ -1598,18 +1616,25 @@ export function databaseTurn<T>(job: () => Promise<T>): Promise<T> {
  */
 export function changeTurn<T>(job: () => Promise<T>): Promise<T> {
   changes++;
-  return databaseTurn(job);
+  waiting++;
+  return databaseTurn(() => {
+    waiting--;
+    return job();
+  });
 }
 export const restoreTurn = changeTurn;
 /** Restores and migrations asked for since the app started: what a sync read before the last one is old. */
 export const changesSoFar = (): number => changes;
+/** Whether one of them is waiting for its turn right now. The user is looking at it: a long download gives way. */
+export const isChangeWaiting = (): boolean => waiting > 0;
 
-/** What remains of a restore after a sync that left out a half, or that could not read some titles. */
+/** What remains of a restore, or of joining two libraries, after a sync that left out a half, or that could not read some titles. */
 export function restoreLeft(op: PendingOp, synced: { library: boolean; history: boolean; unread: ReadonlySet<string> }): PendingOp[] {
-  if (op.kind !== 'restored') return [];
+  if (op.kind !== 'restored' && op.kind !== 'joined') return [];
   const waits = (half: 'library' | 'history') => !synced[half] && (!op.half || op.half === half);
   if (waits('history')) return [{ ...op, half: 'history' }];
   if (waits('library')) return [{ ...op, half: 'library' }];
+  if (op.kind === 'joined' || op.half === 'library') return [];
   const ids = groupIds(restoredIds(op).filter((id) => synced.unread.has(id)));
   return ids.length ? [{ ...op, ids, half: 'history' }] : [];
 }

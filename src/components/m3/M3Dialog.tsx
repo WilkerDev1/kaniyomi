@@ -50,13 +50,13 @@ export function M3Dialog({ open, onClose, title, icon: Icon, children, actions, 
         aria-labelledby={titleId}
         tabIndex={-1}
         className={cn(
-          'relative flex max-h-full w-full max-w-[400px] min-w-[280px] animate-m3-dialog flex-col overflow-hidden rounded-[28px] bg-md-surface-container-high pt-6 text-md-on-surface shadow-float outline-none',
+          'relative flex max-h-full w-full max-w-[400px] min-w-[280px] animate-m3-dialog flex-col overflow-hidden rounded-[28px] bg-md-surface-container-high pt-6 text-md-on-surface shadow-float outline-none [@media(max-height:480px)]:pt-4',
           'k-scroll [@media(max-height:480px)]:overflow-y-auto',
           className,
         )}
       >
         {Icon && <Icon size={24} className="mb-4 shrink-0 self-center text-md-secondary" />}
-        <h2 id={titleId} className={cn('shrink-0 px-6 pb-4 text-headline-small', Icon && 'text-center')}>
+        <h2 id={titleId} className={cn('shrink-0 px-6 pb-4 text-headline-small [@media(max-height:480px)]:pb-2 [@media(max-height:480px)]:text-title-large', Icon && 'text-center')}>
           {title}
         </h2>
         {children && (

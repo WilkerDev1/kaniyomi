@@ -16,6 +16,7 @@ test('each failure has its reason', () => {
     ['Kaniyomi fetch bridge returned HTTP 502', 'silent'],
     ['HTTP 403 Forbidden', 'refused'],
     ['[cooldown host=a.test until=1 reason=blocked] Pausa', 'refused'],
+    ['[cooldown host=a.test until=1 reason=challenge] Pausa', 'protected'],
     ["Cannot read properties of undefined (reading 'text')", 'other'],
   ];
   for (const [err, expected] of cases) assert.equal(titleProblem([err], false), expected, err);
@@ -34,13 +35,13 @@ test('without a connection it is the connection, unless the site did answer', ()
 });
 
 test('the text is short, in Spanish and without addresses or codes', () => {
-  for (const problem of ['gone', 'offline', 'silent', 'failing', 'refused', 'other'] as const) {
+  for (const problem of ['gone', 'offline', 'silent', 'failing', 'refused', 'protected', 'other'] as const) {
     for (const saved of [true, false]) {
       const { title, text, migrate } = problemText(problem, { source: 'MangaDex (Español)', noun: 'capítulos', saved });
       assert.ok(title.length <= 60, title);
       assert.ok(text.length <= 140, text);
       assert.doesNotMatch(`${title} ${text}`, /https?:|HTTP|\d{3}|error/i);
-      assert.equal(migrate, problem === 'gone');
+      assert.equal(migrate, problem === 'gone' || problem === 'protected');
       assert.equal(/este dispositivo recuerda/.test(text), saved);
     }
   }

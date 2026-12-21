@@ -23,6 +23,7 @@ pub fn public_routes() -> Router<AppState> {
 pub fn protected_routes() -> Router<AppState> {
     Router::new()
         .route("/api/auth/me", get(me))
+        .route("/api/auth/logout", post(logout))
         .route("/api/auth/change-password", post(change_password))
         .route("/api/profile", patch(update_profile))
         .route("/api/admin/invite-code", get(admin_invite_code))
@@ -101,6 +102,14 @@ async fn login(State(s): State<AppState>, headers: HeaderMap, Json(input): Json<
 
 async fn me(State(s): State<AppState>, Extension(u): Extension<AuthUser>) -> ApiResult<Json<UserProfile>> {
     Ok(Json(with_db(&s, move |c| social::profile(c, &u.id, &u.id)).await?))
+}
+
+/// The token of the request stops working. `KANIYOMI_SYNC_TOKEN` is not a session, so it stays as it is.
+async fn logout(State(s): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    if let Some(digest) = auth::bearer(&headers).map(auth::sha256_hex) {
+        with_db(&s, move |c| social::delete_session(c, &digest)).await?;
+    }
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn update_profile(

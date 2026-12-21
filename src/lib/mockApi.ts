@@ -5,7 +5,10 @@
 import type {
   ApkInstallProgress,
   AppSettings,
+  BackupContents,
   BackupCreateResult,
+  BackupParts,
+  BackupRestoreSummary,
   CategoryEntry,
   ChapterOrEpisode,
   CustomExtensionRecord,
@@ -19,9 +22,11 @@ import type {
   MediaPage,
   MediaType,
   ProgressEntry,
+  RowResult,
   UpdateInfo,
   UpdateProgressEvent,
 } from '@shared/types';
+import { USUAL_PARTS, normalizeParts } from './backupParts';
 import { copyTime, joinProgress } from './joinProgress';
 import { createMockDiagnostics } from './mockDiagnostics';
 import { assertMockConfigured, getMockPreferences, mockConfigurableSource, setMockPreference } from './mockSourcePreferences';
@@ -216,11 +221,65 @@ export default class TintaRoja extends KaniyomiMangaSource {
 }
 `;
 
+/** A copy made by the preview. */
+interface PreviewCopy {
+  kaniyomiPreview: 1;
+  createdAt?: number;
+  /** To try the screen with a copy of another app. */
+  format?: BackupContents['format'];
+  sourceNames?: Record<string, string>;
+  library: LibraryEntry[];
+  progress: ProgressEntry[];
+  categories: CategoryEntry[];
+  repos: ExternalRepoConfig[];
+  bookmarks: Array<[string, string[]]>;
+  tracking: BackupRestoreSummary['tracking'];
+  settings?: unknown;
+  sourceSettings?: unknown;
+  logins?: unknown;
+}
+
+function readPreview(dataBase64: string): PreviewCopy {
+  try {
+    const data = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(dataBase64), (c) => c.charCodeAt(0)))) as PreviewCopy;
+    if (data.kaniyomiPreview !== 1) throw new Error('unknown format');
+    return { ...data, repos: data.repos ?? [], bookmarks: data.bookmarks ?? [], tracking: data.tracking ?? [] };
+  } catch {
+    throw new Error('La vista previa web solo restaura sus propias copias. Abre los .tachibk de Aniyomi o Mihon en la app.');
+  }
+}
+
+/** As `ParsedBackup::keep_only` of the core. */
+function keepOfPreview(copy: PreviewCopy, parts: BackupParts): PreviewCopy {
+  const kept = parts.library ? copy.library : [];
+  const inLibrary = new Set(kept.map((e) => e.mediaId));
+  const wanted = (id: string) => parts.outside || inLibrary.has(id);
+  return {
+    ...copy,
+    library: kept.map((e) => (parts.categories ? e : { ...e, category: 'Default' })),
+    progress: parts.progress ? copy.progress.filter((p) => wanted(p.mediaId)) : [],
+    categories: parts.categories ? copy.categories : [],
+    repos: parts.repos ? copy.repos : [],
+    bookmarks: parts.bookmarks ? copy.bookmarks.filter(([id]) => wanted(id)) : [],
+    tracking: parts.tracking ? copy.tracking.filter((t) => wanted(t.localMediaId)) : [],
+    settings: parts.settings ? copy.settings : undefined,
+    sourceSettings: parts.sourceSettings ? copy.sourceSettings : undefined,
+    logins: parts.logins ? copy.logins : undefined,
+  };
+}
+
+/** Like Rust: one that fails does not stop the others. */
+async function byRow<I, T>(rows: readonly I[], write: (row: I) => Promise<T>): Promise<Array<RowResult<T>>> {
+  const out: Array<RowResult<T>> = [];
+  for (const row of rows) out.push(await write(row).then((saved) => ({ saved }), (e: unknown) => ({ error: e instanceof Error ? e.message : String(e) })));
+  return out;
+}
+
 export function createMockApi(): KaniyomiApi {
-  const diagnostics = createMockDiagnostics('0.5.0');
+  const diagnostics = createMockDiagnostics('0.5.1');
   let settings: AppSettings = {
     preferredLangs: ['es', 'en'],
-    readerMode: 'vertical',
+    readerMode: 'single',
     readerDirection: 'rtl',
     playerAutoNext: true,
     suwayomiEnabled: false,
@@ -343,7 +402,7 @@ export function createMockApi(): KaniyomiApi {
 
   const api: KaniyomiApi = {
     async getAppInfo() {
-      return { name: 'Kaniyomi', version: '0.5.0', platform: 'web-preview', proxyBaseUrl: '', userExtensionsDir: settings.userExtensionsDir };
+      return { name: 'Kaniyomi', version: '0.5.1', platform: 'web-preview', proxyBaseUrl: '', userExtensionsDir: settings.userExtensionsDir };
     },
     async getSettings() { return settings; },
     async updateSettings(patch) { settings = { ...settings, ...patch }; return settings; },
@@ -477,6 +536,12 @@ export function createMockApi(): KaniyomiApi {
       return entry;
     },
     async removeFromLibrary(mediaId) { library.delete(mediaId); },
+    async clearLibrary() {
+      library.clear();
+      progress.clear();
+      categories.length = 0;
+    },
+    async addLibraryRows(rows) { return byRow(rows, (r) => api.addToLibrary(r.item, r.category, r.addedAt, r.lastUpdatedAt)); },
     async isInLibrary(mediaId) { return library.has(mediaId); },
     async setLibraryCategory(mediaId, category) {
       const entry = library.get(mediaId);
@@ -509,6 +574,7 @@ export function createMockApi(): KaniyomiApi {
       if (lib) lib.lastUpdatedAt = Math.max(lib.lastUpdatedAt, full.updatedAt);
       return { ...full };
     },
+    async saveProgressRows(entries) { return byRow(entries, (e) => api.saveProgress(e)); },
     async deleteHistoryEntry(mediaId, itemUrl) {
       for (const [key, p] of progress) if (p.mediaId === mediaId && (!itemUrl || p.itemUrl === itemUrl)) progress.delete(key);
     },
@@ -570,29 +636,68 @@ export function createMockApi(): KaniyomiApi {
     },
 
     // The preview's copies are JSON: real .tachibk files (gzip + protobuf) need the Rust core.
-    async createBackup({ bookmarks = {} } = {}): Promise<BackupCreateResult> {
+    async createBackup({ parts: picked = USUAL_PARTS, ...extras } = {}): Promise<BackupCreateResult> {
       await wait(400);
-      const json = JSON.stringify({ kaniyomiPreview: 1, library: [...library.values()], progress: [...progress.values()], categories, bookmarks: Object.entries(bookmarks) });
-      const bytes = new TextEncoder().encode(json);
-      const count = (type: MediaType) => [...library.values()].filter((e) => e.type === type).length;
+      const parts = normalizeParts(picked);
+      const copy = keepOfPreview(
+        {
+          kaniyomiPreview: 1,
+          createdAt: Date.now(),
+          library: [...library.values()],
+          progress: [...progress.values()],
+          categories: categories.map((c) => ({ ...c })),
+          repos: repos.map((r) => ({ ...r })),
+          bookmarks: Object.entries(extras.bookmarks ?? {}).map(([id, urls]) => [id, [...urls]]),
+          tracking: (extras.tracking ?? []) as PreviewCopy['tracking'],
+          settings: extras.settings,
+          sourceSettings: extras.sourceSettings,
+          logins: extras.logins,
+        },
+        parts,
+      );
+      const bytes = new TextEncoder().encode(JSON.stringify(copy));
+      const count = (type: MediaType) => copy.library.filter((e) => e.type === type).length;
       return {
         fileName: `kaniyomi-${Date.now()}.tachibk`,
         dataBase64: btoa(Array.from(bytes, (b) => String.fromCharCode(b)).join('')),
         mangaCount: count('manga'),
         animeCount: count('anime'),
-        categoriesCount: categories.length,
+        categoriesCount: copy.categories.length,
         bookmarksLeftOut: 0,
       };
     },
-    async restoreBackup({ dataBase64 }) {
-      await wait(600);
-      let data: { kaniyomiPreview?: number; library: LibraryEntry[]; progress: ProgressEntry[]; categories: CategoryEntry[]; bookmarks?: Array<[string, string[]]> };
-      try {
-        data = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(dataBase64), (c) => c.charCodeAt(0))));
-        if (data.kaniyomiPreview !== 1) throw new Error('unknown format');
-      } catch {
-        throw new Error('La vista previa web solo restaura sus propias copias. Abre los .tachibk de Aniyomi o Mihon en la app.');
+    async inspectBackup({ dataBase64 }) {
+      await wait(300);
+      const copy = readPreview(dataBase64);
+      const inLibrary = new Set(copy.library.map((e) => e.mediaId));
+      const read = copy.progress.filter((p) => !inLibrary.has(p.mediaId));
+      const sources = new Map<string, BackupContents['sources'][number]>();
+      for (const { sourceId, type } of [...copy.library, ...new Map(read.map((p) => [p.mediaId, p])).values()]) {
+        const entry = sources.get(sourceId) ?? { sourceId, type, name: copy.sourceNames?.[sourceId] ?? '', titles: 0 };
+        sources.set(sourceId, { ...entry, titles: entry.titles + 1 });
       }
+      return {
+        format: copy.format ?? 'kaniyomi',
+        createdAt: copy.createdAt,
+        manga: copy.library.filter((e) => e.type === 'manga').length,
+        anime: copy.library.filter((e) => e.type === 'anime').length,
+        outside: new Set(read.map((p) => p.mediaId)).size,
+        progress: copy.progress.length,
+        bookmarks: copy.bookmarks.reduce((n, [, urls]) => n + urls.length, 0),
+        tracking: copy.tracking.length,
+        categories: copy.categories.length,
+        repos: copy.repos.length,
+        settings: copy.settings !== undefined,
+        sourceSettings: Object.keys(copy.sourceSettings ?? {}).length,
+        logins: Object.keys(copy.logins ?? {}),
+        foreignSettings: copy.format !== undefined && copy.format !== 'kaniyomi',
+        damaged: 0,
+        sources: [...sources.values()],
+      };
+    },
+    async restoreBackup({ dataBase64, parts = USUAL_PARTS }) {
+      await wait(600);
+      const data = keepOfPreview(readPreview(dataBase64), normalizeParts(parts));
       const libraryWasEmpty = library.size === 0;
       for (const e of data.library) {
         const here = library.get(e.mediaId);
@@ -604,8 +709,10 @@ export function createMockApi(): KaniyomiApi {
       }
       const missing = data.categories.filter((c) => !categories.some((x) => x.type === c.type && x.name === c.name));
       missing.forEach((c) => categories.push(makeCategory(c.name, c.type, c.sortOrder)));
+      const newRepos = data.repos.filter((r) => !repos.some((x) => x.url === r.url));
+      repos.push(...newRepos);
       return {
-        format: 'kaniyomi',
+        format: data.format ?? 'kaniyomi',
         mangaCount: data.library.filter((e) => e.type === 'manga').length,
         animeCount: data.library.filter((e) => e.type === 'anime').length,
         categoriesCount: missing.length,
@@ -617,11 +724,14 @@ export function createMockApi(): KaniyomiApi {
         skippedChapters: 0,
         skipped: [],
         skippedUnlisted: 0,
-        reposCount: 0,
+        reposCount: newRepos.length,
         restoredIds: [...new Set([...data.library, ...data.progress].map((e) => e.mediaId))],
         libraryWasEmpty,
-        bookmarks: data.bookmarks ?? [],
-        tracking: [],
+        bookmarks: data.bookmarks,
+        tracking: data.tracking,
+        settings: data.settings,
+        sourceSettings: data.sourceSettings,
+        logins: data.logins,
       };
     },
 
@@ -793,20 +903,20 @@ export function createMockApi(): KaniyomiApi {
     },
     async clearHostCooldown() {},
 
-    // Built-in updater (preview): pretends a signed v0.5.0 exists so the dialog can be designed.
+    // Built-in updater (preview): pretends a signed v0.5.1 exists so the dialog can be designed.
     async checkForUpdates(): Promise<UpdateInfo> {
       await wait(700);
       const narrow = typeof window !== 'undefined' && window.matchMedia?.('(max-width: 839px)').matches;
       return {
         available: true,
-        currentVersion: '0.5.0',
-        latestVersion: '0.5.0',
-        releaseName: 'Kaniyomi v0.5.0 — Marea alta',
+        currentVersion: '0.5.1',
+        latestVersion: '0.5.1',
+        releaseName: 'Kaniyomi v0.5.1 — Marea alta',
         publishedAt: new Date(Date.now() - 2 * 86_400_000).toISOString(),
-        htmlUrl: 'https://github.com/WilkerDev1/kaniyomi/releases/tag/v0.5.0',
+        htmlUrl: 'https://github.com/WilkerDev1/kaniyomi/releases/tag/v0.5.1',
         platform: narrow ? 'android' : 'linux',
-        assetName: narrow ? 'kaniyomi-0.5.0-arm64-v8a.apk' : 'kaniyomi_0.5.0_amd64.AppImage',
-        assetUrl: 'https://github.com/WilkerDev1/kaniyomi/releases/download/v0.5.0/kaniyomi-preview.bin',
+        assetName: narrow ? 'kaniyomi-0.5.1-arm64-v8a.apk' : 'kaniyomi_0.5.1_amd64.AppImage',
+        assetUrl: 'https://github.com/WilkerDev1/kaniyomi/releases/download/v0.5.1/kaniyomi-preview.bin',
         sizeBytes: narrow ? 38_412_288 : 92_274_688,
         sha256: '9f2c4e7a1b3d5f60718293a4b5c6d7e8f9012a3b4c5d6e7f8091a2b3c4d5e6f7',
         signed: true,
@@ -855,6 +965,7 @@ export function createMockApi(): KaniyomiApi {
     setDiagnosticsConfig: diagnostics.setDiagnosticsConfig,
     exportDiagnostics: diagnostics.exportDiagnostics,
     shareDiagnostics: diagnostics.shareDiagnostics,
+    async saveFile() { throw new Error('Vista previa web: el archivo se descarga.'); },
     clearDiagnostics: diagnostics.clearDiagnostics,
   };
   return api;

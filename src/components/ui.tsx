@@ -11,6 +11,7 @@ import type { LangCode, MediaType } from '@shared/types';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { cn } from '@/lib/cn';
 import { langLabel, typeLabel } from '@/lib/format';
+import { M3Button } from './m3/M3Button';
 import crabUrl from '../../assets/kaniyomi-crab.svg';
 
 export { crabUrl };
@@ -377,6 +378,7 @@ export function ErrorState({
   message,
   onRetry,
   action,
+  plain,
   compact,
 }: {
   title?: string;
@@ -384,6 +386,8 @@ export function ErrorState({
   onRetry?: () => void;
   /** A better way out than retrying. Goes first. */
   action?: ReactNode;
+  /** The message is written for the reader, not the text of an error. */
+  plain?: boolean;
   compact?: boolean;
 }) {
   return (
@@ -398,16 +402,21 @@ export function ErrorState({
       </div>
       <div className="flex max-w-lg flex-col gap-1">
         <p className="font-display font-semibold text-bone">{title}</p>
-        <p className="break-words font-mono text-xs leading-relaxed text-muted">{message}</p>
+        <p className={cn('break-words leading-relaxed text-muted', plain ? 'text-sm' : 'font-mono text-xs')}>{message}</p>
       </div>
       {(action || onRetry) && (
         <div className="flex flex-wrap items-center justify-center gap-2">
           {action}
-          {onRetry && (
-            <Button size="sm" variant="secondary" icon={RotateCcw} onClick={onRetry}>
-              Reintentar
-            </Button>
-          )}
+          {onRetry &&
+            (plain ? (
+              <M3Button variant="outlined" icon={RotateCcw} onClick={onRetry}>
+                Reintentar
+              </M3Button>
+            ) : (
+              <Button size="sm" variant="secondary" icon={RotateCcw} onClick={onRetry}>
+                Reintentar
+              </Button>
+            ))}
         </div>
       )}
     </div>

@@ -53,6 +53,14 @@ trackers are joined and never lost without saying so, also with a full storage o
 progress rows join is in `restore-progress-vectors.json`, which `db.rs` reads as well. Also how a title whose source was not
 installed opens with its extension later (`src/lib/backupSource.ts`).
 
+```sh
+npx tsx tests/backup-choice.test.mts
+```
+
+What the user picks to save or to bring back, in both kinds of copy: each option alone, what is never saved (sessions, PIN,
+cookies) and what is saved only when asked for (logins), and reading a copy without writing anything. The format is in
+`docs/BACKUP_FORMAT.md`.
+
 ## Historial and notices of the sync (offline, ~1 s)
 
 ```sh
@@ -130,7 +138,7 @@ Two devices with their own database, a port of the sync server and the real `app
 
 ```bash
 npx tsx tests/sync-races.test.mts      # another account signs in, a title is migrated, a chapter is read
-npx tsx tests/sync-owner.test.mts      # an account signs in where the library of another one is
+npx tsx tests/sync-owner.test.mts      # an account signs in where the library, trackers and bookmarks of another one are
 npx tsx tests/sync-broken.test.mts     # rows the server does not take
 npx tsx tests/session.test.mts         # answers that are not from a Kaniyomi server
 npx tsx tests/sync-stories.test.mts    # all of it at random, with two and three devices
@@ -180,7 +188,7 @@ The same app against the real server, running on this machine: also killed halfw
 npx tsx tests/source-health.test.mts
 ```
 
-Verifies cooldown prefix parsing, host normalization, late-result protection, 30-min staleness expiry, offline guard, and `pingInterval` → `healthProbeMinutes` migration.
+Verifies cooldown prefix parsing, host normalization, late-result protection, 30-min staleness expiry, offline guard, sources protected by their site (marked at first contact, forgotten with an answer or after a day), and `pingInterval` → `healthProbeMinutes` migration.
 
 ## Desktop ext-host `HostGuard` & `Retry-After` (offline, ~1 s)
 
@@ -188,7 +196,9 @@ Verifies cooldown prefix parsing, host normalization, late-result protection, 30
 npx tsx tests/host-guard.test.mts
 ```
 
-Verifies per-host concurrency, rate limits, `Retry-After` (seconds & HTTP-date), `X-RateLimit-Retry-After`, Cloudflare/challenge detection, and loopback/LAN exemptions.
+Verifies per-host concurrency, rate limits, `Retry-After` (seconds & HTTP-date), `X-RateLimit-Retry-After`, Cloudflare/challenge detection, the single trial after a pause, the slower pace after a warning, and loopback/LAN exemptions.
+
+`host-guard-vectors.json` holds the limits, answers, pauses and paces that must be the same everywhere. This test, the ones of `src-tauri/src/host_guard.rs` and `HostGuardTest.kt` (Android plugin) read it; `LimitsTest.kt` checks that the Anime Bridge has the same `HostGuard.kt`.
 
 ## Migration search (offline, ~1 s)
 
@@ -196,7 +206,7 @@ Verifies per-host concurrency, rate limits, `Retry-After` (seconds & HTTP-date),
 npx tsx tests/migration-search.test.mts
 ```
 
-The default order of the sources, which result is suggested first and rows that never move once shown.
+The default order of the sources, that those protected by their site are asked last, which result is suggested first and rows that never move once shown.
 
 ## Mass migration queue (offline, ~1 s)
 
@@ -204,7 +214,7 @@ The default order of the sources, which result is suggested first and rows that 
 npx tsx tests/migration-batch.test.mts
 ```
 
-Checks `src/lib/migrationBatch.ts` with a fake clock: the queue waits while every source of a title is paused or the device is offline, goes on by itself, backs off when nothing answers and gives up in the end. Also which rows count as «Sin respuesta» or «Sin alternativa», what a retry asks again, when several failures mean there is no connection, and that no title of the list is taken as the destination of another without asking.
+Checks `src/lib/migrationBatch.ts` with a fake clock: the queue waits while every source of a title is paused or the device is offline, goes on by itself, does not wait for a source protected by its site, backs off when nothing answers and gives up in the end. Also which rows count as «Sin respuesta» or «Sin alternativa», what a retry asks again, when several failures mean there is no connection, and that no title of the list is taken as the destination of another without asking.
 
 ## Reader page cache, tab swipes & skip intro (offline, ~1 s)
 

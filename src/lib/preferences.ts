@@ -233,10 +233,10 @@ export const DEFAULT_PREFERENCES: Preferences = {
   libraryStartMode: 'all',
   librarySort: 'recent',
 
-  readerMode: 'vertical',
-  readerDirection: 'ltr',
+  readerMode: 'single',
+  readerDirection: 'rtl',
   readerBackground: 'black',
-  readerScale: 'fit-width',
+  readerScale: 'smart',
   keepScreenOn: true,
   fullscreenReader: true,
   showPageNumber: true,
@@ -539,7 +539,10 @@ function load(): Preferences {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     const parsed: unknown = raw ? JSON.parse(raw) : null;
-    return sanitize(isRecord(parsed) ? linkAliases(parsed, DEFAULT_PREFERENCES) : null);
+    if (!isRecord(parsed)) return sanitize(null);
+    // The defaults until 0.5.0, before the ones of now come from the core. One page at a time, only `smart` shows it whole on a wide screen.
+    if (parsed.readerMode === 'vertical' && parsed.readerDirection === 'ltr' && parsed.readerScale === 'fit-width') parsed.readerScale = 'smart';
+    return sanitize(linkAliases(parsed, DEFAULT_PREFERENCES));
   } catch {
     return { ...DEFAULT_PREFERENCES };
   }
@@ -581,6 +584,12 @@ export function setPreferences(patch: Partial<Preferences>): Preferences {
 
 /** Tied to this device: neither «Restablecer» nor a restored backup may change them. */
 const DEVICE_KEYS = ['appLockEnabled', 'appLockPin', 'lastBackupAt'] as const satisfies ReadonlyArray<keyof Preferences>;
+/** What a copy may carry: never the lock of the app. */
+export function exportPreferences(): Partial<Preferences> {
+  const out: Partial<Preferences> = { ...current };
+  for (const k of DEVICE_KEYS) delete out[k];
+  return out;
+}
 /** Text the user wrote: «Restablecer» keeps it. */
 const AUTHORED_KEYS = ['customButtons', 'mpvScripts', 'mpvConf', 'inputConf'] as const satisfies ReadonlyArray<keyof Preferences>;
 

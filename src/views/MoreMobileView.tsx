@@ -273,7 +273,7 @@ function Row({
         )}
       </span>
       <span className="flex min-w-0 flex-1 flex-col">
-        <span className="truncate text-[16px] leading-6">{label}</span>
+        <span className="text-[16px] leading-6 break-words">{label}</span>
         {description && <span className="text-[13px] leading-[18px] text-[var(--md-on-surface-variant)]">{description}</span>}
       </span>
       {badge}

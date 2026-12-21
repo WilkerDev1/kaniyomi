@@ -72,6 +72,12 @@ Any other path is rejected with a clear error.
 | File missing / outside `updates/` / no installer | rejected (error string) |
 | Desktop / iOS | `Err("Android only")` |
 
+## Saving files
+
+Android's WebView ignores downloads without an error. `save_file` (`SaveFileRequest`) opens the system
+picker, copies the file at `path` to the place the user chose and answers `{ saved }`: `false` when they
+closed the picker. Only from Rust; the page uses `saveFile` in `src/lib/saveFile.ts`.
+
 ## Native video player
 
 `KaniyomiPlayerActivity` plays HLS and progressive files with Media3 ExoPlayer, custom request

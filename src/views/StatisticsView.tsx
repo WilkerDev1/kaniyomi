@@ -1,17 +1,15 @@
 import { useMemo, type ReactNode } from 'react';
 import { BookOpen, CheckCheck, Clock, Download, LibraryBig, Play, type LucideIcon } from 'lucide-react';
-import type { DownloadTask, LibraryEntry, MediaType, ProgressEntry } from '@shared/types';
+import type { DownloadTask, LibraryEntry, MediaType } from '@shared/types';
 import { useApp } from '@/context/AppContext';
 import { api } from '@/lib/api';
-import { HISTORY_LIMIT, recentHistory } from '@/lib/history';
+import { readingTotals, type ReadingTotals } from '@/lib/history';
 import { useAsync } from '@/lib/hooks';
 import { formatCount } from '@/lib/format';
 import { formatBytes } from './DownloadsView';
 import { M3Error, M3Loading, M3MediaTabs, M3Screen, M3TopAppBar, useMediaTab, type SubScreenProps } from './HistoryView';
 import { useSourceLabel } from './migration/common';
 
-/** Rough average used to turn pages read into reading time. */
-const SECONDS_PER_PAGE = 12;
 const TOP_SOURCES = 5;
 
 function formatDuration(seconds: number): string {
@@ -25,14 +23,7 @@ function formatDuration(seconds: number): string {
   return `${m} min`;
 }
 
-/** Seconds spent on one entry: playback position for anime, pages × average for manga. */
-function secondsSpent(h: ProgressEntry): number {
-  if (h.type === 'anime') return Math.max(0, h.completed && h.total > 0 ? h.total : h.position);
-  const pages = h.completed && h.total > 0 ? h.total : h.position + 1;
-  return Math.max(0, pages) * SECONDS_PER_PAGE;
-}
-
-function computeStats(type: MediaType, library: LibraryEntry[], progress: ProgressEntry[], downloads: DownloadTask[] | null) {
+function computeStats(type: MediaType, library: LibraryEntry[], totals: ReadingTotals, downloads: DownloadTask[] | null) {
   const entries = library.filter((e) => e.type === type);
   const completed = entries.filter((e) => e.status === 'COMPLETED').length;
   const ongoing = entries.filter((e) => e.status === 'ONGOING').length;
@@ -44,10 +35,7 @@ function computeStats(type: MediaType, library: LibraryEntry[], progress: Progre
     completed,
     ongoing,
     other: entries.length - completed - ongoing,
-    started: new Set(progress.map((h) => h.mediaId)).size,
-    itemsDone: progress.filter((h) => h.completed).length,
-    itemsInProgress: progress.filter((h) => !h.completed).length,
-    seconds: progress.reduce((sum, h) => sum + secondsSpent(h), 0),
+    ...totals,
     sources: [...bySource].sort((a, b) => b[1] - a[1]),
     downloaded: saved?.length ?? null,
     downloadedBytes: saved?.reduce((sum, t) => sum + t.bytesDownloaded, 0) ?? null,
@@ -60,18 +48,18 @@ export function StatisticsView({ active = true, onBack }: SubScreenProps) {
   const [tab, setTab] = useMediaTab();
   const data = useAsync(
     async () => {
-      const [library, history, downloads] = await Promise.all([
+      const [library, totals, downloads] = await Promise.all([
         api().getLibrary(),
-        recentHistory(),
+        readingTotals(),
         // Downloads are a secondary figure: shown as «—» when they can't be read.
         (async () => api().listDownloads())().catch(() => null),
       ]);
-      return { library, history, downloads };
+      return { library, totals, downloads };
     },
     [dataVersion],
     active,
   );
-  const stats = useMemo(() => data.data && computeStats(tab, data.data.library, data.data.history[tab], data.data.downloads), [data.data, tab]);
+  const stats = useMemo(() => data.data && computeStats(tab, data.data.library, data.data.totals[tab], data.data.downloads), [data.data, tab]);
   const manga = tab === 'manga';
 
   return (
@@ -140,12 +128,6 @@ export function StatisticsView({ active = true, onBack }: SubScreenProps) {
               </ul>
             )}
           </Section>
-
-          {data.data && data.data.history[tab].length >= HISTORY_LIMIT && (
-            <p className="px-2 text-[12px] leading-4 text-[var(--md-on-surface-variant)]">
-              El tiempo y los {manga ? 'capítulos' : 'episodios'} se calculan con las últimas {HISTORY_LIMIT} entradas del historial de {tab}.
-            </p>
-          )}
         </div>
       )}
     </M3Screen>

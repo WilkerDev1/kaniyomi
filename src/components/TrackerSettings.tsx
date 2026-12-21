@@ -6,6 +6,7 @@ import { useApp } from '@/context/AppContext';
 import { api } from '@/lib/api';
 import { cn } from '@/lib/cn';
 import { formatCount } from '@/lib/format';
+import { loginsMustWait } from '@/lib/syncOwner';
 import {
   ANILIST_PIN_REDIRECT,
   PROVIDER_LABEL,
@@ -215,6 +216,7 @@ function ConnectDialog({ provider, onClose }: { provider: TrackerProviderId; onC
   const [answer, setAnswer] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [mustWait] = useState(loginsMustWait); // said before creating anything on their site
   const errorId = useId();
   const errorRef = useRef<HTMLParagraphElement>(null);
   useEffect(() => {
@@ -225,7 +227,9 @@ function ConnectDialog({ provider, onClose }: { provider: TrackerProviderId; onC
   const ready = Boolean(answer.trim()) && (!mal || Boolean(t.malPkceVerifier));
 
   const authorize = () => {
-    setError(null);
+    const wait = loginsMustWait();
+    setError(wait);
+    if (wait) return;
     try {
       const url = mal ? startMalAuth() : anilistTokenUrl(clientId);
       if (url) openUrl(url);
@@ -235,8 +239,10 @@ function ConnectDialog({ provider, onClose }: { provider: TrackerProviderId; onC
   };
   const connect = async () => {
     if (!ready || busy) return;
+    const wait = loginsMustWait();
+    setError(wait);
+    if (wait) return;
     setBusy(true);
-    setError(null);
     try {
       const viewer = await (mal ? finishMalAuth(answer) : connectAniList(answer));
       onClose();
@@ -247,6 +253,12 @@ function ConnectDialog({ provider, onClose }: { provider: TrackerProviderId; onC
     }
   };
 
+  if (mustWait)
+    return (
+      <Dialog title={`Conectar ${name}`} onClose={onClose} actions={<TextButton onClick={onClose}>Entendido</TextButton>}>
+        <p>{mustWait}</p>
+      </Dialog>
+    );
   return (
     <Dialog
       title={`Conectar ${name}`}

@@ -1,9 +1,10 @@
 /** What the user reads when a sync cannot reach the server, or when extensions are missing. */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import Module from 'node:module';
 import { classifyError as codeOf } from '../src/lib/diagnostics.ts';
-import { DEFAULT_SYNC_SERVER_URL, noAnswer } from '../src/lib/socialClient.ts';
+import { DEFAULT_SYNC_SERVER_URL, LAN_SYNC_SERVER_URL, PLAIN_HTTP_NAMES, noAnswer, plainHttpBlocked } from '../src/lib/socialClient.ts';
 import { classifyError } from '../src/lib/sourceHealth.ts';
 import { reconcileSyncState, type MissingExtensionIntervention } from '../src/lib/syncResolver.ts';
 
@@ -29,6 +30,14 @@ test('nobody answers: the network, a slow server and an address are told apart, 
   // Whoever chose the address is told to look at it; without a network there is no reason to.
   assert.match(noAnswer('http://10.0.2.2:18787', false, false), /^No se pudo conectar con 10\.0\.2\.2:18787\. Revisa que la dirección/);
   assert.equal(noAnswer('http://10.0.2.2:18787', false, true), said['network.offline']);
+});
+
+test('the plain addresses the Android app allows are those of its network rules', () => {
+  const xml = readFileSync(new URL('../src-tauri/android-plugin/android/src/main/res/xml/kaniyomi_network_security.xml', import.meta.url), 'utf8');
+  assert.deepEqual([...xml.matchAll(/<domain [^>]*>([^<]+)</g)].map((m) => m[1]), PLAIN_HTTP_NAMES);
+  for (const url of [LAN_SYNC_SERVER_URL, 'http://casa.local:8787', 'https://192.168.1.5', DEFAULT_SYNC_SERVER_URL]) assert.equal(plainHttpBlocked(url, true), false, url);
+  for (const url of ['http://192.168.1.5:8787', 'http://example.com', 'http://notlocal']) assert.equal(plainHttpBlocked(url, true), true, url);
+  assert.equal(plainHttpBlocked('http://192.168.1.5:8787', false), false, 'a computer allows it');
 });
 
 /** The notice for `names` sources of a backup; an empty name is one that the backup did not give. */

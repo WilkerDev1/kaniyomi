@@ -8,6 +8,7 @@
 pub mod android;
 pub mod aniyomi;
 pub mod backup;
+pub mod backup_contents;
 pub mod db;
 pub mod diagnostics;
 pub mod downloads;
@@ -1157,6 +1158,44 @@ async fn remove_from_library(state: tauri::State<'_, AppState>, media_id: String
 }
 
 #[tauri::command]
+async fn clear_library(state: tauri::State<'_, AppState>) -> CmdResult<()> {
+    state.db.clear_library()
+}
+
+/// One row of a batch: what was saved, or why it was not. One that fails does not stop the others.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RowResult<T> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    saved: Option<T>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+impl<T> From<CmdResult<T>> for RowResult<T> {
+    fn from(result: CmdResult<T>) -> Self {
+        match result {
+            Ok(saved) => Self { saved: Some(saved), error: None },
+            Err(error) => Self { saved: None, error: Some(error) },
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LibraryRowInput {
+    item: Value,
+    category: Option<String>,
+    added_at: Option<i64>,
+    last_updated_at: Option<i64>,
+}
+
+#[tauri::command]
+async fn add_library_rows(state: tauri::State<'_, AppState>, rows: Vec<LibraryRowInput>) -> CmdResult<Vec<RowResult<LibraryEntry>>> {
+    Ok(rows.into_iter().map(|r| state.db.add_to_library_at(&r.item, r.category.as_deref(), r.added_at, r.last_updated_at).into()).collect())
+}
+
+#[tauri::command]
 async fn is_in_library(state: tauri::State<'_, AppState>, media_id: String) -> CmdResult<bool> {
     state.db.is_in_library(&media_id)
 }
@@ -1179,6 +1218,13 @@ async fn get_progress_for_media(state: tauri::State<'_, AppState>, media_id: Str
 #[tauri::command]
 async fn save_progress(state: tauri::State<'_, AppState>, entry: SaveProgressInput) -> CmdResult<ProgressEntry> {
     state.db.save_progress(entry)
+}
+
+/// Each entry is read apart: one with something missing is only its own error.
+#[tauri::command]
+async fn save_progress_rows(state: tauri::State<'_, AppState>, entries: Vec<Value>) -> CmdResult<Vec<RowResult<ProgressEntry>>> {
+    let save = |entry: Value| state.db.save_progress(serde_json::from_value::<SaveProgressInput>(entry).map_err(|e| e.to_string())?);
+    Ok(entries.into_iter().map(|entry| save(entry).into()).collect())
 }
 
 #[tauri::command]
@@ -1288,6 +1334,16 @@ struct RestoreBackupInput {
     /// Extensions of this device that can serve the titles of a copy.
     #[serde(default)]
     installed_sources: Vec<InstalledSource>,
+    /// What the user picked.
+    parts: Option<backup::BackupParts>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InspectBackupInput {
+    data_base64: String,
+    #[serde(default)]
+    installed_sources: Vec<InstalledSource>,
 }
 
 #[derive(Deserialize)]
@@ -1300,11 +1356,17 @@ struct InstalledSource {
     source_id: String,
 }
 
-/// Bookmarks are kept by the renderer: chapters by media id.
+fn installed_by_id(sources: Vec<InstalledSource>) -> db::InstalledSources {
+    sources.into_iter().filter_map(|s| Some(((s.media_type == "anime", s.id.parse().ok()?), s.source_id))).collect()
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct CreateBackupInput {
-    bookmarks: std::collections::HashMap<String, Vec<String>>,
+    #[serde(flatten)]
+    renderer: db::RendererData,
+    /// What the user picked.
+    parts: Option<backup::BackupParts>,
 }
 
 /// Why a copy could not be restored: what the log keeps and what the user reads.
@@ -1322,17 +1384,15 @@ async fn restore_backup(app: tauri::AppHandle, input: RestoreBackupInput, trace_
         let started = Instant::now();
         let bytes = input.data_base64.len() as u64 * 3 / 4;
         tracing::info!(area = "restore", event = "run.start", stats = %json!({ "bytes": bytes }), "Restauración iniciada");
-        let installed: db::InstalledSources = input
-            .installed_sources
-            .into_iter()
-            .filter_map(|s| Some(((s.media_type == "anime", s.id.parse().ok()?), s.source_id)))
-            .collect();
+        let installed = installed_by_id(input.installed_sources);
+        let parts = input.parts.unwrap_or(backup::BackupParts::USUAL);
         let decoded = backup::decode_backup_base64(&input.data_base64)
             .map_err(|error| RestoreFailure { message: backup::user_message(&error), error });
-        let restored = decoded.and_then(|parsed| {
+        let restored = decoded.and_then(|mut parsed| {
+            parsed.keep_only(parts);
             let audit = diagnostics::restore::audit(&parsed, &installed);
             diagnostics::restore::log_audit(&parsed, &audit);
-            let restored = app.state::<AppState>().db.restore_backup_with(&parsed, &installed);
+            let restored = app.state::<AppState>().db.restore_backup_parts(&mut parsed, parts, &installed);
             let summary = restored.map_err(|error| RestoreFailure { message: error.clone(), error })?;
             Ok((summary, audit))
         });
@@ -1383,12 +1443,31 @@ async fn restore_backup(app: tauri::AppHandle, input: RestoreBackupInput, trace_
     })?
 }
 
+/// Reads a copy to say what it has. It never touches the database.
+#[tauri::command]
+#[tracing::instrument(level = "debug", skip_all, fields(area = "restore", code.function = "inspect_backup"))]
+async fn inspect_backup(input: InspectBackupInput) -> CmdResult<models::BackupContents> {
+    tokio::task::spawn_blocking(move || {
+        let parsed = backup::decode_backup_base64(&input.data_base64).map_err(|error| {
+            tracing::error!(area = "restore", event = "inspect.failed", error = %error, "No se pudo leer la copia");
+            backup::user_message(&error)
+        })?;
+        Ok(backup_contents::contents(&parsed, &installed_by_id(input.installed_sources)))
+    })
+    .await
+    .map_err(|error| {
+        tracing::error!(area = "restore", event = "inspect.failed", error = %error, "La lectura de la copia se interrumpió");
+        "No se pudo leer la copia por un error de Kaniyomi".to_owned()
+    })?
+}
+
 #[tauri::command]
 #[tracing::instrument(level = "debug", skip_all, fields(area = "backup", code.function = "create_backup"))]
 async fn create_backup(app: tauri::AppHandle, input: Option<CreateBackupInput>) -> CmdResult<BackupCreateResult> {
     tokio::task::spawn_blocking(move || {
-        let bookmarks = input.unwrap_or_default().bookmarks;
-        let (parsed, bookmarks_left_out) = app.state::<AppState>().db.export_to_parsed_backup(&bookmarks)?;
+        let CreateBackupInput { renderer, parts } = input.unwrap_or_default();
+        let parts = parts.unwrap_or(backup::BackupParts::USUAL);
+        let (parsed, bookmarks_left_out) = app.state::<AppState>().db.export_to_parsed_backup(renderer, parts)?;
         Ok(BackupCreateResult {
             file_name: format!("kaniyomi-{}.tachibk", models::now_ms()),
             data_base64: backup::encode_backup_base64(&parsed)?,
@@ -2228,6 +2307,34 @@ async fn share_diagnostics(app: tauri::AppHandle, input: diagnostics::export::Ex
     }
 }
 
+/// Android: its webview cannot save files, so the system picker asks where. False when the user closed it.
+#[tauri::command]
+async fn save_file(app: tauri::AppHandle, file_name: String, mime: String, data_base64: String) -> CmdResult<bool> {
+    use base64::Engine;
+    use kaniyomi_android_installer::{AndroidInstallerExt, SaveFileRequest};
+
+    if file_name.trim().is_empty() || file_name.contains(['/', '\\', '\0']) {
+        return Err("Invalid file name".into());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data_base64).map_err(|e| format!("Invalid file data: {e}"))?;
+    let dir = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("saving");
+    let path = dir.join("file");
+    let to = path.clone();
+    tokio::task::spawn_blocking(move || {
+        // What an app closed with the picker open left behind.
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(&to, bytes)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("Could not prepare the file: {e}"))?;
+    let request = SaveFileRequest { path: path.to_string_lossy().into_owned(), name: file_name, mime };
+    let result = app.android_installer().save_file(request).await;
+    let _ = tokio::fs::remove_file(&path).await;
+    result.map(|r| r.saved).map_err(|e| e.to_string())
+}
+
 // ============================================================================ bootstrap
 
 /// Directory containing `runtime/`, `extensions/`, `packages/`: the repo in dev, the bundled
@@ -2472,11 +2579,14 @@ pub fn run() {
             get_library,
             add_to_library,
             remove_from_library,
+            clear_library,
+            add_library_rows,
             is_in_library,
             get_history,
             get_progress_page,
             get_progress_for_media,
             save_progress,
+            save_progress_rows,
             carry_progress,
             set_library_category,
             delete_history_entry,
@@ -2491,6 +2601,7 @@ pub fn run() {
             delete_category,
             reorder_categories,
             restore_backup,
+            inspect_backup,
             create_backup,
             list_downloads,
             enqueue_download,
@@ -2529,6 +2640,7 @@ pub fn run() {
             set_diagnostics_config,
             export_diagnostics,
             share_diagnostics,
+            save_file,
             clear_diagnostics,
         ])
         .build(tauri::generate_context!())

@@ -9,7 +9,7 @@
  * From outside, `openSourceInBrowse(id, tab)` + `navigate('browse')` opens a catalogue too.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowRight, CircleHelp, Filter, Pin, RefreshCw, Search, Settings } from 'lucide-react';
+import { ArrowRight, CircleHelp, ExternalLink, Filter, Pin, RefreshCw, Search, Settings } from 'lucide-react';
 import type { ExtensionMeta, MediaItem, MediaType } from '@shared/types';
 import { useApp } from '@/context/AppContext';
 import { api, errorMessage } from '@/lib/api';
@@ -17,7 +17,8 @@ import { isTypingTarget, useAsync, useStoredState } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
 import { useSwipeTabs } from '@/lib/swipeTabs';
 import { usePreferences } from '@/lib/preferences';
-import { searchProblem } from '@/lib/sourceHealth';
+import { protectedLast } from '@/lib/migrationSearch';
+import { classifyError, cooldownExplanation, searchProblem } from '@/lib/sourceHealth';
 import { needsSettings } from '@/lib/sourceSettings';
 import { Cover } from '@/components/Cover';
 import { PosterCard, PosterGrid, PosterSkeleton } from '@/components/PosterCard';
@@ -374,6 +375,20 @@ interface ListState {
 }
 const EMPTY: ListState = { items: [], page: 0, hasNextPage: false, loading: false, error: null };
 
+const OPEN_SITE = 'Abrir sitio web';
+
+/** For the `ErrorState` of a site that asks for a check: what came back is technical, and trying again gives the same. */
+const protectedWayOut = (name: string, onSite?: () => void) => ({
+  title: 'Protegida por su web',
+  message: cooldownExplanation(name, 'challenge', true),
+  plain: true,
+  action: onSite && (
+    <M3Button variant="filled" icon={ExternalLink} onClick={onSite}>
+      {OPEN_SITE}
+    </M3Button>
+  ),
+});
+
 /** For an `ErrorState` that the source's settings can solve. */
 const settingsWayOut = (onSettings: () => void) => ({
   title: 'Revisa los ajustes de esta fuente',
@@ -462,11 +477,18 @@ function CatalogScreen({
 
   const menu = [
     ...(source.configurable ? [{ label: 'Ajustes de la fuente', onClick: onSettings }] : []),
-    ...(/^https?:/.test(source.baseUrl) ? [{ label: 'Abrir sitio web', onClick: () => void api().openExternalUrl(source.baseUrl).catch((e) => toast(errorMessage(e), 'error')) }] : []),
+    ...(/^https?:/.test(source.baseUrl) ? [{ label: OPEN_SITE, onClick: () => void api().openExternalUrl(source.baseUrl).catch((e) => toast(errorMessage(e), 'error')) }] : []),
   ];
   const paused = extensionHealth[source.id]?.status === 'cooldown';
   const nextPage = list.items.length === 0 ? 1 : list.page + 1;
-  const wayOut = source.configurable && needsSettings(list.error) ? settingsWayOut(onSettings) : undefined;
+  const problem = classifyError(list.error);
+  const site = menu.find((m) => m.label === OPEN_SITE)?.onClick;
+  const wayOut =
+    source.configurable && needsSettings(list.error)
+      ? settingsWayOut(onSettings)
+      : problem.kind === 'blocked' && (problem.reason === 'challenge' || extensionHealth[source.id]?.protectedBySite)
+        ? protectedWayOut(source.name, site)
+        : undefined;
 
   return (
     <div className="absolute inset-0 z-[7] flex flex-col overflow-x-clip bg-(--md-surface)" inert={inert}>
@@ -498,7 +520,7 @@ function CatalogScreen({
         {idle ? (
           <p className="py-16 text-center text-[14.5px] text-(--md-on-surface-variant)">Escribe un título para buscarlo en {source.name}.</p>
         ) : list.error && list.items.length === 0 ? (
-          !paused && <ErrorState {...wayOut} message={list.error} onRetry={() => void fetchPage(1)} />
+          !paused && <ErrorState message={list.error} {...wayOut} onRetry={() => void fetchPage(1)} />
         ) : list.items.length === 0 && (list.loading || list.page === 0) ? (
           <PosterGrid>
             {Array.from({ length: 18 }).map((_, i) => (
@@ -527,7 +549,7 @@ function CatalogScreen({
             <div ref={sentinelRef} className="h-px" />
             <div className="mt-6 flex justify-center">
               {list.error ? (
-                !paused && <ErrorState {...wayOut} compact message={list.error} onRetry={() => void fetchPage(list.page + 1)} />
+                !paused && <ErrorState compact message={list.error} {...wayOut} onRetry={() => void fetchPage(list.page + 1)} />
               ) : (
                 list.hasNextPage && (
                   <M3Button variant="tonal" loading={list.loading} onClick={() => void fetchPage(list.page + 1)}>
@@ -579,7 +601,7 @@ function GlobalSearchScreen({
         .sort((a, b) => a.name.localeCompare(b.name, 'es')),
     [extensions, hideNsfwSources, pinned, enabledLangs],
   );
-  const { results, retry } = useMultiSearch(sources, submitted);
+  const { results, retry, late } = useMultiSearch(sources, submitted);
   const seen = useRef(reconfigured.count);
   useEffect(() => {
     if (seen.current === reconfigured.count) return;
@@ -595,7 +617,7 @@ function GlobalSearchScreen({
   const listKey = `${submitted}\n${listed.map((e) => e.id).join(',')}`;
   const waiting = listed.some((e) => !results[e.id] || results[e.id].status === 'loading');
   const withHits = useStableRows(
-    listed.map((e) => ({ id: e.id, state: results[e.id]?.items.length ? 'hit' : !results[e.id] || results[e.id].status === 'loading' ? 'loading' : 'none' })),
+    protectedLast(listed, (e) => late.has(e.id)).map((e) => ({ id: e.id, state: results[e.id]?.items.length ? 'hit' : !results[e.id] || results[e.id].status === 'loading' ? 'loading' : 'none' })),
     listKey,
   );
   /** The search that has ended: a source asked again afterwards stays in its place. */
@@ -604,7 +626,7 @@ function GlobalSearchScreen({
   const ended = endedKey === listKey;
   const rows = [
     ...withHits.flatMap((id) => listed.find((e) => e.id === id) ?? []),
-    ...(ended && !onlyHits ? listed.filter((e) => !withHits.includes(e.id)) : []),
+    ...(ended && !onlyHits ? protectedLast(listed.filter((e) => !withHits.includes(e.id)), (e) => late.has(e.id)) : []),
   ];
   const answered = sources.filter((e) => results[e.id] && results[e.id].status !== 'loading').length;
 
@@ -664,7 +686,7 @@ function GlobalSearchScreen({
                     <PausedResult source={source} retry={retry} />
                   ) : result.status === 'error' ? (
                     <div className="flex items-center gap-2 px-4 pb-2 text-[13px] text-(--md-on-surface-variant)">
-                      <span className="line-clamp-2 min-w-0 flex-1 break-words">{needsSettings(result.error) ? result.error : searchProblem(result.kind)}</span>
+                      <span className="line-clamp-2 min-w-0 flex-1 break-words">{needsSettings(result.error) ? result.error : searchProblem(result.kind, undefined, result.kind === 'blocked' && extensionHealth[source.id]?.protectedBySite)}</span>
                       {source.configurable && needsSettings(result.error) ? (
                         <M3Button icon={Settings} label={`Abrir los ajustes de ${spokenName(source)}`} onClick={() => onSettings(source.id)}>
                           Ajustes

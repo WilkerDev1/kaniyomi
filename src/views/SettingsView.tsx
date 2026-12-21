@@ -4,7 +4,7 @@
  *
  * Screens live in `./settings/*`; see `./settings/model.tsx` to add a preference.
  */
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { CircleHelp, Search, X } from 'lucide-react';
 import type { AppSettings } from '@shared/types';
 import { useApp } from '@/context/AppContext';
@@ -20,7 +20,8 @@ import { CategoriesView } from './CategoriesView';
 import { DownloadsView } from './DownloadsView';
 import { MAIN_LIST, SCREENS, parentOf, toSection } from './settings';
 import { HELP_URL, openUrl } from './settings/about';
-import { AppBar, BarButton, Row } from './settings/kit';
+import { BackupCreateScreen, BackupRestoreScreen } from './settings/backupScreens';
+import { BarButton, Pane, Row } from './settings/kit';
 import { Entries, searchSettings, type SearchHit, type SettingsCtx, type SettingsSection } from './settings/model';
 import { playerScreens } from './settings/player';
 import { startSettingsRuntime } from './settings/runtime';
@@ -88,21 +89,6 @@ function useSettingsCtx(open: (s: SettingsSection) => void): SettingsCtx {
 }
 
 /* ───────────── panes ───────────── */
-
-/** App bar + scrolling body; the bar tints once the body scrolls under it. */
-function Pane({ title, onBack, actions, search, children }: { title: string; onBack?: () => void; actions?: ReactNode; search?: ReactNode; children: ReactNode }) {
-  const [scrolled, setScrolled] = useState(false);
-  return (
-    <div className="flex h-full min-h-0 min-w-0 flex-col bg-[var(--md-surface)] text-[var(--md-on-surface)]">
-      <AppBar title={title} onBack={onBack} actions={actions} scrolled={scrolled}>
-        {search}
-      </AppBar>
-      <div className="k-scroll min-h-0 flex-1 overflow-y-auto overscroll-contain" onScroll={(e) => setScrolled(e.currentTarget.scrollTop > 0)}>
-        <div className="mx-auto w-full max-w-[840px] pb-10">{children}</div>
-      </div>
-    </div>
-  );
-}
 
 function SearchField({ value, onChange, onClose, label }: { value: string; onChange: (v: string) => void; onClose: () => void; label: string }) {
   const ref = useRef<HTMLInputElement>(null);
@@ -263,6 +249,8 @@ export function SettingsView({ active = true, initialSection, onBack }: Settings
   const renderSection = () => {
     if (section === 'categories') return <CategoriesView active={active} onBack={sectionBack} />;
     if (section === 'download-queue') return <DownloadsView active={active} onBack={sectionBack} />;
+    if (section === 'backup-create') return <BackupCreateScreen key={section} ctx={ctx} onBack={back} />;
+    if (section === 'backup-restore') return <BackupRestoreScreen key={section} ctx={ctx} onBack={back} />;
     if (section === 'profile') {
       return (
         <Pane key={section} title="Mi perfil" onBack={sectionBack}>

@@ -17,7 +17,8 @@ import { api, errorMessage, sourceContext } from '@/lib/api';
 import { log } from '@/lib/diagnostics';
 import { useAsync, useStoredState } from '@/lib/hooks';
 import { getPreferences } from '@/lib/preferences';
-import { classifyError, hostGate, sourceHealth, type ErrorKind } from '@/lib/sourceHealth';
+import { PROTECTED_TEXT, classifyError, hostGate, sourceHealth, type ErrorKind } from '@/lib/sourceHealth';
+import { protectedLast } from '@/lib/migrationSearch';
 import { startMigration, subjectFromEntry } from '@/lib/migration';
 import { cn } from '@/lib/cn';
 import { byTitle, reuseEntries, searchLibrary } from '@/lib/libraryQuery';
@@ -43,10 +44,12 @@ export interface SourceResult {
 
 const SEARCH_TIMEOUT = 30_000;
 const NO_RESULTS: Record<string, SourceResult> = {};
+const NONE: ReadonlySet<string> = new Set();
 
 /**
  * Searches `query` on all `sources` and reports each one as it answers. As many hosts at once as
- * Ajustes → Explorar says, one search at a time in each, and none in those that are in cooldown.
+ * Ajustes → Explorar says, one search at a time in each, and none in those that are in cooldown. Those
+ * protected by their site go last.
  */
 export function useMultiSearch(
   sources: ExtensionMeta[],
@@ -55,12 +58,15 @@ export function useMultiSearch(
   results: Record<string, SourceResult>;
   /** Asks one source again. After «Reintentar ahora» it goes through the pause. */
   retry: (sourceId: string, throughPause?: boolean) => Promise<void>;
+  /** Sources asked last in this search: nobody has to wait for them. */
+  late: ReadonlySet<string>;
 } {
   const ids = sources.map((s) => s.id).join('\n');
   const key = `${query}\n${ids}`;
-  const [state, setState] = useState<{ key: string; results: Record<string, SourceResult> }>({ key, results: {} });
+  const [state, setState] = useState<{ key: string; results: Record<string, SourceResult>; late: ReadonlySet<string> }>({ key, results: {}, late: NONE });
   // The answers to another search are not answers to this one, not even until its effect runs.
   const results = state.key === key ? state.results : NO_RESULTS;
+  const late = state.key === key ? state.late : NONE;
   const runId = useRef(0);
   const setOne = (id: string, result: SourceResult) => setState((s) => ({ ...s, results: { ...s.results, [id]: result } }));
 
@@ -93,13 +99,15 @@ export function useMultiSearch(
   useEffect(() => {
     const run = ++runId.current;
     const all = query && ids ? ids.split('\n') : [];
-    setState({ key, results: Object.fromEntries(all.map((id) => [id, { status: 'loading', items: [] }])) });
+    // As known now: one that turns out to be protected during the search does not change its place.
+    const last = new Set(all.filter(sourceHealth.isProtected));
+    setState({ key, results: Object.fromEntries(all.map((id) => [id, { status: 'loading', items: [] }])), late: last });
     const byHost = new Map<string, string[]>();
     for (const id of all) {
       const host = sourceHealth.hostOfSource(id);
       byHost.set(host, [...(byHost.get(host) ?? []), id]);
     }
-    const queue = [...byHost.values()];
+    const queue = protectedLast([...byHost.values()], (group) => group.every((id) => last.has(id)));
     const worker = async () => {
       for (let group = queue.shift(); group && run === runId.current; group = queue.shift()) for (const id of group) await searchOne(id, run);
     };
@@ -114,16 +122,17 @@ export function useMultiSearch(
     setOne(id, { status: 'loading', items: [] });
     return searchOne(id, runId.current, throughPause);
   };
-  return { results, retry };
+  return { results, retry, late };
 }
 
 /** Row of a source that was not searched because it is in cooldown. */
 export function PausedResult({ source, retry }: { source: ExtensionMeta; retry: ReturnType<typeof useMultiSearch>['retry'] }) {
   const { extensionHealth } = useApp();
-  const paused = extensionHealth[source.id]?.status === 'cooldown';
+  const health = extensionHealth[source.id];
+  const paused = health?.status === 'cooldown';
   return (
     <div className="flex items-center gap-2 px-4 pb-2 text-[13px] text-(--md-on-surface-variant)">
-      <span className="min-w-0 flex-1">{paused ? 'En pausa: no se ha buscado aquí para proteger la fuente.' : 'La pausa ha terminado.'}</span>
+      <span className="min-w-0 flex-1">{health?.protectedBySite ? PROTECTED_TEXT : paused ? 'En pausa: no se ha buscado aquí para proteger la fuente.' : 'La pausa ha terminado.'}</span>
       {paused ? (
         <RetryPausedButton source={source} variant="text" onRetry={() => retry(source.id, true)} />
       ) : (

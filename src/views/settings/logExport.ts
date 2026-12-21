@@ -8,7 +8,7 @@ import { log, redactUrl } from '@/lib/diagnostics';
 import { getPreferences } from '@/lib/preferences';
 import { getServerUrl, getSession } from '@/lib/socialClient';
 import { sourceHealth } from '@/lib/sourceHealth';
-import { downloadBlob } from './backups';
+import { asksWhereToSave, saveFile } from '@/lib/saveFile';
 
 /** What the file holds, said before it is exported. */
 export const EXPORT_CONTENTS = 'Incluye títulos, fuentes y direcciones de servidores, sin contraseñas';
@@ -121,17 +121,17 @@ async function exportInput(known: { extensions?: readonly ExtensionMeta[]; setti
 }
 
 /**
- * Android opens the share sheet, because its webview cannot save files; elsewhere it is a download.
+ * Android opens the share sheet, as it is mostly sent to someone; elsewhere it is a download.
  * What `known` leaves out is asked to the core. Returns the message for the user, if any.
  */
 export async function exportLogs(known: { extensions?: readonly ExtensionMeta[]; settings?: AppSettings | null } = {}): Promise<string | null> {
   await answerOr(() => log.flush(true), undefined);
   const input = await exportInput(known);
   const name = logsFileName();
-  if (hasDesktopBridge() && /android/i.test(navigator.userAgent)) {
+  if (asksWhereToSave()) {
     await rawApi().shareDiagnostics(input, name);
     return null;
   }
-  downloadBlob(new Blob([await rawApi().exportDiagnostics(input)], { type: 'application/json' }), name);
+  await saveFile(new Blob([await rawApi().exportDiagnostics(input)], { type: 'application/json' }), name);
   return `Registros exportados a Descargas · ${name}`;
 }

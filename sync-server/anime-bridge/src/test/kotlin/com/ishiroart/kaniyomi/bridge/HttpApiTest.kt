@@ -142,7 +142,7 @@ class HttpApiTest {
     @Test
     fun `an APK is installed, used, kept across restarts and uninstalled`() {
         val health = ok("GET", "/api/health")
-        assertEquals("""{"ok":true,"service":"kaniyomi-anime-bridge","version":"0.1.0","sourceCount":0}""", "$health")
+        assertEquals("""{"ok":true,"service":"kaniyomi-anime-bridge","version":"0.2.0","sourceCount":0}""", "$health")
         assertEquals("[]", "${ok("GET", "/api/extensions")}")
 
         val (status, installed) = install(TestApk.build())

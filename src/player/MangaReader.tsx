@@ -518,13 +518,14 @@ export default function MangaReader({ session }: { session: PlaybackSession }) {
           step(false);
           break;
         case 'ArrowDown':
-          if (mode === 'vertical' && stage) {
+          // One page at a time, a long one or a zoomed one scrolls too.
+          if (stage) {
             e.preventDefault();
             stage.scrollBy({ top: 140 });
           }
           break;
         case 'ArrowUp':
-          if (mode === 'vertical' && stage) {
+          if (stage) {
             e.preventDefault();
             stage.scrollBy({ top: -140 });
           }
@@ -884,8 +885,8 @@ function ChapterList({ items, current, onPick }: { items: PlaybackSession['items
 }
 
 const MODE_OPTIONS: Array<{ value: ReaderModePref; label: string }> = [
-  { value: 'vertical', label: 'Tira larga' },
   { value: 'single', label: 'Página única' },
+  { value: 'vertical', label: 'Tira larga' },
   { value: 'double', label: 'Doble página' },
 ];
 const DIR_OPTIONS: Array<{ value: ReaderDirectionPref; label: string }> = [

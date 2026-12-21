@@ -1,8 +1,9 @@
 /** Editor shared by «Botones personalizados» and «Editor de scripts». */
 import { useState } from 'react';
 import { Download, Pencil, Plus, Trash2 } from 'lucide-react';
+import { withReason } from '@/lib/plainErrors';
 import { customButtonsLua } from '@/lib/preferences';
-import { downloadText } from './backups';
+import { saveText } from '@/lib/saveFile';
 import { CORE_SUPPORT } from './coreSupport';
 import { BarButton, ConfirmDialog, Dialog, InfoRow, SwitchTrack, TextButton, fieldCls } from './kit';
 import type { SettingsCtx } from './model';
@@ -44,6 +45,11 @@ const fileNameOf = (name: string) => `${name.trim().replace(/\.lua$/i, '').repla
 export function LuaList({ ctx, kind }: { ctx: SettingsCtx; kind: 'buttons' | 'scripts' }) {
   const { prefs, set } = ctx;
   const t = COPY[kind];
+  const exportLua = (code: string, name: string) => 
+    void saveText(code, name, 'text/x-lua').then(
+      (saved) => saved && ctx.app.toast(`Archivo guardado · ${name}`, 'success'),
+      (e) => ctx.app.toast(withReason('No se pudo guardar el archivo', e), 'error'),
+    );
   const list: Entry[] =
     kind === 'buttons'
       ? prefs.customButtons.map((b) => ({ id: b.id, name: b.name, code: b.luaCode, enabled: b.enabled }))
@@ -66,7 +72,7 @@ export function LuaList({ ctx, kind }: { ctx: SettingsCtx; kind: 'buttons' | 'sc
             <span className="truncate text-[16px] leading-6 text-[var(--md-on-surface)]">{e.name}</span>
             <span className="truncate font-mono text-[12px] text-[var(--md-on-surface-variant)]">{e.code.trim().split('\n')[0] || '(vacío)'}</span>
           </div>
-          {kind === 'scripts' && <BarButton icon={Download} size={20} label={`Exportar ${e.name}`} onClick={() => downloadText(e.code, e.name, 'text/x-lua')} />}
+          {kind === 'scripts' && <BarButton icon={Download} size={20} label={`Exportar ${e.name}`} onClick={() => exportLua(e.code, e.name)} />}
           <BarButton icon={Pencil} size={20} label={`Editar ${e.name}`} onClick={() => setEditing(e)} />
           <BarButton icon={Trash2} size={20} label={`Eliminar ${e.name}`} onClick={() => setRemoving(e)} />
           <button
@@ -83,7 +89,7 @@ export function LuaList({ ctx, kind }: { ctx: SettingsCtx; kind: 'buttons' | 'sc
       ))}
       <div className="flex flex-wrap justify-end gap-2 pt-2">
         {lua && (
-          <TextButton onClick={() => downloadText(lua, 'kaniyomi-buttons.lua', 'text/x-lua')}>
+          <TextButton onClick={() => exportLua(lua, 'kaniyomi-buttons.lua')}>
             <Download size={18} /> Exportar .lua
           </TextButton>
         )}

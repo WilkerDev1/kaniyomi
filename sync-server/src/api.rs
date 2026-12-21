@@ -180,6 +180,7 @@ async fn root() -> Json<serde_json::Value> {
             "register": "POST /api/auth/register",
             "login": "POST /api/auth/login",
             "me": "GET /api/auth/me",
+            "logout": "POST /api/auth/logout",
             "profile": "PATCH /api/profile",
             "adminInviteCode": "GET /api/admin/invite-code",
             "friends": "GET /api/friends | POST /api/friends/request | POST /api/friends/{id}/accept | DELETE /api/friends/{id}",

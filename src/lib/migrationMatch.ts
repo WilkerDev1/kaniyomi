@@ -153,7 +153,7 @@ function trailingNumber(normalized: string): string | null {
  * (Season 2)» → `season 2`; «Attack on Titan Final Season» → `season 99`; «Kaguya-sama III» → `season 3`;
  * «Rurouni Kenshin (第2期)» → `season 2`; «One Piece 2» → `season 2`; «One Piece [Oneshot]» → `oneshot`;
  * «… Movie» / «OVA» / «Special» → `movie` / `ova` / `special`. Editions too: «(Official Colored)» / «Full
- * Color» → `colored`, «Fan comic» / «Doujinshi» → `fan`, «Remake», «Novel». A season 1 mark is the same as none.
+ * Color» → `colored`, «Fan comic» / «Doujinshi» → `fan`, «(Pre-Serialization)» / «Pilot» → `pilot`, «Anthology», «Remake», «Novel». A season 1 mark is the same as none.
  * A year too, in brackets or not: «Hunter x Hunter (2011)» → `year 2011`.
  */
 export function titleMarkers(title: string): string[] {
@@ -186,6 +186,8 @@ export function titleMarkers(title: string): string[] {
   if (/\b(?:(?:official|digital|digitally|fully)\s+)?colou?red\b|\bfull\s+colou?r\b|\bcolou?r\s+edition\b|\bcoloreado\b|\ba\s+(?:todo\s+)?color\b|フルカラー/.test(t)) out.add('colored');
   if (/\bfan\s*(?:comic|made|manga)\b|\bfancomic\b|\bdoujin(?:shi)?\b|同人/.test(t)) out.add('fan');
   if (/\bremake\b/.test(t)) out.add('remake');
+  if (/\bpre ?serialization\b|\bpilot(?:o|\s+chapter)?\b|\bprototype\b/.test(t)) out.add('pilot');
+  if (/\bantholog(?:y|ies)\b|\bantologia\b|アンソロジー/.test(t)) out.add('anthology');
   for (const w of ['movie', 'pelicula', 'film', 'ova', 'ona', 'special', 'especial', 'recap', 'spin off', 'spinoff', 'gaiden', 'novel', 'novela']) {
     if (new RegExp(`\\b${w}\\b`).test(t)) out.add(w === 'pelicula' || w === 'film' ? 'movie' : w === 'especial' ? 'special' : w === 'spinoff' ? 'spin off' : w === 'novela' ? 'novel' : w);
   }
@@ -202,6 +204,9 @@ const DIFFERENT_INSTALMENT = 0.75;
 const ROMANIZED = 0.95;
 /** Alike but not the same: a word or a letter more is often another work, so it never gets past this without asking. */
 const ALIKE = 0.8;
+
+/** Whether both read the same, bracketed notes included: with `titleSimilarity` 1 they may still differ in them. */
+export const sameText = (a: string, b: string): boolean => basic(a) === basic(b);
 
 /** «!», «!!» at the end tell seasons apart («K-On!» / «K-On!!»), when both titles have them. */
 const endMarks = (title: string) => /[!?！？]+$/.exec(stripBrackets(title).trim())?.[0].normalize('NFKC') ?? '';

@@ -6,33 +6,42 @@
  * right now, so the detail screen, the reader and other windows can never overwrite each other.
  */
 import { useSyncExternalStore } from 'react';
-import { writeLargest, writeStored } from './storage';
+import { asideOf, createKeeper, parseAside, type Kept } from './keeper';
+import { writeLargest, writeRaw } from './storage';
 
 export type Bookmarks = Readonly<Record<string, readonly string[]>>;
 
 const KEY = 'kaniyomi:bookmarks.v1';
+/** Beside the titles, whose they are and those put aside of other accounts (`keeper.ts`). It is not a list, so it is never taken for a title. */
+const ASIDE = '#accounts';
 const listeners = new Set<() => void>();
+const changed = () => listeners.forEach((l) => l());
 
 /** Last parsed value; its identity only changes when the stored text does. */
 let raw: string | null = null;
 let parsed: Bookmarks = {};
 
-/** What is stored, keeping only titles with a list of URLs and, in it, only the strings. */
-export function parseBookmarks(text: string | null): Bookmarks {
+function parse(text: string | null): unknown {
   try {
-    const value: unknown = JSON.parse(text ?? '{}');
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
-    const out: Record<string, readonly string[]> = {};
-    for (const [mediaId, urls] of Object.entries(value)) {
-      if (!Array.isArray(urls)) continue;
-      const valid = [...new Set(urls.filter((u): u is string => typeof u === 'string' && u.length > 0))];
-      if (valid.length) out[mediaId] = valid;
-    }
-    return out;
+    return JSON.parse(text ?? '{}');
   } catch {
     return {};
   }
 }
+
+function clean(value: unknown): Bookmarks {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const out: Record<string, readonly string[]> = {};
+  for (const [mediaId, urls] of Object.entries(value)) {
+    if (!Array.isArray(urls)) continue;
+    const valid = [...new Set(urls.filter((u): u is string => typeof u === 'string' && u.length > 0))];
+    if (valid.length) out[mediaId] = valid;
+  }
+  return out;
+}
+
+/** What is stored, keeping only titles with a list of URLs and, in it, only the strings. */
+export const parseBookmarks = (text: string | null): Bookmarks => clean(parse(text));
 
 export function getBookmarks(): Bookmarks {
   try {
@@ -47,6 +56,34 @@ export function getBookmarks(): Bookmarks {
   return parsed;
 }
 
+function aside(): Omit<Kept<Bookmarks>, 'mine'> {
+  let stored: string | null = null;
+  try {
+    stored = localStorage.getItem(KEY);
+  } catch {
+    /* storage blocked: nothing will be written either */
+  }
+  return parseAside((parse(stored) as Record<string, unknown> | null)?.[ASIDE], clean);
+}
+/** The text to store: the bookmarks in use and what is put aside. */
+function textOf(mine: Bookmarks, rest = aside()): string {
+  const accounts = asideOf(rest);
+  return JSON.stringify(Object.keys(accounts).length ? { ...mine, [ASIDE]: accounts } : mine);
+}
+/** Returns whether they were stored; if not, everything is as it was. */
+function save(mine: Bookmarks, rest?: Omit<Kept<Bookmarks>, 'mine'>): boolean {
+  if (!writeRaw(KEY, textOf(mine, rest))) return false;
+  changed();
+  return true;
+}
+
+export const bookmarkKeeper = createKeeper<Bookmarks>({
+  read: () => ({ mine: getBookmarks(), ...aside() }),
+  write: ({ mine, ...rest }) => save(mine, rest),
+  empty: {},
+  join: (mine, theirs) => ({ ...theirs, ...Object.fromEntries(Object.entries(mine).map(([id, urls]) => [id, [...new Set([...urls, ...(theirs[id] ?? [])])]])) }),
+});
+
 export function isChapterBookmarked(mediaId: string, chapterUrl: string): boolean {
   return getBookmarks()[mediaId]?.includes(chapterUrl) ?? false;
 }
@@ -55,9 +92,7 @@ export function isChapterBookmarked(mediaId: string, chapterUrl: string): boolea
 export function toggleChapterBookmark(mediaId: string, chapterUrl: string): boolean {
   const { [mediaId]: mine = [], ...others } = getBookmarks();
   const next = mine.includes(chapterUrl) ? mine.filter((u) => u !== chapterUrl) : [...mine, chapterUrl];
-  if (!writeStored(KEY, next.length ? { ...others, [mediaId]: next } : others)) return false;
-  listeners.forEach((l) => l());
-  return true;
+  return save(next.length ? { ...others, [mediaId]: next } : others);
 }
 
 /**
@@ -70,9 +105,7 @@ export function copyChapterBookmarks(fromMediaId: string, toMediaId: string, url
   const copied = (all[fromMediaId] ?? []).filter((url) => urlMap.has(url));
   if (!copied.length) return [];
   const next = [...new Set([...(all[toMediaId] ?? []), ...copied.map((url) => urlMap.get(url)!)])];
-  if (!writeStored(KEY, { ...all, [toMediaId]: next })) return [];
-  listeners.forEach((l) => l());
-  return copied;
+  return save({ ...all, [toMediaId]: next }) ? copied : [];
 }
 
 /** Removes some bookmarks of a title (all of them when `urls` is omitted). */
@@ -80,8 +113,7 @@ export function removeChapterBookmarks(mediaId: string, urls?: readonly string[]
   const { [mediaId]: mine = [], ...others } = getBookmarks();
   if (!mine.length) return;
   const left = urls ? mine.filter((u) => !urls.includes(u)) : [];
-  if (!writeStored(KEY, left.length ? { ...others, [mediaId]: left } : others)) return;
-  listeners.forEach((l) => l());
+  save(left.length ? { ...others, [mediaId]: left } : others);
 }
 
 /**
@@ -103,6 +135,7 @@ export function importBookmarks(copy: ReadonlyArray<readonly [mediaId: string, u
       else fresh.push([mediaId, url]);
     }
   }
+  const rest = aside();
   const stored = writeLargest(KEY, fresh.length, (n) => {
     const next = new Map([...here].map(([id, urls]) => [id, [...urls]]));
     for (const [id, url] of fresh.slice(0, n)) {
@@ -110,9 +143,9 @@ export function importBookmarks(copy: ReadonlyArray<readonly [mediaId: string, u
       if (mine) mine.push(url);
       else next.set(id, [url]);
     }
-    return JSON.stringify(Object.fromEntries(next));
+    return textOf(Object.fromEntries(next), rest);
   });
-  if (stored) listeners.forEach((l) => l());
+  if (stored) changed();
   return { kept: already + stored, leftOut: fresh.length - stored, titlesLeftOut: [...new Set(fresh.slice(stored).map(([id]) => id))] };
 }
 

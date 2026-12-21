@@ -104,7 +104,7 @@ services:
   # kaniyomi-sync is the only service in its network, and asks for a Kaniyomi session.
   kaniyomi-anime-bridge:
     build: ./anime-bridge
-    image: kaniyomi-anime-bridge:0.1.0
+    image: kaniyomi-anime-bridge:0.2.0
     container_name: kaniyomi-anime-bridge
     restart: unless-stopped
     environment:

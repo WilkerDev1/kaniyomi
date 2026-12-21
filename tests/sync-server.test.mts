@@ -211,6 +211,41 @@ test('migrated without a session and signed in later, with another account on th
   assert.deepEqual(await rowsOf(s, other), { library: 'a', progress: 0, migrations: 0, gone: '' });
 });
 
+test('two libraries joined: the friends of the account that gets both see nothing of it, only what is read later', server, async () => {
+  const { settleLibrary } = await import('../src/views/settings/sync.tsx');
+  const s = await new Server().start();
+  const { one } = await pair(s, 'ana');
+  await add(one, 'b');
+  await read(one, 'b', 1, 3);
+  await sync(one);
+  Social.logout();
+  const { token } = await Social.register({ username: 'luis', password: PASSWORD, displayName: 'luis', inviteCode: 'invitación' }, s.url);
+  one.use();
+  assert.equal((await runFullSync()).asked, true);
+  assert.equal((await settleLibrary('join')).ok, true);
+  assert.deepEqual(await rowsOf(s, token), { library: 'ab', progress: 23, migrations: 0, gone: '' });
+  const news = async () => ((await s.get('/api/activity', token)) as Any[]).map((e) => `${e.kind} ${e.itemName}`);
+  assert.deepEqual(await news(), []);
+  await read(one, 'b', 4, 4);
+  await sync(one);
+  assert.deepEqual(await news(), ['completed_item Capítulo 4']);
+  await s.stop();
+});
+
+test('signing out in one device: its token stops working at once, and the other device goes on', server, async () => {
+  const s = await new Server().start();
+  const { two, token: phone } = await pair(s, 'salida');
+  const laptop = (await Social.login('salida', PASSWORD, s.url)).token;
+  const status = (token: string) => realFetch(`${s.url}/api/auth/me`, { headers: { Authorization: `Bearer ${token}` } }).then((r) => r.status);
+  assert.deepEqual([await status(phone), await status(laptop)], [200, 200]);
+  Social.logout();
+  for (let i = 0; i < 50 && (await status(laptop)) === 200; i++) await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual([await status(phone), await status(laptop)], [200, 401]);
+  await Social.login('salida', PASSWORD, s.url);
+  await sync(two);
+  await s.stop();
+});
+
 test('friends see what was read, not the migration', server, async () => {
   const s = await new Server().start();
   const { one, two, token } = await pair(s, 'ana');

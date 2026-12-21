@@ -242,6 +242,7 @@ Todas las rutas `sync`/`backup` operan **solo sobre los datos del usuario autent
 | POST | `/api/auth/register` | `{ username, displayName, password, inviteCode }` → `{ token, user }` (1.ª cuenta: admin, sin código) |
 | POST | `/api/auth/login` | `{ username, password }` → `{ token, user }` |
 | GET | `/api/auth/me` | → `UserProfile` (con `stats` reales y `currentlyActive`) |
+| POST | `/api/auth/logout` | → `{ ok }`. Deja de valer el token de la petición; los demás dispositivos siguen dentro |
 | PATCH | `/api/profile` | `{ displayName?, bio?, avatarUrl?, bannerColor?, shareActivity?, shareFavorites?, shareStats?, shareExtensions? }` → `UserProfile` |
 | POST | `/api/auth/change-password` | `{ currentPassword, newPassword }` (≥ 6) → `{ ok: true }` (403 si la actual no coincide; las sesiones siguen válidas) |
 | GET | `/api/users/:username/profile` | → `PublicProfileBundle` `{ profile, favorites, sharedExtensions, recentActivity }` (solo amigos, miembros de un grupo común, uno mismo o admin; si no, 403) |

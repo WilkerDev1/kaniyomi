@@ -34,14 +34,15 @@ import {
   mapChapterUrls,
   mapChapters,
   needsOldList,
+  sameText,
   smartQueries,
   titleSimilarity,
   type ChapterMapping,
   type Coverage,
 } from '@/lib/migrationMatch';
-import { byCoverage, compareSources, hasGoodCoverage, pickMatch } from '@/lib/migrationSearch';
+import { byCoverage, compareSources, hasGoodCoverage, pickMatch, protectedLast } from '@/lib/migrationSearch';
 
-export { CONFIDENT_MATCH, MIN_MATCH, SAME_TITLE, countChapters, findDuplicates, hasNewChapters, titleSimilarity, latestNumber, type Coverage } from '@/lib/migrationMatch';
+export { CONFIDENT_MATCH, MIN_MATCH, SAME_TITLE, countChapters, findDuplicates, hasNewChapters, sameText, titleSimilarity, latestNumber, type Coverage } from '@/lib/migrationMatch';
 
 /* ═════════════════════ Small persisted stores ═════════════════════ */
 
@@ -946,7 +947,9 @@ const CANDIDATES_PER_SOURCE = 3;
 /** Best results of one source for `subject`, best first (at most three). Stops early on a confident match. */
 async function bestInSource(subject: MigrationSubject, source: ExtensionMeta, opts: MatchOptions): Promise<Array<{ item: MediaItem; score: number }>> {
   const found = new Map<string, { item: MediaItem; score: number }>();
-  const ranked = () => [...found.values()].sort((a, b) => b.score - a.score).slice(0, CANDIDATES_PER_SOURCE);
+  // Of two that say the same, the one without notes: «Title» before «Title (Something)».
+  const notes = ({ item }: { item: MediaItem }) => Number(!sameText(subject.title, item.title));
+  const ranked = () => [...found.values()].sort((a, b) => b.score - a.score || notes(a) - notes(b)).slice(0, CANDIDATES_PER_SOURCE);
   for (const query of smartQueries(subject.title, opts.deep, opts.extra)) {
     if (opts.signal?.aborted) break;
     let items: MediaItem[] = [];
@@ -1035,6 +1038,7 @@ async function bestDoubtful(subject: MigrationSubject, candidates: readonly Cand
  *   (`GOOD_COVERAGE`) wins, and the search stops there. If none has, every source was asked and
  *   `pickMatch` chooses among the confident ones (the title written another way). A title that is not
  *   confident is only returned when no source has a confident one.
+ * - Sources protected by their site are asked last, whatever their priority.
  * - `preferMoreChapters`: every source is searched (three at a time, one request per host at a
  *   time) and the confident match with most chapters wins; ties go to the coverage, then to the better title,
  *   then to priority.
@@ -1048,7 +1052,7 @@ export async function findMatch(subject: MigrationSubject, sources: readonly Ext
   const progress = await api().getProgressForMedia(subject.mediaId);
   const confident: Ranked[] = [];
   const doubtful: Candidate[] = [];
-  const queue = sources.map((source, rank) => ({ source, rank }));
+  const queue = protectedLast(sources.map((source, rank) => ({ source, rank })), ({ source }) => sourceHealth.isProtected(source.id));
   let found: Ranked | undefined;
   const failed = new Set<string>();
   const searchOpts: MatchOptions = {

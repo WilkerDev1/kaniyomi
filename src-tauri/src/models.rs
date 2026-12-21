@@ -74,8 +74,8 @@ impl AppSettings {
     pub fn defaults(user_extensions_dir: String) -> Self {
         Self {
             preferred_langs: vec!["es".into(), "en".into()],
-            reader_mode: "vertical".into(),
-            reader_direction: "ltr".into(),
+            reader_mode: "single".into(),
+            reader_direction: "rtl".into(),
             player_auto_next: true,
             suwayomi_enabled: true,
             suwayomi_url: DEFAULT_SUWAYOMI_URL.into(),
@@ -300,11 +300,60 @@ pub struct BackupRestoreSummary {
     pub bookmarks: Vec<(String, Vec<String>)>,
     /// Links to AniList and MyAnimeList. The renderer keeps them.
     pub tracking: Vec<RestoredTracking>,
+    // Of the copies of Kaniyomi, only when they were picked: the renderer puts them in place.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_settings: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logins: Option<crate::backup::Logins>,
+}
+
+/// What a copy has, without restoring anything. `BackupContents` in shared/types.ts.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupContents {
+    pub format: String,
+    /// Only the copies of Kaniyomi say it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
+    pub manga: usize,
+    pub anime: usize,
+    /// Titles that were read and are not in the library.
+    pub outside: usize,
+    /// Chapters and episodes, also those of `outside`.
+    pub progress: usize,
+    pub bookmarks: usize,
+    pub tracking: usize,
+    pub categories: usize,
+    pub repos: usize,
+    pub settings: bool,
+    /// Sources with settings.
+    pub source_settings: usize,
+    /// `anilist`, `mal` and `sources`; never what is in them.
+    pub logins: Vec<String>,
+    /// Settings of another app: they cannot be used here.
+    pub foreign_settings: bool,
+    /// Titles that cannot be read.
+    pub damaged: usize,
+    pub sources: Vec<BackupSourceUse>,
+}
+
+/// A source that titles of a copy come from.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupSourceUse {
+    pub source_id: String,
+    #[serde(rename = "type")]
+    pub media_type: &'static str,
+    /// Empty when the copy does not say it.
+    pub name: String,
+    pub titles: usize,
 }
 
 /// A link to a tracker, with the fields of `TrackerBinding` in packages/trackers.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct RestoredTracking {
     pub local_media_id: String,
     /// `mal` or `anilist`.
