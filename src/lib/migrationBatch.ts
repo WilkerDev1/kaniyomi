@@ -1,0 +1,294 @@
+/**
+ * Pure rules of mass migration: what a row means when some source did not answer, when the queue has
+ * to wait, and what each filter shows. `tests/migration-batch.test.mts` runs them in Node.
+ *
+ * A source that fails has not said the title is missing. So a row without a match is «sin alternativa» only
+ * when every source answered; otherwise it can be tried again, and is never hidden.
+ */
+import { classifyError, isDeviceOffline, sourceHealth, type SourceHealth } from './sourceHealth';
+import { CONFIDENT_MATCH } from './migrationMatch';
+import { pickMatch } from './migrationSearch';
+import { reviewReason, type MatchResult, type MigrationSubject } from './migration';
+
+/* ═════════════════════ Sources that failed ═════════════════════ */
+
+export interface SourceFailure {
+  id: string;
+  name: string;
+  /** `paused` and `offline` end by themselves, so the queue waits for them. */
+  kind: 'paused' | 'offline' | 'network' | 'error';
+}
+
+export function failureOf(source: { id: string; name: string }, err: unknown, health: Pick<SourceHealth, 'cooldownForSource'> = sourceHealth, offline = isDeviceOffline()): SourceFailure {
+  const { kind } = classifyError(err);
+  const paused = kind === 'cooldown' || Boolean(health.cooldownForSource(source.id));
+  return { id: source.id, name: source.name, kind: paused ? 'paused' : kind === 'network' ? (offline ? 'offline' : 'network') : 'error' };
+}
+
+export const endsByItself = (f: SourceFailure): boolean => f.kind === 'paused' || f.kind === 'offline';
+
+/**
+ * Whether to look for the title again later, by itself: nothing found, and a source that failed will be back.
+ * If not one of the `asked` could be reached, it is the connection: the queue finds out when it is back.
+ */
+export const searchAgain = (match: MatchResult | null, failures: readonly SourceFailure[], asked: number): boolean =>
+  !match && (failures.some(endsByItself) || (failures.length > 0 && failures.length === asked && failures.every((f) => f.kind === 'network')));
+
+const joined = (names: readonly string[]) => (names.length > 2 ? `${names.slice(0, 2).join(', ')} y ${names.length - 2} más` : names.join(' y '));
+
+/** «Ink Harbor está en pausa», «Ink Harbor y MultiScan no respondieron». */
+export function failureText(failures: readonly SourceFailure[]): string {
+  if (failures.some((f) => f.kind === 'offline')) return 'Sin conexión a internet';
+  const names = joined(failures.map((f) => f.name));
+  const many = failures.length > 1;
+  if (failures.every((f) => f.kind === 'paused')) return `${names} ${many ? 'están' : 'está'} en pausa`;
+  return `${names} no ${many ? 'respondieron' : 'respondió'}`;
+}
+
+/**
+ * The better of the match a row had and the one found by asking again the sources that had failed, by the
+ * rules of `findMatch`: a confident title first; among those, the priority (or the most chapters).
+ */
+export function betterMatch(old: MatchResult | null, next: MatchResult | null, order: readonly string[], preferMoreChapters: boolean): MatchResult | null {
+  if (!old || !next) return old ?? next;
+  const sure = (m: MatchResult) => m.score >= CONFIDENT_MATCH;
+  if (sure(old) !== sure(next)) return sure(old) ? old : next;
+  if (!sure(old)) return next.score > old.score ? next : old;
+  if (preferMoreChapters && old.count !== next.count) return next.count > old.count ? next : old;
+  const ranked = [old, next].map((match) => ({ match, score: match.score, coverage: match.coverage, rank: order.indexOf(match.source.id) }));
+  return pickMatch(ranked)?.match ?? old;
+}
+
+/* ═════════════════════ Rows ═════════════════════ */
+
+export interface BatchRow {
+  subject: MigrationSubject;
+  status: 'queued' | 'searching' | 'done';
+  /** Source being searched, or read after a manual pick. */
+  searchingIn?: string;
+  match: MatchResult | null;
+  /** Sources that did not answer, whether or not another one had the title. */
+  failures: readonly SourceFailure[];
+  /** Why the migration of this row, or reading a pick, failed. */
+  error?: string;
+  /** «Detener» came before its search. */
+  stopped?: boolean;
+  /** Picked by hand. */
+  manual?: boolean;
+  /** The pick has no chapters, so nothing could be carried. */
+  noChapters?: boolean;
+  /** Last chapter / episode read, -1 if none; undefined while loading. */
+  lastRead?: number;
+  /** Being migrated alone («Migrar ahora»). */
+  busy?: boolean;
+  /** «Incluir»: the user wants it migrated despite what `reviewReason` says. */
+  accepted?: boolean;
+  /** «No migrar»: it waits in «Omitidos». */
+  skipped?: boolean;
+}
+
+type State = Pick<BatchRow, 'subject' | 'status' | 'match' | 'failures' | 'error' | 'stopped' | 'accepted' | 'noChapters'>;
+
+/** `noAnswer`: nothing found, but not everything was asked. `noMatch`: every source said no. */
+export type RowGroup = 'pending' | 'ready' | 'review' | 'noAnswer' | 'noMatch';
+
+export function groupOf(row: State, carriesProgress: boolean): RowGroup {
+  if (row.status !== 'done') return 'pending';
+  if (row.match) return row.accepted || !reviewReason(row, carriesProgress) ? 'ready' : 'review';
+  return row.failures.length || row.error || row.stopped ? 'noAnswer' : 'noMatch';
+}
+
+/** Whether asking again can change the row: it has no answer yet, or a source with more priority never gave one. */
+export const canRetry = (row: State & Pick<BatchRow, 'manual'>): boolean =>
+  row.status === 'done' && !row.manual && (row.match ? row.failures.length > 0 : Boolean(row.failures.length || row.error || row.stopped));
+
+export function tally(rows: readonly State[], carriesProgress: boolean): Record<RowGroup, number> {
+  const n: Record<RowGroup, number> = { pending: 0, ready: 0, review: 0, noAnswer: 0, noMatch: 0 };
+  for (const row of rows) n[groupOf(row, carriesProgress)]++;
+  return n;
+}
+
+export type RowFilter = 'all' | 'review' | 'noAnswer' | 'noMatch';
+
+/** Rows of a filter. One under review stays there once included, so ticking it does not make it jump away. */
+export function filterRows<R extends State>(rows: readonly R[], filter: RowFilter, carriesProgress: boolean): R[] {
+  if (filter === 'all') return [...rows];
+  if (filter === 'review') return rows.filter((r) => r.status === 'done' && reviewReason(r, carriesProgress) !== null);
+  return rows.filter((r) => groupOf(r, carriesProgress) === filter);
+}
+
+/** From how many titles on the progress is said too, at each quarter. */
+const ANNOUNCED_FROM = 20;
+
+/** The last progress worth telling a screen reader: 25, 50 or 75 %. Null before, and for short lists. */
+export function announcedQuarter(done: number, total: number): number | null {
+  if (total < ANNOUNCED_FROM || done >= total) return null;
+  const quarter = Math.floor((done / total) * 4);
+  return quarter > 0 ? quarter * 25 : null;
+}
+
+/* ═════════════════════ Queue ═════════════════════ */
+
+/** Why nothing is being searched. */
+export interface Hold {
+  /** `network`: nothing answers although the device says it is online. */
+  reason: 'offline' | 'paused' | 'network';
+  /** When it goes on; null while it cannot be known (offline). */
+  until: number | null;
+  /** Sources in pause. */
+  names: string[];
+}
+
+/** The hold of a title: every source it still has to ask is paused, or the device is offline. */
+export function holdOf(sources: readonly { id: string; name: string }[], health: Pick<SourceHealth, 'cooldownForSource'> = sourceHealth, offline = isDeviceOffline()): Hold | null {
+  if (!sources.length) return null;
+  if (offline) return { reason: 'offline', until: null, names: [] };
+  const pauses = sources.map((s) => ({ name: s.name, until: health.cooldownForSource(s.id)?.until }));
+  if (pauses.some((p) => !p.until)) return null;
+  // The first one back is enough to go on.
+  return { reason: 'paused', until: Math.min(...pauses.map((p) => p.until!)), names: pauses.map((p) => p.name) };
+}
+
+/** `again`: no source could answer, search it later. `cancelled`: skipped, or picked by hand meanwhile. */
+export type SearchEnd = 'answered' | 'again' | 'cancelled';
+
+export interface BatchQueueOptions {
+  /** Titles searched at the same time. */
+  concurrency: number;
+  holdOf: (id: string) => Hold | null;
+  run: (id: string) => Promise<SearchEnd>;
+  /** The reason nothing is being searched, or null when it goes on. */
+  onHold: (hold: Hold | null) => void;
+  /** Titles left without searching after waiting too many times in a row for nothing. */
+  onGiveUp: (ids: string[]) => void;
+  now?: () => number;
+}
+
+/** Waits between tries when nothing answers and no pause says how long. */
+export const NETWORK_WAITS_MS = [30_000, 60_000, 120_000];
+/** Waits in a row without any answer in between, before giving up. Being offline does not count. */
+export const MAX_IDLE_HOLDS = 3;
+/** Titles in a row without any answer that mean the connection is the problem, not the title. */
+const NETWORK_STREAK = 2;
+
+/**
+ * Searches titles a few at a time. When none can be searched it waits, says why, and goes on by itself:
+ * call `wake` when a pause ends or the connection comes back (it also wakes when `until` arrives).
+ */
+export function createBatchQueue({ concurrency, holdOf: holdFor, run, onHold, onGiveUp, now = Date.now }: BatchQueueOptions) {
+  let queue: string[] = [];
+  const running = new Set<string>();
+  /** Taken out while running: whatever it ends with, it does not come back. */
+  const dropped = new Set<string>();
+  let live = true;
+  let streak = 0;
+  let idleHolds = 0;
+  let backoff = 0;
+  let shown: Hold | null = null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const publish = (hold: Hold | null) => {
+    if (hold?.reason === shown?.reason && hold?.until === shown?.until && hold?.names.join() === shown?.names.join()) return;
+    const starts = hold !== null && shown === null;
+    shown = hold;
+    if (starts && hold.reason !== 'offline' && ++idleHolds > MAX_IDLE_HOLDS) {
+      const left = queue;
+      reset();
+      onHold(null);
+      onGiveUp(left);
+      return;
+    }
+    onHold(hold);
+  };
+
+  const reset = () => {
+    queue = [];
+    streak = idleHolds = backoff = 0;
+    shown = null;
+    clearTimeout(timer);
+  };
+
+  /** The hold that ends first among the queued titles. */
+  const soonest = (): Hold | null => {
+    let first: Hold | null = null;
+    for (const id of queue) {
+      const hold = holdFor(id);
+      if (hold && (!first || (hold.until ?? Infinity) < (first.until ?? Infinity))) first = hold;
+    }
+    return first;
+  };
+
+  const start = async (id: string) => {
+    running.add(id);
+    const end = await run(id).catch((): SearchEnd => 'answered');
+    running.delete(id);
+    if (!live) return;
+    if (end === 'answered') streak = idleHolds = 0;
+    if (dropped.delete(id)) return pump();
+    if (end === 'again' && !queue.includes(id)) {
+      if (holdFor(id)) queue.unshift(id);
+      else {
+        // Nothing says when it is back. Last in the queue: another title may do better.
+        queue.push(id);
+        if (++streak >= NETWORK_STREAK) backoff = now() + NETWORK_WAITS_MS[Math.min(idleHolds, NETWORK_WAITS_MS.length - 1)];
+      }
+    }
+    pump();
+  };
+
+  function pump(): void {
+    if (!live) return;
+    clearTimeout(timer);
+    const waiting = backoff > now();
+    // After a wait, one title is enough to know whether it is over.
+    const limit = idleHolds ? 1 : concurrency;
+    while (!waiting && running.size < limit) {
+      const at = queue.findIndex((id) => !running.has(id) && !holdFor(id));
+      if (at < 0) break;
+      const [id] = queue.splice(at, 1);
+      dropped.delete(id);
+      void start(id);
+    }
+    if (running.size || !queue.length) {
+      publish(null);
+      return;
+    }
+    const own = soonest();
+    const hold: Hold | null = own?.reason === 'offline' || !waiting ? own : { reason: 'network', until: backoff, names: [] };
+    publish(hold);
+    if (shown?.until) timer = setTimeout(pump, Math.max(50, shown.until - now() + 50));
+  }
+
+  return {
+    /** Queues titles; the ones already there, or being searched, are left alone. */
+    add(ids: readonly string[]): void {
+      for (const id of ids) if (!queue.includes(id) && (!running.has(id) || dropped.has(id))) queue.push(id);
+      // Asked for by the user: earlier failed waits do not count against it.
+      streak = idleHolds = backoff = 0;
+      pump();
+    },
+    /** Takes one out. If it is being searched, the caller aborts that search. */
+    remove(id: string): void {
+      queue = queue.filter((x) => x !== id);
+      if (running.has(id)) dropped.add(id);
+      pump();
+    },
+    /** Something changed: a pause ended, or the connection is back. */
+    wake(online = false): void {
+      if (online) backoff = 0;
+      pump();
+    },
+    /** Empties it. The caller aborts what is being searched. Later `add`s work. */
+    stop(): void {
+      running.forEach((id) => dropped.add(id));
+      reset();
+      onHold(null);
+    },
+    dispose(): void {
+      live = false;
+      reset();
+    },
+  };
+}
+
+export type BatchQueue = ReturnType<typeof createBatchQueue>;

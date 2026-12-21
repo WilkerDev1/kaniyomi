@@ -724,8 +724,11 @@ export interface MatchOptions {
   signal?: AbortSignal;
   /** Called when a source starts being searched (for the «Buscando en …» line). */
   onSource?: (source: ExtensionMeta) => void;
-  /** Called when a source could not be searched. */
-  onFailed?: (source: ExtensionMeta) => void;
+  /**
+   * Called when a source did not answer: a search or a chapter list of it failed. What it has is then
+   * unknown, so a null result is not «no alternative» (see `src/lib/migrationBatch.ts`).
+   */
+  onFailed?: (source: ExtensionMeta, err: unknown) => void;
 }
 
 const NO_ANSWER = 'Las fuentes no respondieron';
@@ -742,9 +745,9 @@ async function bestInSource(subject: MigrationSubject, source: ExtensionMeta, op
     let items: MediaItem[] = [];
     try {
       items = (await gated(source.id, () => api().search(source.id, query, 1), opts.signal)).items;
-    } catch {
+    } catch (err) {
       // A source that fails or is paused has no (more) matches, but it did not say it has none.
-      if (!found.size) opts.onFailed?.(source);
+      if (!opts.signal?.aborted) opts.onFailed?.(source, err);
       break;
     }
     for (const item of items) {
@@ -768,13 +771,14 @@ interface Candidate {
 
 type Ranked = MatchResult & { rank: number };
 
-async function readCandidate(c: Candidate, progress: readonly ProgressEntry[], signal?: AbortSignal): Promise<Ranked | null> {
+async function readCandidate(c: Candidate, progress: readonly ProgressEntry[], { signal, onFailed }: MatchOptions): Promise<Ranked | null> {
   if (signal?.aborted) return null;
   try {
     const chapters = await gated(c.source.id, () => api().getChaptersOrEpisodes(c.source.id, c.item.url), signal);
     // A match without chapters cannot carry any progress (Mihon drops it too).
     return chapters.length ? { ...matchOf(c.source, c.item, c.score, chapters, progress), rank: c.rank } : null;
-  } catch {
+  } catch (err) {
+    if (!signal?.aborted) onFailed?.(c.source, err);
     return null;
   }
 }
@@ -788,7 +792,7 @@ async function searchSource(subject: MigrationSubject, source: ExtensionMeta, ra
   const candidates = (await bestInSource(subject, source, opts)).map((c) => ({ ...c, source, rank }));
   const confident: Ranked[] = [];
   for (const c of candidates.filter((x) => x.score >= CONFIDENT_MATCH)) {
-    const match = await readCandidate(c, progress, opts.signal);
+    const match = await readCandidate(c, progress, opts);
     if (match) confident.push(match);
     if (match && hasGoodCoverage(match)) break;
   }
@@ -799,12 +803,12 @@ async function searchSource(subject: MigrationSubject, source: ExtensionMeta, ra
 const MAX_DOUBTFUL_READS = 6;
 
 /** Best of the doubtful results: the most alike title, and among equally alike ones the best coverage. */
-async function bestDoubtful(candidates: readonly Candidate[], progress: readonly ProgressEntry[], signal?: AbortSignal): Promise<MatchResult | null> {
+async function bestDoubtful(candidates: readonly Candidate[], progress: readonly ProgressEntry[], opts: MatchOptions): Promise<MatchResult | null> {
   const sorted = [...candidates].sort((a, b) => b.score - a.score || a.rank - b.rank).slice(0, MAX_DOUBTFUL_READS);
   let best: Ranked | null = null;
   for (const c of sorted) {
     if (best && c.score < best.score) break;
-    const match = await readCandidate(c, progress, signal);
+    const match = await readCandidate(c, progress, opts);
     if (match && (!best || byCoverage(match, best) < 0)) best = match;
     if (best && hasGoodCoverage(best)) break;
   }
@@ -824,7 +828,8 @@ async function bestDoubtful(candidates: readonly Candidate[], progress: readonly
  *
  * A title without saved progress has nothing to cover, so any source with chapters is good. Fails
  * if the saved progress cannot be read (it must not be taken for none), and if no source answered:
- * without a connection the title is not missing from them.
+ * without a connection the title is not missing from them. When only some failed the result stands, and
+ * `onFailed` says which.
  */
 export async function findMatch(subject: MigrationSubject, sources: readonly ExtensionMeta[], opts: MatchOptions): Promise<MatchResult | null> {
   const progress = await api().getProgressForMedia(subject.mediaId);
@@ -835,9 +840,9 @@ export async function findMatch(subject: MigrationSubject, sources: readonly Ext
   const failed = new Set<string>();
   const searchOpts: MatchOptions = {
     ...opts,
-    onFailed: (source) => {
+    onFailed: (source, err) => {
       failed.add(source.id);
-      opts.onFailed?.(source);
+      opts.onFailed?.(source, err);
     },
   };
   const worker = async () => {
@@ -854,7 +859,7 @@ export async function findMatch(subject: MigrationSubject, sources: readonly Ext
   if (opts.signal?.aborted) return null;
   if (found) return found;
   if (confident.length) return opts.preferMoreChapters ? confident.sort((a, b) => b.count - a.count || byCoverage(a, b))[0] : pickMatch(confident);
-  const best = await bestDoubtful(doubtful, progress, opts.signal);
+  const best = await bestDoubtful(doubtful, progress, searchOpts);
   if (!best && sources.length > 0 && failed.size === sources.length && !opts.signal?.aborted) throw new Error(NO_ANSWER);
   return best;
 }
@@ -877,6 +882,21 @@ export type MigrationRequest =
 export const migrationRequestStore = persisted<MigrationRequest | null>(null, null);
 let nonce = 0;
 
+/** Row of the batch list whose manual search has to open; `BatchScreen` takes it and sets it back to null. */
+export const migrationRowStore = persisted<string | null>(null, null);
+
+/**
+ * «Migrar» in the detail screen of a title shown from the batch list: that row's own search is what was
+ * asked for, and a new one would lose the batch. True when it applies; the caller closes the detail screen.
+ */
+export function returnToBatchRow(): boolean {
+  const preview = migrationPreviewStore.get();
+  if (!preview || migrationRequestStore.get()?.kind !== 'batch') return false;
+  // Without a row it was opened from the manual search itself, which is still there behind it.
+  if (preview.rowId) migrationRowStore.set(preview.rowId);
+  return true;
+}
+
 /** Opens the search for one title, or mass migration for several. */
 export function startMigration(subjects: MigrationSubject | MigrationSubject[], query?: string): void {
   const list = Array.isArray(subjects) ? subjects : [subjects];
@@ -896,6 +916,8 @@ export interface MigrationPreview {
   sourceId: string;
   url: string;
   seed?: Partial<MediaItem>;
+  /** The batch row it was opened from (its old title's media id). */
+  rowId?: string;
 }
 export const migrationPreviewStore = persisted<MigrationPreview | null>(null, null);
 

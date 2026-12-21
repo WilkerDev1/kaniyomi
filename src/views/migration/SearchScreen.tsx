@@ -5,7 +5,7 @@
  * languages in use (Explorar → Filtrar idiomas) — not every language of every multi-language
  * source — or only the pinned ones, and puts the best match on top.
  */
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Check, CircleAlert, Eye, Hourglass, Languages, Pin, RefreshCw, Search, SearchX, Settings2, Sparkles, TriangleAlert, type LucideIcon } from 'lucide-react';
 import type { ExtensionMeta, MediaItem, ProgressEntry } from '@shared/types';
 import { useApp } from '@/context/AppContext';
@@ -29,7 +29,7 @@ import {
   type MigrationSubject,
 } from '@/lib/migration';
 import { mapChapters, type Coverage } from '@/lib/migrationMatch';
-import { compareSources, hasGoodCoverage, pickMatch, placeRows, userLangs, type Rankable, type RowState } from '@/lib/migrationSearch';
+import { compareSources, hasGoodCoverage, pickMatch, userLangs, type Rankable, type RowState } from '@/lib/migrationSearch';
 import { isDeviceOffline } from '@/lib/sourceHealth';
 import { Cover } from '@/components/Cover';
 import { M3KaomojiEmpty, m3Ripple } from '@/components/m3';
@@ -51,7 +51,7 @@ import {
 import { useMultiSearch } from '../MigrateView';
 import { MigrateDialog } from './MigrateDialog';
 import { MigrationSettingsPanel } from './SettingsPanel';
-import { CoverRowSkeleton, LinearProgress, Notice, SubjectHeader, useAppear, useLayerFocus, usePressGuard, useSourceLabel } from './common';
+import { CoverRowSkeleton, LinearProgress, Notice, SubjectHeader, useAppear, useLayerFocus, usePressGuard, useSourceLabel, useStableRows } from './common';
 
 interface Scored {
   item: MediaItem;
@@ -184,29 +184,6 @@ function useBestMatch(candidates: readonly SourceHits[], progress: readonly Prog
   }, [due, searchKey]);
 
   return { best, comparing: busy || due };
-}
-
-/** Ids of the rows to show, in order (see `placeRows`). It starts over with a new search. */
-function useStableRows(states: readonly Omit<RowState, 'at'>[], searchKey: string): string[] {
-  const [placed, setPlaced] = useState<{ key: string; ids: string[] }>({ key: searchKey, ids: [] });
-  const answered = useRef<{ key: string; at: Map<string, number> }>({ key: searchKey, at: new Map() });
-  const [, tick] = useState(0);
-  const ids = placed.key === searchKey ? placed.ids : [];
-  useLayoutEffect(() => {
-    if (answered.current.key !== searchKey) answered.current = { key: searchKey, at: new Map() };
-    const { at } = answered.current;
-    const now = performance.now();
-    for (const s of states) {
-      if (s.state === 'loading') at.delete(s.id);
-      else if (!at.has(s.id)) at.set(s.id, now);
-    }
-    const next = placeRows(ids, states.map((s) => ({ ...s, at: at.get(s.id) ?? now })), now);
-    if (placed.key !== searchKey || next.shown.join('\n') !== ids.join('\n')) setPlaced({ key: searchKey, ids: next.shown });
-    if (next.wait === null) return;
-    const timer = window.setTimeout(() => tick((n) => n + 1), next.wait);
-    return () => window.clearTimeout(timer);
-  });
-  return ids;
 }
 
 export function MigrationSearchScreen({
@@ -625,8 +602,8 @@ function ResultCard({ item, score, index, pick, onChoose, onShow }: { item: Medi
         >
           <Cover url={item.thumbnailUrl} headers={item.headers} sourceId={item.sourceId} title={item.title} className="absolute inset-0 h-full w-full" />
         </button>
-        {/* 44px target, 32px disc. */}
-        <button type="button" aria-label={`Ver ${item.title}`} onClick={onShow} className="group/eye absolute right-0 bottom-0 flex size-11 items-center justify-center">
+        {/* 48px target, 32px disc. */}
+        <button type="button" aria-label={`Ver ${item.title}`} onClick={onShow} className="group/eye absolute right-0 bottom-0 flex size-12 items-center justify-center">
           <span className="flex size-8 items-center justify-center rounded-full bg-black/60 text-white transition-colors group-hover/eye:bg-black/75 group-active/eye:bg-black/85">
             <Eye size={15} aria-hidden />
           </span>

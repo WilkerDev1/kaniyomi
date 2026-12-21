@@ -4,7 +4,7 @@
  * Opened with `startMigration` (src/lib/migration.ts). «Ver» on a result shows its detail screen;
  * meanwhile these screens stay mounted but hidden, and come back as they were when it is closed.
  */
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useApp, type DetailTarget } from '@/context/AppContext';
 import { cn } from '@/lib/cn';
 import { closeMigration, migrationPreviewStore, migrationRequestStore, useMigrationStore, type MigrationOutcome, type MigrationRequest } from '@/lib/migration';
@@ -37,6 +37,23 @@ export function MigrationHost() {
     previewKey.current = keyOf(preview);
     openDetail({ sourceId: preview.sourceId, url: preview.url, seed: preview.seed });
   }, [preview, openDetail]);
+
+  /** What had the focus when the preview hid these screens; it goes back there. */
+  const focused = useRef<HTMLElement | null>(null);
+  const previewing = preview !== null;
+  // Before painting: hidden, the browser takes the focus away.
+  useLayoutEffect(() => {
+    if (!previewing) return;
+    focused.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    return () => {
+      const back = focused.current;
+      focused.current = null;
+      // Once it is painted again, and only if nothing else took it (a manual search that opens).
+      window.requestAnimationFrame(() => {
+        if (document.activeElement === document.body) back?.focus({ preventScroll: true });
+      });
+    };
+  }, [previewing]);
 
   useEffect(() => {
     const shown = previewKey.current;

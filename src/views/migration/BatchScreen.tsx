@@ -9,8 +9,8 @@
  * Rendered full-screen by `MigrationHost`, which hides it (keeping it mounted) while a title is
  * previewed with `previewFromMigration`; `active` is then false so Back goes to the preview.
  */
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
-import { ArrowRight, ArrowRightLeft, Check, CheckCheck, ChevronDown, CircleAlert, ChevronRight, ChevronUp, Copy, EllipsisVertical, GripVertical, Gauge, Languages, ListOrdered, Pin, RotateCcw, Search, SearchX, Settings2, Trash2, TriangleAlert, X, type LucideIcon } from 'lucide-react';
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
+import { ArrowRight, ArrowRightLeft, Check, CheckCheck, ChevronDown, CircleAlert, ChevronRight, ChevronUp, Copy, EllipsisVertical, GripVertical, Gauge, Hourglass, Languages, ListOrdered, Pin, RotateCcw, Search, SearchX, Settings2, Trash2, TriangleAlert, WifiOff, X, type LucideIcon } from 'lucide-react';
 import type { ChapterOrEpisode, ExtensionMeta, MediaItem, MediaType } from '@shared/types';
 import { useApp } from '@/context/AppContext';
 import { api } from '@/lib/api';
@@ -27,13 +27,13 @@ import {
   gated,
   hasNewChapters,
   hasWarnings,
-  isIncluded,
   lastReadNumber,
   listed,
   losesMore,
   matchOf,
   migrationFlagsStore,
   migrationPrefsStore,
+  migrationRowStore,
   missingOf,
   orderSources,
   planMigration,
@@ -49,7 +49,28 @@ import {
   type MigrationSearchPrefs,
   type MigrationSubject,
 } from '@/lib/migration';
+import {
+  announcedQuarter,
+  betterMatch,
+  canRetry,
+  createBatchQueue,
+  endsByItself,
+  failureOf,
+  failureText,
+  filterRows,
+  groupOf,
+  holdOf,
+  searchAgain,
+  tally,
+  type BatchQueue,
+  type BatchRow as Row,
+  type Hold,
+  type RowFilter,
+  type SearchEnd,
+  type SourceFailure,
+} from '@/lib/migrationBatch';
 import { userLangs } from '@/lib/migrationSearch';
+import { formatPause, sourceHealth } from '@/lib/sourceHealth';
 import { Cover } from '@/components/Cover';
 import { M3KaomojiEmpty, M3Snackbar, m3Ripple } from '@/components/m3';
 import { Skeleton, Spinner } from '@/components/ui';
@@ -70,7 +91,7 @@ import {
   pinnedStore,
   useStore,
 } from '../ExtensionsView';
-import { LinearProgress, Notice, doneWord, itemsNoun, itemsNounOf, recordMigrated, reducedMotionNow, useAppear, useLayerFocus, useSourceLabel } from './common';
+import { LinearProgress, Notice, NearView, doneWord, itemsNoun, itemsNounOf, recordMigrated, reducedMotionNow, useAppear, useLayerFocus, useNear, useSourceLabel } from './common';
 import { MigrationSearchScreen } from './SearchScreen';
 import { MigrationSettingsPanel } from './SettingsPanel';
 
@@ -90,8 +111,10 @@ interface RunSettings {
 
 export function BatchMigrationScreen({ subjects, onClose, active = true }: { subjects: MigrationSubject[]; onClose: () => void; active?: boolean }) {
   const [settings, setSettings] = useState<RunSettings | null>(null);
+  const ref = useRef<HTMLDivElement>(null);
+  useLayerFocus(ref);
   return (
-    <div data-no-tab-swipe className="absolute inset-0 z-[5] flex flex-col bg-(--md-surface)">
+    <div ref={ref} data-no-tab-swipe className="absolute inset-0 z-[5] flex flex-col bg-(--md-surface)">
       {settings ? (
         <Stage>
           <BatchList subjects={subjects} settings={settings} active={active} onClose={onClose} />
@@ -106,8 +129,11 @@ export function BatchMigrationScreen({ subjects, onClose, active = true }: { sub
 /** A step of the screen sliding in (config → list). */
 function Stage({ children }: { children: ReactNode }) {
   const appear = useAppear(0, 'animate-slide-in-right');
+  const ref = useRef<HTMLDivElement>(null);
+  // «Buscar», which had the focus, is gone.
+  useLayerFocus(ref);
   return (
-    <div className={cn('flex min-h-0 flex-1 flex-col', appear.className)} onAnimationEnd={appear.onAnimationEnd}>
+    <div ref={ref} className={cn('flex min-h-0 flex-1 flex-col', appear.className)} onAnimationEnd={appear.onAnimationEnd}>
       {children}
     </div>
   );
@@ -237,7 +263,7 @@ function BatchConfig({ subjects, active, onClose, onStart }: { subjects: Migrati
                   Categoría
                 </FilterChip>
                 <FilterChip selected={flags.trackers} onClick={() => setFlag('trackers', !flags.trackers)}>
-                  Trackers
+                  Seguimiento
                 </FilterChip>
               </div>
             </section>
@@ -531,7 +557,7 @@ function PrioritySection({
                         onMove(i, i + 1);
                       }
                     }}
-                    className={cn('flex h-16 w-11 shrink-0 touch-none items-center justify-center text-(--md-on-surface-variant)', dragging ? 'cursor-grabbing' : 'cursor-grab')}
+                    className={cn('flex h-16 w-12 shrink-0 touch-none items-center justify-center text-(--md-on-surface-variant)', dragging ? 'cursor-grabbing' : 'cursor-grab')}
                   >
                     <GripVertical size={20} aria-hidden />
                   </button>
@@ -571,28 +597,6 @@ function PrioritySection({
 
 /* ═════════════════════ List ═════════════════════ */
 
-interface Row {
-  subject: MigrationSubject;
-  status: 'queued' | 'searching' | 'done';
-  /** Source being searched, or read after a manual pick. */
-  searchingIn?: string;
-  match: MatchResult | null;
-  /** Why the search or the migration of this row failed. */
-  error?: string;
-  /** Picked by hand. */
-  manual?: boolean;
-  /** The pick has no chapters, so nothing could be carried. */
-  noChapters?: boolean;
-  /** Last chapter / episode read, -1 if none; undefined while loading. */
-  lastRead?: number;
-  /** Being migrated alone («Migrar ahora»). */
-  busy?: boolean;
-  /** «Incluir»: the user wants it migrated despite what `reviewReason` says. */
-  accepted?: boolean;
-  /** «No migrar»: it waits in «Omitidos». */
-  skipped?: boolean;
-}
-
 /** A title that went through but with something to tell (see `hasWarnings`). */
 interface Warned {
   title: string;
@@ -614,7 +618,7 @@ interface Run {
 function BatchList({ subjects, settings, active, onClose }: { subjects: MigrationSubject[]; settings: RunSettings; active: boolean; onClose: () => void }) {
   const { toast, bumpData } = useApp();
   const label = useSourceLabel();
-  const [rows, setRows] = useState<Row[]>(() => subjects.map((subject) => ({ subject, status: 'queued', match: null })));
+  const [rows, setRows] = useState<Row[]>(() => subjects.map((subject) => ({ subject, status: 'queued', match: null, failures: [] })));
   const [hidden, setHidden] = useState({ unmatched: 0, noNew: 0 });
   const [manualFor, setManualFor] = useState<string | null>(null);
   /** Same as `manualFor`, for the searches running in the background. */
@@ -626,13 +630,15 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
   /** The title of the last «No migrar», for its snackbar; the row itself waits in «Omitidos». */
   const [justSkipped, setJustSkipped] = useState<MigrationSubject | null>(null);
   const flags = useMigrationStore(migrationFlagsStore);
+  const [filter, setFilter] = useState<RowFilter>('all');
+  /** Why the search is waiting. */
+  const [hold, setHold] = useState<Hold | null>(null);
 
   const controllers = useRef(new Map<string, AbortController>());
-  /** Rows out of the list, or skipped: not searched. */
-  const removed = useRef(new Set<string>());
-  /** Rows whose search started: one restored from «Omitidos» is not searched twice. */
-  const started = useRef(new Set<string>());
-  const search = useRef<(id: string) => void>(() => undefined);
+  const queue = useRef<BatchQueue | null>(null);
+  const scroller = useRef<HTMLDivElement>(null);
+  /** Titles whose search is not over: the sources to ask again, and those that failed for good. */
+  const partial = useRef(new Map<string, { again: readonly SourceFailure[]; failed: readonly SourceFailure[] }>());
   const manualIds = useRef(new Set<string>());
   const lastRead = useRef(new Map<string, Promise<number>>());
   const stopRun = useRef(false);
@@ -649,14 +655,22 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
     setRows((rs) => rs.map((r) => (r.subject.mediaId === id ? { ...r, ...(typeof p === 'function' ? p(r) : p) } : r)));
   }, []);
 
-  const drop = useCallback((id: string) => {
-    removed.current.add(id);
+  /** Stops the search of a row, or takes it out of the queue. */
+  const halt = useCallback((id: string) => {
+    queue.current?.remove(id);
     controllers.current.get(id)?.abort();
     controllers.current.delete(id);
-    setRows((rs) => rs.filter((r) => r.subject.mediaId !== id));
-    // Its manual search would stay open over nothing, and keep Back from reaching the list.
-    setManualFor((m) => (m === id ? null : m));
   }, []);
+
+  const drop = useCallback(
+    (id: string) => {
+      halt(id);
+      setRows((rs) => rs.filter((r) => r.subject.mediaId !== id));
+      // Its manual search would stay open over nothing, and keep Back from reaching the list.
+      setManualFor((m) => (m === id ? null : m));
+    },
+    [halt],
+  );
 
   useEffect(() => {
     if (manualFor && !rows.some((r) => r.subject.mediaId === manualFor && !r.skipped)) setManualFor(null);
@@ -666,25 +680,33 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
   useEffect(() => {
     let live = true;
     mounted.current = true;
-    started.current.clear();
+    partial.current.clear();
     const byId = new Map(subjects.map((s) => [s.mediaId, s]));
+    const priority = new Map([...settings.sourcesByType].map(([type, list]) => [type, list.map((s) => s.id)]));
+    /** Sources a title still has to ask. */
+    const toAsk = (id: string): ExtensionMeta[] => {
+      const subject = byId.get(id)!;
+      const left = partial.current.get(id)?.again;
+      return (settings.sourcesByType.get(subject.type) ?? []).filter((s) => s.id !== subject.sourceId && (!left || left.some((f) => f.id === s.id)));
+    };
 
-    for (const s of subjects) {
-      const p = lastReadNumber(s.mediaId);
-      lastRead.current.set(s.mediaId, p);
-      void p.then((n) => live && patch(s.mediaId, { lastRead: n }));
-    }
+    // All at once: one update per title would draw the list hundreds of times.
+    for (const s of subjects) lastRead.current.set(s.mediaId, lastReadNumber(s.mediaId));
+    void Promise.all([...lastRead.current].map(async ([id, p]) => [id, await p] as const)).then((read) => {
+      const numbers = new Map(read);
+      if (live) setRows((rs) => rs.map((r) => ({ ...r, lastRead: numbers.get(r.subject.mediaId) ?? -1 })));
+    });
 
-    const searchOne = async (subject: MigrationSubject) => {
-      const id = subject.mediaId;
-      if (removed.current.has(id) || manualIds.current.has(id) || started.current.has(id)) return;
-      started.current.add(id);
+    const searchOne = async (id: string): Promise<SearchEnd> => {
+      const subject = byId.get(id)!;
       const controller = new AbortController();
       const { signal } = controller;
       controllers.current.set(id, controller);
-      patch(id, { status: 'searching', searchingIn: undefined, error: undefined });
+      patch(id, { status: 'searching', searchingIn: undefined, error: undefined, stopped: false });
       try {
-        const sources = (settings.sourcesByType.get(subject.type) ?? []).filter((s) => s.id !== subject.sourceId);
+        const sources = toAsk(id);
+        const failed = new Map((partial.current.get(id)?.failed ?? []).map((f) => [f.id, f]));
+        const failedNow = new Map<string, SourceFailure>();
         let match: MatchResult | null = null;
         let error: string | undefined;
         try {
@@ -696,68 +718,112 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
             onSource: (source) => {
               if (!signal.aborted && live) patch(id, { searchingIn: source.name });
             },
+            onFailed: (source, err) => failedNow.set(source.id, failureOf(source, err)),
           });
         } catch (err) {
-          error = errorMessage(err);
+          // With every source failed, `failures` already says it, and which.
+          if (failedNow.size < sources.length) error = errorMessage(err);
         }
-        if (signal.aborted || !live) return;
+        if (signal.aborted || !live) return 'cancelled';
+        // The chapters that could be read are an answer, even if another result of that source failed.
+        if (match) failedNow.delete(match.source.id);
+        const now = [...failedNow.values()];
+        const failures = [...failed.values(), ...now];
         // The user is choosing by hand right now: the row stays, whatever was found.
         const choosing = () => manualOpen.current === id || manualIds.current.has(id);
+        const settle = () => {
+          partial.current.delete(id);
+          patch(id, (r) => {
+            const best = betterMatch(r.match, match, priority.get(subject.type) ?? [], settings.preferMoreChapters);
+            return { status: 'done', match: best, accepted: best === r.match && r.accepted, failures, error, searchingIn: undefined };
+          });
+        };
         if (choosing()) {
-          if (!manualIds.current.has(id)) patch(id, { status: 'done', match, error, searchingIn: undefined });
-          return;
+          if (!manualIds.current.has(id)) settle();
+          return 'answered';
         }
-        if (!match && !error && settings.hideUnmatched) {
+        if (!error && searchAgain(match, now, sources.length)) {
+          // Only the sources that will be back are asked again; what the rest said still holds.
+          const again = now.some(endsByItself) ? now.filter(endsByItself) : now;
+          partial.current.set(id, { again, failed: failures.filter((f) => !again.includes(f)) });
+          patch(id, { status: 'queued', searchingIn: undefined });
+          return 'again';
+        }
+        // Hidden only when every source answered: with one missing it is not known.
+        if (!match && !error && !failures.length && settings.hideUnmatched) {
           setHidden((h) => ({ ...h, unmatched: h.unmatched + 1 }));
           drop(id);
-          return;
+          return 'answered';
         }
-        if (match && settings.onlyWithNewChapters) {
+        if (match && !failures.length && settings.onlyWithNewChapters) {
           const last = await (lastRead.current.get(id) ?? lastReadNumber(id));
-          if (signal.aborted || !live) return;
-          if (choosing()) {
-            if (!manualIds.current.has(id)) patch(id, { status: 'done', match, error, searchingIn: undefined });
-            return;
-          }
+          if (signal.aborted || !live) return 'cancelled';
           // Unnumbered chapters, or nothing read: it cannot be told, so it stays.
-          if (!hasNewChapters(match.latest, last)) {
+          if (!choosing() && !hasNewChapters(match.latest, last)) {
             setHidden((h) => ({ ...h, noNew: h.noNew + 1 }));
             drop(id);
-            return;
+            return 'answered';
           }
         }
-        patch(id, { status: 'done', match, error, searchingIn: undefined });
+        if (!manualIds.current.has(id)) settle();
+        return 'answered';
       } finally {
         if (controllers.current.get(id) === controller) controllers.current.delete(id);
       }
     };
 
-    search.current = (id) => {
-      const subject = byId.get(id);
-      if (subject) void searchOne(subject);
-    };
-
-    const queue = subjects.map((s) => s.mediaId);
-    const worker = async () => {
-      for (let id = queue.shift(); id !== undefined && live; id = queue.shift()) {
-        const subject = byId.get(id);
-        if (subject) await searchOne(subject);
-      }
-    };
-    // Counted before starting: each worker takes a title from the queue as soon as it starts.
-    const workers = Math.min(CONCURRENT_TITLES, queue.length);
-    for (let i = 0; i < workers; i++) void worker();
+    const q = createBatchQueue({
+      concurrency: CONCURRENT_TITLES,
+      holdOf: (id) => holdOf(toAsk(id)),
+      run: searchOne,
+      onHold: setHold,
+      onGiveUp: (ids) => closeOff(ids),
+    });
+    queue.current = q;
+    q.add(subjects.map((s) => s.mediaId));
+    const online = () => q.wake(true);
+    const wake = () => q.wake();
+    window.addEventListener('online', online);
+    window.addEventListener('offline', wake);
+    const unsubscribe = sourceHealth.subscribe(wake);
 
     return () => {
       live = false;
       mounted.current = false;
       stopRun.current = true;
+      window.removeEventListener('online', online);
+      window.removeEventListener('offline', wake);
+      unsubscribe();
+      q.dispose();
       controllers.current.forEach((c) => c.abort());
       controllers.current.clear();
     };
     // The run is fixed once it starts: `subjects` and `settings` do not change under it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  /** Ends the search of these rows as they are: found, without an answer from the sources still missing, or never searched. */
+  const closeOff = (ids: Iterable<string>) => {
+    const set = new Set(ids);
+    setRows((rs) =>
+      rs.map((r) => {
+        const id = r.subject.mediaId;
+        if (!set.has(id) || r.status === 'done') return r;
+        const left = partial.current.get(id);
+        const failures = left ? [...left.failed, ...left.again] : [];
+        return { ...r, status: 'done', searchingIn: undefined, failures, stopped: !failures.length };
+      }),
+    );
+  };
+
+  /** «Detener»: what was found stays and can be migrated; the rest can go on later. */
+  const stopSearch = () => {
+    queue.current?.stop();
+    const left = rows.filter((r) => r.status !== 'done' && !r.skipped && !r.manual).map((r) => r.subject.mediaId);
+    for (const id of left) controllers.current.get(id)?.abort();
+    closeOff(left);
+    focusRow(undefined);
+  };
 
   /* ── Empty list: nothing left to do ── */
   useEffect(() => {
@@ -783,10 +849,10 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
       return;
     }
     manualIds.current.add(id);
-    controllers.current.get(id)?.abort();
+    halt(id);
     const controller = new AbortController();
     controllers.current.set(id, controller);
-    patch(id, { status: 'searching', manual: true, searchingIn: source.name, match: null, error: undefined, noChapters: false, accepted: false });
+    patch(id, { status: 'searching', manual: true, searchingIn: source.name, match: null, failures: [], error: undefined, stopped: false, noChapters: false, accepted: false });
     try {
       const [chapters, progress] = await Promise.all([
         gated(source.id, () => api().getChaptersOrEpisodes(source.id, item.url), controller.signal),
@@ -796,7 +862,7 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
       if (!chapters.length) patch(id, { status: 'done', noChapters: true, searchingIn: undefined });
       else patch(id, { status: 'done', searchingIn: undefined, match: matchOf(source, item, titleSimilarity(subject.title, item.title), chapters, progress) });
     } catch (err) {
-      if (!controller.signal.aborted && mounted.current) patch(id, { status: 'done', searchingIn: undefined, error: errorMessage(err) });
+      if (!controller.signal.aborted && mounted.current) patch(id, { status: 'done', searchingIn: undefined, error: `${failureText([failureOf(source, err)])}. No se leyeron los ${itemsNoun(subject.type)}` });
     } finally {
       if (controllers.current.get(id) === controller) controllers.current.delete(id);
     }
@@ -846,6 +912,7 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
         // Read in the dialog, which waits for «Cerrar».
         setRun({ mode, index: 1, total: 1, title: row.subject.title, stopping: false, warned: [{ title: row.subject.title, lines: describeWarnings(outcome) }], summary: doneText(1, mode) });
       } else toast(describeOutcome(outcome, match.source.name), hasWarnings(outcome) ? 'info' : 'success');
+      focusNext(id);
       drop(id);
     } catch (err) {
       if (controller.signal.aborted) return;
@@ -912,6 +979,7 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
     toast(failed.length ? `${summary}. «${failed[0].title}»: ${failed[0].message}` : summary, failed.length ? 'error' : warned.length || held ? 'info' : 'success');
     if (!mounted.current) return;
     setRun(null);
+    focusRow(undefined);
     // Rows that failed, were not reached or wait for review stay, so they can still be migrated.
     if (!failed.length && !left && !held && !review.length) {
       closed.current = true;
@@ -922,37 +990,68 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
   /** «Cerrar» on the warnings. */
   const closeSummary = () => {
     setRun(null);
-    if (shown.length > 0) return;
+    if (shown.length > 0) {
+      focusRow(undefined);
+      return;
+    }
     closed.current = true;
     onClose();
   };
 
-  const skip = (row: Row) => {
-    const id = row.subject.mediaId;
-    removed.current.add(id);
-    controllers.current.get(id)?.abort();
-    controllers.current.delete(id);
+  /** Gives focus to the options of a row (the first one without `id`), unless it is already somewhere else. */
+  const focusRow = (id: string | undefined) => {
+    window.requestAnimationFrame(() => {
+      const now = document.activeElement;
+      if (now && now !== document.body) return;
+      const row = id === undefined ? scroller.current : document.getElementById(rowDomId(id));
+      (row?.querySelector<HTMLElement>('[aria-haspopup="menu"]') ?? document.getElementById(OMITTED_ID))?.focus();
+    });
+  };
+  /** For a row about to go: focus moves to the next one, or to the one before the last. */
+  const focusNext = (id: string) => {
+    const at = visible.findIndex((r) => r.subject.mediaId === id);
+    focusRow((visible[at + 1] ?? visible[at - 1])?.subject.mediaId);
+  };
+
+  const skip = (id: string) => {
+    const row = rows.find((r) => r.subject.mediaId === id);
+    if (!row) return;
+    halt(id);
+    focusNext(id);
     // One still searching starts over if it comes back.
     if (row.status !== 'done') {
-      started.current.delete(id);
+      partial.current.delete(id);
       manualIds.current.delete(id);
     }
     patch(id, row.status === 'done' ? { skipped: true } : { skipped: true, status: 'queued', searchingIn: undefined, manual: false });
     setManualFor((m) => (m === id ? null : m));
     setJustSkipped(row.subject);
   };
-  /** Searches again a title no source answered for. */
-  const retry = (id: string) => {
-    started.current.delete(id);
-    manualIds.current.delete(id);
-    search.current(id);
+
+  /** Asks again, for these rows, the sources that did not answer; all of them if none did, or a pick failed. */
+  const retry = (list: readonly Row[]) => {
+    const again = new Map<string, Row>();
+    for (const r of list) {
+      const id = r.subject.mediaId;
+      manualIds.current.delete(id);
+      if (r.failures.length) partial.current.set(id, { again: r.failures, failed: [] });
+      else partial.current.delete(id);
+      again.set(id, r);
+    }
+    setRows((rs) => rs.map((r) => (again.has(r.subject.mediaId) ? { ...r, status: 'queued', manual: false, error: undefined, stopped: false } : r)));
+    queue.current?.add([...again.keys()]);
+  };
+  const retryAll = () => {
+    setFilter('all');
+    retry(shown.filter(canRetry));
+    focusRow(undefined);
   };
 
   const restore = (id: string) => {
-    removed.current.delete(id);
     patch(id, { skipped: false });
     setJustSkipped(null);
-    if (rows.some((r) => r.subject.mediaId === id && r.status !== 'done')) search.current(id);
+    if (rows.some((r) => r.subject.mediaId === id && r.status !== 'done')) queue.current?.add([id]);
+    focusRow(id);
   };
 
   const stopAll = () => {
@@ -965,15 +1064,15 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
   const omitted = rows.filter((r) => r.skipped);
   const done = shown.filter((r) => r.status === 'done').length;
   const allDone = done === shown.length;
+  const count = tally(shown, flags.progress);
   /** Exactly what «Migrar» and «Copiar» act on. */
-  const included = shown.filter((r) => !r.busy && isIncluded(r, flags.progress));
+  const included = shown.filter((r) => !r.busy && groupOf(r, flags.progress) === 'ready');
   /** Found, but waiting for «Incluir». */
-  const review = shown.filter((r) => r.match && !isIncluded(r, flags.progress));
+  const review = shown.filter((r) => groupOf(r, flags.progress) === 'review');
   /** Included though part of what was read is not there. */
   const lossy = flags.progress ? included.filter((r) => missingOf(r.match!.coverage) > 0).length : 0;
-  /** Found nothing because no source answered; the rest really have no alternative. */
-  const noAnswer = shown.filter((r) => !r.match && r.error).length;
-  const noMatch = shown.filter((r) => !r.match).length - noAnswer;
+  const unanswered = shown.filter(canRetry);
+  const visible = useMemo(() => filterRows(rows.filter((r) => !r.skipped), filter, flags.progress), [rows, filter, flags.progress]);
   const busy = run !== null || rows.some((r) => r.busy);
   const canApply = allDone && included.length > 0 && !busy;
   const manualRow = manualFor ? rows.find((r) => r.subject.mediaId === manualFor) : undefined;
@@ -985,21 +1084,29 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
   const types = [...new Set(shown.map((r) => r.subject.type))];
   const anyRead = types.length > 1 ? 'leído o visto' : doneWord(types[0] ?? 'manga');
   const hiddenTotal = hidden.unmatched + hidden.noNew;
-  const carried = [flags.progress && 'progreso', flags.bookmarks && 'marcadores', flags.category && 'categoría', flags.trackers && 'trackers'].filter(Boolean) as string[];
+  const carried = [flags.progress && 'progreso', flags.bookmarks && 'marcadores', flags.category && 'categoría', flags.trackers && 'seguimiento'].filter(Boolean) as string[];
 
-  const statusText = shown.length === 0
-    ? ''
-    : !allDone
-      ? `Buscando… ${done} de ${shown.length}`
-      : noMatch === shown.length
-        ? 'Ningún título tiene alternativa'
-        : [included.length && plural(included.length, 'listo', 'listos'), review.length && `${review.length} por revisar`, noMatch && `${noMatch} sin alternativa`, noAnswer && `${noAnswer} sin respuesta`].filter(Boolean).join(' · ');
-  /** Titles «Migrar» leaves as they are, said before confirming. */
-  const leftOut = [review.length && `${review.length} por revisar`, noMatch && `${noMatch} sin alternativa`, noAnswer && `${noAnswer} sin respuesta`].filter(Boolean) as string[];
+  /** What is not ready. */
+  const rest = [count.review && `${count.review} por revisar`, count.noMatch && `${count.noMatch} sin alternativa`, count.noAnswer && `${count.noAnswer} sin respuesta`].filter(Boolean) as string[];
+  const hiddenText = hiddenTotal > 0 ? plural(hiddenTotal, 'oculto', 'ocultos') : '';
+  const readyText = count.ready ? plural(count.ready, 'listo', 'listos') : count.noMatch === shown.length ? 'Ningún título tiene alternativa' : 'Ninguno listo todavía';
+  const quarter = announcedQuarter(done, shown.length);
+  /** Said at the start, at each quarter of a long list, while it waits and at the end; never on every title. */
+  const spoken =
+    shown.length === 0
+      ? ''
+      : hold
+        ? `Búsqueda en espera. ${holdText(hold)}.`
+        : !allDone
+          ? quarter
+            ? `Buscando: ${quarter} %`
+            : `Buscando ${plural(shown.length, 'título', 'títulos')}`
+          : `Búsqueda terminada: ${[count.ready ? readyText : '', ...rest, hiddenText].filter(Boolean).join(', ')}`;
 
-  /** «Revisar»: takes the user to the first row waiting for it. */
+  /** «Revisar»: only the rows waiting for it, with focus on the first. */
   const goToReview = () => {
     setConfirmMode(null);
+    setFilter('review');
     const first = review[0];
     if (!first) return;
     window.requestAnimationFrame(() => {
@@ -1009,45 +1116,121 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
     });
   };
 
+  // «Migrar» in the detail screen of a title shown from here: the search of its row.
+  const askedRow = useMigrationStore(migrationRowStore);
+  useEffect(() => {
+    if (!askedRow || !active) return;
+    migrationRowStore.set(null);
+    if (!run && rows.some((r) => r.subject.mediaId === askedRow && !r.busy && !r.skipped)) setManualFor(askedRow);
+  }, [askedRow, active, run, rows]);
+
+  /* Always the same object, so a row is only drawn again when it changes. */
+  const latest = useRef<RowActions>(null!);
+  latest.current = {
+    accept: (id, accepted) => patch(id, { accepted }),
+    retry: (id) => {
+      focusRow(id);
+      retry(rows.filter((r) => r.subject.mediaId === id));
+    },
+    manual: setManualFor,
+    skip,
+    apply: (id, mode) => {
+      const row = rows.find((r) => r.subject.mediaId === id);
+      if (row) void migrateOne(row, mode);
+    },
+  };
+  const actions = useMemo<RowActions>(
+    () => ({
+      accept: (...a) => latest.current.accept(...a),
+      retry: (...a) => latest.current.retry(...a),
+      manual: (...a) => latest.current.manual(...a),
+      skip: (...a) => latest.current.skip(...a),
+      apply: (...a) => latest.current.apply(...a),
+    }),
+    [],
+  );
+  useEffect(() => {
+    if (scroller.current) scroller.current.scrollTop = 0;
+  }, [filter]);
+
+  const filters: Array<[RowFilter, string, number]> = [
+    ['all', 'Todos', shown.length],
+    ['review', 'Por revisar', count.review],
+    ['noAnswer', 'Sin respuesta', count.noAnswer],
+    ['noMatch', 'Sin alternativa', count.noMatch],
+  ];
+  const offered = filters.filter(([value, , n]) => value === 'all' || value === filter || (n > 0 && n < shown.length));
+
   return (
     <>
       {/* `inert` and not only `aria-modal` on what covers it: Android ignores that and reads this too. */}
       <div className="contents" inert={Boolean(manualRow)}>
         <M3TopBar title="Migración masiva" subtitle={plural(shown.length, 'título', 'títulos')} onBack={() => setConfirmStop(true)} />
 
-        <div className="shrink-0">
-          <div className="mx-auto w-full max-w-[920px] px-4 pb-3">
-            <p role="status" aria-live="polite" className="text-[13px] text-(--md-on-surface-variant) tabular-nums">
-              {statusText}
-              {hiddenTotal > 0 && ` · ${plural(hiddenTotal, 'oculto', 'ocultos')}`}
-            </p>
-            <LinearProgress
-              value={shown.length ? done / shown.length : 0}
-              label="Títulos buscados"
-              className={cn('mt-2 transition-opacity duration-300', allDone && 'opacity-0')}
-            />
+        <div className="mx-auto w-full max-w-[920px] shrink-0 pb-2">
+          <p role="status" aria-live="polite" className="sr-only">
+            {spoken}
+          </p>
+          <div className="flex min-h-10 items-center gap-2 pr-2 pl-4">
+            <span aria-hidden className="min-w-0 flex-1 truncate text-[13px] text-(--md-on-surface-variant) tabular-nums">
+              {shown.length === 0 ? '' : [allDone ? readyText : `${hold ? 'En espera ·' : 'Buscando…'} ${done} de ${shown.length}`, hiddenText].filter(Boolean).join(' · ')}
+            </span>
+            {!allDone && (
+              <M3Button onClick={stopSearch} label="Detener la búsqueda">
+                Detener
+              </M3Button>
+            )}
           </div>
+          {!allDone && (
+            // The bar lies over the touch area of «Detener».
+            <div className="pointer-events-none px-4">
+              <LinearProgress value={shown.length ? done / shown.length : 0} label="Títulos buscados" />
+            </div>
+          )}
+          {hold && !allDone && <HoldNotice hold={hold} />}
+          {allDone && unanswered.length > 0 && (
+            <Notice tone="warning" className="mx-4 mt-1 items-center py-1 pr-1">
+              <div className="flex items-center gap-1">
+                <span className="min-w-0 flex-1 py-1">{missingAnswers(unanswered.length)}</span>
+                <M3Button disabled={busy} onClick={retryAll} label={`Reintentar ${plural(unanswered.length, 'título', 'títulos')}`}>
+                  Reintentar
+                </M3Button>
+              </div>
+            </Notice>
+          )}
+          {offered.length > 1 && (
+            <div role="group" aria-label="Mostrar" className="k-noscroll mt-1 flex gap-2 overflow-x-auto px-4 py-2">
+              {offered.map(([value, text, n]) => (
+                <M3Chip key={value} selected={filter === value} onClick={() => setFilter(value)}>
+                  {text} <span className="tabular-nums">{n}</span>
+                </M3Chip>
+              ))}
+            </div>
+          )}
         </div>
 
-        <div className="k-scroll min-h-0 flex-1 overflow-y-auto">
-          {shown.length === 0 && omitted.length > 0 && <p className="mx-auto w-full max-w-[920px] px-4 py-6 text-center text-[14px] text-(--md-on-surface-variant)">No queda ningún título para migrar.</p>}
-          <ul aria-label="Títulos a migrar" className="mx-auto w-full max-w-[920px] pb-6">
-            {shown.map((row, i) => (
-              <RowItem
-                key={row.subject.mediaId}
-                index={i}
-                row={row}
-                sourceName={label(row.subject.sourceId).name}
-                issue={reviewReason(row, flags.progress)}
-                locked={run !== null}
-                onAccept={(accepted) => patch(row.subject.mediaId, { accepted })}
-                onRetry={() => retry(row.subject.mediaId)}
-                onManual={() => setManualFor(row.subject.mediaId)}
-                onSkip={() => skip(row)}
-                onApply={(mode) => void migrateOne(row, mode)}
-              />
-            ))}
-          </ul>
+        {/* `relative` keeps the visually hidden labels of the rows inside the scroller. */}
+        <div ref={scroller} className="k-scroll relative min-h-0 flex-1 overflow-y-auto">
+          {visible.length === 0 && (shown.length > 0 || omitted.length > 0) && (
+            <p className="mx-auto w-full max-w-[920px] px-4 py-6 text-center text-[14px] text-(--md-on-surface-variant)">
+              {shown.length ? 'No queda ninguno aquí.' : 'No queda ningún título para migrar.'}
+            </p>
+          )}
+          <NearView root={scroller}>
+            <ul aria-label="Títulos a migrar" className="mx-auto w-full max-w-[920px] pb-4">
+              {visible.map((row, i) => (
+                <RowItem
+                  key={row.subject.mediaId}
+                  row={row}
+                  first={i < FIRST_ROWS}
+                  sourceName={label(row.subject.sourceId).name}
+                  issue={reviewReason(row, flags.progress)}
+                  locked={run !== null}
+                  actions={actions}
+                />
+              ))}
+            </ul>
+          </NearView>
           {omitted.length > 0 && <OmittedGroup rows={omitted} sourceName={(id) => label(id).name} locked={run !== null} onRestore={restore} />}
         </div>
 
@@ -1129,7 +1312,7 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
         <div className="flex flex-col gap-3">
           <p>
             {confirmMode === 'copy' ? 'Se añaden desde la nueva fuente; los originales se quedan.' : 'Pasan a la nueva fuente y salen de la anterior.'}{' '}
-            {carried.length ? `Con ${listed(carried)}.` : 'Sin progreso, marcadores, categoría ni trackers.'}
+            {carried.length ? `Con ${listed(carried)}.` : 'Sin progreso, marcadores, categoría ni seguimiento.'}
             {confirmMode === 'migrate' && !flags.progress && ' Tu progreso solo queda en el Historial.'}
           </p>
           {confirmMode === 'migrate' && flags.deleteDownloads && (
@@ -1142,7 +1325,7 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
               {lossy === 1 ? 'A 1 título le' : `A ${lossy} títulos les`} faltan {itemsNounOf(types)} que ya has {anyRead}. Su progreso solo queda en el Historial.
             </Notice>
           )}
-          {leftOut.length > 0 && <p className="text-[13px]">No se incluyen: {listed(leftOut)}.</p>}
+          {rest.length > 0 && <p className="text-[13px]">No se incluyen: {listed(rest)}.</p>}
         </div>
       </M3Dialog>
 
@@ -1167,7 +1350,11 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
             <WarnedSummary summary={run.summary ?? ''} warned={run.warned} />
           ) : (
             <div className="flex flex-col gap-3">
-              <p role="status" aria-live="polite" className="flex items-baseline justify-between gap-3 text-(--md-on-surface) tabular-nums">
+              {/* The bar says how far it is; a title every second would never let a screen reader finish. */}
+              <p role="status" className="sr-only">
+                {run.mode === 'copy' ? 'Copiando' : 'Migrando'} {plural(run.total, 'título', 'títulos')}
+              </p>
+              <p aria-hidden className="flex items-baseline justify-between gap-3 text-(--md-on-surface) tabular-nums">
                 <span className="min-w-0 truncate">«{run.title}»</span>
                 <span className="shrink-0 text-[14px] text-(--md-on-surface-variant)">
                   {run.index + 1}/{run.total}
@@ -1249,57 +1436,89 @@ function ManualLayer({ children }: { children: ReactNode }) {
 }
 
 const rowDomId = (mediaId: string) => `migrate-row-${mediaId.replace(/[^\w-]/g, '_')}`;
+const OMITTED_ID = 'migrate-omitted';
+
+/** «Ink Harbor está en pausa. Sigue en 4 min». */
+function holdText({ reason, until, names }: Hold): string {
+  if (reason === 'offline') return 'Sin conexión a internet. Sigue al volver';
+  const when = until ? ` en ${formatPause(until)}` : '';
+  if (reason === 'network') return `Las fuentes no responden. Se vuelve a intentar${when}`;
+  return `${failureText(names.map((name) => ({ id: name, name, kind: 'paused' })))}. Sigue${when}`;
+}
+
+/** Why nothing is being searched, and when it goes on by itself. */
+function HoldNotice({ hold }: { hold: Hold }) {
+  const [, tick] = useState(0);
+  useEffect(() => {
+    const timer = window.setInterval(() => tick((n) => n + 1), 10_000);
+    return () => window.clearInterval(timer);
+  }, []);
+  return (
+    <Notice icon={hold.reason === 'paused' ? Hourglass : WifiOff} className="mx-4 mt-3">
+      {holdText(hold)}.
+    </Notice>
+  );
+}
+
+const missingAnswers = (n: number) => `${n === 1 ? 'A 1 título le' : `A ${n} títulos les`} falta la respuesta de alguna fuente.`;
 
 /* ═════════════════════ Row ═════════════════════ */
 
-function RowItem({
-  row,
-  index,
-  sourceName,
-  issue,
-  locked,
-  onAccept,
-  onRetry,
-  onManual,
-  onSkip,
-  onApply,
-}: {
+interface RowActions {
+  accept: (id: string, accepted: boolean) => void;
+  retry: (id: string) => void;
+  manual: (id: string) => void;
+  skip: (id: string) => void;
+  apply: (id: string, mode: MigrationMode) => void;
+}
+
+/** Rows drawn from the start, before knowing which ones are on screen. */
+const FIRST_ROWS = 10;
+
+interface RowProps {
   row: Row;
-  index: number;
   sourceName: string;
   /** Why it is left out until it is included (see `reviewReason`). */
   issue: string | null;
   locked: boolean;
-  onAccept: (accepted: boolean) => void;
-  onRetry: () => void;
-  onManual: () => void;
-  onSkip: () => void;
-  onApply: (mode: MigrationMode) => void;
-}) {
-  const { subject, match } = row;
-  const anime = subject.type === 'anime';
-  const appear = useAppear(index);
-  const read =
-    row.lastRead === undefined ? '' : row.lastRead < 0 ? (anime ? 'Sin ver' : 'Sin leer') : `${anime ? 'Visto hasta el' : 'Leído hasta el'} ${fmtNumber(row.lastRead)}`;
+  actions: RowActions;
+}
 
+/** One title: the old cover, the new one and what matters to decide. Far from the screen, only its name. */
+const RowItem = memo(function RowItem({ first, ...props }: RowProps & { first: boolean }) {
+  const ref = useRef<HTMLLIElement>(null);
+  const { near, height } = useNear(ref, first);
+  const { subject } = props.row;
+  return (
+    <li ref={ref} id={rowDomId(subject.mediaId)} style={near ? undefined : { height }} className={cn('py-1.5 pl-3 sm:pl-4', !near && 'min-h-20 overflow-hidden')}>
+      {near ? <RowBody {...props} /> : <span className="text-[14.5px]">{subject.title}</span>}
+    </li>
+  );
+});
+
+function RowBody({ row, sourceName, issue, locked, actions }: RowProps) {
+  const { subject, match } = row;
+  const id = subject.mediaId;
+  const anime = subject.type === 'anime';
+  // Only a result that arrives while the row is on screen fades in, not every one scrolled to.
+  const before = useRef(match);
+  const read = row.lastRead === undefined ? '' : row.lastRead < 0 ? (anime ? 'Sin ver' : 'Sin leer') : `${anime ? 'Visto' : 'Leído'} hasta el ${fmtNumber(row.lastRead)}`;
   const waiting = Boolean(issue) && !row.accepted;
-  const items: RowMenuItem[] = [{ label: 'Buscar manualmente', icon: Search, onClick: onManual }];
-  if (match && waiting) items.unshift({ label: 'Incluir de todos modos', icon: CheckCheck, onClick: () => onAccept(true) });
+  const again = canRetry(row);
+
+  const items: RowMenuItem[] = [{ label: 'Buscar manualmente', icon: Search, onClick: () => actions.manual(id) }];
+  if (again) items.unshift({ label: 'Volver a buscar', icon: RotateCcw, onClick: () => actions.retry(id) });
+  if (match && waiting) items.unshift({ label: 'Incluir de todos modos', icon: CheckCheck, onClick: () => actions.accept(id, true) });
   else if (match) {
-    items.push({ label: 'Migrar ahora', icon: ArrowRightLeft, onClick: () => onApply('migrate') });
-    items.push({ label: 'Copiar ahora', icon: Copy, onClick: () => onApply('copy') });
-  } else if (row.error) items.unshift({ label: 'Volver a buscar', icon: RotateCcw, onClick: onRetry });
-  items.push({ label: 'No migrar', icon: X, onClick: onSkip });
+    items.push({ label: 'Migrar ahora', icon: ArrowRightLeft, onClick: () => actions.apply(id, 'migrate') });
+    items.push({ label: 'Copiar ahora', icon: Copy, onClick: () => actions.apply(id, 'copy') });
+  }
+  items.push({ label: 'No migrar', icon: X, onClick: () => actions.skip(id) });
 
   return (
-    <li
-      id={rowDomId(subject.mediaId)}
-      className={cn('flex items-start gap-1.5 py-2 pl-3 sm:items-center sm:gap-3 sm:pl-4', appear.className)}
-      style={appear.style}
-      onAnimationEnd={appear.onAnimationEnd}
-    >
-      <div className="min-w-0 flex-1">
-        <TitleCard
+    <>
+      <div className="flex items-center gap-2 sm:gap-3">
+        <CoverButton
           title={subject.title}
           cover={subject.thumbnailUrl}
           headers={subject.headers}
@@ -1310,82 +1529,102 @@ function RowItem({
               sourceId: subject.sourceId,
               url: subject.url,
               seed: { title: subject.title, thumbnailUrl: subject.thumbnailUrl, headers: subject.headers, author: subject.author, type: subject.type },
+              rowId: id,
             })
           }
-          lines={[sourceName, read]}
         />
+        <ArrowRight size={14} className="-mx-1 shrink-0 text-(--md-on-surface-variant)" aria-hidden />
+        {match ? (
+          <div className={cn('shrink-0', match !== before.current && 'animate-fade-in')}>
+            <CoverButton
+              title={match.item.title}
+              cover={match.item.thumbnailUrl}
+              headers={match.item.headers}
+              sourceId={match.item.sourceId}
+              label={`Ver «${match.item.title}» en ${match.source.name}`}
+              onOpen={() => previewFromMigration({ sourceId: match.item.sourceId, url: match.item.url, seed: match.item, rowId: id })}
+            />
+          </div>
+        ) : (
+          <NoCover row={row} onRetry={again && !locked ? () => actions.retry(id) : undefined} />
+        )}
+        <div className="flex min-w-0 flex-1 flex-col gap-0.5 pl-1">
+          <span className="line-clamp-2 text-[14.5px] leading-snug text-(--md-on-surface)">{subject.title}</span>
+          {match && match.score < SAME_TITLE && (
+            <span className="line-clamp-2 text-[12.5px] leading-snug text-(--md-on-surface)">
+              <span className="sr-only">En la nueva fuente: </span>«{match.item.title}»
+            </span>
+          )}
+          <span className="line-clamp-2 text-[12.5px] leading-snug text-(--md-on-surface-variant)">{resultText(row)}</span>
+          {read && <span className="truncate text-[12.5px] text-(--md-on-surface-variant)">{read}</span>}
+        </div>
+        <RowMenu title={subject.title} items={items} disabled={locked || row.busy} busy={row.busy} />
       </div>
-      <ArrowRight size={18} className="shrink-0 self-center text-(--md-on-surface-variant)" aria-hidden />
-      <div className="min-w-0 flex-1">
-        <ResultSide row={row} issue={issue} locked={locked} onAccept={onAccept} />
-      </div>
-      <RowMenu title={subject.title} items={items} disabled={locked || row.busy} busy={row.busy} />
-    </li>
+      {match && row.failures.length > 0 && row.status === 'done' && <RowNote icon={Hourglass}>{failureText(row.failures)}: falta comprobar{row.failures.length > 1 ? 'las' : 'la'}.</RowNote>}
+      {row.error && match && !row.busy && (
+        <RowNote icon={CircleAlert} error>
+          No se pudo: {row.error}
+        </RowNote>
+      )}
+      {issue && !row.busy && (
+        <RowNote icon={TriangleAlert} action={<IncludeToggle title={subject.title} checked={Boolean(row.accepted)} disabled={locked} onChange={(v) => actions.accept(id, v)} />}>
+          {issue}
+        </RowNote>
+      )}
+    </>
   );
 }
 
-interface ResultProps {
-  row: Row;
-  issue: string | null;
-  locked: boolean;
-  onAccept: (accepted: boolean) => void;
+/** What is known of the new title, or why there is none. */
+function resultText(row: Row): string {
+  const { match, subject } = row;
+  if (row.busy) return 'Migrando…';
+  if (row.status === 'searching') return row.searchingIn ? `${row.manual ? 'Leyendo' : 'Buscando en'} ${row.searchingIn}…` : 'Buscando…';
+  if (match) return [match.source.name, `${match.count} ${itemsNoun(subject.type, match.count)}`, row.manual ? 'elegido a mano' : ''].filter(Boolean).join(' · ');
+  if (row.status === 'queued') return 'En cola';
+  if (row.noChapters) return `Sin ${itemsNoun(subject.type)}: no sirve`;
+  if (row.error) return row.error;
+  if (row.stopped) return 'Sin buscar';
+  return row.failures.length ? failureText(row.failures) : 'Sin alternativa';
 }
 
-function ResultSide(props: ResultProps) {
-  const { row } = props;
-  if (row.match) return <MatchSide key={`${row.match.source.id}:${row.match.item.id}`} {...props} match={row.match} />;
-  return <PendingSide row={row} />;
-}
-
-/** What the search found; fades in when it arrives. */
-function MatchSide({ row, match, issue, locked, onAccept }: ResultProps & { match: MatchResult }) {
-  const { subject } = row;
-  const appear = useAppear(0, 'animate-fade-in');
-  const same = match.score >= SAME_TITLE;
-  const waiting = Boolean(issue) && !row.accepted;
+/** One line under the row: something to know before migrating it. */
+function RowNote({ icon: Icon, error, action, children }: { icon: LucideIcon; error?: boolean; action?: ReactNode; children: ReactNode }) {
   return (
-    <div className={cn('flex flex-col gap-1', appear.className)} onAnimationEnd={appear.onAnimationEnd}>
-      <TitleCard
-        title={match.item.title}
-        cover={match.item.thumbnailUrl}
-        headers={match.item.headers}
-        sourceId={match.item.sourceId}
-        label={`Ver «${match.item.title}» en ${match.source.name}`}
-        warn={waiting}
-        badge={
-          waiting ? (
-            <span className="inline-flex items-center gap-1 rounded-full bg-(--md-tertiary-container) px-2 py-0.5 text-[10.5px] font-medium text-(--md-on-tertiary-container)">
-              <TriangleAlert size={11} aria-hidden /> Revisar
-            </span>
-          ) : same ? (
-            <span className="inline-flex items-center rounded-full bg-(--md-primary) px-2 py-0.5 text-[10.5px] font-medium text-(--md-on-primary)">Mismo título</span>
-          ) : undefined
-        }
-        onOpen={() => previewFromMigration({ sourceId: match.item.sourceId, url: match.item.url, seed: match.item })}
-        lines={[
-          match.source.name,
-          `${match.count} ${itemsNoun(subject.type, match.count)}`,
-          row.manual ? 'Elegido a mano' : '',
-        ]}
-      />
-      {row.busy && (
-        <span role="status" className="flex items-center gap-1.5 px-1 text-[12px] text-(--md-on-surface-variant)">
-          <Spinner size={12} /> Migrando…
-        </span>
-      )}
-      {row.error && !row.busy && (
-        <span className="flex items-start gap-1 px-1 text-[12px] text-(--md-error)">
-          <CircleAlert size={13} aria-hidden className="mt-px shrink-0" />
-          <span className="line-clamp-2 break-words">No se pudo: {row.error}</span>
-        </span>
-      )}
-      {issue && !row.busy && (
-        <div className="flex w-full max-w-[168px] flex-col items-start gap-1 self-center px-1 sm:max-w-none sm:self-start">
-          <p className="text-[12.5px] leading-snug text-(--md-on-surface)">{issue}</p>
-          <IncludeToggle title={subject.title} checked={Boolean(row.accepted)} disabled={locked} onChange={onAccept} />
-        </div>
-      )}
+    <div className={cn('mt-1 mr-3 flex items-center gap-2 text-[12.5px] leading-snug sm:mr-4', error ? 'text-(--md-error)' : 'text-(--md-on-surface)', !action && 'pb-1')}>
+      <Icon size={16} aria-hidden className={cn('shrink-0', !error && 'text-(--md-tertiary)')} />
+      <span className="min-w-0 flex-1 break-words">{children}</span>
+      {action}
     </div>
+  );
+}
+
+const COVER_BOX = 'relative block h-[72px] w-12 shrink-0 overflow-hidden rounded-lg';
+
+/** A cover that opens the detail screen of its title. */
+function CoverButton({ title, cover, headers, sourceId, label, onOpen }: { title: string; cover?: string; headers?: Record<string, string>; sourceId: string; label: string; onOpen: () => void }) {
+  return (
+    <button type="button" aria-label={label} onPointerDown={m3Ripple} onClick={onOpen} className={cn(COVER_BOX, 'm3-state-layer m3-press text-white')}>
+      <Cover url={cover} headers={headers} sourceId={sourceId} title={title} className="absolute inset-0 h-full w-full" />
+    </button>
+  );
+}
+
+/** Holds the place of the new cover: waiting, searching, or nothing usable found. With `onRetry`, a button to search again. */
+function NoCover({ row, onRetry }: { row: Row; onRetry?: () => void }) {
+  const box = cn(COVER_BOX, 'flex! items-center justify-center', row.status === 'searching' ? 'k-skeleton' : 'bg-(--md-surface-container-low)');
+  if (onRetry) {
+    return (
+      <button type="button" aria-label={`Volver a buscar «${row.subject.title}»`} onPointerDown={m3Ripple} onClick={onRetry} className={cn(box, 'm3-state-layer m3-press text-(--md-primary)')}>
+        <RotateCcw size={20} aria-hidden />
+      </button>
+    );
+  }
+  const Icon = row.status !== 'done' ? null : row.noChapters || row.error ? CircleAlert : SearchX;
+  return (
+    <span aria-hidden className={cn(box, 'text-(--md-on-surface-variant)')}>
+      {Icon && <Icon size={18} />}
+    </span>
   );
 }
 
@@ -1401,7 +1640,7 @@ function IncludeToggle({ title, checked, disabled, onChange }: { title: string; 
       onClick={() => onChange(!checked)}
       className={cn(
         // `after` stretches the 36px chip to a 48px touch target.
-        'relative inline-flex h-9 items-center gap-1.5 rounded-lg border px-3 text-[13px] font-medium transition-colors after:absolute after:inset-x-0 after:-inset-y-1.5 disabled:opacity-40',
+        'relative inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border px-3 text-[13px] font-medium transition-colors after:absolute after:-inset-x-px after:-inset-y-[7px] disabled:opacity-40',
         checked ? 'border-transparent bg-(--md-primary)/18 text-(--md-primary)' : 'border-(--md-outline) text-(--md-on-surface) hover:bg-(--md-on-surface)/8',
       )}
     >
@@ -1420,6 +1659,7 @@ function OmittedGroup({ rows, sourceName, locked, onRestore }: { rows: Row[]; so
       <div className="overflow-hidden rounded-3xl bg-(--md-surface-container-low)">
         <button
           type="button"
+          id={OMITTED_ID}
           aria-expanded={open}
           aria-controls={id}
           onPointerDown={m3Ripple}
@@ -1446,100 +1686,6 @@ function OmittedGroup({ rows, sourceName, locked, onRestore }: { rows: Row[]; so
         )}
       </div>
     </section>
-  );
-}
-
-/** Queued, searching, or nothing usable found. */
-function PendingSide({ row }: { row: Row }) {
-  const { subject } = row;
-  let content: ReactNode;
-  if (row.status === 'queued') content = <span>En cola</span>;
-  else if (row.status === 'searching')
-    content = <span className="line-clamp-3 break-words">{row.searchingIn ? (row.manual ? `Leyendo ${row.searchingIn}…` : `Buscando en ${row.searchingIn}…`) : 'Buscando…'}</span>;
-  else if (row.noChapters)
-    content = (
-      <>
-        <CircleAlert size={18} aria-hidden className="shrink-0 text-(--md-error)" />
-        <span>Sin {itemsNoun(subject.type)}: no sirve</span>
-      </>
-    );
-  else if (row.error)
-    content = (
-      <>
-        <CircleAlert size={18} aria-hidden className="shrink-0 text-(--md-error)" />
-        <span className="line-clamp-3 break-words">{row.error}</span>
-      </>
-    );
-  else
-    content = (
-      <>
-        <SearchX size={18} aria-hidden className="shrink-0" />
-        <span>Sin alternativa</span>
-      </>
-    );
-
-  const searching = row.status === 'searching';
-  return (
-    <div className="mx-auto w-full max-w-[168px] sm:max-w-none">
-      <div
-        className={cn(
-          'flex aspect-[2/3] w-full flex-col items-center justify-center gap-2 rounded-xl p-2 text-center text-[12.5px] leading-snug text-(--md-on-surface-variant) sm:aspect-auto sm:h-24 sm:flex-row sm:justify-start sm:px-3 sm:text-left',
-          searching ? 'k-skeleton' : 'bg-(--md-surface-container-low)',
-        )}
-      >
-        {content}
-      </div>
-    </div>
-  );
-}
-
-/** Cover and lines; vertical on phones, horizontal from `sm`. */
-function TitleCard({
-  title,
-  cover,
-  headers,
-  sourceId,
-  label,
-  lines,
-  badge,
-  warn,
-  onOpen,
-}: {
-  title: string;
-  cover?: string;
-  headers?: Record<string, string>;
-  sourceId: string;
-  label: string;
-  lines: string[];
-  badge?: ReactNode;
-  warn?: boolean;
-  onOpen: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      aria-label={label}
-      onPointerDown={m3Ripple}
-      onClick={onOpen}
-      className={cn(
-        'm3-state-layer m3-press mx-auto flex w-full max-w-[168px] flex-col gap-1.5 rounded-xl p-1 text-left text-(--md-on-surface) sm:max-w-none sm:flex-row sm:items-center sm:gap-3',
-        warn && 'bg-(--md-tertiary-container)/40',
-      )}
-    >
-      <span className="relative block aspect-[2/3] w-full shrink-0 overflow-hidden rounded-lg sm:w-16">
-        <Cover url={cover} headers={headers} sourceId={sourceId} title={title} className="absolute inset-0 h-full w-full" />
-        {badge && <span className="absolute top-1 left-1 sm:hidden">{badge}</span>}
-      </span>
-      <span className="flex min-w-0 flex-1 flex-col gap-0.5 px-0.5">
-        {badge && <span className="max-sm:hidden">{badge}</span>}
-        <span className="line-clamp-2 text-[13.5px] leading-snug text-(--md-on-surface) sm:text-[14.5px]">{title}</span>
-        {lines.filter(Boolean).map((line, i) => (
-          <span key={i} className="truncate text-[12px] text-(--md-on-surface-variant)">
-            {line}
-          </span>
-        ))}
-      </span>
-    </button>
   );
 }
 
@@ -1607,7 +1753,7 @@ function RowMenu({ title, items, disabled, busy }: { title: string; items: RowMe
   });
 
   return (
-    <div ref={ref} className="relative shrink-0 self-start sm:self-center">
+    <div ref={ref} className="relative shrink-0">
       <M3IconButton
         icon={EllipsisVertical}
         label={`Opciones de «${title}»`}
@@ -1623,7 +1769,7 @@ function RowMenu({ title, items, disabled, busy }: { title: string; items: RowMe
           role="menu"
           aria-label={`Opciones de «${title}»`}
           onKeyDown={onMenuKey}
-          className="absolute top-11 right-1 z-30 min-w-56 overflow-hidden rounded-lg bg-(--md-surface-container) py-2 shadow-float"
+          className="absolute top-12 right-1 z-30 min-w-56 overflow-hidden rounded-lg bg-(--md-surface-container) py-2 shadow-float"
         >
           {items.map((it) => (
             <button

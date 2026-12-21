@@ -82,6 +82,14 @@ npx tsx tests/migration-search.test.mts
 
 The default order of the sources, which result is suggested first and rows that never move once shown.
 
+## Mass migration queue (offline, ~1 s)
+
+```sh
+npx tsx tests/migration-batch.test.mts
+```
+
+Checks `src/lib/migrationBatch.ts` with a fake clock: the queue waits while every source of a title is paused or the device is offline, goes on by itself, backs off when nothing answers and gives up in the end. Also which rows count as «Sin respuesta» or «Sin alternativa», and what a retry asks again.
+
 ## Reader page cache, tab swipes & skip intro (offline, ~1 s)
 
 ```sh

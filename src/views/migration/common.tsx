@@ -2,7 +2,7 @@
  * Pieces shared by the migration screens (Explorar → Migrar, the search for one title and mass
  * migration).
  */
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type AnimationEvent, type CSSProperties, type MouseEvent, type PointerEvent, type ReactNode, type RefObject } from 'react';
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type AnimationEvent, type CSSProperties, type MouseEvent, type PointerEvent, type ReactNode, type RefObject } from 'react';
 import { CircleAlert, Info, TriangleAlert, type LucideIcon } from 'lucide-react';
 import type { ChapterOrEpisode, ExtensionMeta, MediaType } from '@shared/types';
 import { useApp } from '@/context/AppContext';
@@ -10,6 +10,7 @@ import { api } from '@/lib/api';
 import { cn } from '@/lib/cn';
 import { usePreference } from '@/lib/preferences';
 import { useBackupSourceNames, type MigrationOutcome, type MigrationSubject } from '@/lib/migration';
+import { placeRows, type RowState } from '@/lib/migrationSearch';
 import { Cover } from '@/components/Cover';
 import { Skeleton } from '@/components/ui';
 import { knownSourceName, langName, loadRepoEntries } from '../ExtensionsView';
@@ -210,6 +211,87 @@ export function usePressGuard() {
       }
     },
   };
+}
+
+/* ═════════════════════ Rows of a search ═════════════════════ */
+
+/** Ids of the rows to show, in order (see `placeRows`). It starts over with a new search. */
+export function useStableRows(states: readonly Omit<RowState, 'at'>[], searchKey: string): string[] {
+  const [placed, setPlaced] = useState<{ key: string; ids: string[] }>({ key: searchKey, ids: [] });
+  const answered = useRef<{ key: string; at: Map<string, number> }>({ key: searchKey, at: new Map() });
+  const [, tick] = useState(0);
+  const ids = placed.key === searchKey ? placed.ids : [];
+  useLayoutEffect(() => {
+    if (answered.current.key !== searchKey) answered.current = { key: searchKey, at: new Map() };
+    const { at } = answered.current;
+    const now = performance.now();
+    for (const s of states) {
+      if (s.state === 'loading') at.delete(s.id);
+      else if (!at.has(s.id)) at.set(s.id, now);
+    }
+    const next = placeRows(ids, states.map((s) => ({ ...s, at: at.get(s.id) ?? now })), now);
+    if (placed.key !== searchKey || next.shown.join('\n') !== ids.join('\n')) setPlaced({ key: searchKey, ids: next.shown });
+    if (next.wait === null) return;
+    const timer = window.setTimeout(() => tick((n) => n + 1), next.wait);
+    return () => window.clearTimeout(timer);
+  });
+  return ids;
+}
+
+/* ═════════════════════ Long lists ═════════════════════ */
+
+type Watch = (el: Element, onChange: (near: boolean, height: number) => void) => () => void;
+const NearContext = createContext<Watch | null>(null);
+
+/** How far from the screen a row is already drawn. */
+const NEAR_MARGIN = '800px 0px';
+
+/** For long lists: tells each row (`useNear`) whether it is on screen or close to it, inside the scroller `root`. */
+export function NearView({ root, children }: { root: RefObject<HTMLElement | null>; children: ReactNode }) {
+  const [watch] = useState((): Watch => {
+    const listeners = new Map<Element, (near: boolean, height: number) => void>();
+    let observer: IntersectionObserver | null = null;
+    return (el, onChange) => {
+      // Rows subscribe before the effects of this component run: the first one creates it.
+      observer ??= new IntersectionObserver(
+        (entries) => {
+          for (const e of entries) {
+            // No size: the whole screen is hidden (a title is being shown over it). Rows stay as they are.
+            if (e.boundingClientRect.height > 0) listeners.get(e.target)?.(e.isIntersecting, e.boundingClientRect.height);
+          }
+        },
+        { root: root.current, rootMargin: NEAR_MARGIN },
+      );
+      listeners.set(el, onChange);
+      observer.observe(el);
+      return () => {
+        listeners.delete(el);
+        observer?.unobserve(el);
+        if (!listeners.size) {
+          observer?.disconnect();
+          observer = null;
+        }
+      };
+    };
+  });
+  return <NearContext.Provider value={watch}>{children}</NearContext.Provider>;
+}
+
+/**
+ * Whether a row of a `NearView` has to be drawn, and the height to keep while it is not. One that has the
+ * focus always is.
+ */
+export function useNear(ref: RefObject<HTMLElement | null>, initial: boolean): { near: boolean; height: number | undefined } {
+  const watch = useContext(NearContext);
+  const [state, setState] = useState<{ near: boolean; height: number | undefined }>({ near: initial || !watch, height: undefined });
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || !watch) return;
+    return watch(el, (near, height) =>
+      setState((s) => (near === s.near || (!near && el.contains(document.activeElement)) ? s : { near, height: near ? undefined : height })),
+    );
+  }, [ref, watch]);
+  return state;
 }
 
 /* ═════════════════════ Feedback ═════════════════════ */

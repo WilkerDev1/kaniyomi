@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
 import type { MediaType } from '@shared/types';
 import { AppProvider, isSubScreen, useApp, type ModeFilter, type ViewKey } from '@/context/AppContext';
 import { NavRail } from '@/components/NavRail';
@@ -13,7 +13,7 @@ import { Spinner } from '@/components/ui';
 import { rawApi, syncAccount } from '@/lib/api';
 import { BACK_EXIT_PROMPT_EVENT, BACK_EXIT_WINDOW_MS, BACK_PRIORITY, installGlobalBackListener, useBackHandler } from '@/lib/backHandler';
 import { cn } from '@/lib/cn';
-import { migrationPreviewStore, migrationRequestStore, startMigration, subjectFromEntry, subjectFromMedia, useMigrationStore } from '@/lib/migration';
+import { migrationPreviewStore, migrationRequestStore, returnToBatchRow, startMigration, subjectFromEntry, subjectFromMedia, useMigrationStore } from '@/lib/migration';
 import { MigrationHost } from '@/views/migration/MigrationHost';
 import { animeBridgeAccess, useSocial } from '@/lib/socialClient';
 import { LibraryView } from '@/views/LibraryView';
@@ -94,6 +94,12 @@ function Shell() {
   /** The migration screens cover everything under them (unless a title is previewed over them). */
   const previewing = useMigrationStore(migrationPreviewStore) !== null;
   const migrationCovers = migrating && !previewing;
+  // The screen that had the focus hides behind the preview: it goes to the first button here, «Volver».
+  const detailRef = useRef<HTMLElement>(null);
+  const previewShown = previewing && Boolean(detail);
+  useEffect(() => {
+    if (previewShown) detailRef.current?.querySelector('button')?.focus({ preventScroll: true });
+  }, [previewShown, detail]);
   const { session } = useSocial(); // `syncAccount()` follows the session too
   const canUseAnimeBridge = Boolean(settings?.animeBridgeEnabled) && animeBridgeAccess(settings?.animeBridgeUrl, session) === 'ok';
   useScheduledLibraryRefresh();
@@ -211,12 +217,13 @@ function Shell() {
             );
           })}
           {detail && (
-            <section className="absolute inset-0 z-10 bg-canvas" inert={migrationCovers}>
+            <section ref={detailRef} className="absolute inset-0 z-10 bg-canvas" inert={migrationCovers}>
               <DetailView
                 key={`${detail.sourceId}::${detail.url}`}
                 target={detail}
                 downloadedOnly={downloadedOnly}
-                onMigrate={(media, entry) => startMigration(subjectFromMedia(media, entry))}
+                // Closing it goes back to the batch, on the search of that row.
+                onMigrate={(media, entry) => (returnToBatchRow() ? app.closeDetail() : startMigration(subjectFromMedia(media, entry)))}
                 onManageCategories={manageCategories}
               />
             </section>
