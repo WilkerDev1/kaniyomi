@@ -134,6 +134,14 @@ pub fn is_sensitive_param(name: &str) -> bool {
         || w.iter().any(|p| matches!(p.as_str(), "md5" | "sign" | "verify") || p.starts_with("hdn"))
 }
 
+/// `access=<md5>` signs a URL; `access=public` does not.
+fn is_access_key(name: &str, value: &str) -> bool {
+    (32..=128).contains(&value.len())
+        && value.bytes().all(|b| b.is_ascii_hexdigit())
+        && value.bytes().any(|b| b.is_ascii_digit())
+        && words(name).last().is_some_and(|w| w == "access")
+}
+
 /// Values that are a cause, not a secret: `token=undefined`.
 fn is_plain(value: &str) -> bool {
     matches!(value.to_lowercase().as_str(), "" | "null" | "undefined" | "true" | "false" | "none" | "nan" | "***")
@@ -228,7 +236,7 @@ fn clean_pair(pair: &str, depth: usize) -> String {
     if is_plain(raw) {
         return pair.to_owned();
     }
-    if is_sensitive_param(&percent_decode(name, true)) {
+    if is_sensitive_param(&percent_decode(name, true)) || is_access_key(name, raw) {
         return format!("{name}={MASK}");
     }
     let value = percent_decode(raw, true);
@@ -446,15 +454,98 @@ fn end_of_value(t: &[char], from: usize) -> usize {
 
 const SCHEMES: &[&str] = &["bearer", "basic", "digest", "token", "bot", "apikey"];
 
+/// A line break at `i`, also written as `\\r\\n`: its length, or 0.
+fn newline_at(t: &[char], i: usize) -> usize {
+    match t.get(i) {
+        Some('\n') => 1,
+        Some('\r') => 1 + usize::from(t.get(i + 1) == Some(&'\n')),
+        _ if starts_with(t, i, "\\r\\n") => 4,
+        _ if starts_with(t, i, "\\n") => 2,
+        _ => 0,
+    }
+}
+
+/// The body of a multipart part whose header has the sensitive name that ends at `from`: after a
+/// blank line, up to the next boundary.
+fn part_body(t: &[char], from: usize) -> Option<(usize, usize)> {
+    let mut i = from;
+    for _ in 0..4 {
+        let limit = i + 200;
+        while i < t.len() && i < limit && newline_at(t, i) == 0 {
+            i += 1;
+        }
+        let end = newline_at(t, i);
+        if end == 0 {
+            return None;
+        }
+        i += end;
+        let blank = newline_at(t, i);
+        if blank == 0 {
+            continue;
+        }
+        let start = i + blank;
+        let boundary = |k: &usize| {
+            let cut = newline_at(t, *k);
+            cut > 0 && starts_with(t, k + cut, "--")
+        };
+        return Some((start, (start..t.len()).find(boundary).unwrap_or(t.len().max(start))));
+    }
+    None
+}
+
+/// `<password>x</password>`: where the text of the element that opens at `gt` ends, when its name
+/// is that of a secret.
+fn end_of_secret_element(t: &[char], gt: usize) -> Option<usize> {
+    let open = (gt.saturating_sub(127)..gt).rev().find(|k| matches!(t[*k], '<' | '>')).filter(|k| t[*k] == '<')?;
+    if t[gt - 1] == '/' {
+        return None;
+    }
+    let mut start = open + 1;
+    let mut end = start;
+    while end < gt && (is_name(t[end]) || t[end] == ':') {
+        if t[end] == ':' {
+            start = end + 1;
+        }
+        end += 1;
+    }
+    let name = text(&t[start..end]);
+    // `<Key>` and `<Code>` are the file and the reason in the errors of a storage service.
+    if matches!(name.to_lowercase().as_str(), "" | "key" | "code") || !is_sensitive_name(&name) {
+        return None;
+    }
+    Some((gt + 1..t.len()).find(|k| t[*k] == '<').unwrap_or(t.len()))
+}
+
+/// `value: "abc"` that comes before its `name`.
+#[derive(Clone, Copy)]
+struct Pending {
+    open: usize,
+    escapes: usize,
+    opens: bool,
+}
+
 fn mask_pairs(t: &[char]) -> Vec<char> {
-    let mut out: Vec<char> = Vec::with_capacity(t.len());
+    // What is masked; almost always in order.
+    let mut cuts: Vec<(usize, usize)> = Vec::new();
+    let mut pending: Option<Pending> = None;
     // After `name: "cf_clearance"`: the `value` that follows is the secret.
     let mut named = false;
     let mut done = 0;
     let mut i = 0;
     while i < t.len() {
+        if t[i] == '>' && i > 0 && t[i - 1] != '=' {
+            if let Some(to) = end_of_secret_element(t, i).filter(|to| *to > i + 1) {
+                if !is_plain(text(&t[i + 1..to]).trim()) && !starts_with(t, i + 1, MASK) {
+                    cuts.push((i + 1, to));
+                    done = to;
+                    i = to;
+                    continue;
+                }
+            }
+        }
         let sep = match t[i] {
-            '=' | ':' | ',' => 1,
+            '=' if t.get(i + 1) == Some(&'>') => 2, // PHP and Ruby
+            '=' | ':' | ',' | '\t' => 1,
             '%' if starts_with(t, i, "%3D") || starts_with(t, i, "%3A") => 3,
             _ => {
                 i += 1;
@@ -467,6 +558,18 @@ fn mask_pairs(t: &[char]) -> Vec<char> {
         let mut end = at;
         while end > done && at - end < 3 && is_ws(t[end - 1]) {
             end -= 1;
+        }
+        // `user[password]=`, `token[0]=`, `user%5Bpassword%5D=`
+        if matches!(t[at], '=' | '%') {
+            if end > done && t[end - 1] == ']' {
+                let mut inner = end - 1;
+                while inner > done && end - inner < 8 && t[inner - 1].is_ascii_digit() {
+                    inner -= 1;
+                }
+                end = if inner > 0 && t[inner - 1] == '[' { inner - 1 } else { end - 1 };
+            } else if end >= done + 3 && starts_with(t, end - 3, "%5D") {
+                end -= 3;
+            }
         }
         let mut quoted = false;
         let limit = end;
@@ -489,6 +592,11 @@ fn mask_pairs(t: &[char]) -> Vec<char> {
             before -= 1;
         }
         let previous = (before > 0).then(|| t[before - 1]);
+        // `Name<TAB>value` is a whole line.
+        let tab = t[at] == '\t';
+        if tab && (quoted || !matches!(previous, None | Some('\n' | '\r'))) {
+            continue;
+        }
         let mut from = at + sep;
         while from < t.len() && (matches!(t[from], ' ' | '\t') || (quoted && matches!(t[from], '\n' | '\r'))) {
             from += 1;
@@ -506,19 +614,50 @@ fn mask_pairs(t: &[char]) -> Vec<char> {
         if t[at] == ',' && !(quoted && opens && matches!(previous, Some('(' | '['))) {
             continue;
         }
+        if tab && matches!(first, None | Some(':' | '=' | '\r' | '\n')) {
+            continue;
+        }
         let name = text(&t[start..end]);
         let in_query = !quoted && matches!(previous, Some('?' | '&' | ';' | '%'));
-        if opens && matches!(name.as_str(), "name" | "key") {
-            let open = from + escapes;
-            let close = end_of_quote(t, open, escapes).filter(|close| close - open <= MAX_NAME);
-            if let Some(close) = close.filter(|close| is_sensitive_name(&text(&t[open + 1..*close]))) {
+        if (opens && matches!(name.as_str(), "name" | "key")) || (!opens && t[at] == '=' && sep == 1 && name == "name") {
+            let open = if opens { from + escapes + 1 } else { from };
+            let close = if opens { end_of_quote(t, open - 1, escapes) } else { Some(end_of_value(t, from)) };
+            let before = pending.take();
+            named = false;
+            let close = close.filter(|close| *close > open && close - open < MAX_NAME);
+            if let Some(close) = close.filter(|close| is_sensitive_name(&text(&t[open..*close]))) {
+                i = close + usize::from(opens);
+                if let Some(value) = before {
+                    let to = if value.opens { end_of_quote(t, value.open - 1, value.escapes) } else { Some(end_of_value(t, value.open)) };
+                    // In the same object: `{"value":1},{"name":"token"}` are two.
+                    let same = |to: &usize| *to <= start && !t[*to..start].iter().any(|c| matches!(c, '{' | '}' | '(' | ')' | '<' | '>'));
+                    if let Some(to) = to.filter(same) {
+                        if !is_plain(&text(&t[value.open..to])) {
+                            cuts.push((value.open, to));
+                        }
+                        continue;
+                    }
+                }
+                if let Some((a, b)) = part_body(t, close + 1).filter(|_| opens) {
+                    if !is_plain(&text(&t[a..b])) {
+                        cuts.push((a, b));
+                    }
+                    done = b;
+                    i = b;
+                    continue;
+                }
                 named = true;
-                i = close + 1;
                 continue;
             }
         }
         let value_of_named = named && name == "value";
-        if !(value_of_named || is_sensitive_name(&name) || (in_query && is_sensitive_param(&name))) {
+        if name == "value" && !named {
+            pending = Some(Pending { open: from + if opens { escapes + 1 } else { 0 }, escapes, opens });
+        }
+        // Looked at before the end of the value, which may be far.
+        let hex = || t.get(from..from + 32).is_some_and(|start| start.iter().all(char::is_ascii_hexdigit));
+        let access = || name.to_lowercase().ends_with("access") && hex() && is_access_key(&name, &text(&t[from..end_of_value(t, from)]));
+        if !(value_of_named || is_sensitive_name(&name) || (in_query && is_sensitive_param(&name)) || access()) {
             continue;
         }
         named = false;
@@ -527,6 +666,9 @@ fn mask_pairs(t: &[char]) -> Vec<char> {
             continue;
         }
         let w = words(&name);
+        if tab && w.len() == 1 && WEAK_NOUNS.contains(&w[0].as_str()) {
+            continue; // the head of a table: «Key<TAB>Value»
+        }
         let header = w.iter().any(|p| p.contains("cookie") || p.contains("authoriz"));
         // (from, to) of what is masked
         let value = if opens {
@@ -551,14 +693,47 @@ fn mask_pairs(t: &[char]) -> Vec<char> {
             i = i.max(value.1);
             continue;
         }
-        out.extend_from_slice(&t[done..value.0]);
-        out.extend(MASK.chars());
+        cuts.push(value);
         done = value.1;
         // The closing quote is not the start of another name.
         i = i.max(value.1 + usize::from(opens));
     }
-    out.extend_from_slice(&t[done..]);
+    if cuts.is_empty() {
+        return t.to_vec();
+    }
+    let mut out: Vec<char> = Vec::with_capacity(t.len());
+    let mut last = 0;
+    // A value found from the name after it may have others inside: it comes first and covers them.
+    cuts.sort_by_key(|(a, b)| (*a, std::cmp::Reverse(*b)));
+    for (a, b) in cuts {
+        if a < last {
+            continue;
+        }
+        out.extend_from_slice(&t[last..a]);
+        out.extend(MASK.chars());
+        last = b;
+    }
+    out.extend_from_slice(&t[last..]);
     out
+}
+
+/// `curl -u user:pass`, also `--user` and `--proxy-user`.
+fn mask_curl(s: &str) -> std::borrow::Cow<'_, str> {
+    static USER: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let Some(at) = s.find("curl") else { return s.into() };
+    let user = USER.get_or_init(|| {
+        regex::Regex::new(r#"(\s(?:-[uU][ =]?|--(?:proxy-)?user[ =]))("[^"\n]{0,256}"|'[^'\n]{0,256}'|[^\s"']{1,256})"#).expect("valid pattern")
+    });
+    let masked = user.replace_all(&s[at..], |found: &regex::Captures| {
+        let value = &found[2];
+        let quote = value.chars().next().filter(|c| matches!(c, '"' | '\'')).map(String::from).unwrap_or_default();
+        let bare = value.trim_matches(['"', '\'']);
+        match bare.split_once(':') {
+            Some((name, secret)) if !name.is_empty() && !secret.is_empty() => format!("{}{quote}{MASK}{quote}", &found[1]),
+            _ => found[0].to_owned(),
+        }
+    });
+    format!("{}{masked}", &s[..at]).into()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -720,30 +895,44 @@ fn mask_random(t: &[char]) -> Vec<char> {
     out
 }
 
-/// `user:pass@host:port` and e-mail addresses.
+/// What ends a user name or an address in a URL inside another one: `@ / ? & = # , ; space " ' < >`
+/// and line breaks.
+const ENCODED_STOPS: &[&str] = &["%40", "%2F", "%3F", "%26", "%3D", "%23", "%2C", "%3B", "%20", "%22", "%27", "%3C", "%3E", "%0A", "%0D"];
+
+/// `user:pass@host:port` and e-mail addresses, also percent-encoded.
 fn mask_at(t: &[char]) -> Vec<char> {
     let mut out: Vec<char> = Vec::with_capacity(t.len());
     let mut done = 0;
     for at in 0..t.len() {
-        if t[at] != '@' || at < done {
+        let encoded = t[at] == '%' && starts_with(t, at, "%40");
+        if !(t[at] == '@' || encoded) || at < done {
             continue;
         }
         let stop = |c: char| ends_url(c) || matches!(c, '/' | '(' | ')' | '[' | ']' | ',' | ';' | '=' | '&' | '?' | '@');
         let mut start = at;
         while start > done && at - start < 128 && !stop(t[start - 1]) {
+            if encoded && start >= done + 3 && t[start - 3] == '%' && ENCODED_STOPS.iter().any(|e| starts_with(t, start - 3, e)) {
+                break;
+            }
             start -= 1;
         }
-        let mut end = at + 1;
+        let after = at + if encoded { 3 } else { 1 };
+        let mut end = after;
         while end < t.len() && end - at < 254 && (is_alnum(t[end]) || matches!(t[end], '.' | '-')) {
             end += 1;
         }
-        let port = t.get(end) == Some(&':') && t.get(end + 1).is_some_and(char::is_ascii_digit);
-        while end > at + 1 && matches!(t[end - 1], '.' | '-') {
+        let digit = |k: usize| t.get(k).is_some_and(char::is_ascii_digit);
+        let port = (t.get(end) == Some(&':') && digit(end + 1)) || (encoded && starts_with(t, end, "%3A") && digit(end + 3));
+        while end > after && matches!(t[end - 1], '.' | '-') {
             end -= 1;
         }
-        let host = text(&t[at + 1..end]);
-        let colon = (start..at).find(|i| t[*i] == ':');
-        if colon.is_some_and(|c| c > start && c + 1 < at) && !host.is_empty() && (host.contains('.') || port || host == "localhost") {
+        let host = text(&t[after..end]);
+        let colon = (start..at).find_map(|i| match t[i] {
+            ':' => Some((i, 1)),
+            '%' if encoded && starts_with(t, i, "%3A") => Some((i, 3)),
+            _ => None,
+        });
+        if colon.is_some_and(|(c, width)| c > start && c + width < at) && !host.is_empty() && (host.contains('.') || port || host == "localhost") {
             out.extend_from_slice(&t[done..start]);
             out.extend(MASK.chars());
             done = at;
@@ -767,20 +956,20 @@ fn mask_at(t: &[char]) -> Vec<char> {
 
 /// Every step, on a text that is already short enough.
 fn mask(s: &str, depth: usize) -> String {
-    let t = mask_urls(&chars(s), depth);
+    let t = chars(&mask_curl(&text(&mask_urls(&chars(s), depth))));
     text(&mask_at(&mask_random(&mask_prose(&mask_pairs(&t)))))
 }
 
 // ---------------------------------------------------------------------------------------------
 // Home folder
 
-/// `/home/ana/x`, `/Users/ana/x`, `C:\Users\Ana Gil\x` → `~/x`: the name of an account is often the
+/// `/home/ana/x`, `/Users/ana/x`, `C:\Users\Ana Gil\x`, `/mnt/c/Users/ana/x` → `~/x`: the name of an account is often the
 /// name of a person. A web path (`https://site/home/news`) is left alone.
 fn hide_home(t: &[char]) -> Vec<char> {
     let mut out: Vec<char> = Vec::with_capacity(t.len());
     let mut i = 0;
     while i < t.len() {
-        let unix = ["/home/", "/Users/", "/var/home/"].iter().find(|p| t[i] == '/' && t[i..].iter().zip(p.chars()).filter(|(a, b)| **a == *b).count() == p.len());
+        let unix = ["/home/", "/Users/", "/var/home/", "/run/media/"].iter().find(|p| t[i] == '/' && t[i..].iter().zip(p.chars()).filter(|(a, b)| **a == *b).count() == p.len());
         let slash = |c: Option<&char>| matches!(c, Some('\\' | '/'));
         let mut user = None;
         if let Some(prefix) = unix {
@@ -790,6 +979,12 @@ fn hide_home(t: &[char]) -> Vec<char> {
             if boundary {
                 user = Some(i + prefix.len());
             }
+        } else if starts_with(t, i, "/mnt/")
+            && t.get(i + 5).is_some_and(char::is_ascii_alphabetic)
+            && starts_with(t, i + 6, "/users/")
+            && !(i > 0 && (is_name(t[i - 1]) || t[i - 1] == '/'))
+        {
+            user = Some(i + 13); // the disk of Windows, seen from WSL
         } else if t[i].is_ascii_alphabetic() && !(i > 0 && is_name(t[i - 1])) && t.get(i + 1) == Some(&':') && slash(t.get(i + 2)) {
             let mut k = i + 2;
             while slash(t.get(k)) && k - i < 6 {
@@ -814,6 +1009,9 @@ fn hide_home(t: &[char]) -> Vec<char> {
                 to = (from..to).find(|k| is_ws(t[*k]) || matches!(t[*k], '\'' | ',' | ';' | ')' | ']' | '}')).unwrap_or(to);
             }
             if to > from {
+                if unix == Some(&"/run/media/") {
+                    out.extend_from_slice(&t[i..from]); // a disk is not the home folder
+                }
                 out.push('~');
                 i = to;
                 continue;

@@ -531,7 +531,7 @@ mod tests {
     /// 8 KB of what used to make the patterns backtrack.
     #[test]
     fn redaction_is_linear() {
-        for unit in ["a.", "a@", "\\", "\"", "[", "{\"", "://", "=", "%3D", "token ", "key «", "a.a:", "key:", "name:\"", "/home/", "eyJ", "«", "a=[", "token=\\\""] {
+        for unit in ["a.", "a@", "\\", "\"", "[", "{\"", "://", "=", "%3D", "token ", "key «", "a.a:", "key:", "name:\"", "/home/", "eyJ", "«", "a=[", "token=\\\"", "access=", "%40"] {
             let text = unit.repeat(8192 / unit.len());
             let started = std::time::Instant::now();
             let _ = redact_text(&text);

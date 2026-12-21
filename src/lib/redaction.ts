@@ -158,6 +158,17 @@ export function isSensitiveParam(name: string): boolean {
   return isSecret(w) || PARAMS.has(w.join('_')) || w.some((p) => p === 'md5' || p === 'sign' || p === 'verify' || p.startsWith('hdn'));
 }
 
+/** `access=<md5>` signs a URL; `access=public` does not. */
+function isAccessKey(name: string, value: string): boolean {
+  return value.length >= 32 && value.length <= 128 && words(name).pop() === 'access' && /^[0-9A-Fa-f]*$/.test(value) && /[0-9]/.test(value);
+}
+
+/** Looked at before the end of the value, which may be far. */
+function startsHex(t: Chars, from: number): boolean {
+  for (let i = from; i < from + 32; i++) if (!/^[0-9A-Fa-f]$/.test(t[i] ?? '')) return false;
+  return true;
+}
+
 const isPlain = (value: string): boolean => ['', 'null', 'undefined', 'true', 'false', 'none', 'nan', '***'].includes(value.toLowerCase());
 
 function isPlainCode(w: string[], value: string): boolean {
@@ -231,7 +242,7 @@ function cleanPair(pair: string, depth: number): string {
   const name = pair.slice(0, eq);
   const raw = pair.slice(eq + 1);
   if (isPlain(raw)) return pair;
-  if (isSensitiveParam(percentDecode(name, true))) return `${name}=${MASK}`;
+  if (isSensitiveParam(percentDecode(name, true)) || isAccessKey(name, raw)) return `${name}=${MASK}`;
   const value = percentDecode(raw, true);
   const cleaned = looksRandom(value) ? shorten(value) : depth < MAX_DEPTH ? mask(value, depth + 1) : value;
   return cleaned === value ? pair : `${name}=${percentEncode(cleaned)}`;
@@ -377,8 +388,59 @@ function endOfValue(t: Chars, from: number): number {
 
 const SCHEMES = new Set(['bearer', 'basic', 'digest', 'token', 'bot', 'apikey']);
 
+/** A line break at `i`, also written as `\\r\\n`: its length, or 0. */
+function newlineAt(t: Chars, i: number): number {
+  if (t[i] === '\n') return 1;
+  if (t[i] === '\r') return t[i + 1] === '\n' ? 2 : 1;
+  if (startsWith(t, i, '\\r\\n')) return 4;
+  return startsWith(t, i, '\\n') ? 2 : 0;
+}
+
+/** The body of a multipart part whose header has the sensitive name that ends at `from`: after a blank line, up to the next boundary. */
+function partBody(t: Chars, from: number): [number, number] | null {
+  let i = from;
+  for (let line = 0; line < 4; line++) {
+    const limit = i + 200;
+    while (i < t.length && i < limit && !newlineAt(t, i)) i++;
+    const end = newlineAt(t, i);
+    if (!end) return null;
+    i += end;
+    const blank = newlineAt(t, i);
+    if (!blank) continue;
+    const start = i + blank;
+    for (i = start; i < t.length; i++) {
+      const cut = newlineAt(t, i);
+      if (cut && t[i + cut] === '-' && t[i + cut + 1] === '-') break;
+    }
+    return [start, i];
+  }
+  return null;
+}
+
+/** `<password>x</password>`: where the text of the element that opens at `gt` ends, or -1 when its name says nothing. */
+function endOfSecretElement(t: Chars, gt: number): number {
+  let open = gt - 1;
+  while (open >= 0 && gt - open < 128 && t[open] !== '<' && t[open] !== '>') open--;
+  if (t[open] !== '<' || t[gt - 1] === '/') return -1;
+  let start = open + 1;
+  let end = start;
+  while (end < gt && (isName(t[end]) || t[end] === ':')) {
+    if (t[end] === ':') start = end + 1;
+    end++;
+  }
+  const name = slice(t, start, end);
+  // `<Key>` and `<Code>` are the file and the reason in the errors of a storage service.
+  if (['', 'key', 'code'].includes(name.toLowerCase()) || !isSensitiveName(name)) return -1;
+  let to = gt + 1;
+  while (to < t.length && t[to] !== '<') to++;
+  return to;
+}
+
 function maskPairs(t: Chars): string {
-  let out = '';
+  /** What is masked; almost always in order. */
+  const cuts: Array<[from: number, to: number]> = [];
+  /** `value: 'abc'` before its `name`. */
+  let pending: { open: number; escapes: number; opens: boolean } | null = null;
   /** After `name: 'cf_clearance'`: the `value` that follows is the secret. */
   let named = false;
   let done = 0;
@@ -386,7 +448,18 @@ function maskPairs(t: Chars): string {
   while (i < t.length) {
     const c = t[i];
     let sep = 0;
-    if (c === '=' || c === ':' || c === ',') sep = 1;
+    const arrow = c === '=' && t[i + 1] === '>';
+    if (c === '>' && t[i - 1] !== '=') {
+      const to = endOfSecretElement(t, i);
+      if (to > i + 1 && !isPlain(slice(t, i + 1, to).trim()) && !startsWith(t, i + 1, MASK)) {
+        cuts.push([i + 1, to]);
+        done = to;
+        i = to;
+        continue;
+      }
+    }
+    if (arrow) sep = 2;
+    else if (c === '=' || c === ':' || c === ',' || c === '\t') sep = 1;
     else if (c === '%' && (startsWith(t, i, '%3D') || startsWith(t, i, '%3A'))) sep = 3;
     if (!sep) {
       i++;
@@ -396,6 +469,14 @@ function maskPairs(t: Chars): string {
     i += sep;
     let end = at;
     while (end > done && at - end < 3 && isWs(t[end - 1])) end--;
+    // `user[password]=`, `token[0]=`, `user%5Bpassword%5D=`
+    if (c === '=' || c === '%') {
+      if (t[end - 1] === ']') {
+        let inner = end - 1;
+        while (inner > done && end - inner < 8 && isDigit(t[inner - 1])) inner--;
+        end = t[inner - 1] === '[' ? inner - 1 : end - 1;
+      } else if (end - 3 >= done && startsWith(t, end - 3, '%5D')) end -= 3;
+    }
     let quoted = false;
     const limit = end;
     while (end > done && limit - end < 8 && oneOf(t[end - 1], '"\'`\\')) {
@@ -409,6 +490,7 @@ function maskPairs(t: Chars): string {
     let before = start;
     while (before > done && oneOf(t[before - 1], '"\'`\\')) before--;
     const previous = before > 0 ? t[before - 1] : undefined;
+    if (c === '\t' && (quoted || !(previous === undefined || previous === '\n' || previous === '\r'))) continue; // `Name<TAB>value` is a whole line
     let from = at + sep;
     while (t[from] === ' ' || t[from] === '\t' || (quoted && (t[from] === '\n' || t[from] === '\r'))) from++;
     if (startsWith(t, from, 'Some(')) from += 5; // Rust's Debug
@@ -417,22 +499,45 @@ function maskPairs(t: Chars): string {
     const first = t[from + escapes];
     const opens = closing(first) !== undefined;
     if (c === ',' && !(quoted && opens && oneOf(previous, '(['))) continue;
+    if (c === '\t' && (first === undefined || oneOf(first, ':=\r\n'))) continue;
     const name = slice(t, start, end);
     const inQuery = !quoted && oneOf(previous, '?&;%');
-    if (opens && (name === 'name' || name === 'key')) {
-      const open = from + escapes;
-      const close = endOfQuote(t, open, escapes);
-      if (close >= 0 && close - open <= MAX_NAME && isSensitiveName(slice(t, open + 1, close))) {
+    if ((opens && (name === 'name' || name === 'key')) || (!opens && c === '=' && name === 'name')) {
+      const open = opens ? from + escapes + 1 : from;
+      const close = opens ? endOfQuote(t, open - 1, escapes) : endOfValue(t, from);
+      const before = pending;
+      pending = null;
+      named = false;
+      if (close > open && close - open < MAX_NAME && isSensitiveName(slice(t, open, close))) {
+        i = close + (opens ? 1 : 0);
+        if (before) {
+          const to = before.opens ? endOfQuote(t, before.open - 1, before.escapes) : endOfValue(t, before.open);
+          // In the same object: `{"value":1},{"name":"token"}` are two.
+          let k = to;
+          while (k >= 0 && k < start && !oneOf(t[k], '{}()<>')) k++;
+          if (k === start) {
+            if (!isPlain(slice(t, before.open, to))) cuts.push([before.open, to]);
+            continue;
+          }
+        }
+        const body = opens ? partBody(t, close + 1) : null;
+        if (body) {
+          if (!isPlain(slice(t, body[0], body[1]))) cuts.push(body);
+          done = body[1];
+          i = body[1];
+          continue;
+        }
         named = true;
-        i = close + 1;
         continue;
       }
     }
     const valueOfNamed = named && name === 'value';
-    if (!(valueOfNamed || isSensitiveName(name) || (inQuery && isSensitiveParam(name)))) continue;
+    if (name === 'value' && !named) pending = { open: from + (opens ? escapes + 1 : 0), escapes, opens };
+    if (!(valueOfNamed || isSensitiveName(name) || (inQuery && isSensitiveParam(name)) || (name.toLowerCase().endsWith('access') && startsHex(t, from) && isAccessKey(name, slice(t, from, endOfValue(t, from)))))) continue;
     named = false;
     if (c === ':' && !quoted && name.includes('.') && isDigit(t[at + 1])) continue;
     const w = words(name);
+    if (c === '\t' && w.length === 1 && WEAK_NOUNS.has(w[0])) continue; // the head of a table: «Key<TAB>Value»
     const header = w.some((p) => p.includes('cookie') || p.includes('authoriz'));
     let a: number;
     let b: number;
@@ -459,11 +564,30 @@ function maskPairs(t: Chars): string {
       i = Math.max(i, b);
       continue;
     }
-    out += slice(t, done, a) + MASK;
+    cuts.push([a, b]);
     done = b;
     i = Math.max(i, b + (opens ? 1 : 0));
   }
-  return out + slice(t, done);
+  if (!cuts.length) return text(t);
+  let out = '';
+  let last = 0;
+  // A value found from the name after it may have others inside: it comes first and covers them.
+  for (const [a, b] of cuts.sort((x, y) => x[0] - y[0] || y[1] - x[1])) {
+    if (a < last) continue;
+    out += slice(t, last, a) + MASK;
+    last = b;
+  }
+  return out + slice(t, last);
+}
+
+/** `curl -u user:pass`, also `--user` and `--proxy-user`. */
+function maskCurl(s: string): string {
+  const at = s.indexOf('curl');
+  if (at < 0) return s;
+  return s.slice(0, at) + s.slice(at).replace(/(\s(?:-[uU][ =]?|--(?:proxy-)?user[ =]))("[^"\n]{0,256}"|'[^'\n]{0,256}'|[^\s"']{1,256})/g, (all, flag: string, value: string) => {
+    const quote = /^["']/.test(value) ? value[0] : '';
+    return /[^:]:./.test(value) ? `${flag}${quote}${MASK}${quote}` : all;
+  });
 }
 
 /* ───────────────────────── prose ───────────────────────── */
@@ -570,23 +694,38 @@ const maskRandom = (s: string): string => s.replace(/[A-Za-z0-9_.-]{16,}/g, (run
 
 const FILE_TYPES = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'avif', 'svg', 'js', 'css', 'ts', 'mjs']);
 
+/** What ends a user name or an address in a URL inside another one: `@ / ? & = # , ; space " ' < >` and line breaks. */
+const ENCODED_STOPS = new Set(['40', '2F', '3F', '26', '3D', '23', '2C', '3B', '20', '22', '27', '3C', '3E', '0A', '0D']);
+
 function maskAt(s: string): string {
-  if (!s.includes('@')) return s;
+  if (!s.includes('@') && !s.includes('%40')) return s;
   const t = chars(s);
   let out = '';
   let done = 0;
   for (let at = 0; at < t.length; at++) {
-    if (t[at] !== '@' || at < done) continue;
+    const encoded = t[at] === '%' && startsWith(t, at, '%40');
+    if (!(t[at] === '@' || encoded) || at < done) continue;
     let start = at;
-    while (start > done && at - start < 128 && !endsUrl(t[start - 1]) && !oneOf(t[start - 1], '/()[],;=&?@')) start--;
-    let end = at + 1;
+    while (start > done && at - start < 128 && !endsUrl(t[start - 1]) && !oneOf(t[start - 1], '/()[],;=&?@')) {
+      if (encoded && start - 3 >= done && t[start - 3] === '%' && ENCODED_STOPS.has(slice(t, start - 2, start).toUpperCase())) break;
+      start--;
+    }
+    const after = at + (encoded ? 3 : 1);
+    let end = after;
     while (end < t.length && end - at < 254 && (isAlnum(t[end]) || oneOf(t[end], '.-'))) end++;
-    const port = t[end] === ':' && isDigit(t[end + 1]);
-    while (end > at + 1 && oneOf(t[end - 1], '.-')) end--;
-    const host = slice(t, at + 1, end);
+    const port = (t[end] === ':' && isDigit(t[end + 1])) || (encoded && startsWith(t, end, '%3A') && isDigit(t[end + 3]));
+    while (end > after && oneOf(t[end - 1], '.-')) end--;
+    const host = slice(t, after, end);
     let colon = start;
-    while (colon < at && t[colon] !== ':') colon++;
-    if (colon > start && colon + 1 < at && host && (host.includes('.') || port || host === 'localhost')) {
+    let width = 1;
+    while (colon < at && t[colon] !== ':') {
+      if (encoded && startsWith(t, colon, '%3A')) {
+        width = 3;
+        break;
+      }
+      colon++;
+    }
+    if (colon > start && colon + width < at && host && (host.includes('.') || port || host === 'localhost')) {
       out += slice(t, done, start) + MASK;
       done = at;
       continue;
@@ -604,12 +743,12 @@ function maskAt(s: string): string {
 }
 
 function mask(s: string, depth: number): string {
-  return maskAt(maskRandom(maskProse(chars(maskPairs(chars(maskUrls(chars(s), depth)))))));
+  return maskAt(maskRandom(maskProse(chars(maskPairs(chars(maskCurl(maskUrls(chars(s), depth))))))));
 }
 
 /* ───────────────────────── home folder ───────────────────────── */
 
-const HOMES = ['/home/', '/Users/', '/var/home/'];
+const HOMES = ['/home/', '/Users/', '/var/home/', '/run/media/'];
 
 function hideHome(t: Chars): string {
   let out = '';
@@ -621,6 +760,8 @@ function hideHome(t: Chars): string {
     if (prefix) {
       const before = t[i - 1];
       if (i === 0 || before === '.' || !(isName(before) || oneOf(before, '/~%*')) || (i >= 7 && slice(t, i - 7, i) === 'file://')) user = i + prefix.length;
+    } else if (startsWith(t, i, '/mnt/') && isAlpha(t[i + 5]) && startsWith(t, i + 6, '/users/') && !(i > 0 && (isName(t[i - 1]) || t[i - 1] === '/'))) {
+      user = i + 13; // the disk of Windows, seen from WSL
     } else if (isAlpha(t[i]) && !(i > 0 && isName(t[i - 1])) && t[i + 1] === ':' && slash(i + 2)) {
       let k = i + 2;
       while (slash(k) && k - i < 6) k++;
@@ -642,7 +783,8 @@ function hideHome(t: Chars): string {
       }
     }
     if (to <= user) continue;
-    out += `${slice(t, done, i)}~`;
+    // What follows a disk is not the home folder.
+    out += `${slice(t, done, prefix === '/run/media/' ? user : i)}~`;
     done = to;
     i = to - 1;
   }

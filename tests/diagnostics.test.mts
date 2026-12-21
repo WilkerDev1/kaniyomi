@@ -50,7 +50,7 @@ test('names are sensitive by word: «signed» is not «sig»', () => {
 });
 
 test('redacting 8 KB of anything does not block the screen', () => {
-  for (const unit of ['a.', 'a@', '\\', '"', '[', '{"', '://', '=', '%3D', 'token ', 'key «', 'a.a:', 'key:', 'name:"', '/home/', 'eyJ', '«', 'a=[', 'token=\\"', '😀@']) {
+  for (const unit of ['a.', 'a@', '\\', '"', '[', '{"', '://', '=', '%3D', 'token ', 'key «', 'a.a:', 'key:', 'name:"', '/home/', 'eyJ', '«', 'a=[', 'token=\\"', '😀@', '<', '>', '<token>', '<token ', 'value="', 'value:«name:"token"', 'name="token"\r\n', 'name="token"\r\n\r\n', '%40', '%3A%40', 'curl -u ', ' -u "', '\ntoken\t', ']=', '[1]=', 'name=token,', '/mnt/c/users/', 'access=']) {
     const text = unit.repeat(8192 / unit.length);
     redactText(text); // the first one also compiles the code
     const startedAt = performance.now();
