@@ -5,8 +5,10 @@
  * Restores through `rawApi()` on purpose: replaying hundreds of progress rows
  * must NOT trigger the tracker auto-sync listeners wired on `api().saveProgress`.
  */
-import type { AppSettings, CategoryEntry, ExternalRepoConfig, LibraryEntry, MediaItem, MediaType, ProgressEntry } from '@shared/types';
+import type { AppSettings, BackupContents, BackupParts, CategoryEntry, ExternalRepoConfig, LibraryEntry, MediaItem, MediaType, ProgressEntry } from '@shared/types';
 import { errorMessage, rawApi, sourceContext } from './api';
+import { appSettingsToSave, restoreAppSettings } from './backupExtras';
+import { USUAL_PARTS, normalizeParts } from './backupParts';
 import { getBookmarks, type Bookmarks } from './bookmarks';
 import { log } from './diagnostics';
 import { formatCount } from './format';
@@ -16,7 +18,7 @@ import { startRunLog, type RunLog } from './runLog';
 import { collectLocalSyncData } from './socialClient';
 import { noteRestore, restoreTurn } from './syncResolver';
 import { getTrackerState } from './trackerStore';
-import { BACKEND_SETTING_KEYS, getPreferences, importPreferences, pickBackendSettings, type Preferences } from './preferences';
+import { pickBackendSettings, type Preferences } from './preferences';
 
 export const BACKUP_FORMAT = 'kaniyomi-backup';
 export const BACKUP_VERSION = 1;
@@ -33,7 +35,7 @@ export interface KaniyomiBackup {
   /** Every chapter / episode progress row (superset of `history`). */
   progress: ProgressEntry[];
   externalRepos: ExternalRepoConfig[];
-  preferences: Preferences;
+  preferences: Partial<Preferences>;
   settings: Partial<AppSettings>;
   /** Older copies do not have the ones below. */
   categories?: CategoryEntry[];
@@ -107,6 +109,12 @@ function describeMissing(unread: Partial<Record<Unread, number>>): string[] {
   ].filter(Boolean);
 }
 
+/** Those that say who the user is stay here: the source gives new ones. */
+function withoutSessions<T extends { headers?: Record<string, string> }>(row: T): T {
+  if (!row.headers || typeof row.headers !== 'object') return row;
+  return { ...row, headers: Object.fromEntries(Object.entries(row.headers).filter(([name]) => !/cookie|authorization|token|session/i.test(name))) };
+}
+
 function latestPerTitle(progress: readonly ProgressEntry[]): ProgressEntry[] {
   const latest = new Map<string, ProgressEntry>();
   for (const p of progress) if (p.updatedAt >= (latest.get(p.mediaId)?.updatedAt ?? -Infinity)) latest.set(p.mediaId, p);
@@ -127,11 +135,14 @@ export async function exportBackup(meta: { appVersion?: string; platform?: strin
   let step = 'read';
   try {
     const bridge = rawApi();
-    const [{ library, progress, externalRepos }, settings, categories] = await Promise.all([
+    const [local, settings, categories] = await Promise.all([
       collectLocalSyncData(failed),
       bridge.getSettings().catch((err: unknown) => void failed('settings', err)),
       bridge.listCategories().catch((err: unknown) => void failed('categories', err)),
     ]);
+    const { externalRepos } = local;
+    const library = local.library.map(withoutSessions);
+    const progress = local.progress.map(withoutSessions);
     const history = latestPerTitle(progress);
     step = 'write';
     const backup: KaniyomiBackup = {
@@ -144,8 +155,7 @@ export async function exportBackup(meta: { appVersion?: string; platform?: strin
       history,
       progress,
       externalRepos,
-      preferences: getPreferences(),
-      settings: settings ? pickBackendSettings(settings) : {},
+      ...appSettingsToSave(settings ?? null),
       ...(categories && { categories }),
       bookmarks: getBookmarks(),
       tracking: getTrackerState().bindings,
@@ -310,10 +320,66 @@ export function parseBackup(text: string): { backup: KaniyomiBackup; rejected: R
   return { backup, rejected, damaged: [...damaged] };
 }
 
+/** What the file has, as the core says of a `.tachibk` one. It writes nothing. */
+export function jsonContents({ backup, rejected }: ReturnType<typeof parseBackup>): BackupContents {
+  const inLibrary = new Set(backup.library.map((e) => e.mediaId));
+  const rows = new Map([...backup.history, ...backup.progress].map((p) => [`${p.mediaId}|${p.itemUrl}`, p]));
+  const outside = new Map([...rows.values()].filter((p) => !inLibrary.has(p.mediaId)).map((p) => [p.mediaId, p]));
+  const sources = new Map<string, BackupContents['sources'][number]>();
+  for (const { sourceId, mediaId, type } of [...backup.library, ...outside.values()]) {
+    const id = str(sourceId) || mediaId.split('::').slice(0, -1).join('::');
+    const entry = sources.get(id) ?? { sourceId: id, type, name: '', titles: 0 };
+    sources.set(id, { ...entry, titles: entry.titles + 1 });
+  }
+  const count = (lists: Record<string, unknown> | undefined) => Object.values(lists ?? {}).reduce((n: number, list) => n + (Array.isArray(list) ? list.length : 0), 0);
+  return {
+    format: 'kaniyomi',
+    createdAt: backup.exportedAt || undefined,
+    manga: backup.library.filter((e) => e.type === 'manga').length,
+    anime: backup.library.filter((e) => e.type === 'anime').length,
+    outside: outside.size,
+    progress: rows.size,
+    bookmarks: count(backup.bookmarks),
+    tracking: count(backup.tracking),
+    categories: namedCategories(backup).size,
+    repos: backup.externalRepos.length,
+    settings: Object.keys(record(backup.preferences)).length + Object.keys(backup.settings).length > 0,
+    sourceSettings: 0,
+    logins: [],
+    foreignSettings: false,
+    damaged: rejected.filter((r) => r.section === 'library').length,
+    sources: [...sources.values()],
+  };
+}
+
 /* ───────────────────────── restore ───────────────────────── */
 
-/** Machine-specific settings that should never be restored onto another device. */
-const NON_PORTABLE: ReadonlyArray<(typeof BACKEND_SETTING_KEYS)[number]> = ['userExtensionsDir', 'proxyPort'];
+/** Drops what the user did not pick, before anything is written. */
+function keepOnly({ backup, rejected, damaged }: ReturnType<typeof parseBackup>, picked: BackupParts): ReturnType<typeof parseBackup> {
+  const parts = normalizeParts(picked);
+  const inLibrary = new Set(backup.library.map((e) => e.mediaId));
+  /** Titles that were read and are not in the library go only if they were picked. */
+  const wanted = (mediaId: string) => parts.outside || inLibrary.has(mediaId);
+  const rows = (list: ProgressEntry[]) => (parts.progress ? list.filter((p) => wanted(p.mediaId)) : []);
+  const byTitle = <T>(on: boolean, all: Record<string, T> | undefined) => Object.fromEntries(Object.entries(on ? (all ?? {}) : {}).filter(([id]) => wanted(id)));
+  const has: Record<Section, boolean> = { library: parts.library, progress: parts.progress, repositories: parts.repos };
+  return {
+    backup: {
+      ...backup,
+      library: parts.library ? backup.library.map((e) => (parts.categories ? e : { ...e, category: '' })) : [],
+      history: rows(backup.history),
+      progress: rows(backup.progress),
+      externalRepos: parts.repos ? backup.externalRepos : [],
+      preferences: parts.settings ? backup.preferences : {},
+      settings: parts.settings ? backup.settings : {},
+      categories: parts.categories ? ([...namedCategories(backup).values()] as unknown as CategoryEntry[]) : [],
+      bookmarks: byTitle(parts.bookmarks, backup.bookmarks as Record<string, unknown>) as Bookmarks,
+      tracking: byTitle(parts.tracking, backup.tracking),
+    },
+    rejected: rejected.filter((r) => has[r.section]),
+    damaged: damaged.filter((section) => has[section]),
+  };
+}
 
 const DAMAGED: Record<Section, string> = {
   library: 'La biblioteca del archivo está dañada y no se pudo leer.',
@@ -331,7 +397,8 @@ type ApplySettings = (patch: Partial<AppSettings>) => Promise<void>;
  * Restores a `.json` file. A damaged row is skipped, counted and listed, and the rest goes on; a
  * file that is not a backup, or a database that cannot be written, stops it.
  */
-export async function restoreBackupFile(file: Blob, name: string, applySettings: ApplySettings): Promise<RestoreSummary> {
+export async function restoreBackupFile(file: Blob, name: string, applySettings: ApplySettings, picked: BackupParts = USUAL_PARTS): Promise<RestoreSummary> {
+  const parts = normalizeParts(picked);
   const diary = startRunLog('restore', 'Restauración de un respaldo .json iniciada', { 'file.name': name, stats: { bytes: file.size } });
   const summary: RestoreSummary = {
     library: 0, progress: 0, categories: 0, bookmarks: 0, trackers: 0, repos: 0, preferences: false, settings: false,
@@ -349,7 +416,7 @@ export async function restoreBackupFile(file: Blob, name: string, applySettings:
       throw new Error(`No se pudo leer el archivo. Vuelve a elegirlo. ${NOTHING_CHANGED}`, { cause: err });
     });
     at.step = 'parse';
-    const parsed = parseBackup(text);
+    const parsed = keepOnly(parseBackup(text), parts);
     const { backup } = parsed;
     contents = {
       format: `${backup.format} v${backup.version}`,
@@ -365,7 +432,8 @@ export async function restoreBackupFile(file: Blob, name: string, applySettings:
       const startedAt = Date.now();
       let withoutNote = () => undefined as void;
       const noteForSync = (mediaIds: readonly string[]) => {
-        withoutNote = noteRestore({ at: startedAt, mediaIds, libraryWasEmpty: summary.libraryWasEmpty });
+        // Settings or categories alone bring no title back.
+        if (parts.library) withoutNote = noteRestore({ at: startedAt, mediaIds, libraryWasEmpty: summary.libraryWasEmpty, half: parts.progress ? undefined : 'library' });
       };
       try {
         await writeBackup(parsed, applySettings, diary, summary, at, noteForSync);
@@ -583,21 +651,10 @@ async function writeBackup(
 
   // Preferences + portable backend settings
   at.step = 'settings';
-  if (backup.preferences && typeof backup.preferences === 'object' && Object.keys(backup.preferences).length) {
-    importPreferences(backup.preferences);
-    summary.preferences = true;
-  }
-  const portable = { ...backup.settings };
-  for (const k of NON_PORTABLE) delete portable[k];
-  if (Object.keys(portable).length) {
-    try {
-      await applySettings(portable);
-      summary.settings = true;
-    } catch (err) {
-      diary.failed('settings', {}, err);
-      summary.warnings.push('Los ajustes de la copia no se pudieron aplicar');
-    }
-  }
+  const settings = await restoreAppSettings({ preferences: backup.preferences, settings: backup.settings }, applySettings);
+  summary.preferences = settings.preferences;
+  summary.settings = settings.settings;
+  summary.warnings.push(...settings.warnings);
 }
 
 /** Name of a category; empty for the default one, which is not a category. */
@@ -606,23 +663,28 @@ const categoryName = (v: unknown): string => {
   return name === 'Default' || name === 'Por defecto' ? '' : name;
 };
 
-/** Adds the categories that are missing, after those that are here. Copies of older versions only say which one each title has. */
+/** Those of a copy, in their order. Copies of older versions only say which one each title has. */
+function namedCategories(backup: Pick<KaniyomiBackup, 'categories' | 'library'>): Map<string, { type: MediaType; name: string; hidden: boolean }> {
+  const found = new Map<string, { type: MediaType; name: string; hidden: boolean }>();
+  const add = (type: unknown, rawName: unknown, hidden: boolean) => {
+    const name = categoryName(rawName);
+    if (name && (type === 'manga' || type === 'anime') && !found.has(`${type}|${name}`)) found.set(`${type}|${name}`, { type, name, hidden });
+  };
+  for (const c of [...(backup.categories ?? [])].map(record).sort((a, b) => num(a.sortOrder) - num(b.sortOrder))) add(c.type, c.name, c.hidden === true);
+  for (const e of backup.library) add(e.type, e.category, false);
+  return found;
+}
+
+/** Adds the categories that are missing, after those that are here. */
 async function restoreCategories(backup: KaniyomiBackup, diary: RunLog, summary: RestoreSummary, stopIfDevice: (err: unknown) => void): Promise<void> {
   const bridge = rawApi();
-  const key = (type: MediaType, name: string) => `${type}|${name}`;
-  const wanted = new Map<string, { type: MediaType; name: string; hidden: boolean }>();
-  const want = (type: unknown, rawName: unknown, hidden: boolean) => {
-    const name = categoryName(rawName);
-    if (name && (type === 'manga' || type === 'anime') && !wanted.has(key(type, name))) wanted.set(key(type, name), { type, name, hidden });
-  };
-  for (const c of [...(backup.categories ?? [])].map(record).sort((a, b) => num(a.sortOrder) - num(b.sortOrder))) want(c.type, c.name, c.hidden === true);
-  for (const e of backup.library) want(e.type, e.category, false);
+  const wanted = namedCategories(backup);
   if (!wanted.size) return;
   const here = await bridge.listCategories().catch((err: unknown): CategoryEntry[] => {
     diary.failed('read-categories', {}, err);
     return [];
   });
-  for (const c of here) wanted.delete(key(c.type, c.name));
+  for (const c of here) wanted.delete(`${c.type}|${c.name}`);
   let lost = 0;
   for (const { type, name, hidden } of wanted.values()) {
     try {

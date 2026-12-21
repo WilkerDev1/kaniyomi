@@ -778,10 +778,10 @@ const groupIds = (mediaIds: Iterable<string>): Array<[string, string[]]> => {
 };
 export const restoredIds = (op: Extract<PendingOp, { kind: 'restored' }>): string[] => op.ids.flatMap(([shared, rest]) => rest.map((r) => shared + r));
 
-/** When each title was last restored from a backup, among the queued changes. */
-function restoreDates(ops: readonly PendingOp[]): Map<string, number> {
+/** When each title was last restored from a backup, among the queued changes. `withProgress`: only if its progress came too. */
+function restoreDates(ops: readonly PendingOp[], withProgress = false): Map<string, number> {
   const dates = new Map<string, number>();
-  for (const op of ops) if (op.kind === 'restored') for (const id of restoredIds(op)) dates.set(id, Math.max(op.at, dates.get(id) ?? 0));
+  for (const op of ops) if (op.kind === 'restored' && !(withProgress && op.half === 'library')) for (const id of restoredIds(op)) dates.set(id, Math.max(op.at, dates.get(id) ?? 0));
   return dates;
 }
 
@@ -842,6 +842,8 @@ export function enqueuePendingOps(queue: readonly PendingOp[], ops: readonly Pen
       // Only the last restore of a title counts.
       const again = new Set(restoredIds(op));
       for (const [k, old] of next) {
+        // One without its progress says nothing about the progress that an earlier one brought.
+        if (old.kind === 'restored' && op.half === 'library' && old.half !== 'library') continue;
         if (old.kind !== 'restored' || old.account !== op.account || old.at >= op.at) continue;
         const left = restoredIds(old).filter((id) => !again.has(id));
         if (left.length) next.set(k, { ...old, ids: groupIds(left) });
@@ -905,7 +907,7 @@ export function applyPendingOps(state: LocalSyncState, queued: readonly PendingO
   };
   // First of all: whether a deletion or a reset came before or after them depends on it.
   const restored = restoreDates(ops);
-  markCarried(progress, ops, restored);
+  markCarried(progress, ops, restoreDates(ops, true));
   for (const [mediaId, at] of restored) addedSince(mediaId, at);
   for (const op of ops) {
     if (op.kind === 'progress-carried' || op.kind === 'progress-moved' || op.kind === 'restored') continue;
@@ -1571,13 +1573,14 @@ export const BASELINE_KEY = 'kaniyomi:sync.baseline';
  * the next sync. What was read or removed after `at`, here or elsewhere, still wins. Works without a session.
  * A restore that writes row by row calls it before the first one, with all of them: the app may close halfway. At the
  * end it calls what this returns, which leaves the queue without that note, and then again with what was restored.
+ * `half: 'library'`: the user left the progress of the copy out, so that of here did not come back from anywhere.
  */
-export function noteRestore({ at, mediaIds, libraryWasEmpty }: { at: number; mediaIds: readonly string[]; libraryWasEmpty: boolean }): () => void {
+export function noteRestore({ at, mediaIds, libraryWasEmpty, half }: { at: number; mediaIds: readonly string[]; libraryWasEmpty: boolean; half?: 'library' }): () => void {
   // What was agreed with the server says nothing about a database that started again from an old copy.
   if (libraryWasEmpty) writeRaw(BASELINE_KEY, null);
   const ids = groupIds(mediaIds.filter(text));
   if (!ids.length) return () => undefined;
-  const note: PendingOp = { kind: 'restored', at: num(at) || Date.now(), account: currentAccount(), ids };
+  const note: PendingOp = { kind: 'restored', at: num(at) || Date.now(), account: currentAccount(), ids, ...(half && { half }) };
   // Those of earlier restores lose the titles of this one, and have to get them back if it brings nothing.
   const earlier = readPendingOps().filter((op) => op.kind === 'restored' && op.at < note.at);
   queuePendingOp(note);
@@ -1610,6 +1613,7 @@ export function restoreLeft(op: PendingOp, synced: { library: boolean; history: 
   const waits = (half: 'library' | 'history') => !synced[half] && (!op.half || op.half === half);
   if (waits('history')) return [{ ...op, half: 'history' }];
   if (waits('library')) return [{ ...op, half: 'library' }];
+  if (op.half === 'library') return [];
   const ids = groupIds(restoredIds(op).filter((id) => synced.unread.has(id)));
   return ids.length ? [{ ...op, ids, half: 'history' }] : [];
 }

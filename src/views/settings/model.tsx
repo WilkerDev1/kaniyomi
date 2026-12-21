@@ -35,6 +35,8 @@ export type SettingsSection =
   | 'browse'
   | 'migration'
   | 'data'
+  | 'backup-create'
+  | 'backup-restore'
   | 'security'
   | 'advanced'
   | 'about'

@@ -52,6 +52,7 @@ export function parentOf(section: SettingsSection): SettingsSection {
   if (section === 'categories') return 'library';
   if (section === 'download-queue') return 'downloads';
   if (section === 'profile') return 'sync';
+  if (section === 'backup-create' || section === 'backup-restore') return 'data';
   return SCREENS.find((s) => s.id === section)?.parent ?? 'main';
 }
 
