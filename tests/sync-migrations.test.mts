@@ -134,6 +134,26 @@ for (const first of ['uno', 'dos'] as const) {
   });
 }
 
+test('2: the source of the one that stays does not answer: the other one is not hidden, and leaves Historial when it does', async () => {
+  const [one, two] = await pair();
+  await migrate(one, 'a', 'b');
+  await read(one, 'b', 21, 23, now);
+  later(HOUR);
+  await migrate(two, 'a', 'c');
+  site.delete('c');
+  await settle(one, two);
+  for (const d of [one, two]) {
+    assert.equal(titles(d), 'c', d.name);
+    // 21 to 23 are only there: nobody can tell yet which chapters of C they are.
+    assert.equal(done(d, 'b'), 23, d.name);
+    assert.equal(done(d, 'c'), 20, d.name);
+  }
+  open();
+  later(DAY);
+  await settle(one, two);
+  endsIn([one, two], 'c', range(1, 23));
+});
+
 test('2: the one that stays has a source this device lacks: the other device moves the chapters', async () => {
   const [one, two] = await pair();
   one.db.sources.delete('c');
