@@ -53,6 +53,25 @@ trackers are joined and never lost without saying so, also with a full storage o
 progress rows join is in `restore-progress-vectors.json`, which `db.rs` reads as well. Also how a title whose source was not
 installed opens with its extension later (`src/lib/backupSource.ts`).
 
+## Historial and notices of the sync (offline, ~1 s)
+
+```sh
+npx tsx tests/history.test.mts
+npx tsx tests/sync-notices.test.mts
+```
+
+600 recent manga never hide the anime of «Historial» and «Estadísticas». What is said when nobody answers a sync, and how the
+extensions that are missing are counted.
+
+## When the page dies (offline, ~1 s)
+
+```sh
+npx tsx tests/page-recovery.test.mts
+```
+
+Android may end the process that draws the page while the app lives on. What the new page says and offers after it, depending on
+what was left halfway. The rest is in `PageProcessTest.kt`, `page.rs` and `player.rs`.
+
 ## Dates (offline, ~1 s)
 
 ```sh

@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import type { MediaType } from '@shared/types';
+import type { MediaType, ProgressEntry } from '@shared/types';
 import { AppProvider, isSubScreen, useApp, type ModeFilter, type ViewKey } from '@/context/AppContext';
 import { NavRail } from '@/components/NavRail';
 import { TopBar } from '@/components/TopBar';
@@ -15,6 +15,8 @@ import { BACK_EXIT_PROMPT_EVENT, BACK_EXIT_WINDOW_MS, BACK_PRIORITY, installGlob
 import { cn } from '@/lib/cn';
 import { migrationPreviewStore, migrationRequestStore, returnToBatchRow, startMigration, subjectFromEntry, subjectFromMedia, useMigrationStore } from '@/lib/migration';
 import { MigrationHost } from '@/views/migration/MigrationHost';
+import { leftHalfway, noteDoing, recoveryNotice, type RecoveryNotice } from '@/lib/pageRecovery';
+import { getPreferences } from '@/lib/preferences';
 import { animeBridgeAccess, useSocial } from '@/lib/socialClient';
 import { LibraryView } from '@/views/LibraryView';
 import { UpdatesView, useScheduledLibraryRefresh } from '@/views/UpdatesView';
@@ -27,7 +29,7 @@ import { DownloadsView } from '@/views/DownloadsView';
 import { CategoriesView } from '@/views/CategoriesView';
 import { StatisticsView } from '@/views/StatisticsView';
 import { SettingsView } from '@/views/SettingsView';
-import { useSyncState } from '@/views/settings/sync';
+import { runFullSync, useSyncState } from '@/views/settings/sync';
 import { SocialView } from '@/views/SocialView';
 import { MoreMobileView, useMoreFlags, type MoreDestination } from '@/views/MoreMobileView';
 
@@ -300,9 +302,53 @@ function Shell() {
         onResolved={() => bumpData()}
       />
       <OutdatedNotice hidden={Boolean(reader || player)} onUpdate={() => void app.checkForUpdatesNow(true)} />
+      <RecoveredNotice />
       <M3Snackbar open={exitPrompt} message="Pulsa atrás de nuevo para salir" duration={BACK_EXIT_WINDOW_MS} onClose={hideExitPrompt} />
       <Toasts />
     </div>
+  );
+}
+
+/** Android ended the process of the page and the app opened it again: says so, and offers to go on with what was cut. */
+function RecoveredNotice() {
+  const { appInfo, reader, player, resumeProgress, openSyncSettings } = useApp();
+  const { syncing, prefs } = useSyncState();
+  const [left] = useState(leftHalfway);
+  const [notice, setNotice] = useState<(RecoveryNotice & { latest?: ProgressEntry }) | null>(null);
+
+  const media = (reader ?? player)?.media.id;
+  useEffect(() => noteDoing({ media: getPreferences().incognitoMode ? undefined : media, sync: syncing }), [media, syncing]);
+
+  const recovered = Boolean(appInfo?.pageRecovered);
+  useEffect(() => {
+    if (!recovered) return;
+    let alive = true;
+    void (left.media ? rawApi().getProgressForMedia(left.media) : Promise.resolve([]))
+      .catch((): ProgressEntry[] => [])
+      .then((rows) => {
+        const latest = rows.reduce<ProgressEntry | undefined>((a, b) => (a && a.updatedAt >= b.updatedAt ? a : b), undefined);
+        if (alive) setNotice({ ...recoveryNotice(left, latest, prefs.auto), latest });
+      });
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [recovered]);
+
+  const goOn = () => {
+    if (notice?.action?.does === 'resume' && notice.latest) void resumeProgress(notice.latest);
+    else if (notice?.action?.does === 'sync') {
+      openSyncSettings();
+      void runFullSync();
+    }
+  };
+  return (
+    <M3Snackbar
+      open={notice !== null && !media}
+      message={notice?.message}
+      action={notice?.action && { label: notice.action.label, onClick: goOn }}
+      onClose={() => setNotice(null)}
+    />
   );
 }
 

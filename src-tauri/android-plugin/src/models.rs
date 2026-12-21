@@ -334,6 +334,27 @@ pub(crate) struct ProcessExitList {
     pub exits: Vec<ProcessExit>,
 }
 
+/// The process that draws the page ended while the app lives on (`PageProcess.kt`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageDeath {
+    /// It failed. Otherwise Android ended it, to get its memory back.
+    pub crashed: bool,
+    pub foreground: bool,
+    /// Those in view within the last minutes, this one included.
+    pub deaths: u32,
+    /// What was done: `reopened`, `waiting` (until the app is in view), `stopped` (too many in a row)
+    /// or `nothing` (the app was being closed).
+    pub action: String,
+}
+
+/// Payload sent to Kotlin `watchPageProcess`.
+#[cfg(target_os = "android")]
+#[derive(Serialize)]
+pub(crate) struct WatchPageProcessRequest {
+    pub channel: tauri::ipc::Channel,
+}
+
 /// Payload sent to Kotlin `clearHostCooldown`.
 #[cfg(target_os = "android")]
 #[derive(Debug, Serialize)]

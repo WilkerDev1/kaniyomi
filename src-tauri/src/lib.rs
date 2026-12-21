@@ -26,6 +26,7 @@ pub mod host_guard;
 pub mod journal;
 pub mod models;
 pub mod native_sources;
+pub mod page;
 pub mod player;
 pub mod proxy;
 pub mod repo_parsers;
@@ -75,6 +76,7 @@ pub struct AppState {
     pub proxy_base_url: String,
     pub default_user_dir: PathBuf,
     pub proxy: Mutex<Option<proxy::ProxyHandle>>,
+    pub page: Arc<page::PageLife>,
     apk_source_errors: Mutex<HashMap<String, String>>,
 }
 
@@ -170,6 +172,7 @@ async fn get_app_info(app: tauri::AppHandle, state: tauri::State<'_, AppState>) 
         "arch": std::env::consts::ARCH,
         "proxyBaseUrl": state.proxy_base_url,
         "userExtensionsDir": state.user_dir(&settings).to_string_lossy(),
+        "pageRecovered": state.page.recovered(),
     });
     #[cfg(target_os = "android")]
     let info = {
@@ -1466,9 +1469,19 @@ async fn get_player_capabilities(app: tauri::AppHandle) -> CmdResult<player::Nat
 #[tauri::command]
 async fn play_native_video(
     app: tauri::AppHandle,
-    input: player::NativePlayRequest,
+    state: tauri::State<'_, AppState>,
+    mut input: player::NativePlayRequest,
 ) -> CmdResult<player::NativePlayResult> {
-    player::play_native(&app, input).await
+    let (keep, deaths) = (input.if_page_dies.take(), state.page.deaths());
+    let result = player::play_native(&app, input).await?;
+    // The page saves the progress, unless Android ended its process meanwhile: a film gives it hours.
+    if state.page.deaths() != deaths {
+        if let Some(entry) = keep.and_then(|keep| keep.progress(&result)) {
+            log::info!("[player] the page is gone: its progress is saved here");
+            state.db.save_progress(entry)?;
+        }
+    }
+    Ok(result)
 }
 
 // ============================================================================ External repositories
@@ -2285,6 +2298,16 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
+    let page = Arc::new(page::PageLife::default());
+    #[cfg(target_os = "android")]
+    {
+        let (handle, page) = (app.handle().clone(), page.clone());
+        tauri::async_runtime::spawn(async move {
+            if let Err(error) = handle.android_installer().watch_page_process(move |death| page.died(&death)).await {
+                log::warn!("[kaniyomi] the process of the page is not watched: {error}");
+            }
+        });
+    }
     let default_user_dir = data_dir.join("extensions");
     let db = Database::open(
         &data_dir.join("kaniyomi.db"),
@@ -2375,6 +2398,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         proxy_base_url,
         default_user_dir,
         proxy: Mutex::new(Some(proxy_handle)),
+        page: page.clone(),
         apk_source_errors: Mutex::new(HashMap::new()),
     });
 
@@ -2400,7 +2424,10 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_default();
     tauri::WebviewWindowBuilder::from_config(app.handle(), &window_cfg)?
         .initialization_script(BRIDGE_JS)
-        .on_page_load(|_webview, payload| {
+        .on_page_load(move |_webview, payload| {
+            if payload.event() == tauri::webview::PageLoadEvent::Started {
+                page.opened();
+            }
             log::debug!("[webview] {:?} {}", payload.event(), payload.url());
         })
         .build()?;

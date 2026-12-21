@@ -186,6 +186,16 @@ impl<R: Runtime> AndroidInstaller<R> {
         Ok(res.exits)
     }
 
+    /// `on_death` hears of every page whose process ended, also of those from before this call.
+    pub async fn watch_page_process(&self, on_death: impl Fn(PageDeath) + Send + Sync + 'static) -> crate::Result<()> {
+        let channel = tauri::ipc::Channel::new(move |body| {
+            on_death(body.deserialize()?);
+            Ok(())
+        });
+        self.0.run_mobile_plugin_async::<serde::de::IgnoredAny>("watchPageProcess", WatchPageProcessRequest { channel }).await?;
+        Ok(())
+    }
+
     /// A command that runs third-party code: what that code threw goes to the log, not to the user.
     async fn call<T: DeserializeOwned>(
         &self,

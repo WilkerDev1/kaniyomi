@@ -169,27 +169,33 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
   }, [media.id]);
 
   /* ───── Persist progress (`api()` keeps nothing in incognito) ───── */
+  const entryOf = useCallback(
+    (ep: PlaybackSession['items'][number]) => ({
+      mediaId: media.id,
+      sourceId: media.sourceId,
+      type: 'anime' as const,
+      mediaTitle: media.title,
+      mediaUrl: media.url,
+      thumbnailUrl: media.thumbnailUrl,
+      headers: media.headers,
+      itemUrl: ep.url,
+      itemName: ep.name,
+      itemNumber: ep.number,
+    }),
+    [media],
+  );
   const saveProgress = useCallback(
     (ep: PlaybackSession['items'][number], position: number, total: number, completed: boolean) =>
       api()
         .saveProgress({
-          mediaId: media.id,
-          sourceId: media.sourceId,
-          type: 'anime',
-          mediaTitle: media.title,
-          mediaUrl: media.url,
-          thumbnailUrl: media.thumbnailUrl,
-          headers: media.headers,
-          itemUrl: ep.url,
-          itemName: ep.name,
-          itemNumber: ep.number,
+          ...entryOf(ep),
           position: Math.floor(position),
           total: Math.floor(total),
           completed,
         })
         .then((entry) => setProgressMap((m) => new Map(m).set(entry.itemUrl, entry)))
         .catch(() => undefined),
-    [media],
+    [entryOf],
   );
 
   const saveNow = useCallback(() => {
@@ -385,6 +391,7 @@ export default function AnimePlayer({ session }: { session: PlaybackSession }) {
       headers: viaProxy(video.url) ? undefined : video.headers,
       startPositionSec: startAt > 0 ? startAt : undefined,
       subtitles: video.subtitles?.map((t) => ({ ...t, url: nativeUrl(t.url) })),
+      ifPageDies: getPreferences().incognitoMode ? undefined : { entry: entryOf(ep), watchedPercent: getPreferences().playerMarkWatchedPercent },
     };
     let result: NativePlayResult;
     try {

@@ -402,6 +402,11 @@ export interface NativePlayRequest {
   preferredAudioLang?: string;
   preferredSubtitleLang?: string;
   playbackSpeed?: number;
+  /**
+   * Android may end the process of the page while the native player is open: then the core saves the
+   * progress in its place. Left out in incognito.
+   */
+  ifPageDies?: { entry: Omit<ProgressEntry, 'updatedAt' | 'position' | 'total' | 'completed'>; watchedPercent: number };
 }
 
 export interface NativePlayResult {
@@ -625,6 +630,8 @@ export interface KaniyomiApi {
     proxyBaseUrl: string;
     apkImageToken?: string;
     userExtensionsDir: string;
+    /** Android ended the process of the page before this one and the app opened it again. */
+    pageRecovered?: boolean;
   }>;
   getSettings(): Promise<AppSettings>;
   updateSettings(patch: Partial<AppSettings>): Promise<AppSettings>;

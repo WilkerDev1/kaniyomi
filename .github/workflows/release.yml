@@ -250,6 +250,12 @@ jobs:
           fi
           entries=$(unzip -Z1 "${apks[0]}")
           grep -Eq '^lib/arm64-v8a/[^/]+\.so$' <<< "$entries"
+          # `.cargo/config.toml` puts it in the class that wry generates. Without it Android closes the app
+          # whenever it ends the process of the page, and nothing else would tell that it is missing.
+          if ! unzip -p "${apks[0]}" 'classes*.dex' | grep -aqF onRenderProcessGone; then
+            echo "::error::The APK does not recover when the process of the page ends."
+            exit 1
+          fi
           # Only the adaptive icon is an XML; the Tauri template has PNGs alone.
           badging=$("$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "${apks[0]}")
           if ! grep -Eq "^application-icon-[0-9]+:'[^']+\.xml'" <<< "$badging"; then

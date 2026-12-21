@@ -16,6 +16,7 @@ import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
+import app.tauri.plugin.Channel
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
@@ -29,6 +30,11 @@ import kotlin.concurrent.thread
 @InvokeArg
 class InstallApkArgs {
     var filePath: String? = null
+}
+
+@InvokeArg
+class WatchPageProcessArgs {
+    lateinit var channel: Channel
 }
 
 /** Keep in sync with `media3` in build.gradle.kts. */
@@ -64,6 +70,8 @@ private const val HANDLE_BACK_JS = """
  * Back button and gesture: always handed to the page, which may call `minimizeApp`. The plugin
  * never closes the activity.
  *
+ * A page whose process dies is opened again, see [PageProcess].
+ *
  * Extensions: `*ApkExtension*`, `apkSourceCall` and `*ApkSourcePreference*` run Aniyomi / Mihon APKs,
  * see [ApkExtensionHost].
  */
@@ -82,6 +90,10 @@ class ApkInstallerPlugin(private val activity: Activity) : Plugin(activity) {
 
     private val backCallback = object : OnBackPressedCallback(true) {
         override fun handleOnBackPressed() {
+            if (PageProcess.isStopped) {
+                currentActivity.moveTaskToBack(true)
+                return
+            }
             val view = webView.get()?.takeIf { it.isAttachedToWindow } ?: return
             // The activity may be destroyed, and its WebView with it, before this runs.
             view.post { if (view.isAttachedToWindow) view.evaluateJavascript(HANDLE_BACK_JS, null) }
@@ -110,6 +122,7 @@ class ApkInstallerPlugin(private val activity: Activity) : Plugin(activity) {
     private fun useWebView(webView: WebView) {
         if (this.webView.get() === webView) return
         this.webView = WeakReference(webView)
+        PageProcess.opened()
         systemBars.attach(webView)
     }
 
@@ -118,6 +131,7 @@ class ApkInstallerPlugin(private val activity: Activity) : Plugin(activity) {
         resumedActivity = WeakReference(activity)
         interceptBack(activity)
         systemBars.restore(activity)
+        PageProcess.resumed(activity)
     }
 
     /** The back callback needs nothing here: it is removed with the lifecycle it was added to. */
@@ -156,6 +170,7 @@ class ApkInstallerPlugin(private val activity: Activity) : Plugin(activity) {
     fun setSystemBars(invoke: Invoke) {
         val dark = invoke.getArgs().getBoolean("dark", true)
         activity.runOnUiThread {
+            PageProcess.dark = dark
             systemBars.setDark(currentActivity, dark)
             invoke.resolve()
         }
@@ -237,6 +252,16 @@ class ApkInstallerPlugin(private val activity: Activity) : Plugin(activity) {
             } catch (e: Throwable) {
                 invoke.reject("No se pudo leer cómo terminó la app: ${e.message}")
             }
+        }
+    }
+
+    // Private Rust-to-Android command, like `writeApkImage`. The core hears of it although there is no page to tell.
+    @Command
+    fun watchPageProcess(invoke: Invoke) {
+        val channel = invoke.parseArgs(WatchPageProcessArgs::class.java).channel
+        activity.runOnUiThread {
+            PageProcess.listen { channel.send(JSObject.fromJSONObject(it)) }
+            invoke.resolve()
         }
     }
 
