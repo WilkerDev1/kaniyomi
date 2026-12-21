@@ -6,7 +6,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { OLD, S, Social, add, api, both, chaptersOf, cloud, done, g, item, later, migrate, range, read, runFullSync, settle, signIn, site, sync, tablesOf, titles, world, type Any, type Device } from './sync-harness.mts';
+import { OLD, S, Social, add, api, both, chaptersOf, clock, cloud, done, g, item, later, migrate, range, read, runFullSync, settle, signIn, site, sync, tablesOf, titles, world, type Any, type Device } from './sync-harness.mts';
 
 cloud.records = true;
 const { UPLOAD_LIMITS } = await import('../src/lib/syncUpload.ts');
@@ -255,6 +255,48 @@ test('M1: a migration that has to wait for the sync says so, and goes on', async
   const quiet: string[] = [];
   await M.applyMigration(await plan(one, 'b', 'a'), HISTORY_FLAGS, 'migrate', undefined, () => quiet.push('waits'));
   assert.deepEqual(quiet, [], 'not when nobody is writing');
+});
+
+test('a title removed while the sync of a fast clock runs: added again later on the other device, it stays', async () => {
+  openSources();
+  const HOURS = 5 * 3_600_000;
+  let sent = 0;
+  for (let at = 1, inTime = true; inTime; at++) {
+    const [one, two] = await both();
+    const fast = async (job: () => Promise<unknown>) => {
+      Date.now = () => clock() + HOURS;
+      try {
+        await job();
+      } finally {
+        Date.now = clock;
+      }
+    };
+    let removing: Promise<unknown> | undefined;
+    const seen = atCall(two, READS, at, () => void (removing = api().removeFromLibrary(item('a').id)));
+    await fast(() => sync(two));
+    seen.restore();
+    inTime = removing !== undefined;
+    if (!inTime) break;
+    await removing;
+    if (!cloud.library.get(item('a').id)?.deleted) {
+      // Too late for that round: it goes in the next one.
+      await fast(() => sync(two));
+      await sync(one);
+      assert.deepEqual([titles(one), titles(two)], ['', ''], `call ${at}`);
+      continue;
+    }
+    sent++;
+    await sync(one);
+    assert.equal(titles(one), '', `call ${at}`);
+    later(60_000);
+    await add(one, 'a');
+    await sync(one);
+    later(10 * HOURS);
+    await fast(() => sync(two));
+    await sync(one);
+    assert.deepEqual([titles(one), titles(two)], ['a', 'a'], `call ${at}`);
+  }
+  assert.ok(sent > 0);
 });
 
 /* ───────────── M2 · a chapter read while the sync deletes ───────────── */

@@ -593,7 +593,10 @@ async function syncRound(peer: SyncPeer, trigger: Trigger, known: { surroundings
     queuePendingOps(left, ops.filter((op) => !waitsForRow(op)));
     if (withLibrary) {
       if (snapshot.migrations) saveSentMigrations(account, [...snapshot.migrations, ...push.migrations]);
-      const late = readTombstones(account).filter((t) => t.deletedAt >= startedAt);
+      // Those this round took into account go on with the date agreed for them, those that came later with their own.
+      const had = new Set(local.library.map((e) => e.mediaId));
+      const settled = new Set(local.tombstones.flatMap((t) => (had.has(t.mediaId) ? [] : [`${t.mediaId}|${t.deletedAt}`])));
+      const late = readTombstones(account).filter((t) => t.deletedAt >= startedAt && !settled.has(`${t.mediaId}|${t.deletedAt}`));
       const lateIds = new Set(late.map((t) => t.mediaId));
       saveTombstones([...result.tombstones.filter((t) => !lateIds.has(t.mediaId)), ...late], account);
       const agreed = new Map(result.mergedLibrary.map((e) => [e.mediaId, e.category]));
