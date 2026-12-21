@@ -85,7 +85,8 @@ export function MobileNavBar({ moreBadge, hidden = false, ...control }: MobileNa
               <span
                 data-label
                 className={cn(
-                  'text-label-medium whitespace-nowrap',
+                  // In a phone held sideways large text fits in width: without `shrink-0` it would lose its lower part.
+                  'shrink-0 text-label-medium whitespace-nowrap',
                   crowded ? !selected && 'sr-only' : 'max-w-full overflow-hidden text-ellipsis',
                   selected ? 'text-md-on-surface' : 'text-md-on-surface-variant',
                 )}

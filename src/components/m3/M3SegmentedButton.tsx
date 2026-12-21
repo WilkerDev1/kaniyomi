@@ -26,7 +26,7 @@ export function M3SegmentedButton<T extends string>({ segments, value, onSelect,
     <div
       role="group"
       aria-label={ariaLabel}
-      className={cn('flex h-12 w-full divide-x divide-md-outline rounded-full border border-md-outline', className)}
+      className={cn('flex min-h-12 w-full divide-x divide-md-outline rounded-full border border-md-outline', className)}
     >
       {segments.map((seg) => {
         const selected = selectable && seg.value === value;
@@ -40,12 +40,12 @@ export function M3SegmentedButton<T extends string>({ segments, value, onSelect,
             onPointerDown={m3Ripple}
             onClick={() => onSelect(seg.value)}
             className={cn(
-              'm3-state-layer flex min-w-0 flex-1 items-center justify-center gap-2 px-3 text-label-large transition-colors first:rounded-l-full last:rounded-r-full focus-visible:z-10 disabled:text-md-on-surface/38',
+              'm3-state-layer flex min-w-0 flex-1 items-center justify-center gap-2 px-3 py-1 text-label-large transition-colors first:rounded-l-full last:rounded-r-full focus-visible:z-10 disabled:text-md-on-surface/38',
               selected ? 'bg-md-secondary-container text-md-on-secondary-container' : 'text-md-on-surface',
             )}
           >
             {Icon && <Icon size={18} className="shrink-0" />}
-            <span className="truncate">{seg.label}</span>
+            <span className="min-w-0 break-words">{seg.label}</span>
           </button>
         );
       })}

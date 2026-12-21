@@ -29,7 +29,8 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y e
 - **Estadísticas** cuenta todos los capítulos y episodios, no solo el último de cada obra.
 - **«Red local» en Android** ya conecta por `http://` con el nombre del equipo.
 - **«Restablecer las preferencias»** también devuelve el modo y el sentido de lectura a los de fábrica.
-- **Texto grande**: el título de un campo ya no tapa lo que se escribe.
+- **Los repositorios de una copia** vuelven con su dirección exacta, también los que terminan en `.pb.gz`.
+- **Texto grande**: el título de un campo ya no tapa lo que se escribe, y «Más», la barra inferior, las pestañas y los diálogos en horizontal se leen enteros.
 
 ## [0.5.0] - 2026-12-21
 

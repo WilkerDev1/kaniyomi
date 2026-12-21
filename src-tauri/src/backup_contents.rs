@@ -15,7 +15,7 @@ pub fn contents(parsed: &ParsedBackup, installed: &InstalledSources) -> BackupCo
         repos: [&parsed.manga_extension_repos, &parsed.anime_extension_repos]
             .into_iter()
             .flatten()
-            .filter(|repo| db::repo_index_url(repo).is_some())
+            .filter(|repo| db::repo_index_url(repo, parsed.format == backup::FORMAT_KANIYOMI).is_some())
             .count(),
         settings: parsed.settings.is_some(),
         source_settings: parsed.source_settings.as_ref().and_then(|v| v.as_object()).map_or(0, |map| map.len()),

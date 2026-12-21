@@ -1539,7 +1539,8 @@ impl Restore<'_> {
     /// Repositories of extensions the copy has and this device does not.
     fn repositories(&mut self, media_type: &str, repos: &[ParsedBackupExtensionRepo]) -> rusqlite::Result<()> {
         for repo in repos {
-            let Some((url, format)) = repo_index_url(repo) else { continue };
+            let own = self.summary.format == backup::FORMAT_KANIYOMI;
+            let Some((url, format)) = repo_index_url(repo, own) else { continue };
             let folder = |url: &str| url.rsplit_once('/').map_or("", |(folder, _)| folder).to_ascii_lowercase();
             let here: Vec<String> = self
                 .conn
@@ -1851,15 +1852,16 @@ pub(crate) fn restored_tracking(title: &BackupTitle, t: &ParsedBackupTracking) -
     })
 }
 
-/// Address of the index of a repository of extensions, and its format. Mihon keeps its folder.
-pub(crate) fn repo_index_url(repo: &ParsedBackupExtensionRepo) -> Option<(String, &'static str)> {
+/// Address of the index of a repository of extensions, and its format. Mihon keeps its folder; a copy of
+/// Kaniyomi (`own`) keeps the very address, whatever its name.
+pub(crate) fn repo_index_url(repo: &ParsedBackupExtensionRepo, own: bool) -> Option<(String, &'static str)> {
     let url = repo.extension_list_url.as_deref().filter(|u| !u.trim().is_empty()).unwrap_or(&repo.url).trim();
     let parsed = url::Url::parse(url).ok().filter(|u| matches!(u.scheme(), "http" | "https"))?;
-    match parsed.path().rsplit('.').next() {
-        Some("json") => Some((url.into(), "json")),
-        Some("pb") => Some((url.into(), "pb")),
-        _ => Some((format!("{}/index.min.json", url.trim_end_matches('/')), "json")),
+    let path = parsed.path().to_ascii_lowercase();
+    if own || [".json", ".pb", ".pb.gz"].iter().any(|end| path.ends_with(end)) {
+        return Some((url.into(), crate::repo_parsers::guess_repo_format(url)));
     }
+    Some((format!("{}/index.min.json", url.trim_end_matches('/')), "json"))
 }
 
 fn backup_category_name<'a>(names: &HashMap<i64, &'a str>, orders: &[i64]) -> &'a str {
@@ -3671,6 +3673,24 @@ mod tests {
         parsed.source_settings = Some(json!({ "apk-manga::x::1": { "name": "X", "values": { "lang": "es" } } }));
         parsed.logins = backup::Logins::new(json!({ "mal": { "credentials": { "accessToken": "the-token" } } }));
         parsed
+    }
+
+    #[test]
+    fn a_repository_comes_back_with_the_very_address_it_had() {
+        let from = db();
+        let urls = ["https://a.example/index.pb.gz", "https://b.example/store?list=all", "https://c.example/INDEX.JSON"];
+        for url in urls {
+            from.add_external_repo(url, url, "manga", crate::repo_parsers::guess_repo_format(url)).unwrap();
+        }
+        let (copy, _) = from.export_to_parsed_backup(RendererData::default(), BackupParts { repos: true, ..NOTHING }).unwrap();
+        let to = db();
+        assert_eq!(to.restore_parsed_backup(&copy).unwrap().repos_count, urls.len());
+        let all = |db: &Database| db.list_external_repos().unwrap().into_iter().map(|r| (r.url, r.format)).collect::<BTreeMap<_, _>>();
+        assert_eq!(all(&to), all(&from));
+        // Another app keeps the folder, except when the address already names an index.
+        let foreign = |url: &str| repo_index_url(&ParsedBackupExtensionRepo { url: url.into(), ..Default::default() }, false).unwrap();
+        assert_eq!(foreign("https://a.example/index.pb.gz"), ("https://a.example/index.pb.gz".into(), "pb"));
+        assert_eq!(foreign("https://a.example/repo/"), ("https://a.example/repo/index.min.json".into(), "json"));
     }
 
     /// What a restore changed: titles with their category, rows of progress, categories, new
