@@ -1618,7 +1618,6 @@ export function restoreLeft(op: PendingOp, synced: { library: boolean; history: 
 export function forgetChanges(): void {
   for (const key of ['tombstones', 'pendingOps'] as const) writeSyncStorage(SYNC_STORAGE_KEYS[key], []);
   writeSyncStorage(SYNC_STORAGE_KEYS.migrations, {});
-  saveAppliedLedger(emptyAppliedLedger());
 }
 
 /** Call with the same list given to `reconcileSyncState`, once the push was accepted. */

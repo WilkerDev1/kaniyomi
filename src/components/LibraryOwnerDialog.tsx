@@ -4,6 +4,7 @@ import { useApp } from '@/context/AppContext';
 import { errorMessage } from '@/lib/api';
 import { cn } from '@/lib/cn';
 import { formatCount } from '@/lib/format';
+import { LinearProgress } from '@/views/migration/common';
 import { dismissOtherLibrary, settleLibrary, useSyncState, type OtherLibrary } from '@/views/settings/sync';
 import { M3Dialog, m3Ripple } from './m3';
 
@@ -48,7 +49,7 @@ function Question({ about: { username, owner, titles } }: { about: OtherLibrary 
       title="Hay otra biblioteca en este dispositivo"
       actions={[
         { label: 'Ahora no', disabled: busy, onClick: dismissOtherLibrary },
-        { label: busy ? (syncing ? 'Sincronizando…' : 'Preparando…') : 'Continuar', disabled: !answer || busy, onClick: () => void submit() },
+        { label: 'Continuar', disabled: !answer || busy, onClick: () => void submit() },
       ]}
     >
       <p className="px-6 break-words">
@@ -64,9 +65,18 @@ function Question({ about: { username, owner, titles } }: { about: OtherLibrary 
           Lo que hay aquí se añade también a la cuenta de {me}.
         </Option>
       </fieldset>
-      <p role={error ? 'alert' : undefined} className={cn('px-6 pt-3 text-body-small break-words', error && 'text-md-error')}>
-        {error ? `No se pudo completar. ${error}` : 'Hasta que elijas, no se sincroniza nada.'}
-      </p>
+      {busy ? (
+        <div className="flex flex-col gap-2 px-6 pt-4">
+          <LinearProgress label="Cambiando de biblioteca" />
+          <p role="status" className="text-body-small break-words">
+            {syncing ? `Sincronizando con la cuenta de ${me}…` : 'Preparando el dispositivo…'} Con una biblioteca grande puede tardar un par de minutos.
+          </p>
+        </div>
+      ) : (
+        <p role={error ? 'alert' : undefined} className={cn('px-6 pt-3 text-body-small break-words', error && 'text-md-error')}>
+          {error ? `No se pudo completar. ${error}` : 'Hasta que elijas, no se sincroniza nada.'}
+        </p>
+      )}
     </M3Dialog>
   );
 }
@@ -76,14 +86,16 @@ function Option({ checked, onPick, title, children }: { checked: boolean; onPick
   return (
     <label onPointerDown={m3Ripple} className="m3-state-layer flex min-h-14 cursor-pointer items-start gap-4 rounded-2xl px-3 py-3 has-disabled:cursor-default has-disabled:opacity-60">
       <input type="radio" name="library-owner" aria-describedby={id} aria-label={title} className="peer sr-only" checked={checked} onChange={onPick} />
-      <span
-        aria-hidden
-        className={cn(
-          'mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full border-2 transition-colors duration-150 peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-md-primary',
-          checked ? 'border-md-primary' : 'border-md-on-surface-variant',
-        )}
-      >
-        <span className={cn('m3-spring size-2.5 rounded-full bg-md-primary transition-[scale]', checked ? 'scale-100' : 'scale-0')} />
+      {/* As tall as the first line of the text, whatever its size. */}
+      <span aria-hidden className="flex h-[1lh] shrink-0 items-center text-body-large peer-focus-visible:*:outline-2">
+        <span
+          className={cn(
+            'flex size-5 items-center justify-center rounded-full border-2 outline-offset-2 outline-md-primary transition-colors duration-150',
+            checked ? 'border-md-primary' : 'border-md-on-surface-variant',
+          )}
+        >
+          <span className={cn('m3-spring size-2.5 rounded-full bg-md-primary transition-[scale]', checked ? 'scale-100' : 'scale-0')} />
+        </span>
       </span>
       <span className="flex min-w-0 flex-col gap-0.5">
         <span className="text-body-large break-words text-md-on-surface">{title}</span>

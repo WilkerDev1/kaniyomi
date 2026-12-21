@@ -5,7 +5,7 @@
 import { rawApi } from '@/lib/api';
 import { getSession, mustBeSignedInAs, type SyncPeer } from '@/lib/socialClient';
 import { writeStored } from '@/lib/storage';
-import { BASELINE_KEY, SYNC_STORAGE_KEYS, changeTurn, forgetChanges, queuePendingOps, readPendingOps, readTombstones, writeSyncStorage, type PendingOp } from '@/lib/syncResolver';
+import { BASELINE_KEY, SYNC_STORAGE_KEYS, changeTurn, emptyAppliedLedger, forgetChanges, queuePendingOps, readPendingOps, readTombstones, saveAppliedLedger, writeSyncStorage, type PendingOp } from '@/lib/syncResolver';
 
 const OWNER_KEY = 'kaniyomi:sync.owner';
 /** When each account last synced here: `{ [account]: { library?, history? } }`. */
@@ -63,6 +63,7 @@ export async function libraryOfAnother(peer: SyncPeer): Promise<{ owner: Library
   mustBeSignedInAs(peer);
   // Nothing of the other one is left, only what it removed.
   forgetSync();
+  forgetDates();
   ownLibrary(peer);
   return null;
 }
@@ -73,6 +74,8 @@ function forgetSync(): void {
   writeStored(MARKS_KEY, null);
   forgetChanges();
 }
+/** Not before the rows it is about are gone: they would go up with the date they were received here. */
+const forgetDates = () => saveAppliedLedger(emptyAppliedLedger());
 
 /** Of the queue, what only takes things away from the account. */
 const takesAway = (op: PendingOp, account: string) => op.account === account && (op.kind === 'progress-cleared' || op.kind === 'progress-reset');
@@ -101,6 +104,7 @@ export function clearLibraryFor(peer: SyncPeer): Promise<void> {
     for (const { mediaId } of await bridge.getLibrary()) await bridge.removeFromLibrary(mediaId);
     await bridge.clearHistory();
     for (const { id } of await bridge.listCategories()) await bridge.deleteCategory(id);
+    forgetDates();
     ownLibrary(peer);
   });
 }

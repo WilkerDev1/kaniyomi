@@ -29,7 +29,8 @@ export interface M3DialogProps {
 
 /**
  * Basic dialog: 28px radius, `surface-container-high`, 280–560px wide. It stays above the on-screen
- * keyboard: when it does not fit, the body scrolls and the actions remain visible.
+ * keyboard: when it does not fit, the body scrolls and the actions remain visible. On a phone held sideways, where a
+ * long title or large text would leave no room for the body, the title scrolls with it.
  */
 export function M3Dialog({ open, onClose, title, icon: Icon, children, actions, flush, className }: M3DialogProps) {
   const ref = useModalLayer(open, onClose);
@@ -50,6 +51,7 @@ export function M3Dialog({ open, onClose, title, icon: Icon, children, actions, 
         tabIndex={-1}
         className={cn(
           'relative flex max-h-full w-full max-w-[400px] min-w-[280px] animate-m3-dialog flex-col overflow-hidden rounded-[28px] bg-md-surface-container-high pt-6 text-md-on-surface shadow-float outline-none',
+          'k-scroll [@media(max-height:480px)]:overflow-y-auto',
           className,
         )}
       >
@@ -58,10 +60,10 @@ export function M3Dialog({ open, onClose, title, icon: Icon, children, actions, 
           {title}
         </h2>
         {children && (
-          <div className={cn('k-scroll min-h-0 overflow-y-auto text-body-medium focus-visible:-outline-offset-2 text-md-on-surface-variant', !flush && 'px-6')}>{children}</div>
+          <div className={cn('k-scroll min-h-0 overflow-y-auto [@media(max-height:480px)]:shrink-0 [@media(max-height:480px)]:overflow-visible text-body-medium focus-visible:-outline-offset-2 text-md-on-surface-variant', !flush && 'px-6')}>{children}</div>
         )}
         {actions && actions.length > 0 ? (
-          <div className="flex shrink-0 flex-wrap justify-end gap-2 px-6 pt-6 pb-6">
+          <div className="flex shrink-0 flex-wrap justify-end gap-2 bg-md-surface-container-high px-6 pt-6 pb-6 [@media(max-height:480px)]:sticky [@media(max-height:480px)]:bottom-0 [@media(max-height:480px)]:py-3">
             {actions.map((a) => (
               <M3Button key={a.label} variant="text" danger={a.danger} disabled={a.disabled} onClick={a.onClick}>
                 {a.label}

@@ -154,6 +154,13 @@ test('the app closes while it is being emptied: no account takes what is missing
   await add(one, 'b');
   await read(one, 'b', 1, 3);
   await sync(one);
+  // Received here later than they were added: only the notes of this device tell their dates.
+  one.db.library.clear();
+  one.db.progress.clear();
+  one.storage.items.clear();
+  await sync(one);
+  const dates = () => [...cloud.library.values()].map((r) => ((e) => [e.mediaId, e.addedAt, e.lastUpdatedAt])(JSON.parse(r.data))).sort();
+  const before = dates();
   await other('u2');
   assert.equal((await tryToSync(one)).asked, true);
   const { removeFromLibrary } = one.db.api;
@@ -171,6 +178,7 @@ test('the app closes while it is being emptied: no account takes what is missing
   await settle(one);
   assert.deepEqual([titles(one), done(one, 'a'), done(one, 'b')], ['ab', 20, 3], 'the first one has everything back');
   assert.ok([...cloud.library.values()].every((r) => !r.deleted));
+  assert.deepEqual(dates(), before, 'with the dates they had');
   await other('u2');
   await sync(two);
   assert.equal(titles(two), 'c');
