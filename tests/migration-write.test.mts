@@ -466,6 +466,40 @@ test('B2: a doujinshi on the first source loses to the exact title on a later on
   });
 });
 
+test('R2-3: another work is never taken by itself, and the exact title wins from a later source', async () => {
+  for (const [title, other] of [
+    ['Dragon Ball', 'Dragon Ball Z'],
+    ['Hunter x Hunter (1999)', 'Hunter x Hunter (2011)'],
+    ['Black Clover', 'Black Lover'],
+  ]) {
+    const subject = await reader(title, 5);
+    await withSources({ r3a: [{ title: other, chapters: range(1, 20) }], r3b: [{ title, chapters: range(1, 10) }] }, async (list) => {
+      assert.equal((await M.findMatch(subject, list, OPTS))?.source.id, 'r3b', title);
+      // Alone: offered, but to review.
+      const match = await M.findMatch(subject, [list[0]], OPTS);
+      assert.equal(match?.source.id, 'r3a', title);
+      assert.equal(M.isIncluded({ subject, match }, false), false, title);
+      assert.equal(M.reviewReason({ subject, match }, false), 'El título no coincide del todo');
+    });
+  }
+  // Spelled another way first, exact later.
+  const subject = await reader('Sono Bisque Doll wa Koi wo Suru', 5);
+  await withSources({ r3c: [{ title: 'Sono Bisque Doll wa Koi o Suru', chapters: range(1, 20) }], r3d: [{ title: subject.title, chapters: range(1, 10) }] }, async (list) => {
+    assert.equal((await M.findMatch(subject, list, OPTS))?.source.id, 'r3d');
+    const match = await M.findMatch(subject, [list[0]], OPTS);
+    assert.equal(M.isIncluded({ subject, match }, true), true);
+  });
+});
+
+test('R2-1: another title of the same batch is not a destination', async () => {
+  const subject = await reader('Dandadan', 5);
+  await withSources({ x1: [{ title: 'Dandadan', chapters: range(1, 10) }], x2: [{ title: 'Dandadan', chapters: range(1, 10) }] }, async (list) => {
+    assert.equal((await M.findMatch(subject, list, { ...OPTS, exclude: new Set(['x1::/0']) }))?.source.id, 'x2');
+    assert.equal(await M.findMatch(subject, list, { ...OPTS, exclude: new Set(['x1::/0', 'x2::/0']) }), null);
+    assert.equal((await M.findMatch(subject, list, OPTS))?.source.id, 'x1');
+  });
+});
+
 test('no source has what was read: the best one is offered, short of coverage', async () => {
   const subject = await reader('Dandadan', 12, true);
   await withSources({ n1: [{ title: 'Dandadan', chapters: range(188, 194) }], n2: [{ title: 'Dandadan', chapters: [1, 2, 3, 192] }], n3: [{ title: 'Dandadan', chapters: [1, 2, 3] }] }, async (list) => {

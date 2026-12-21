@@ -57,6 +57,7 @@ const basicUnicode = (s: string) =>
     .normalize('NFC')
     .toLowerCase()
     .replace(/[’'`´]/g, '')
+    .replace(/×/g, ' x ')
     .replace(/&/g, ' and ')
     .replace(/[^\p{L}\p{N}\p{M}]+/gu, ' ')
     .trim();
@@ -128,16 +129,21 @@ function parseOrdinal(raw: string): number {
   return t * 10 + (units ? (KANJI_DIGITS[units] ?? 0) : 0);
 }
 
+/** A year of its own: «(2011)», «2011», but not part of a longer number. */
+const YEAR = /(?<!\d)(?:19|20)\d{2}(?!\d)/;
+const YEARS = new RegExp(YEAR.source, 'g');
+
 /**
  * The number that ends a title by itself, as a sequel mark: «One Piece 2» → `season 2`. Read on the
  * title without bracketed notes; never when the title is only that number («86»), nor when the
  * number belongs to a season / part / volume word. A number that is part of the name keeps its mark on
  * both sides, so «Mob Psycho 100» still equals «Mob Psycho 100»; only one added to an otherwise
- * identical title tells them apart. Big numbers and years get `number N`, not a season.
+ * identical title tells them apart. Big numbers get `number N`, not a season.
  */
 function trailingNumber(normalized: string): string | null {
   const m = /^(.*\S)\s+(\d+)$/.exec(normalized);
-  if (!m || MARKER_WORDS.test(m[1])) return null;
+  // A year is a mark of its own, wherever it is (see `titleMarkers`).
+  if (!m || MARKER_WORDS.test(m[1]) || YEAR.test(m[2])) return null;
   const n = Number.parseInt(m[2], 10);
   return n >= 1 && n <= 20 && !m[2].startsWith('0') ? `season ${n}` : `number ${m[2]}`;
 }
@@ -148,6 +154,7 @@ function trailingNumber(normalized: string): string | null {
  * «Rurouni Kenshin (第2期)» → `season 2`; «One Piece 2» → `season 2`; «One Piece [Oneshot]» → `oneshot`;
  * «… Movie» / «OVA» / «Special» → `movie` / `ova` / `special`. Editions too: «(Official Colored)» / «Full
  * Color» → `colored`, «Fan comic» / «Doujinshi» → `fan`, «Remake», «Novel». A season 1 mark is the same as none.
+ * A year too, in brackets or not: «Hunter x Hunter (2011)» → `year 2011`.
  */
 export function titleMarkers(title: string): string[] {
   const t = basic(title);
@@ -182,6 +189,7 @@ export function titleMarkers(title: string): string[] {
   for (const w of ['movie', 'pelicula', 'film', 'ova', 'ona', 'special', 'especial', 'recap', 'spin off', 'spinoff', 'gaiden', 'novel', 'novela']) {
     if (new RegExp(`\\b${w}\\b`).test(t)) out.add(w === 'pelicula' || w === 'film' ? 'movie' : w === 'especial' ? 'special' : w === 'spinoff' ? 'spin off' : w === 'novela' ? 'novel' : w);
   }
+  for (const [year] of t.matchAll(YEARS)) out.add(`year ${year}`);
   out.delete('season 1');
   out.delete('part 1');
   return [...out].sort();
@@ -190,16 +198,28 @@ export function titleMarkers(title: string): string[] {
 /** Below every threshold that accepts a match without asking. */
 const DIFFERENT_INSTALMENT = 0.75;
 
+/** The same title romanized another way («Koi o» / «Koi wo»): safe to pick, but not «the same title». */
+const ROMANIZED = 0.95;
+/** Alike but not the same: a word or a letter more is often another work, so it never gets past this without asking. */
+const ALIKE = 0.8;
+
+/** «!», «!!» at the end tell seasons apart («K-On!» / «K-On!!»), when both titles have them. */
+const endMarks = (title: string) => /[!?！？]+$/.exec(stripBrackets(title).trim())?.[0].normalize('NFKC') ?? '';
+
 /**
  * How alike two titles are, from 0 to 1. 1 means the same title once case, accents, punctuation,
- * spacing and bracketed notes are ignored («Yanisuu» = «Yani Suu»). Two instalments of one work
- * («Season 2» vs. none, «Movie», «Part 2», «第3期», «Oneshot», «Title 2»…) never score above 0.75.
+ * spacing and bracketed notes are ignored («Yanisuu» = «Yani Suu»). Only that, or the same title
+ * romanized another way, reaches `CONFIDENT_MATCH`: a word, a letter or a year of difference («Dragon
+ * Ball Z», «Black Lover», «(2011)») is for the user to judge. Two instalments of one work («Season 2» vs.
+ * none, «Movie», «Part 2», «第3期», «Oneshot», «Title 2»…) never score above 0.75.
  */
 export function titleSimilarity(a: string, b: string): number {
   const base = baseSimilarity(a, b);
   const ma = titleMarkers(a).join('|');
   const mb = titleMarkers(b).join('|');
-  if (ma !== mb) return Math.min(base, DIFFERENT_INSTALMENT);
+  const ea = endMarks(a);
+  const eb = endMarks(b);
+  if (ma !== mb || (ea && eb && ea !== eb)) return Math.min(base, DIFFERENT_INSTALMENT);
   // Same instalment written two ways («II» / «2nd Season»): compare what is left without it.
   return ma ? Math.max(base, baseSimilarity(withoutMarkers(a), withoutMarkers(b))) : base;
 }
@@ -207,13 +227,45 @@ export function titleSimilarity(a: string, b: string): number {
 /** The title without its season / part words (see `titleMarkers`). */
 function withoutMarkers(title: string): string {
   return normalizeTitle(title)
-    .replace(new RegExp(`(?:^|\\s)(?:${ROMAN_RE}|\\d+)$`), (m, offset: number, s: string) => (MARKER_WORDS.test(s.slice(0, offset)) ? m : ' '))
+    .replace(YEARS, ' ')
+    .trim()
+    // Only what `titleMarkers` reads as a sequel: the «X» of «Mega Man X» is part of the name.
+    .replace(/(?:^|\s)(?:ii|iii|iv|vi|vii|viii|ix|xi|xii|\d+)$/, (m, offset: number, s: string) => (MARKER_WORDS.test(s.slice(0, offset)) ? m : ' '))
     .replace(new RegExp(`\\b(?:season|temporada|saison|staffel|cour|s|part|parte|partie)\\s*(?:\\d+|${ROMAN_RE})\\b`, 'g'), ' ')
     .replace(/\b(?:\d+(?:st|nd|rd|th|a|ra|da)|first|second|third|fourth|fifth|final)\s+(?:season|temporada)\b/g, ' ')
     .replace(/第\s*(?:\d+|[一二三四五六七八九十]+)\s*[期季部]|シーズン\s*\d+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
+
+/** A word that may be romanized Japanese: only syllables it can have («kyoujin», not «bisque»). */
+const JAPANESE_WORD = /^(?:(?:tch|cch|ssh|tts|ch|sh|ts|dz|[kgnhbpmrjtdsz]y|kky|ppy|kk|ss|tt|pp|mm|[kgsztdnhbpmyrwjfc])?[aeiou]|n(?![aeiou])|m(?=[bmp]))+$/;
+
+/** One spelling for the usual romanizations of a word: «wo» = «o», «kyoujin» = «kyojin», «shimmai» = «shinmai». */
+function romanized(word: string): string {
+  if (word in ROMAN || !JAPANESE_WORD.test(word)) return word;
+  if (word === 'wo') return 'o';
+  if (word === 'ha') return 'wa';
+  if (word === 'he') return 'e';
+  return word
+    .replace(/[ct]ch/g, 'tch')
+    .replace(/m(?=[bmp])/g, 'n')
+    .replace(/chi/g, 'ti')
+    .replace(/ch/g, 'ty')
+    .replace(/shi/g, 'si')
+    .replace(/sh/g, 'sy')
+    .replace(/tsu/g, 'tu')
+    .replace(/dz?u/g, 'zu')
+    .replace(/ji/g, 'zi')
+    .replace(/jy?/g, 'zy')
+    .replace(/fu/g, 'hu')
+    .replace(/o[ou]/g, 'o')
+    .replace(/([aeiu])\1/g, '$1');
+}
+
+/** Shorter ones are too easy to mistake: «Mao» and «Maou» are two works. */
+const MIN_ROMANIZED = 8;
+const romanizedTitle = (normalized: string) => normalized.split(' ').map(romanized).join('');
 
 function baseSimilarity(a: string, b: string): number {
   const x = normalizeTitle(a);
@@ -223,8 +275,11 @@ function baseSimilarity(a: string, b: string): number {
   const cx = x.replace(/ /g, '');
   const cy = y.replace(/ /g, '');
   if (cx === cy) return SAME_TITLE;
-  // Word overlap is capped below a real edit match: same words in another order are not the same title.
-  return Math.min(0.98, Math.max(editRatio(cx, cy), 0.97 * wordOverlap(x, y)));
+  const rx = romanizedTitle(x);
+  if (rx.length >= MIN_ROMANIZED && rx === romanizedTitle(y)) return ROMANIZED;
+  const alike = Math.max(editRatio(cx, cy), 0.97 * wordOverlap(x, y));
+  // Squeezed, not cut, so the most alike still comes first.
+  return alike > ALIKE ? ALIKE + (alike - ALIKE) * 0.2 : alike;
 }
 
 /** The best similarity of `title` with any of `candidates` (alternative titles, for instance). */
@@ -273,11 +328,16 @@ const SEASON_IN_NAME = /(?<![\p{L}\p{N}])(?:(?:season|temporada|saison|staffel)\
 /** Times are not chapter numbers: «12 - 00:16:45». */
 const TIMESTAMP = /(?<!\d)\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d+)?(?!\d)/g;
 /** Numbers that are not the chapter: resolutions, years, codecs, volumes, seasons. */
-const NOISE = /\b(?:\d{3,4}p|[xh]\.?26[45]|(?:19|20)\d{2}|(?:vol(?:umen|ume)?|tomo|season|temporada|s)\.?\s*\d+|\d+(?:st|nd|rd|th|ª|º|a|ra|da)?\s+(?:season|temporada))\b/gi;
+const NOISE = /\b(?:\d{3,4}p|[xh]\.?26[45]|(?:19|20)\d{2}|(?:vol(?:umen|ume)?|tom[oe]|season|temporada|s)\.?\s*\d+|\d+(?:st|nd|rd|th|ª|º|a|ra|da)?\s+(?:season|temporada))\b/gi;
 /** Chapters outside the main numbering: extras, specials, omakes, OVAs, side stories. */
 const EXTRA_IN_NAME = /(?<![\p{L}\p{N}])(?:extras?|specials?|especial(?:es)?|omake|ova|oad|ona|side[\s_-]*stor(?:y|ies)|bonus|gaiden|spin[\s_-]*off)(?![\p{L}\p{N}])/iu;
 
-type Numbered = { number?: number; itemNumber?: number; name?: string; itemName?: string };
+/** «Vol. 3», «Volumen 3», «Tomo 3», «Tome 3», «第3巻». */
+const VOLUME = /(?<![\p{L}\p{N}])(?:vol(?:umen|ume)?|tom[oe])\s*\.?\s*(\d+(?:[.,]\d+)?)|第?\s*(\d+)\s*巻/iu;
+/** A chapter number right after the volume: «Tomo 3 - 12», «Vol.3 12: El final». Not «Tomo 3-4» nor «Tomo 3: Los 7 pecados». */
+const AFTER_VOLUME = /^(?:\s+[-–—]\s+|\s+)(\d+(?:[.,]\d+)?)\s*(?:$|[:(\[–—-])/;
+
+type Numbered = { number?: number; itemNumber?: number; name?: string; itemName?: string; mediaTitle?: string };
 
 /** What a chapter name says, parsed once. */
 interface ParsedName {
@@ -285,6 +345,13 @@ interface ParsedName {
   labelled?: { n: number; at: number };
   /** The season it belongs to, when the name gives one. */
   season?: number;
+  /** The chapter comes first («Capítulo 45 - Temporada 2»), as in lists that never start their numbers again. */
+  seasonLast: boolean;
+  /** «S02E03»: the number is always the one inside the season. */
+  seasonEpisode: boolean;
+  volume?: number;
+  /** The name has a volume and no chapter: «Tomo 3», «Vol. 3: El rey». */
+  volumeOnly: boolean;
   /** A lone number left once labels, times, resolutions, years and volumes are removed (the last one). */
   guess?: number;
   /** More than one such number was left: the guess is a coin flip. */
@@ -295,11 +362,24 @@ interface ParsedName {
 
 const toNumber = (raw: string) => Number(raw.replace(',', '.'));
 
+const EXTRAS_IN_NAME = new RegExp(EXTRA_IN_NAME.source, 'giu');
+
+/** Where a word for an extra is, leaving out the title of the work («The Novel's Extra - Chapter 5»). */
+function extraIndex(name: string, titles: readonly string[]): number | undefined {
+  const first = EXTRA_IN_NAME.exec(name)?.index;
+  if (first === undefined || !titles.length) return first;
+  const lower = name.toLowerCase();
+  const inTitle = titles.map((t) => [lower.indexOf(t), t.length]).filter(([at]) => at >= 0);
+  for (const m of name.matchAll(EXTRAS_IN_NAME)) if (!inTitle.some(([at, length]) => m.index >= at && m.index < at + length)) return m.index;
+  return undefined;
+}
+
 /** `needGuess`: also look for an unlabelled number (only worth it when the source gave none). */
-function parseName(raw: string, needGuess = true): ParsedName {
+function parseName(raw: string, needGuess = true, titles: readonly string[] = []): ParsedName {
   const name = raw.includes(':') ? raw.replace(TIMESTAMP, ' ') : raw;
   let labelled: ParsedName['labelled'];
   let season: number | undefined;
+  let seasonLast = false;
   const se = SEASON_EPISODE.exec(name);
   if (se) {
     season = Number(se[1]);
@@ -312,14 +392,27 @@ function parseName(raw: string, needGuess = true): ParsedName {
     const cleaned = name.replace(/\b\d{3,4}p\b/gi, blank);
     const label = NUMBER_IN_NAME.exec(sw ? cleaned.replace(sw[0], blank) : cleaned);
     if (label) labelled = { n: toNumber(label[1]), at: label.index };
+    seasonLast = Boolean(sw && label && label.index < sw.index);
+  }
+  const vol = /vol|tom|巻/i.test(name) ? VOLUME.exec(name) : null;
+  if (vol && !labelled) {
+    const at = vol.index + vol[0].length;
+    const after = AFTER_VOLUME.exec(name.slice(at));
+    if (after && !/^(?:19|20)\d{2}$/.test(after[1])) labelled = { n: toNumber(after[1]), at };
   }
   const left = needGuess && !labelled ? (name.replace(NOISE, ' ').match(/\d+(?:[.,]\d+)?/g) ?? []) : [];
-  const extraAt = EXTRA_IN_NAME.exec(name)?.index;
+  const extraAt = extraIndex(name, titles);
   // «Extra 2», «Omake», «Especial 1080p» are extras; «Capítulo 10: Special training» is chapter 10.
   const extra = extraAt !== undefined && (!labelled || extraAt < labelled.at);
+  // «One Piece 12 (Vol. 3)» without a number from the source: 12 may be the chapter, so it is not volume 3.
+  const numberBefore = Boolean(vol && left.length && /\d/.test(name.slice(0, vol.index).replace(NOISE, ' ')));
   return {
     labelled: labelled && Number.isFinite(labelled.n) ? labelled : undefined,
     season: season && season > 0 ? season : undefined,
+    seasonLast,
+    seasonEpisode: Boolean(se),
+    volume: vol ? toNumber(vol[1] ?? vol[2]) : undefined,
+    volumeOnly: Boolean(vol) && !labelled && !extra && !numberBefore,
     guess: left.length ? toNumber(left[left.length - 1]) : undefined,
     guessAmbiguous: left.length > 1,
     extra,
@@ -329,7 +422,9 @@ function parseName(raw: string, needGuess = true): ParsedName {
 /**
  * The chapter / episode number and how sure it is: the one the source gave, or the labelled one in
  * the name («Vol.2 Capítulo 10.5» → 10.5, «S02E03» → 3) are `sure`; a lone number left in the name
- * once times, resolutions, years and volumes are removed is not. -1 when there is none.
+ * once times, resolutions, years and volumes are removed is not. -1 when there is none. A source that
+ * gives the volume or the season as the number («Tomo 3 Capítulo 12» → 3, as Android's parser does) is
+ * corrected by the name.
  *
  * Also says the `season` the name gives («S02E03», «Temporada 2 Episodio 3») and whether it is an
  * `extra` (extra / special / omake / OVA / side story) outside the main numbering.
@@ -346,8 +441,13 @@ const hasGiven = (item: Numbered) => {
 
 function numberInfo(item: Numbered, parsed: ParsedName): { n: number; sure: boolean; season?: number; extra: boolean } {
   const meta = { ...(parsed.season ? { season: parsed.season } : {}), extra: parsed.extra };
-  if (hasGiven(item)) return { n: givenNumber(item) as number, sure: true, ...meta };
-  if (parsed.labelled) return { n: parsed.labelled.n, sure: true, ...meta };
+  const { labelled } = parsed;
+  if (hasGiven(item)) {
+    const given = givenNumber(item) as number;
+    return { n: labelled && (given === parsed.volume || given === parsed.season) ? labelled.n : given, sure: true, ...meta };
+  }
+  if (labelled) return { n: labelled.n, sure: true, ...meta };
+  if (parsed.volumeOnly) return { n: parsed.volume as number, sure: true, ...meta };
   if (parsed.guess !== undefined && Number.isFinite(parsed.guess)) return { n: parsed.guess, sure: false, ...meta };
   return { n: -1, sure: false, ...meta };
 }
@@ -358,7 +458,7 @@ export function itemNumber(item: Numbered): number {
 }
 
 /**
- * Who a chapter is when matching: its class (main / extra), season and number within it.
+ * Who a chapter is when matching: its class, season, volume and number within it.
  *
  * When the name spells out season and episode («S02E03», «Season 2 - Ep 3») that pair is the identity,
  * even if the source numbers episodes across seasons (13 for S02E01): both sources agree on the name.
@@ -369,22 +469,145 @@ interface Identity {
   /** A guess that should not be trusted at all (several stray numbers in the name). */
   weak: boolean;
   season?: number;
-  extra: boolean;
+  /** Chapter of the main numbering, extra, or a whole volume («Tomo 3»). Each only meets its own. */
+  kind: 'm' | 'x' | 'v';
+  volume?: number;
+  /** The volume its number belongs to, when numbers start again in each one; 1 in any other list. */
+  vol: number;
   /** `itemNumberInfo().n`: the number as the source gives it (absolute across seasons, maybe). */
   given: number;
+  /** Its number across seasons, when it is known (see `numberAcross`). */
+  across?: number;
 }
 
-function identify(item: Numbered): Identity {
-  const parsed = parseName(item.name ?? item.itemName ?? '', !hasGiven(item));
+function identify(item: Numbered, titles: readonly string[]): { id: Identity; parsed: ParsedName } {
+  const parsed = parseName(item.name ?? item.itemName ?? '', !hasGiven(item), titles);
   const info = numberInfo(item, parsed);
   const n = parsed.season !== undefined && parsed.labelled ? parsed.labelled.n : info.n;
-  return { n, sure: info.sure, weak: !info.sure && parsed.guessAmbiguous, season: parsed.season, extra: parsed.extra, given: info.n };
+  return {
+    id: {
+      n,
+      sure: info.sure,
+      weak: !info.sure && parsed.guessAmbiguous,
+      season: parsed.season,
+      // «Tomo 3» numbered 25 by its source is chapter 25.
+      kind: parsed.extra ? 'x' : parsed.volumeOnly && info.n === parsed.volume ? 'v' : 'm',
+      volume: parsed.volume,
+      vol: 1,
+      given: info.n,
+    },
+    parsed,
+  };
 }
 
 /** Exact enough that 10.001 and 10.004 stay two chapters, loose enough that float noise does not split one. */
 const numberKey = (n: number) => String(Math.round(n * 1e6) / 1e6);
-const classKey = (id: Identity) => `${id.extra ? 'x' : 'm'}|${numberKey(id.n)}`;
+const classKey = (id: Identity, n = id.n) => `${id.kind}|${id.vol}|${numberKey(n)}`;
 const nameKey = (s: string) => basic(s);
+
+const push = <K, V>(map: Map<K, V[]>, key: K, value: V) => {
+  const list = map.get(key);
+  if (list) list.push(value);
+  else map.set(key, [value]);
+};
+
+/**
+ * The titles, among those known, that hold a word for extras («The Novel's Extra», «… Gaiden»), lowercase.
+ * A list whose chapters mostly start with the same words up to one says its own («X Gaiden - Capítulo 3»):
+ * sources write the title their way. One word alone («Extra - Capítulo 3») is not a title.
+ */
+function titlesWithExtra(items: readonly Numbered[], known: readonly string[]): string[] {
+  const several = (t: string) => EXTRA_IN_NAME.test(t) && basic(t).includes(' ');
+  const out = new Set([...known, ...new Set(items.map((it) => it.mediaTitle ?? ''))].map((t) => t.trim().toLowerCase()).filter(several));
+  const starts = new Map<string, number>();
+  for (const it of items) {
+    const name = it.name ?? it.itemName ?? '';
+    const m = EXTRA_IN_NAME.exec(name);
+    if (!m || !NUMBER_IN_NAME.test(name.slice(m.index + m[0].length))) continue;
+    const start = name.slice(0, m.index + m[0].length).trim().toLowerCase();
+    if (!/\d/.test(start) && several(start)) starts.set(start, (starts.get(start) ?? 0) + 1);
+  }
+  for (const [start, times] of starts) if (times >= 3 && times > items.length / 2) out.add(start);
+  return [...out];
+}
+
+/** Whether chapter numbers start again in each volume; `unknown` when the names do not tell. */
+type Volumes = 'restart' | 'straight' | 'unknown';
+
+function volumeNumbering(ids: readonly Identity[]): Volumes {
+  const byVolume = new Map<number, Set<number>>();
+  for (const id of ids) {
+    if (id.kind !== 'm' || !id.sure || id.volume === undefined || id.n < 0) continue;
+    const numbers = byVolume.get(id.volume);
+    if (numbers) numbers.add(id.n);
+    else byVolume.set(id.volume, new Set([id.n]));
+  }
+  const volumes = [...byVolume].sort((a, b) => a[0] - b[0]);
+  if (!volumes.length) return 'unknown';
+  // The 1st chapter of volume 2 cannot be chapter 1 of the work.
+  if (volumes.length === 1) return Math.max(...volumes[0][1]) < volumes[0][0] ? 'restart' : 'unknown';
+  // One upload with the wrong volume must not decide: the ends are left out when there are enough numbers.
+  const ends = volumes.map(([, numbers]) => {
+    const sorted = [...numbers].sort((a, b) => a - b);
+    const skip = sorted.length >= 4 ? 1 : 0;
+    return { low: sorted[skip], high: sorted[sorted.length - 1 - skip] };
+  });
+  const again = ends.slice(1).filter((v, i) => v.low < ends[i].high || v.low <= ends[i].low).length;
+  return again * 2 >= volumes.length - 1 ? 'restart' : 'straight';
+}
+
+/** «Capítulo 45 - Temporada 2», alone: no first season is that short, so 45 counts from the beginning. */
+const LONGER_THAN_A_SEASON = 25;
+
+/** Sets the number each chapter has across seasons, when something says it; a number inside its season never passes for it. */
+function numberAcross(list: ReadonlyArray<{ id: Identity; parsed: ParsedName }>): void {
+  const ends = new Map<number, { min: number; max: number }>();
+  for (const { id, parsed } of list) {
+    if (id.kind !== 'm' || !id.sure || id.season === undefined || !parsed.labelled) continue;
+    const e = ends.get(id.season);
+    ends.set(id.season, { min: Math.min(e?.min ?? id.n, id.n), max: Math.max(e?.max ?? id.n, id.n) });
+  }
+  /** Seasons whose numbers go on from the one before, instead of starting again. */
+  const goesOn = new Set<number>();
+  for (const [season, { min }] of ends) {
+    const before = [...ends].filter(([s]) => s < season).map(([, e]) => e.max);
+    if (before.length && min > Math.max(...before) && min > 10 * (season - 1)) goesOn.add(season);
+  }
+  for (const { id, parsed } of list) {
+    if (!id.sure || id.n < 0) continue;
+    if (id.season === undefined || id.season === 1) id.across = id.n;
+    else if (numberKey(id.given) !== numberKey(id.n)) id.across = id.given;
+    else if (parsed.seasonEpisode || !parsed.labelled) continue;
+    else if (goesOn.has(id.season) || (![...ends.keys()].some((s) => s < (id.season as number)) && parsed.seasonLast && id.n > LONGER_THAN_A_SEASON * (id.season - 1)))
+      id.across = id.n;
+  }
+}
+
+/** Every chapter of a list. Together, since part of what a number means only shows in the whole list. */
+function identifyAll(items: readonly Numbered[], titles: readonly string[] = []): { ids: Identity[]; volumes: Volumes } {
+  const withExtra = titlesWithExtra(items, titles);
+  const list = items.map((it) => identify(it, withExtra));
+  const ids = list.map((it) => it.id);
+  numberAcross(list);
+  const volumes = volumeNumbering(ids);
+  if (volumes === 'restart') byVolume(ids);
+  return { ids, volumes };
+}
+
+const byVolume = (ids: readonly Identity[]) => {
+  for (const id of ids) {
+    if (id.kind === 'v') continue;
+    id.vol = id.volume ?? 1;
+    // Past the first volume, its number says nothing about its place in the work.
+    if (id.vol !== 1) id.across = undefined;
+  }
+};
+
+/** One season numbered from its start and the other from the beginning of the work: the same number is not the same chapter. */
+const sameNumbering = (a: Identity, b: Identity) => {
+  const goesOn = (id: Identity) => id.season !== undefined && id.season > 1 && id.across === id.n;
+  return a.season === undefined || b.season === undefined || goesOn(a) === goesOn(b);
+};
 
 interface Indexed {
   ch: ChapterOrEpisode;
@@ -395,68 +618,72 @@ interface Indexed {
  * The one way an old chapter finds its chapter in the new source, shared by progress (`mapChapters`)
  * and bookmarks (`mapChapterUrls`), so a chapter with both never lands on two different chapters.
  *
- * 1. Sure number: same class (main / extra), same number, compatible season (see `seasonsMatch`).
- *    An old chapter without season may also take the single new chapter that its source numbered
- *    that way across seasons («Episode 13» → «S02E01» numbered 13).
- * 2. Same name, unless both sides carry sure numbers (or seasons) that disagree: «Final» numbered 25
+ * 1. Sure number: same class (chapter / extra / volume), same number, compatible season (see `seasonsMatch`)
+ *    and, when numbers start again in each volume, same volume.
+ * 2. The number across seasons, when one side has no season or both have the same: «Episode 13» → «S02E01»
+ *    numbered 13, «[Season 2] Ep. 5» numbered 45 → «Chapter 45». Only if a single chapter has it.
+ * 3. Same name, unless both sides carry sure numbers (or seasons) that disagree: «Final» numbered 25
  *    is not «Final» numbered 12.
- * 3. Guessed numbers — conservative rule: a guess is only taken when nothing contradicts it. It comes
+ * 4. Guessed numbers — conservative rule: a guess is only taken when nothing contradicts it. It comes
  *    after the name (a chapter with the same name wins), never meets another guess, never crosses
  *    classes or seasons, and is dropped when the name held more than one stray number («Kingdom 2 - 45»).
  *    An old guess takes the first sure chapter with that number, unless the new source also has a
  *    guessed chapter claiming it. A sure old number may land on a guessed one in the new source only when
  *    it is the single chapter with that number and none is sure.
  */
-function chapterResolver(target: readonly ChapterOrEpisode[]) {
+function chapterResolver(old: readonly Numbered[], target: readonly ChapterOrEpisode[], titles: readonly string[] = []) {
+  const from = identifyAll(old, titles);
+  const to = identifyAll(target, [...titles, ...new Set(old.map((it) => it.mediaTitle ?? ''))]);
+  // One list alone may not show that its numbers start again («Tomo 2 Capítulo 3» is all that was read): the other tells.
+  if (from.volumes === 'restart' && to.volumes === 'unknown') byVolume(to.ids);
+  if (to.volumes === 'restart' && from.volumes === 'unknown') byVolume(from.ids);
+
   const sure = new Map<string, Indexed[]>();
   const guessed = new Map<string, Indexed[]>();
   const byName = new Map<string, Indexed>();
-  /** Chapters whose source numbers across seasons (S02E01 numbered 13), by that absolute number. */
-  const absolute = new Map<string, Indexed[]>();
+  /** By the number across seasons (S02E01 numbered 13). */
+  const across = new Map<string, Indexed[]>();
   const seasons = new Set<number>();
   let seasonless = false;
-  const indexed: Indexed[] = target.map((ch) => ({ ch, id: identify(ch) }));
+  let numberedAcross = false;
+  const indexed: Indexed[] = target.map((ch, i) => ({ ch, id: to.ids[i] }));
   for (const it of indexed) {
-    if (it.id.season === undefined) seasonless = true;
-    else seasons.add(it.id.season);
-    if (it.id.n >= 0 && !it.id.weak) {
-      const index = it.id.sure ? sure : guessed;
-      const key = classKey(it.id);
-      const list = index.get(key);
-      if (list) list.push(it);
-      else index.set(key, [it]);
-    }
-    const given = it.ch.number;
-    if (it.id.sure && it.id.season !== undefined && Number.isFinite(given) && given >= 0 && numberKey(given) !== numberKey(it.id.n)) {
-      const key = classKey({ ...it.id, n: given });
-      const list = absolute.get(key);
-      if (list) list.push(it);
-      else absolute.set(key, [it]);
+    const { id } = it;
+    if (id.season === undefined) seasonless = true;
+    else seasons.add(id.season);
+    if (id.n >= 0 && !id.weak) push(id.sure ? sure : guessed, classKey(id), it);
+    if (id.across !== undefined) {
+      push(across, classKey(id, id.across), it);
+      if (id.season !== undefined && id.season > 1) numberedAcross = true;
     }
     const k = nameKey(it.ch.name);
     if (k && !byName.has(k)) byName.set(k, it);
   }
-  // A new source whose every chapter is in one same season («S02E01»…): an old chapter without season belongs to it.
-  const onlySeason = !seasonless && seasons.size === 1 ? [...seasons][0] : undefined;
+  // A new source whose every chapter is in one same season («S02E01»…): an old chapter without season belongs
+  // to it, unless its numbers across seasons say which one it is.
+  const onlySeason = !seasonless && seasons.size === 1 && !numberedAcross ? [...seasons][0] : undefined;
 
   /**
    * Seasons are equal, or one side has none and the other is season 1 (most sources leave the first
    * season unnamed). An old chapter without season also fits a new source that is all one season.
    * Season 2 never fits a chapter without season: «S02E01» does not go to «Episode 1».
    */
-  const seasonsMatch = (old: number | undefined, neu: number | undefined) =>
-    old === neu || (old === undefined && (neu === 1 || neu === onlySeason)) || (neu === undefined && old === 1);
+  const seasonsMatch = (a: number | undefined, b: number | undefined) =>
+    a === b || (a === undefined && (b === 1 || b === onlySeason)) || (b === undefined && a === 1);
 
-  const candidates = (index: Map<string, Indexed[]>, id: Identity) => (index.get(classKey(id)) ?? []).filter((c) => seasonsMatch(id.season, c.id.season));
+  const candidates = (index: Map<string, Indexed[]>, id: Identity) =>
+    (index.get(classKey(id)) ?? []).filter((c) => seasonsMatch(id.season, c.id.season) && sameNumbering(id, c.id));
 
-  const resolve = (item: Numbered, id: Identity = identify(item)): Indexed | undefined => {
+  const resolve = (item: Numbered, id: Identity): Indexed | undefined => {
     const numbered = id.n >= 0 && !id.weak;
     if (numbered && id.sure) {
       const hit = candidates(sure, id)[0];
       if (hit) return hit;
-      // «Episode 13» from a source without seasons → the one chapter numbered 13 across seasons («S02E01»).
-      const across = id.season === undefined ? absolute.get(classKey(id)) : undefined;
-      if (across?.length === 1) return across[0];
+      if (id.across !== undefined) {
+        const same = (across.get(classKey(id, id.across)) ?? []).filter((c) => id.season === undefined || c.id.season === undefined || c.id.season === id.season);
+        // Several uploads of it are one chapter.
+        if (new Set(same.map((c) => `${c.id.season ?? ''}|${classKey(c.id)}`)).size === 1) return same[0];
+      }
     }
     const named = byName.get(nameKey(item.name ?? item.itemName ?? ''));
     if (named) {
@@ -472,18 +699,20 @@ function chapterResolver(target: readonly ChapterOrEpisode[]) {
     return candidates(guessed, id).length ? undefined : candidates(sure, id)[0];
   };
 
-  return { indexed, resolve, seasonsMatch };
+  return { indexed, oldIds: from.ids, resolve, seasonsMatch, volumesRestart: to.volumes === 'restart' };
 }
 
 /**
- * What makes two rows the same chapter for the reader: season, class and number, else the name. Uploads
- * of one chapter by several groups share it, so counts say «31 capítulos» and not «60».
+ * What makes two rows the same chapter for the reader: season, volume (when numbers start again in each),
+ * class and number, else the name. Uploads of one chapter by several groups share it, so counts say «31
+ * capítulos» and not «60».
  */
 const chapterKey = (id: Identity, name: string, url: string) => (id.n >= 0 && id.sure ? `${id.season ?? 1}|${classKey(id)}` : nameKey(name) || url);
 
 /** How many different chapters / episodes a list has: several uploads of one count once. */
 export function countChapters(list: ReadonlyArray<{ url: string } & Numbered>): number {
-  return new Set(list.map((it) => chapterKey(identify(it), it.name ?? it.itemName ?? '', it.url))).size;
+  const { ids } = identifyAll(list);
+  return new Set(list.map((it, i) => chapterKey(ids[i], it.name ?? it.itemName ?? '', it.url))).size;
 }
 
 /** Of the chapters with saved progress (each counted once), how many the new source has. */
@@ -539,26 +768,42 @@ export interface ChapterMapping {
  *   highest one read *in the same season* is marked read too, since sources split and number chapters
  *   differently. Only sure numbers of the main numbering count, on both sides: extras are neither
  *   inferred nor push the mark. Chapters that already have progress of their own are never touched by it.
+ *   Volumes read mark earlier volumes, never chapters. When only one side names seasons, the number across
+ *   them counts instead (see `Identity.across`).
+ *
+ * `old` (the list of the old source) and `titles` (names of the work) only help to understand the names.
  */
-export function mapChapters(progress: readonly ProgressEntry[], target: readonly ChapterOrEpisode[], { fillGaps = true }: { fillGaps?: boolean } = {}): ChapterMapping {
-  const { indexed, resolve, seasonsMatch } = chapterResolver(target);
+export function mapChapters(
+  progress: readonly ProgressEntry[],
+  target: readonly ChapterOrEpisode[],
+  { fillGaps = true, old = [], titles }: { fillGaps?: boolean; old?: readonly ChapterOrEpisode[]; titles?: readonly string[] } = {},
+): ChapterMapping {
+  const { indexed, oldIds, resolve, seasonsMatch, volumesRestart } = chapterResolver([...progress, ...old], target, titles);
+  const idOf = new Map(progress.map((p, i) => [p, oldIds[i]]));
 
   const real = new Map<string, ProgressMove>();
   const unmatched: ProgressEntry[] = [];
   const urlMap = new Map<string, string>();
-  /** Old season (undefined: none) → highest sure episode read in it. */
-  const readUpTo = new Map<number | undefined, number>();
+  /** Highest sure chapter read, for each class, season and volume. */
+  const readUpTo = new Map<string, Identity>();
+  /** Highest number across seasons read in chapters without season, and in those that name one. */
+  const readAcross = { plain: -1, seasoned: -1 };
   /** Chapter of the old title → whether any of its rows found its place. */
   const saved = new Map<string, boolean>();
+  const finished: Identity[] = [];
   let matched = 0;
-  let lastRead = -1;
   // Oldest first, so the last one read is written last and stays the latest in the history.
   for (const from of [...progress].sort((a, b) => a.updatedAt - b.updatedAt)) {
     // Only a sure number may mark earlier chapters read («1080p» must not read 1 079 episodes).
-    const id = identify(from);
-    if (from.completed && id.sure && !id.extra) {
-      if (id.given > lastRead) lastRead = id.given;
-      if (id.n > (readUpTo.get(id.season) ?? -1)) readUpTo.set(id.season, id.n);
+    const id = idOf.get(from) as Identity;
+    if (from.completed && id.sure && id.kind !== 'x') {
+      finished.push(id);
+      const group = `${id.kind}|${id.season ?? ''}|${id.vol}`;
+      if (id.n > (readUpTo.get(group)?.n ?? -1)) readUpTo.set(group, id);
+      if (id.kind === 'm' && id.across !== undefined) {
+        const side = id.season === undefined ? 'plain' : 'seasoned';
+        readAcross[side] = Math.max(readAcross[side], id.across);
+      }
     }
     const to = resolve(from, id)?.ch;
     const key = chapterKey(id, from.itemName, from.itemUrl);
@@ -579,16 +824,23 @@ export function mapChapters(progress: readonly ProgressEntry[], target: readonly
 
   const inferred: Array<ProgressMove & { id: Identity }> = [];
   if (fillGaps && readUpTo.size) {
+    const marks = [...readUpTo.values()];
+    const isRead = (id: Identity) =>
+      marks.some(
+        (mark) =>
+          mark.kind === id.kind &&
+          seasonsMatch(mark.season, id.season) &&
+          sameNumbering(mark, id) &&
+          (mark.vol === id.vol ? id.n <= mark.n : volumesRestart && id.volume !== undefined && id.vol < mark.vol),
+      ) ||
+      (id.kind === 'm' && id.vol === 1 && id.across !== undefined && id.across <= (id.season === undefined ? readAcross.seasoned : readAcross.plain));
     const seen = new Set<string>();
     for (const { ch, id } of indexed) {
-      if (id.n < 0 || !id.sure || id.extra || real.has(ch.url) || seen.has(ch.url)) continue;
-      let upTo = -1;
-      for (const [season, n] of readUpTo) if (n > upTo && seasonsMatch(season, id.season)) upTo = n;
-      if (id.n > upTo) continue;
+      if (id.n < 0 || !id.sure || id.kind === 'x' || real.has(ch.url) || seen.has(ch.url) || !isRead(id)) continue;
       seen.add(ch.url);
       inferred.push({ to: ch, completed: true, position: 0, total: 0, id });
     }
-    inferred.sort((a, b) => (a.id.season ?? 1) - (b.id.season ?? 1) || a.id.n - b.id.n);
+    inferred.sort((a, b) => (a.id.season ?? 1) - (b.id.season ?? 1) || a.id.vol - b.id.vol || a.id.n - b.id.n);
   }
 
   return {
@@ -597,7 +849,7 @@ export function mapChapters(progress: readonly ProgressEntry[], target: readonly
     inferred: inferred.length,
     unmatched,
     coverage: { covered: [...saved.values()].filter(Boolean).length, total: saved.size },
-    lastRead,
+    lastRead: highest(finished),
     urlMap,
   };
 }
@@ -608,8 +860,9 @@ export function mapChapters(progress: readonly ProgressEntry[], target: readonly
  */
 export function chaptersLeftBehind(progress: readonly ProgressEntry[], represented: ReadonlySet<string>): ProgressEntry[] {
   const groups = new Map<string, ProgressEntry[]>();
-  for (const row of progress) {
-    const key = chapterKey(identify(row), row.itemName, row.itemUrl);
+  const ids = identifyAll(progress).ids;
+  for (const [i, row] of progress.entries()) {
+    const key = chapterKey(ids[i], row.itemName, row.itemUrl);
     const group = groups.get(key);
     if (group) group.push(row);
     else groups.set(key, [row]);
@@ -630,20 +883,45 @@ export function chaptersLeftBehind(progress: readonly ProgressEntry[], represent
  * chapter in the source's list), the first that finds a chapter wins: pass progress rows first and
  * a bookmark always follows its progress.
  */
-export function mapChapterUrls(old: ReadonlyArray<{ url: string } & Numbered>, target: readonly ChapterOrEpisode[]): Map<string, string> {
-  const { resolve } = chapterResolver(target);
+export function mapChapterUrls(old: ReadonlyArray<{ url: string } & Numbered>, target: readonly ChapterOrEpisode[], titles?: readonly string[]): Map<string, string> {
+  const { oldIds, resolve } = chapterResolver(old, target, titles);
   const out = new Map<string, string>();
-  for (const ch of old) {
+  for (const [i, ch] of old.entries()) {
     if (out.has(ch.url)) continue;
-    const to = resolve(ch);
+    const to = resolve(ch, oldIds[i]);
     if (to) out.set(ch.url, to.ch.url);
   }
   return out;
 }
 
-/** Highest chapter number of a list, or -1. */
-export function latestNumber(items: ReadonlyArray<{ number?: number; name?: string }>): number {
-  return items.reduce((max, it) => Math.max(max, itemNumber(it)), -1);
+/** Highest number of the chapters; of the volumes when there are no chapters; -1 without numbers. */
+function highest(ids: readonly Identity[]): number {
+  const max = (kinds: string) => ids.reduce((m, id) => (kinds.includes(id.kind) ? Math.max(m, id.across ?? id.given) : m), -1);
+  const chapters = max('m');
+  return chapters >= 0 ? chapters : max('v');
+}
+
+/** Highest chapter number of a list (extras only when there is nothing else), or -1. */
+export function latestNumber(items: readonly Numbered[]): number {
+  const { ids } = identifyAll(items);
+  const latest = highest(ids);
+  return latest >= 0 ? latest : ids.reduce((m, id) => Math.max(m, id.given), -1);
+}
+
+/**
+ * `latestNumber` of a match, to set against the last chapter read (`hasNewChapters`); -1, «unknown», when
+ * the two do not count the same way: volumes and chapters, or numbers that start again in each volume
+ * or season.
+ */
+export function comparableLatest(chapters: readonly ChapterOrEpisode[], progress: readonly ProgressEntry[]): number {
+  const counts = [identifyAll(chapters), identifyAll(progress)].map(({ ids, volumes }) => {
+    const main = ids.filter((id) => id.kind === 'm' && id.sure);
+    const local = main.some((id) => id.across === undefined) && new Set(main.map((id) => id.season ?? 1)).size > 1;
+    return { whole: volumes !== 'restart' && !local, kind: main.length ? 'm' : ids.some((id) => id.kind === 'v') ? 'v' : null };
+  });
+  const [a, b] = counts;
+  if (!a.whole || !b.whole || (a.kind && b.kind && a.kind !== b.kind)) return -1;
+  return latestNumber(chapters);
 }
 
 /**
@@ -657,8 +935,8 @@ export function hasNewChapters(latest: number, lastRead: number): boolean {
 
 /**
  * Library titles that look like the same work as `title` (Mihon's duplicate check), best first.
- * Romanizations that differ a little («Koi o» / «Koi wo») count; other seasons, parts and editions
- * never do (`titleSimilarity` keeps them below `CONFIDENT_MATCH`). `self` is the title itself. Ties go
+ * The same title romanized another way («Koi o» / «Koi wo») counts; other seasons, parts, years and
+ * editions, or a title with a word more, never do (`titleSimilarity` keeps them below `CONFIDENT_MATCH`). `self` is the title itself. Ties go
  * to the copy updated last.
  */
 export function findDuplicates<E extends { mediaId: string; type: string; title: string; lastUpdatedAt?: number }>(

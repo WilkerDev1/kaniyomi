@@ -25,6 +25,7 @@ import {
   MIN_MATCH,
   SAME_TITLE,
   chaptersLeftBehind,
+  comparableLatest,
   countChapters,
   latestNumber,
   mapChapterUrls,
@@ -291,6 +292,8 @@ export interface MigrationPlan {
   bookmarkMap: Map<string, string>;
   /** The old source did not list its chapters, so nothing says which one a bookmark without progress is. */
   oldSourceFailed?: boolean;
+  /** Chapters of the old source, when they were read: they help to tell what its numbers mean. */
+  oldChapters?: ChapterOrEpisode[];
   /** What the old title has, so the dialog only offers what applies. */
   has: { bookmarks: number; trackers: number; downloads: number; library: boolean };
   /** When the plan started reading: progress of the new title saved after it is never overwritten. */
@@ -375,9 +378,9 @@ export async function planMigration(subject: MigrationSubject, result: MediaItem
     target,
     chapters,
     progress,
-    mapping: mapChapters(progress, chapters),
+    mapping: mapChapters(progress, chapters, { old: oldChapters, titles: [target.title] }),
     bookmarkMap: new Map(
-      [...mapChapterUrls([...progress.map((p) => ({ url: p.itemUrl, itemNumber: p.itemNumber, itemName: p.itemName })), ...oldChapters], chapters)].filter(([url]) =>
+      [...mapChapterUrls([...progress.map((p) => ({ url: p.itemUrl, itemNumber: p.itemNumber, itemName: p.itemName, mediaTitle: p.mediaTitle })), ...oldChapters], chapters, [target.title])].filter(([url]) =>
         bookmarked.includes(url),
       ),
     ),
@@ -388,6 +391,7 @@ export async function planMigration(subject: MigrationSubject, result: MediaItem
       library: Boolean(subject.entry),
     },
     plannedAt,
+    oldChapters,
     downloadIds,
     ...(oldSourceFailed ? { oldSourceFailed } : null),
   };
@@ -517,7 +521,7 @@ async function withLaterProgress(plan: MigrationPlan): Promise<Pick<MigrationPla
   if (!later.length) return plan;
   for (const row of later) planned.set(row.itemUrl, row);
   const progress = [...planned.values()];
-  return { progress, mapping: mapChapters(progress, plan.chapters) };
+  return { progress, mapping: mapChapters(progress, plan.chapters, { old: plan.oldChapters, titles: [plan.target.title] }) };
 }
 
 let lastQueued = 0;
@@ -771,7 +775,7 @@ export interface MatchResult {
   readAt: number;
   /** Different chapters in `chapters` (uploads of the same one count once). */
   count: number;
-  /** Highest chapter number of `chapters`, or -1. */
+  /** Highest chapter number of `chapters`; -1 when it says nothing about what was read (see `comparableLatest`). */
   latest: number;
   /** How much of the saved progress has its chapter here. */
   coverage: Coverage;
@@ -786,8 +790,8 @@ export function matchOf(source: ExtensionMeta, item: MediaItem, score: number, c
     chapters,
     readAt: Date.now(),
     count: countChapters(chapters),
-    latest: latestNumber(chapters),
-    coverage: mapChapters(progress, chapters).coverage,
+    latest: comparableLatest(chapters, progress),
+    coverage: mapChapters(progress, chapters, { titles: [item.title] }).coverage,
   };
 }
 

@@ -40,7 +40,12 @@ test('best match: the source that has what was read beats the one with more prio
 test('best match: ties go to the title, then to the priority; nothing read, to the priority', () => {
   assert.equal(pickMatch([match('a', 0, 5, 13, 0.9), match('b', 1, 5)])?.id, 'b');
   assert.equal(pickMatch([match('b', 1, 5), match('a', 0, 5)])?.id, 'a');
-  assert.equal(pickMatch([match('b', 1, 0, 0), match('a', 0, 0, 0, 0.9)])?.id, 'a');
+  assert.equal(pickMatch([match('b', 1, 0, 0), match('a', 0, 0, 0)])?.id, 'a');
+  // R2-3: the exact title goes before one spelled another way, whatever the priority.
+  assert.equal(pickMatch([match('b', 1, 0, 0), match('a', 0, 0, 0, 0.95)])?.id, 'b');
+  assert.equal(pickMatch([match('b', 1, 13), match('a', 0, 13, 13, 0.95)])?.id, 'b');
+  // Not when it lacks what was read.
+  assert.equal(pickMatch([match('b', 1, 3), match('a', 0, 13, 13, 0.95)])?.id, 'a');
 });
 
 const row = (id: string, state: RowState['state'], at = 0): RowState => ({ id, state, at });
