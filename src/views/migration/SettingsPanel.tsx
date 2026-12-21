@@ -44,6 +44,7 @@ export function MigrationSettingsPanel({ onClose }: { onClose: () => void }) {
       ref={ref}
       role="dialog"
       aria-modal="true"
+      data-full-screen
       aria-label="Ajustes de migración"
       data-no-tab-swipe
       className={`absolute inset-0 z-20 flex flex-col bg-(--md-surface) text-(--md-on-surface) ${appear.className}`}

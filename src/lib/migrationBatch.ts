@@ -5,7 +5,8 @@
  * A source that fails has not said the title is missing. So a row without a match is «sin alternativa» only
  * when every source answered; otherwise it can be tried again, and is never hidden.
  */
-import { classifyError, isDeviceOffline, sourceHealth, type SourceHealth } from './sourceHealth';
+import type { MediaItem } from '@shared/types';
+import { classifyError, isDeviceOffline, sourceHealth, type ErrorKind, type SourceHealth } from './sourceHealth';
 import { CONFIDENT_MATCH } from './migrationMatch';
 import { pickMatch } from './migrationSearch';
 import { reviewReason, type MatchResult, type MigrationSubject } from './migration';
@@ -22,8 +23,24 @@ export interface SourceFailure {
 export function failureOf(source: { id: string; name: string }, err: unknown, health: Pick<SourceHealth, 'cooldownForSource'> = sourceHealth, offline = isDeviceOffline()): SourceFailure {
   const { kind } = classifyError(err);
   const paused = kind === 'cooldown' || Boolean(health.cooldownForSource(source.id));
-  return { id: source.id, name: source.name, kind: paused ? 'paused' : kind === 'network' ? (offline ? 'offline' : 'network') : 'error' };
+  // Offline, an error in words nobody knows is also the connection; one with an answer of the site is not.
+  return { id: source.id, name: source.name, kind: paused ? 'paused' : offline && (kind === 'network' || kind === 'other') ? 'offline' : kind === 'network' ? 'network' : 'error' };
 }
+
+/**
+ * Whether the connection is what failed. The device may not know (some Android WebViews always say they are online): then,
+ * when not one of the sources `asked` could be reached and they are different sites.
+ */
+export function looksOffline(failures: readonly { id: string; kind: SourceFailure['kind'] | ErrorKind }[], asked: number, health: Pick<SourceHealth, 'hostOfSource'> = sourceHealth, offline = isDeviceOffline()): boolean {
+  if (!failures.length) return false;
+  if (offline) return true;
+  const unreachable = failures.length === asked && failures.every((f) => f.kind === 'network' || f.kind === 'offline');
+  return unreachable && new Set(failures.map((f) => health.hostOfSource(f.id))).size > 1;
+}
+
+/** The failures of a title as they are told: «Sin conexión a internet» for all, when that is it. */
+export const explained = (failures: readonly SourceFailure[], asked: number, health?: Pick<SourceHealth, 'hostOfSource'>, offline?: boolean): SourceFailure[] =>
+  looksOffline(failures, asked, health, offline) ? failures.map((f) => (f.kind === 'network' ? { ...f, kind: 'offline' } : f)) : [...failures];
 
 export const endsByItself = (f: SourceFailure): boolean => f.kind === 'paused' || f.kind === 'offline';
 
@@ -75,26 +92,38 @@ export interface BatchRow {
   stopped?: boolean;
   /** Picked by hand. */
   manual?: boolean;
+  /** The pick is another title of the list, which may leave the library in this same run. */
+  inList?: boolean;
   /** The pick has no chapters, so nothing could be carried. */
   noChapters?: boolean;
   /** Last chapter / episode read, -1 if none; undefined while loading. */
   lastRead?: number;
   /** Being migrated alone («Migrar ahora»). */
   busy?: boolean;
-  /** «Incluir»: the user wants it migrated despite what `reviewReason` says. */
+  /** «Incluir»: the user wants it migrated despite what `reviewOf` says. */
   accepted?: boolean;
   /** «No migrar»: it waits in «Omitidos». */
   skipped?: boolean;
 }
 
-type State = Pick<BatchRow, 'subject' | 'status' | 'match' | 'failures' | 'error' | 'stopped' | 'accepted' | 'noChapters'>;
+type State = Pick<BatchRow, 'subject' | 'status' | 'match' | 'failures' | 'error' | 'stopped' | 'accepted' | 'noChapters' | 'inList'>;
+
+/** Whether `item` is one of the titles being migrated. */
+export const isInList = (item: Pick<MediaItem, 'id' | 'sourceId' | 'url'>, subjects: Iterable<Pick<MigrationSubject, 'mediaId' | 'sourceId' | 'url'>>): boolean =>
+  [...subjects].some((s) => s.mediaId === item.id || (s.sourceId === item.sourceId && s.url === item.url));
+
+export const IN_LIST = 'También está en esta lista';
+
+/** Why a row waits for «Incluir», or null: the rules of `reviewReason`, and a pick that is itself in the list. */
+export const reviewOf = (row: Pick<BatchRow, 'subject' | 'match' | 'inList'>, carriesProgress: boolean): string | null =>
+  row.match && row.inList ? IN_LIST : reviewReason(row, carriesProgress);
 
 /** `noAnswer`: nothing found, but not everything was asked. `noMatch`: every source said no. */
 export type RowGroup = 'pending' | 'ready' | 'review' | 'noAnswer' | 'noMatch';
 
 export function groupOf(row: State, carriesProgress: boolean): RowGroup {
   if (row.status !== 'done') return 'pending';
-  if (row.match) return row.accepted || !reviewReason(row, carriesProgress) ? 'ready' : 'review';
+  if (row.match) return row.accepted || !reviewOf(row, carriesProgress) ? 'ready' : 'review';
   return row.failures.length || row.error || row.stopped ? 'noAnswer' : 'noMatch';
 }
 
@@ -113,7 +142,7 @@ export type RowFilter = 'all' | 'review' | 'noAnswer' | 'noMatch';
 /** Rows of a filter. One under review stays there once included, so ticking it does not make it jump away. */
 export function filterRows<R extends State>(rows: readonly R[], filter: RowFilter, carriesProgress: boolean): R[] {
   if (filter === 'all') return [...rows];
-  if (filter === 'review') return rows.filter((r) => r.status === 'done' && reviewReason(r, carriesProgress) !== null);
+  if (filter === 'review') return rows.filter((r) => r.status === 'done' && reviewOf(r, carriesProgress) !== null);
   return rows.filter((r) => groupOf(r, carriesProgress) === filter);
 }
 
@@ -133,7 +162,7 @@ export function announcedQuarter(done: number, total: number): number | null {
 export interface Hold {
   /** `network`: nothing answers although the device says it is online. */
   reason: 'offline' | 'paused' | 'network';
-  /** When it goes on; null while it cannot be known (offline). */
+  /** When it goes on; null while it cannot be known (offline, and the device will say when it is back). */
   until: number | null;
   /** Sources in pause. */
   names: string[];

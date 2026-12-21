@@ -9,7 +9,7 @@ import { useApp } from '@/context/AppContext';
 import { api } from '@/lib/api';
 import { cn } from '@/lib/cn';
 import { usePreference } from '@/lib/preferences';
-import { useBackupSourceNames, type MigrationOutcome, type MigrationSubject } from '@/lib/migration';
+import { listed, missingOf, useBackupSourceNames, type Coverage, type MigrationOutcome, type MigrationSubject } from '@/lib/migration';
 import { placeRows, type RowState } from '@/lib/migrationSearch';
 import { Cover } from '@/components/Cover';
 import { Skeleton } from '@/components/ui';
@@ -92,6 +92,25 @@ export const itemsNounOf = (types: readonly MediaType[], n = 2) =>
 
 /** «leído» / «visto», agreeing with `n` («leídos»). */
 export const doneWord = (type: MediaType, n = 1) => (type === 'anime' ? (n === 1 ? 'visto' : 'vistos') : n === 1 ? 'leído' : 'leídos');
+
+/** «capítulos con progreso»: read, or started. «Leído hasta el 12» may go with 13 of them. */
+export const progressItems = (type: MediaType, n: number) => `${n} ${itemsNoun(type, n)} con progreso`;
+
+/** What a new source lacks of what was read, or null when it has it all. */
+export function progressGap(type: MediaType, coverage: Coverage): string | null {
+  const missing = missingOf(coverage);
+  if (missing <= 0) return null;
+  if (coverage.total === 1) return `No tiene tu único ${itemsNoun(type, 1)} con progreso`;
+  if (missing === coverage.total) return `No tiene ninguno de tus ${progressItems(type, coverage.total)}`;
+  return `Le ${missing === 1 ? 'falta' : 'faltan'} ${missing} de tus ${progressItems(type, coverage.total)}`;
+}
+
+/** «A», «B», «C» y 2 más. */
+export function namedTitles(titles: readonly string[], shown = 3): string {
+  // One over the limit takes the same room as «y 1 más».
+  const cut = titles.length > shown + 1 ? shown : titles.length;
+  return listed([...titles.slice(0, cut).map((t) => `«${t}»`), ...(titles.length > cut ? [`${titles.length - cut} más`] : [])]);
+}
 
 /**
  * Feeds the unread badges of the library with the chapters of titles just migrated. Opening a

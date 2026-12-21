@@ -8,7 +8,7 @@
 import { useState } from 'react';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { DEFAULT_FLAGS, DEFAULT_SEARCH_PREFS, migrationFlagsStore, migrationPrefsStore, useMigrationStore, type MigrationFlags, type MigrationSearchPrefs } from '@/lib/migration';
-import { ChoiceDialog, ConfirmDialog, Row, SwitchRow, TextButton } from './kit';
+import { ChoiceDialog, ConfirmDialog, Row, SwitchRow } from './kit';
 import { group, type CustomItem, type ScreenDef, type SettingsCtx } from './model';
 
 /** For «Restablecer las preferencias»: these are not in `Preferences`. */
@@ -65,7 +65,7 @@ function ScopeChoice({ title }: { title: string }) {
   );
 }
 
-/** Its state and «Restablecer». The order itself is edited where it is used: at the start of a mass migration. */
+/** Goes back to the default order; disabled when it is the one in use. The order is edited where it is used: at the start of a mass migration. */
 function PriorityRow({ ctx, title }: { ctx: SettingsCtx; title: string }) {
   const prefs = useMigrationStore(migrationPrefsStore);
   const [confirm, setConfirm] = useState(false);
@@ -75,19 +75,14 @@ function PriorityRow({ ctx, title }: { ctx: SettingsCtx; title: string }) {
   });
   const custom = prefs.order.length > 0;
   const excluded = prefs.excluded.length;
-  const state = [custom ? 'Orden personalizado' : 'Orden por defecto', excluded ? `${excluded} ${excluded === 1 ? 'fuente desactivada' : 'fuentes desactivadas'}` : ''].filter(Boolean).join(' · ');
+  const state = [custom ? 'Orden personalizado' : excluded ? 'Orden por defecto' : 'Ya usa el orden por defecto', excluded ? `${excluded} ${excluded === 1 ? 'fuente desactivada' : 'fuentes desactivadas'}` : ''].filter(Boolean).join(' · ');
   return (
     <>
       <Row
         title={title}
         subtitle={state}
-        trailing={
-          (custom || excluded > 0) && (
-            <TextButton className="-mr-4 min-h-12" aria-label="Restablecer la prioridad de fuentes" onClick={() => setConfirm(true)}>
-              Restablecer
-            </TextButton>
-          )
-        }
+        disabled={!custom && excluded === 0}
+        onClick={() => setConfirm(true)}
       />
       {confirm && (
         <ConfirmDialog
@@ -147,7 +142,7 @@ export const migrationScreen: ScreenDef = {
       pref('preferMoreChapters', 'Elegir la fuente con más capítulos', 'También episodios. Busca en todas: más lenta', 'episodios completa'),
       pref('hideUnmatched', 'Ocultar sin coincidencia', 'Quita de la lista los títulos que no se encuentren'),
       pref('onlyWithNewChapters', 'Solo con capítulos nuevos', 'Quita los que no tengan nada sin leer o ver', 'episodios novedades'),
-      { kind: 'custom', title: 'Prioridad de fuentes', keywords: `${FINDABLE} orden excluidas restablecer`, render: () => <PriorityRow ctx={ctx} title="Prioridad de fuentes" /> },
+      { kind: 'custom', title: 'Restablecer la prioridad de fuentes', keywords: `${FINDABLE} orden excluidas`, render: () => <PriorityRow ctx={ctx} title="Restablecer la prioridad de fuentes" /> },
       {
         kind: 'info',
         text: 'Se usa la primera fuente, por orden, que tenga el título y casi todo lo que has leído o visto. Si no hay ninguna, la que tenga más. El orden se cambia al empezar una migración masiva.',

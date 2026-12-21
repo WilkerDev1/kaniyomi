@@ -334,3 +334,72 @@ test('R2-8: «Migrar» from a title shown over the batch goes back to its row, a
   assert.equal(M.returnToBatchRow(), false);
   M.closeMigration();
 });
+
+/* ───────────── one title of the list as the destination of another ───────────── */
+
+test('two titles of the same list never choose each other', async () => {
+  // «Dandadan» is in the library from A and from B, and both are being migrated.
+  const inA = M.subjectFromMedia(item('a'));
+  const inB = M.subjectFromMedia(item('b'));
+  const exclude = new Set([inA.mediaId, inB.mediaId]);
+  const api = rawApi();
+  const { search: s, getChaptersOrEpisodes } = api;
+  api.search = async (id) => ({ items: [item(id)], hasNextPage: false });
+  api.getChaptersOrEpisodes = async () => [chapter(1)];
+  const opts = { deep: false, preferMoreChapters: false };
+  try {
+    assert.equal((await M.findMatch(inA, [src('b')], opts))?.item.id, inB.mediaId, 'without `exclude` it is chosen');
+    assert.equal(await M.findMatch(inA, [src('b')], { ...opts, exclude }), null);
+    assert.equal(await M.findMatch(inB, [src('a')], { ...opts, exclude }), null);
+    assert.equal((await M.findMatch(inA, [src('b'), src('c')], { ...opts, exclude }))?.source.id, 'c');
+  } finally {
+    Object.assign(api, { search: s, getChaptersOrEpisodes });
+  }
+});
+
+test('a title of the list picked by hand waits for «Incluir»', () => {
+  const list = [subject, M.subjectFromMedia(item('b'))];
+  assert.equal(B.isInList(item('b'), list), true);
+  assert.equal(B.isInList({ ...item('b'), id: 'written another way' }, list), true);
+  assert.equal(B.isInList(item('c'), list), false);
+
+  const picked = row({ match: found('b'), manual: true, inList: true });
+  // Said whatever is carried, before the other reasons, and never as safe.
+  for (const carries of [true, false]) {
+    assert.equal(B.reviewOf(picked, carries), 'También está en esta lista');
+    assert.equal(B.groupOf(picked, carries), 'review');
+    assert.equal(B.groupOf({ ...picked, accepted: true }, carries), 'ready');
+    assert.deepEqual(B.filterRows([picked, row({ match: found('c') })], 'review', carries), [picked]);
+  }
+  assert.equal(B.reviewOf(row({ match: found('b', { covered: 1 }), inList: true }), true), 'También está en esta lista');
+  assert.equal(B.reviewOf(row({ match: found('c', { covered: 1 }) }), true), '1 de 3 capítulos leídos está aquí');
+  assert.equal(B.reviewOf(row({ match: null, inList: true }), true), null);
+});
+
+/* ───────────── no connection ───────────── */
+
+const hosts = { cooldownForSource: () => undefined, hostOfSource: (id: string) => `${id.replace(/\d$/, '')}.example` };
+
+test('offline, a source that fails without an answer is the connection; one that answered is not', () => {
+  const kind = (message: string, offline: boolean) => B.failureOf(src('a'), new Error(message), hosts, offline).kind;
+  assert.equal(kind('error sending request for url', true), 'offline');
+  assert.equal(kind('something nobody knows', true), 'offline');
+  assert.equal(kind('something nobody knows', false), 'error');
+  assert.equal(kind('HTTP 404', true), 'error');
+});
+
+test('it looks offline when no source could be reached and they are different sites, whatever the device says', () => {
+  const looks = (failures: ReturnType<typeof fail>[], asked: number, offline = false) => B.looksOffline(failures, asked, hosts, offline);
+  assert.equal(looks([fail('a', 'network'), fail('b', 'network')], 2), true);
+  assert.equal(looks([fail('a', 'network'), fail('b', 'network')], 3), false, 'one answered');
+  assert.equal(looks([fail('a', 'network'), fail('b', 'error')], 2), false, 'one answered with an error');
+  assert.equal(looks([fail('a', 'network')], 1), false, 'one site can be down');
+  assert.equal(looks([fail('a1', 'network'), fail('a2', 'network')], 2), false, 'two sources of one site');
+  assert.equal(looks([fail('a', 'error')], 2, true), true, 'the device says so');
+  assert.equal(looks([], 2, true), false);
+
+  const told = B.explained([fail('a', 'network'), fail('b', 'network')], 2, hosts, false);
+  assert.equal(B.failureText(told), 'Sin conexión a internet');
+  assert.ok(told.every(B.endsByItself), 'so they are looked for again');
+  assert.equal(B.failureText(B.explained([fail('a', 'network')], 1, hosts, false)), 'A no respondió');
+});

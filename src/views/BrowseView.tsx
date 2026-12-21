@@ -169,7 +169,11 @@ export function BrowseView({ active, initialTab }: { active: boolean; initialTab
     return () => window.removeEventListener('keydown', onKey);
   }, [active, detail, source, globalQuery, searchingExtensions]);
 
-  const covered = Boolean(source || globalQuery || settingsSource);
+  /** Where Migrar puts the titles of a source: over this whole screen, which is out of reach meanwhile. */
+  const [migrateLayer, setMigrateLayer] = useState<HTMLElement | null>(null);
+  const [migrating, setMigrating] = useState(false);
+
+  const covered = Boolean(source || globalQuery || settingsSource || migrating);
 
   return (
     <div className="relative isolate h-full overflow-x-clip bg-(--md-surface) text-(--md-on-surface)">
@@ -194,13 +198,14 @@ export function BrowseView({ active, initialTab }: { active: boolean; initialTab
           </M3TopBar>
         )}
         <M3Tabs<BrowseTab> label="Secciones de Explorar" tabs={TABS} value={tab} onChange={setTab} />
-        {/* Not `relative`: MigrateView's full-screen steps are positioned against the view root. */}
         <div key={tab} ref={panelRef} {...swipe} role="tabpanel" aria-label={TABS.find((t) => t.value === tab)?.label} className="k-scroll min-h-0 flex-1 overflow-y-auto">
           {section === 'sources' && <SourcesPanel mediaType={mediaType} onOpen={openCatalog} onExtensions={() => setTab(`${mediaType}-extensions`)} onFilter={() => setDialog('filter')} />}
           {section === 'extensions' && <ExtensionsPanel mediaType={mediaType} query={extQuery ?? ''} installer={installer} onFilter={() => setDialog('filter')} onOpenSource={openCatalog} onSourceSettings={setSettingsId} />}
-          {section === 'migrate' && <MigrateView mediaType={mediaType} active={active} />}
+          {section === 'migrate' && <MigrateView mediaType={mediaType} active={active} layer={migrateLayer} onLayer={setMigrating} />}
         </div>
       </div>
+
+      <div ref={setMigrateLayer} className="contents" inert={Boolean(source || globalQuery || settingsSource)} />
 
       {globalQuery && (
         <GlobalSearchScreen

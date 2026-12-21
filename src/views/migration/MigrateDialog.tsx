@@ -1,5 +1,5 @@
 /**
- * «Seleccionar datos para incluir» (Aniyomi / Mihon `MigrateDialog`), with what Kaniyomi knows
+ * «Migrar a <fuente>» (Aniyomi / Mihon `MigrateDialog`): what to carry, with what Kaniyomi knows
  * before writing anything: how many chapters the new source has and how much of what was
  * read is there.
  */
@@ -21,7 +21,6 @@ import {
   missingOf,
   planMigration,
   previewFromMigration,
-  readItems,
   titleSimilarity,
   useMigrationStore,
   type MigrationFlags,
@@ -34,7 +33,7 @@ import { Cover } from '@/components/Cover';
 import { m3Ripple } from '@/components/m3';
 import { Skeleton } from '@/components/ui';
 import { CooldownCard, M3Button, M3Dialog, langName } from '../ExtensionsView';
-import { LinearProgress, Notice, doneWord, itemsNoun, recordMigrated } from './common';
+import { LinearProgress, Notice, doneWord, itemsNoun, progressGap, progressItems, recordMigrated } from './common';
 
 function Check3({ checked, onChange, label, hint, disabled }: { checked: boolean; onChange: (v: boolean) => void; label: string; hint?: string; disabled?: boolean }) {
   return (
@@ -202,8 +201,8 @@ export function MigrateDialog({
     const lines: string[] = [];
     const count = countChapters(chapters);
     lines.push(`${count} ${itemsNoun(kind, count)}${mapping.lastRead >= 0 ? ` · ${doneWord(kind)} hasta el ${mapping.lastRead}` : ''}`);
-    if (total && covered === total) lines.push(total === 1 ? `Tu ${itemsNoun(kind, 1)} ${doneWord(kind)} está aquí` : `Tus ${readItems(kind, total)} están aquí`);
-    else if (total) lines.push(`${covered} de ${readItems(kind, total)} ${covered === 1 ? 'está' : 'están'} aquí`);
+    // What is missing goes in the notice below.
+    if (total && covered === total) lines.push(total === 1 ? `Tiene tu ${itemsNoun(kind, 1)} con progreso` : `Tiene tus ${progressItems(kind, total)}`);
     // Several uploads of one chapter are one chapter.
     const n = countChapters(mapping.moves.filter((m) => !m.from).map((m) => m.to));
     if (n) lines.push(n === 1 ? `También se marca como ${doneWord(kind)} 1 ${itemsNoun(kind, 1)} anterior` : `También se marcan como ${doneWord(kind, n)} ${n} ${itemsNoun(kind, n)} anteriores`);
@@ -250,7 +249,7 @@ export function MigrateDialog({
     <M3Dialog
       open={!hidden}
       onClose={close}
-      title={finished ? `${finished.mode === 'copy' ? 'Copiado' : 'Migrado'} con avisos` : 'Seleccionar datos para incluir'}
+      title={finished ? `${finished.mode === 'copy' ? 'Copiado' : 'Migrado'} con avisos` : `${running?.mode === 'copy' ? 'Copiar' : 'Migrar'} a ${source.name}`}
       actions={
         finished ? (
           <M3Button variant="filled" onClick={() => onDone(finished)} label={`Continuar y abrir «${finished.target.title}»`}>
@@ -268,6 +267,9 @@ export function MigrateDialog({
           </div>
         ) : (
           <>
+            <M3Button onClick={close} className="mr-auto">
+              Cancelar
+            </M3Button>
             <M3Button onClick={() => void run('copy')} disabled={!plan || same} label="Copiar: añade el nuevo título y conserva el actual">
               Copiar
             </M3Button>
@@ -381,7 +383,7 @@ export function MigrateDialog({
               </div>
               {flags.progress && missing > 0 && plan.chapters.length > 0 && (
                 <Notice tone="warning" icon={ListX} className="mt-2">
-                  {readItems(kind, missing)} no {missing === 1 ? 'está' : 'están'} en {source.name}. Si migras, su progreso solo queda en el Historial.
+                  {progressGap(kind, plan.mapping.coverage)}. Si migras, eso solo queda en el Historial.
                 </Notice>
               )}
               <p className="pt-3 text-[12.5px] leading-snug">Migrar sustituye el título. Copiar conserva los dos.</p>

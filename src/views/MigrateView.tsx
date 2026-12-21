@@ -5,14 +5,16 @@
  * the search for one title, or mass migration for several. The core lives in `@/lib/migration`
  * and the screens in `./migration/`.
  *
- * Step 2 is full-screen: it is positioned against the nearest positioned ancestor (BrowseView's
- * root), so the host must not put `relative` on the scroller that wraps this view.
+ * Step 2 covers the whole host: it renders in `layer`, outside the tabs, and `onLayer` tells the host to make what
+ * is under it `inert`. Otherwise screen readers would go on reading Explorar behind the titles.
  */
-import { useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { ArrowDown, ArrowDown01, ArrowDownAZ, ArrowRightLeft, ArrowUp, Check, ListChecks, ListX, Search, TriangleAlert, X } from 'lucide-react';
 import type { ExtensionMeta, LibraryEntry, MediaItem, MediaType } from '@shared/types';
 import { useApp } from '@/context/AppContext';
-import { api, errorMessage } from '@/lib/api';
+import { api, errorMessage, sourceContext } from '@/lib/api';
+import { log } from '@/lib/diagnostics';
 import { useAsync, useStoredState } from '@/lib/hooks';
 import { getPreferences } from '@/lib/preferences';
 import { classifyError, hostGate, sourceHealth, type ErrorKind } from '@/lib/sourceHealth';
@@ -23,7 +25,7 @@ import { M3ExtendedFab, M3KaomojiEmpty, m3Ripple } from '@/components/m3';
 import { ErrorState, Skeleton } from '@/components/ui';
 import { isEnabled, M3Button, M3IconButton, M3TopBar, RetryPausedButton, SectionHeader, SourceGlyph } from './ExtensionsView';
 import { seedOf } from './UpdatesView';
-import { useAppear, useCatalogNames, useSourceLabel } from './migration/common';
+import { useAppear, useCatalogNames, useLayerFocus, useSourceLabel } from './migration/common';
 
 /* ═════════════════════ Multi-source search (also used by global search) ═════════════════════ */
 
@@ -61,15 +63,25 @@ export function useMultiSearch(
 
   const searchOne = async (id: string, run: number, throughPause = false) => {
     let next: SourceResult;
+    /** `api()` logs what the source answers; not that it never did. */
+    let logged = false;
+    const search = () =>
+      api()
+        .search(id, query, 1)
+        .catch((err: unknown) => {
+          logged = true;
+          throw err;
+        });
     try {
       const guard = () => {
         if (run !== runId.current) throw new Error('La búsqueda cambió');
         if (!throughPause) sourceHealth.assertNotPaused(id);
       };
-      const { items } = await hostGate.run(sourceHealth.hostOfSource(id), () => api().search(id, query, 1), { timeoutMs: SEARCH_TIMEOUT, guard });
+      const { items } = await hostGate.run(sourceHealth.hostOfSource(id), search, { timeoutMs: SEARCH_TIMEOUT, guard });
       next = { status: 'done', items };
     } catch (err) {
       const { kind } = classifyError(err);
+      if (!logged && kind !== 'cooldown' && run === runId.current) log.warn('source', 'source.search_unanswered', 'Una búsqueda se quedó sin respuesta', { ...sourceContext(id), step: 'search', reason: kind }, err);
       next = { status: kind === 'cooldown' ? 'paused' : 'error', items: [], error: errorMessage(err), kind };
     }
     if (run === runId.current) setOne(id, next);
@@ -137,7 +149,19 @@ interface SourceGroup {
 
 const titlesLabel = (n: number) => `${n} ${n === 1 ? 'título' : 'títulos'}`;
 
-export function MigrateView({ mediaType, active = true }: { mediaType: MediaType; active?: boolean }) {
+export function MigrateView({
+  mediaType,
+  active = true,
+  layer,
+  onLayer,
+}: {
+  mediaType: MediaType;
+  active?: boolean;
+  /** Positioned ancestor for the titles of a source. */
+  layer: HTMLElement | null;
+  /** Whether `layer` is covering the host. */
+  onLayer: (open: boolean) => void;
+}) {
   const { extensions, extensionsLoading, dataVersion } = useApp();
   const library = useAsync(() => api().getLibrary(), [dataVersion], active);
   const [sortBy, setSortBy] = useStoredState<'name' | 'count'>('migrate.sortBy', 'name');
@@ -174,6 +198,12 @@ export function MigrateView({ mediaType, active = true }: { mediaType: MediaType
   const missing = groups.filter((g) => g.missing);
   const installed = groups.filter((g) => !g.missing);
   const group = groups.find((g) => g.id === sourceId);
+  const titlesOpen = Boolean(group && layer);
+  useLayoutEffect(() => {
+    if (!titlesOpen) return;
+    onLayer(true);
+    return () => onLayer(false);
+  }, [titlesOpen, onLayer]);
 
   return (
     <>
@@ -221,7 +251,7 @@ export function MigrateView({ mediaType, active = true }: { mediaType: MediaType
         )}
       </div>
 
-      {group && <TitlesScreen key={group.id} group={group} onBack={() => setSourceId(null)} />}
+      {group && layer && createPortal(<TitlesScreen key={group.id} group={group} onBack={() => setSourceId(null)} />, layer)}
     </>
   );
 }
@@ -276,18 +306,15 @@ function SourceList({ groups, onOpen }: { groups: SourceGroup[]; onOpen: (id: st
             <span className="flex min-w-0 flex-1 flex-col gap-0.5">
               <span className="truncate text-[15.5px] text-(--md-on-surface)">{g.name}</span>
               {g.missing ? (
-                <span className="truncate text-[12.5px] text-(--md-error)">
-                  {g.disabled ? 'Desactivada' : 'No instalada'} · {titlesLabel(g.entries.length)}
-                </span>
+                <span className="truncate text-[12.5px] text-(--md-error)">{g.disabled ? 'Desactivada' : 'No instalada'}</span>
               ) : (
                 g.lang && <span className="truncate text-[12.5px] text-(--md-on-surface-variant)">{g.lang}</span>
               )}
             </span>
-            <span
-              aria-label={titlesLabel(g.entries.length)}
-              className="flex h-[22px] min-w-[22px] shrink-0 items-center justify-center rounded-md bg-(--md-secondary) px-1.5 text-[12.5px] font-medium text-(--md-on-secondary) tabular-nums"
+            <span className="flex h-[22px] min-w-[22px] shrink-0 items-center justify-center rounded-md bg-(--md-secondary) px-1.5 text-[12.5px] font-medium text-(--md-on-secondary) tabular-nums"
             >
-              {g.entries.length}
+              <span aria-hidden>{g.entries.length}</span>
+              <span className="sr-only">{titlesLabel(g.entries.length)}</span>
             </span>
           </button>
         </li>
@@ -333,9 +360,11 @@ function TitlesScreen({ group, onBack }: { group: SourceGroup; onBack: () => voi
   };
   const stop = (e: MouseEvent) => e.stopPropagation();
   const appear = useAppear(0, 'animate-slide-in-right');
+  const ref = useRef<HTMLDivElement>(null);
+  useLayerFocus(ref);
 
   return (
-    <div data-no-tab-swipe className={cn('absolute inset-0 z-[5] flex flex-col bg-(--md-surface)', appear.className)} onAnimationEnd={appear.onAnimationEnd}>
+    <div ref={ref} data-no-tab-swipe className={cn('absolute inset-0 z-[5] flex flex-col bg-(--md-surface)', appear.className)} onAnimationEnd={appear.onAnimationEnd}>
       <M3TopBar title={group.name} subtitle={chosen.length ? `${chosen.length} de ${titlesLabel(entries.length)} seleccionados` : 'Selecciona los títulos que quieres migrar'} onBack={onBack}>
         {!allVisibleSelected && <M3IconButton icon={ListChecks} label="Seleccionar todo" disabled={visible.length === 0} onClick={selectVisible} />}
         {chosen.length > 0 && <M3IconButton icon={ListX} label="Quitar selección" onClick={clear} />}

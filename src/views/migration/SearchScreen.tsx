@@ -30,7 +30,7 @@ import {
 } from '@/lib/migration';
 import { mapChapters, type Coverage } from '@/lib/migrationMatch';
 import { compareSources, hasGoodCoverage, pickMatch, userLangs, type Rankable, type RowState } from '@/lib/migrationSearch';
-import { isDeviceOffline } from '@/lib/sourceHealth';
+import { looksOffline } from '@/lib/migrationBatch';
 import { Cover } from '@/components/Cover';
 import { M3KaomojiEmpty, m3Ripple } from '@/components/m3';
 import { Skeleton } from '@/components/ui';
@@ -51,7 +51,7 @@ import {
 import { useMultiSearch } from '../MigrateView';
 import { MigrateDialog } from './MigrateDialog';
 import { MigrationSettingsPanel } from './SettingsPanel';
-import { CoverRowSkeleton, LinearProgress, Notice, SubjectHeader, useAppear, useLayerFocus, usePressGuard, useSourceLabel, useStableRows } from './common';
+import { CoverRowSkeleton, LinearProgress, Notice, SubjectHeader, progressGap, useAppear, useLayerFocus, usePressGuard, useSourceLabel, useStableRows } from './common';
 
 interface Scored {
   item: MediaItem;
@@ -299,7 +299,7 @@ export function MigrationSearchScreen({
   const withHits = rows.filter((r) => r.items.length > 0).length;
   /** Nobody said yes or no: it is not that the title is not there. */
   const unanswered = !searching && withHits === 0 && emptyRows.length === 0;
-  const offline = failedRows.length > 0 && isDeviceOffline();
+  const offline = looksOffline(failedRows.map((r) => ({ id: r.id, kind: r.result?.kind ?? 'other' })), sources.length);
   const setPrefs = (patch: Partial<typeof prefs>) => migrationPrefsStore.set({ ...migrationPrefsStore.get(), ...patch });
 
   const rootRef = useRef<HTMLDivElement>(null);
@@ -432,7 +432,8 @@ export function MigrationSearchScreen({
                           <span className="shrink-0 rounded-full bg-(--md-secondary-container) px-2 py-0.5 text-[11px] font-medium text-(--md-on-secondary-container)">Actual</span>
                         )}
                         {pinned.includes(source.id) && <Pin size={13} className="shrink-0 text-(--md-on-surface-variant)" aria-label="Fijada" />}
-                        <HealthPill health={extensionHealth[source.id]} />
+                        {/* Only when something is wrong: it has just answered, so «Activa» says nothing. */}
+                        {extensionHealth[source.id]?.status !== 'online' && <HealthPill health={extensionHealth[source.id]} />}
                       </div>
                       <ul className="k-noscroll flex gap-3 overflow-x-auto px-4 pb-3">
                         {items.map(({ item, score }, i) => (
@@ -507,6 +508,7 @@ function BestMatch({ best, pick, onChoose, onShow }: { best: Best; pick: boolean
   const appear = useAppear(0, 'animate-fade-in');
   const same = best.score >= SAME_TITLE;
   const doubtful = best.score < CONFIDENT_MATCH;
+  const gap = best.coverage && progressGap(best.item.type, best.coverage);
   const Hint = same ? Check : doubtful ? TriangleAlert : Sparkles;
   return (
     <section
@@ -537,9 +539,15 @@ function BestMatch({ best, pick, onChoose, onShow }: { best: Best; pick: boolean
             <Hint size={14} aria-hidden className="shrink-0" />
             <span className="truncate">
               {same ? 'Mismo título' : doubtful ? 'Comprueba que sea la misma obra' : 'Título muy parecido'}
-              {best.coverage && best.coverage.total > 0 && ` · Progreso: ${best.coverage.covered} de ${best.coverage.total}`}
+              {best.coverage && best.coverage.total > 0 && best.coverage.covered === best.coverage.total && ' · Tiene todo tu progreso'}
             </span>
           </span>
+          {gap && (
+            <span className="flex items-center gap-1 text-[12.5px] text-(--md-on-surface-variant)">
+              <TriangleAlert size={14} aria-hidden className="shrink-0" />
+              <span className="line-clamp-2">{gap}</span>
+            </span>
+          )}
         </div>
       </div>
       <div className="flex justify-end gap-2 pt-3">

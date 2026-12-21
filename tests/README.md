@@ -48,7 +48,15 @@ Which errors of a source lead to its settings screen, and which rows that screen
 npx tsx tests/format.test.mts
 ```
 
-Timestamps in seconds and in milliseconds must give the same date, also before 2001.
+Timestamps in seconds and in milliseconds must give the same date, also before 2001. Every formatter follows «Formato de fecha».
+
+## Focus ring (offline, ~1 s)
+
+```sh
+npx tsx tests/input-modality.test.mts
+```
+
+Checks which keys count as moving with the keyboard (`src/lib/inputModality.ts`): typing, shortcuts and the Back button do not show the ring.
 
 ## Diagnostic logs (offline, ~1 s)
 
@@ -118,7 +126,7 @@ The default order of the sources, which result is suggested first and rows that 
 npx tsx tests/migration-batch.test.mts
 ```
 
-Checks `src/lib/migrationBatch.ts` with a fake clock: the queue waits while every source of a title is paused or the device is offline, goes on by itself, backs off when nothing answers and gives up in the end. Also which rows count as «Sin respuesta» or «Sin alternativa», and what a retry asks again.
+Checks `src/lib/migrationBatch.ts` with a fake clock: the queue waits while every source of a title is paused or the device is offline, goes on by itself, backs off when nothing answers and gives up in the end. Also which rows count as «Sin respuesta» or «Sin alternativa», what a retry asks again, when several failures mean there is no connection, and that no title of the list is taken as the destination of another without asking.
 
 ## Reader page cache, tab swipes & skip intro (offline, ~1 s)
 
