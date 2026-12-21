@@ -8,6 +8,7 @@
 pub mod android;
 pub mod aniyomi;
 pub mod backup;
+pub mod backup_contents;
 pub mod db;
 pub mod diagnostics;
 pub mod downloads;
@@ -1288,6 +1289,16 @@ struct RestoreBackupInput {
     /// Extensions of this device that can serve the titles of a copy.
     #[serde(default)]
     installed_sources: Vec<InstalledSource>,
+    /// What the user picked.
+    parts: Option<backup::BackupParts>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InspectBackupInput {
+    data_base64: String,
+    #[serde(default)]
+    installed_sources: Vec<InstalledSource>,
 }
 
 #[derive(Deserialize)]
@@ -1300,11 +1311,17 @@ struct InstalledSource {
     source_id: String,
 }
 
-/// Bookmarks are kept by the renderer: chapters by media id.
+fn installed_by_id(sources: Vec<InstalledSource>) -> db::InstalledSources {
+    sources.into_iter().filter_map(|s| Some(((s.media_type == "anime", s.id.parse().ok()?), s.source_id))).collect()
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct CreateBackupInput {
-    bookmarks: std::collections::HashMap<String, Vec<String>>,
+    #[serde(flatten)]
+    renderer: db::RendererData,
+    /// What the user picked.
+    parts: Option<backup::BackupParts>,
 }
 
 /// Why a copy could not be restored: what the log keeps and what the user reads.
@@ -1322,17 +1339,15 @@ async fn restore_backup(app: tauri::AppHandle, input: RestoreBackupInput, trace_
         let started = Instant::now();
         let bytes = input.data_base64.len() as u64 * 3 / 4;
         tracing::info!(area = "restore", event = "run.start", stats = %json!({ "bytes": bytes }), "Restauración iniciada");
-        let installed: db::InstalledSources = input
-            .installed_sources
-            .into_iter()
-            .filter_map(|s| Some(((s.media_type == "anime", s.id.parse().ok()?), s.source_id)))
-            .collect();
+        let installed = installed_by_id(input.installed_sources);
+        let parts = input.parts.unwrap_or(backup::BackupParts::USUAL);
         let decoded = backup::decode_backup_base64(&input.data_base64)
             .map_err(|error| RestoreFailure { message: backup::user_message(&error), error });
-        let restored = decoded.and_then(|parsed| {
+        let restored = decoded.and_then(|mut parsed| {
+            parsed.keep_only(parts);
             let audit = diagnostics::restore::audit(&parsed, &installed);
             diagnostics::restore::log_audit(&parsed, &audit);
-            let restored = app.state::<AppState>().db.restore_backup_with(&parsed, &installed);
+            let restored = app.state::<AppState>().db.restore_backup_parts(&mut parsed, parts, &installed);
             let summary = restored.map_err(|error| RestoreFailure { message: error.clone(), error })?;
             Ok((summary, audit))
         });
@@ -1383,12 +1398,31 @@ async fn restore_backup(app: tauri::AppHandle, input: RestoreBackupInput, trace_
     })?
 }
 
+/// Reads a copy to say what it has. It never touches the database.
+#[tauri::command]
+#[tracing::instrument(level = "debug", skip_all, fields(area = "restore", code.function = "inspect_backup"))]
+async fn inspect_backup(input: InspectBackupInput) -> CmdResult<models::BackupContents> {
+    tokio::task::spawn_blocking(move || {
+        let parsed = backup::decode_backup_base64(&input.data_base64).map_err(|error| {
+            tracing::error!(area = "restore", event = "inspect.failed", error = %error, "No se pudo leer la copia");
+            backup::user_message(&error)
+        })?;
+        Ok(backup_contents::contents(&parsed, &installed_by_id(input.installed_sources)))
+    })
+    .await
+    .map_err(|error| {
+        tracing::error!(area = "restore", event = "inspect.failed", error = %error, "La lectura de la copia se interrumpió");
+        "No se pudo leer la copia por un error de Kaniyomi".to_owned()
+    })?
+}
+
 #[tauri::command]
 #[tracing::instrument(level = "debug", skip_all, fields(area = "backup", code.function = "create_backup"))]
 async fn create_backup(app: tauri::AppHandle, input: Option<CreateBackupInput>) -> CmdResult<BackupCreateResult> {
     tokio::task::spawn_blocking(move || {
-        let bookmarks = input.unwrap_or_default().bookmarks;
-        let (parsed, bookmarks_left_out) = app.state::<AppState>().db.export_to_parsed_backup(&bookmarks)?;
+        let CreateBackupInput { renderer, parts } = input.unwrap_or_default();
+        let parts = parts.unwrap_or(backup::BackupParts::USUAL);
+        let (parsed, bookmarks_left_out) = app.state::<AppState>().db.export_to_parsed_backup(renderer, parts)?;
         Ok(BackupCreateResult {
             file_name: format!("kaniyomi-{}.tachibk", models::now_ms()),
             data_base64: backup::encode_backup_base64(&parsed)?,
@@ -2491,6 +2525,7 @@ pub fn run() {
             delete_category,
             reorder_categories,
             restore_backup,
+            inspect_backup,
             create_backup,
             list_downloads,
             enqueue_download,

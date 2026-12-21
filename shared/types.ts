@@ -317,6 +317,68 @@ export interface BackupRestoreSummary {
   bookmarks: Array<[mediaId: string, urls: string[]]>;
   /** Links to AniList and MyAnimeList, with the fields of `TrackerBinding`. Nor for these. */
   tracking: Array<{ localMediaId: string; provider: string; remoteId: number; type: MediaType; title: string; totalCount?: number; lastProgress: number; status?: string; score?: number }>;
+  /** Of the copies of Kaniyomi, and only when they were picked: `src/lib/backupExtras.ts` puts them in place. */
+  settings?: unknown;
+  sourceSettings?: unknown;
+  logins?: unknown;
+}
+
+/** What the user picks to save in a copy, or to recover from one (`src/lib/backupParts.ts`). */
+export interface BackupParts {
+  library: boolean;
+  /** Chapters and episodes with their date: progress and history are the same thing here. */
+  progress: boolean;
+  /** Titles that were read and are not in the library. */
+  outside: boolean;
+  bookmarks: boolean;
+  /** Links to AniList and MyAnimeList. */
+  tracking: boolean;
+  categories: boolean;
+  repos: boolean;
+  settings: boolean;
+  sourceSettings: boolean;
+  /** Accounts of trackers and passwords of sources. */
+  logins: boolean;
+}
+
+/** What a copy has, read without restoring anything. */
+export interface BackupContents {
+  format: BackupRestoreSummary['format'];
+  /** Only the copies of Kaniyomi say it. */
+  createdAt?: number;
+  manga: number;
+  anime: number;
+  /** Titles that were read and are not in the library. */
+  outside: number;
+  /** Chapters and episodes, also those of `outside`. */
+  progress: number;
+  bookmarks: number;
+  tracking: number;
+  categories: number;
+  repos: number;
+  settings: boolean;
+  /** Sources with settings. */
+  sourceSettings: number;
+  /** Which logins there are, and nothing of them: `anilist`, `mal` and `sources`. */
+  logins: string[];
+  /** Settings of another app: they cannot be used here. */
+  foreignSettings: boolean;
+  /** Titles that cannot be read. */
+  damaged: number;
+  /** Where the titles come from. `name` is empty when the copy does not say it. */
+  sources: Array<{ sourceId: string; type: MediaType; name: string; titles: number }>;
+}
+
+/** What only the renderer keeps of what goes in a copy. */
+export interface BackupExtras {
+  /** Chapters by media id. */
+  bookmarks?: Readonly<Record<string, readonly string[]>>;
+  tracking?: ReadonlyArray<{ provider: string; remoteId: number; type: MediaType; localMediaId?: string }>;
+  settings?: unknown;
+  sourceSettings?: unknown;
+  logins?: unknown;
+  /** Names by source id, to say them where they are not installed. */
+  sourceNames?: Readonly<Record<string, string>>;
 }
 
 /** An extension of this device that can serve the titles of a copy. */
@@ -706,9 +768,11 @@ export interface KaniyomiApi {
 
   // Backups (Aniyomi & Mihon .tachibk / .proto.gz compatible)
   /** `installedSources`: titles of a source that Kaniyomi does not have by itself go straight to its extension. */
-  restoreBackup(input: { dataBase64: string; fileName?: string; installedSources?: InstalledSource[] }): Promise<BackupRestoreSummary>;
-  /** `bookmarks`: chapters by media id (the renderer keeps them). */
-  createBackup(input?: { bookmarks?: Readonly<Record<string, readonly string[]>> }): Promise<BackupCreateResult>;
+  restoreBackup(input: { dataBase64: string; fileName?: string; installedSources?: InstalledSource[]; parts?: BackupParts }): Promise<BackupRestoreSummary>;
+  /** Reads a copy to say what it has. It writes nothing. */
+  inspectBackup(input: { dataBase64: string; fileName?: string; installedSources?: InstalledSource[] }): Promise<BackupContents>;
+  /** Without `parts`, everything but the logins. */
+  createBackup(input?: BackupExtras & { parts?: BackupParts }): Promise<BackupCreateResult>;
 
   // Offline Downloads & Storage
   listDownloads(): Promise<DownloadTask[]>;
