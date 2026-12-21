@@ -16,6 +16,9 @@ export function LibraryOwnerDialog({ hidden }: { hidden: boolean }) {
   return otherLibrary && asking && !hidden ? <Question key={otherLibrary.account} about={otherLibrary} /> : null;
 }
 
+/** With large text the options fill the dialog, and what comes after them would not be seen. */
+const bringIntoView = (el: HTMLElement | null) => el?.scrollIntoView({ block: 'center' });
+
 function Question({ about: { username, owner, titles } }: { about: OtherLibrary }) {
   const { toast } = useApp();
   const { syncing } = useSyncState();
@@ -66,7 +69,7 @@ function Question({ about: { username, owner, titles } }: { about: OtherLibrary 
         </Option>
       </fieldset>
       {busy ? (
-        <div className="flex flex-col gap-2 px-6 pt-4">
+        <div ref={bringIntoView} className="flex flex-col gap-2 px-6 pt-4">
           <LinearProgress label="Cambiando de biblioteca" />
           <p role="status" className="text-body-small break-words">
             {syncing ? `Sincronizando con la cuenta de ${me}…` : 'Preparando el dispositivo…'} Con una biblioteca grande puede tardar un par de minutos.
