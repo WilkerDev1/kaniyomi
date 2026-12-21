@@ -1059,7 +1059,7 @@ function AnimeBridgeAuthRow({ ctx }: { ctx: SettingsCtx }) {
       title="Cuenta"
       subtitle={
         access === 'admin'
-          ? 'Puedes ver anime con sus extensiones. Solo los administradores pueden instalarlas o quitarlas.'
+          ? 'Puedes ver anime con sus extensiones. Solo los administradores pueden instalarlas o quitarlas'
           : animeBridgeTokenFor(url, session)
             ? 'Administrador: puedes instalar y quitar extensiones'
             : 'Este servidor no pide una cuenta'

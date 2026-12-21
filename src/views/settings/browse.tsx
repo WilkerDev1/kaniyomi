@@ -21,7 +21,7 @@ function LanguageChips({ ctx }: { ctx: SettingsCtx }) {
     else void ctx.save({ preferredLangs: next });
   };
   return (
-    <Row title="Idiomas preferidos" subtitle="Ordenan las fuentes de Explorar. El orden en que los eliges marca la prioridad.">
+    <Row title="Idiomas preferidos" subtitle="Ordenan las fuentes de Explorar. El orden en que los eliges marca la prioridad">
       <span role="group" aria-label="Idiomas preferidos" className="flex flex-wrap gap-2 pt-2.5">
         {LANGS.map((l) => {
           const at = langs.indexOf(l.code);
@@ -69,7 +69,7 @@ export const browseScreen: ScreenDef = {
         {
           kind: 'slider',
           title: 'Búsqueda global: fuentes a la vez',
-          subtitle: 'Más fuentes a la vez, resultados más rápidos y más carga de red.',
+          subtitle: 'Más fuentes a la vez, resultados más rápidos y más carga de red',
           value: prefs.globalSearchConcurrent,
           min: 1,
           max: 15,
@@ -96,13 +96,13 @@ export const browseScreen: ScreenDef = {
         { kind: 'action', icon: Cloud, title: 'Anime Bridge', subtitle: `${settings?.animeBridgeEnabled ? 'Activado' : 'Desactivado'} · En Ajustes → Sincronización`, keywords: 'apk servidor puente anime aniyomi', onClick: () => ctx.open('sync') },
         toggle(ctx, 'checkExtensionUpdates', 'Buscar actualizaciones de las extensiones'),
         numberChoice(ctx, 'healthProbeMinutes', 'Comprobar el estado de las fuentes', [0, 30, 60, 180], (n) => (n === 0 ? 'Solo manual (recomendado)' : n < 60 ? `Cada ${n} min` : n === 60 ? 'Cada hora' : `Cada ${n / 60} h`), {
-          subtitle: 'Kaniyomi ya conoce el estado de cada fuente por tu uso normal, sin enviarle nada extra. Las comprobaciones automáticas añaden peticiones y solo se hacen con la ventana visible.',
+          subtitle: 'Kaniyomi ya conoce el estado de cada fuente por tu uso normal, sin enviarle nada extra. Las comprobaciones automáticas añaden peticiones y solo se hacen con la ventana visible',
           keywords: 'ping salud pausa',
         }),
         {
           kind: 'action',
           title: 'Comprobar ahora',
-          subtitle: `${lastSeen ? `Último dato: ${formatRelative(lastSeen)}` : 'Sin datos todavía'}. Omite las fuentes en pausa y las vistas hace menos de 5 min.`,
+          subtitle: `${lastSeen ? `Último dato: ${formatRelative(lastSeen)}` : 'Sin datos todavía'}. Omite las fuentes en pausa y las vistas hace menos de 5 min`,
           keywords: 'ping estado fuentes probar conexión',
           busy: app.pingingHealth,
           onClick: () => void app.pingAllExtensions(),

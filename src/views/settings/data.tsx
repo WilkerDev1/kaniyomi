@@ -53,7 +53,7 @@ function UsageRow() {
   const { stats, error } = useStorageStats();
   if (!stats) {
     return error ? (
-      <Row title="Uso de almacenamiento" subtitle="No se pudo leer el espacio en disco. Toca para reintentar." onClick={() => void refreshStats()} />
+      <Row title="Uso de almacenamiento" subtitle="No se pudo leer el espacio en disco. Toca para reintentar" onClick={() => void refreshStats()} />
     ) : (
       <Row title="Uso de almacenamiento" subtitle="Calculando…" trailing={<Spinner />} />
     );
@@ -413,7 +413,7 @@ function ExportRows({ ctx }: { ctx: SettingsCtx }): ReactNode {
       <Row title="Lista de biblioteca" subtitle="Títulos en formato CSV, JSON o TXT" onClick={() => setOpen(true)} />
       <Row
         title="Todos los datos de Kaniyomi (.json)"
-        subtitle="Biblioteca, progreso, repositorios y preferencias. Se restaura desde «Restaurar copia»."
+        subtitle="Biblioteca, progreso, repositorios y preferencias. Se restaura desde «Restaurar copia»"
         disabled={busy !== null}
         onClick={() => void run('full')}
         trailing={busy === 'full' ? <Spinner /> : undefined}

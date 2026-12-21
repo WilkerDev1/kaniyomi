@@ -7,9 +7,15 @@
  */
 import { useState } from 'react';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
-import { migrationFlagsStore, migrationPrefsStore, useMigrationStore, type MigrationFlags, type MigrationSearchPrefs } from '@/lib/migration';
+import { DEFAULT_FLAGS, DEFAULT_SEARCH_PREFS, migrationFlagsStore, migrationPrefsStore, useMigrationStore, type MigrationFlags, type MigrationSearchPrefs } from '@/lib/migration';
 import { ChoiceDialog, ConfirmDialog, Row, SwitchRow, TextButton } from './kit';
 import { group, type CustomItem, type ScreenDef, type SettingsCtx } from './model';
+
+/** For «Restablecer las preferencias»: these are not in `Preferences`. */
+export function resetMigrationSettings(): void {
+  migrationFlagsStore.set(DEFAULT_FLAGS);
+  migrationPrefsStore.set(DEFAULT_SEARCH_PREFS);
+}
 
 type BoolKey<T> = { [K in keyof T]: T[K] extends boolean ? K : never }[keyof T];
 
@@ -128,17 +134,17 @@ export const migrationScreen: ScreenDef = {
       flag('progress', 'Progreso', 'Leído o visto, con la página o el minuto', 'capítulos episodios leído visto lectura visionado'),
       flag('bookmarks', 'Marcadores', undefined, 'favoritos'),
       flag('category', 'Categoría'),
-      flag('trackers', 'Trackers', 'AniList y MyAnimeList', 'anilist mal myanimelist seguimiento'),
-      flag('deleteDownloads', 'Borrar descargas', 'De la fuente anterior, solo al migrar', 'descargas eliminar'),
-      { kind: 'info', text: 'Salen marcados por defecto. Puedes cambiarlos en cada migración.' },
+      flag('trackers', 'Seguimiento', 'AniList y MyAnimeList', 'anilist mal myanimelist trackers'),
+      { kind: 'info', text: 'Es lo mismo que marcas al migrar: lo que cambies allí también queda guardado aquí.' },
     ]),
-    group('Búsqueda', [
+    group('Título anterior', [flag('deleteDownloads', 'Borrar descargas', 'Solo al migrar, no al copiar', 'descargas eliminar')]),
+    group('Migrar un título', [
       { kind: 'custom', title: 'Fuentes en las que buscar', keywords: `${FINDABLE} fijadas ancladas todas idiomas`, render: () => <ScopeChoice title="Fuentes en las que buscar" /> },
       pref('onlyHits', 'Solo fuentes con resultados', 'Oculta las que aún buscan o no encuentran nada'),
     ]),
     group('Migración masiva', [
-      pref('deep', 'Búsqueda avanzada', 'Prueba variantes del título. Más lenta.', 'profunda variantes'),
-      pref('preferMoreChapters', 'Elegir la fuente con más capítulos', 'También episodios. Busca en todas: más lenta.', 'episodios completa'),
+      pref('deep', 'Búsqueda avanzada', 'Prueba variantes del título. Más lenta', 'profunda variantes'),
+      pref('preferMoreChapters', 'Elegir la fuente con más capítulos', 'También episodios. Busca en todas: más lenta', 'episodios completa'),
       pref('hideUnmatched', 'Ocultar sin coincidencia', 'Quita de la lista los títulos que no se encuentren'),
       pref('onlyWithNewChapters', 'Solo con capítulos nuevos', 'Quita los que no tengan nada sin leer o ver', 'episodios novedades'),
       { kind: 'custom', title: 'Prioridad de fuentes', keywords: `${FINDABLE} orden excluidas restablecer`, render: () => <PriorityRow ctx={ctx} title="Prioridad de fuentes" /> },

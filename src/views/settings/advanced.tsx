@@ -8,9 +8,10 @@ import { openExtensionsFolder } from './browse';
 import { CORE_SUPPORT } from './coreSupport';
 import { buildDiagnosticsReport } from './diagnostics';
 import { ConfirmDialog, Row } from './kit';
+import { resetMigrationSettings } from './migration';
 import { choice, group, type ScreenDef, type SettingsCtx } from './model';
 
-const PENDING = 'Se guarda, pero esta versión todavía no lo aplica a las conexiones.';
+const PENDING = 'Se guarda, pero esta versión todavía no lo aplica a las conexiones';
 
 async function exportLogs(ctx: SettingsCtx): Promise<void> {
   const { app } = ctx;
@@ -48,10 +49,11 @@ function ResetRow({ ctx }: { ctx: SettingsCtx }) {
           onClose={() => setAsking(false)}
           onConfirm={() => {
             resetPreferences();
+            resetMigrationSettings();
             ctx.app.toast('Preferencias restablecidas', 'success');
           }}
         >
-          Se perderán tus ajustes de apariencia, biblioteca, lector, reproductor, descargas y explorar. Se conservan la biblioteca, el historial, las cuentas, el PIN, los scripts y los archivos de
+          Se perderán tus ajustes de apariencia, biblioteca, lector, reproductor, descargas, explorar y migración. Se conservan la biblioteca, el historial, las cuentas, el PIN, los scripts y los archivos de
           configuración de mpv.
         </ConfirmDialog>
       )}
@@ -185,7 +187,7 @@ export const advancedScreen: ScreenDef = {
         {
           kind: 'action',
           title: 'Limpiar la caché de la interfaz',
-          subtitle: 'Borra datos temporales. No afecta a tu sesión, biblioteca ni preferencias.',
+          subtitle: 'Borra datos temporales. No afecta a tu sesión, biblioteca ni preferencias',
           onClick: () =>
             void clearUiCache().then(
               () => app.toast('Caché de la interfaz limpiada', 'success'),
