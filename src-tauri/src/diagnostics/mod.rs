@@ -15,6 +15,8 @@
 //! * [`export`]: the `kaniyomi-diagnostics` document, streamed from the files.
 //! * [`restore`]: what a backup restore could not take, worked out from the parsed backup.
 
+#[cfg(any(test, target_os = "android"))]
+pub mod exits;
 pub mod export;
 pub mod layer;
 pub mod mask;
@@ -96,10 +98,10 @@ pub fn init() {
         loop {
             std::thread::sleep(Duration::from_secs(1));
             let Some(store) = store() else { continue };
-            store.tick(Now::now());
+            store.tick(Now::read());
             ticks += 1;
             if ticks % 600 == 0 {
-                store.prune(Now::now());
+                store.prune(Now::read());
             }
         }
     });
@@ -108,7 +110,7 @@ pub fn init() {
 /// Gives the log its folder (`<app data>/logs`). Logging works without it, in memory.
 pub fn attach(data_dir: &Path) {
     if let Some(store) = store() {
-        if let Err(e) = store.attach(&data_dir.join("logs"), Now::now()) {
+        if let Err(e) = store.attach(&data_dir.join("logs"), Now::read()) {
             tracing::warn!(area = "app", event = "logs.unavailable", error = %e, "Diagnostic logs cannot be written");
         }
     }
@@ -117,14 +119,14 @@ pub fn attach(data_dir: &Path) {
 /// Everything pending on disk, and waits for it: exit, background, before an export.
 pub fn flush() {
     if let Some(store) = store() {
-        store.flush_sync(Now::now());
+        store.flush_sync(Now::read());
     }
 }
 
 /// Exit: flushes and stops writing.
 pub fn shutdown() {
     if let Some(store) = store() {
-        store.close(Now::now());
+        store.close(Now::read());
     }
 }
 
@@ -213,7 +215,7 @@ fn ui_entry(raw: UiEntry, received: i64) -> Option<Entry> {
 /// Each one is read by itself: a malformed entry is counted, and the others stay.
 pub fn record_ui(entries: Vec<Value>, flush_now: bool) {
     let Some(store) = store() else { return };
-    let at = Now::now();
+    let at = Now::read();
     let mut refused = entries.len().saturating_sub(UI_BATCH_MAX);
     for raw in entries.into_iter().take(UI_BATCH_MAX) {
         match serde_json::from_value::<UiEntry>(raw).ok().and_then(|raw| ui_entry(raw, at.wall)) {
@@ -225,7 +227,7 @@ pub fn record_ui(entries: Vec<Value>, flush_now: bool) {
         tracing::warn!(area = "ui", event = "logs.renderer_refused", count = refused as u64, "Entradas de la interfaz que no se pudieron leer");
     }
     if flush_now {
-        store.flush_sync(Now::now());
+        store.flush_sync(Now::read());
     }
 }
 
@@ -271,7 +273,7 @@ pub fn status() -> Status {
             lost_entries: 0,
         };
     };
-    store.tick(Now::now());
+    store.tick(Now::read());
     let health = store.health();
     let config = store.config();
     let files = store.dir().map(|d| store::log_files(&d)).unwrap_or_default();
@@ -326,15 +328,43 @@ pub fn set_config(patch: ConfigPatch) -> Result<Status, String> {
     };
     store.set_config(next).map_err(|e| format!("Could not save the log settings: {e}"))?;
     if next.retention_days < current.retention_days {
-        store.prune(Now::now());
+        store.prune(Now::read());
     }
     Ok(status())
 }
 
 pub fn clear() -> Result<Status, String> {
     let store = store().ok_or("Diagnostic logs are not running")?;
-    store.clear(Now::now()).map_err(|e| format!("Could not delete the logs: {e}"))?;
+    store.clear(Now::read()).map_err(|e| format!("Could not delete the logs: {e}"))?;
     Ok(status())
+}
+
+/// What a test leaves in the log. Only what happens on its own thread, tasks of a single-threaded
+/// runtime included.
+#[cfg(test)]
+pub(crate) mod capture {
+    use super::{layer::DiagLayer, store::Entry};
+    use std::cell::RefCell;
+    use tracing_subscriber::prelude::*;
+
+    thread_local!(static SEEN: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) });
+
+    pub fn start() -> tracing::subscriber::DefaultGuard {
+        SEEN.with_borrow_mut(Vec::clear);
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(DiagLayer))
+    }
+
+    pub fn keep(entry: &Entry) {
+        SEEN.with_borrow_mut(|seen| seen.push(entry.clone()));
+    }
+
+    pub fn all() -> Vec<Entry> {
+        SEEN.with_borrow(Vec::clone)
+    }
+
+    pub fn of(event: &str) -> Vec<Entry> {
+        all().into_iter().filter(|e| e.event == event).collect()
+    }
 }
 
 #[cfg(test)]

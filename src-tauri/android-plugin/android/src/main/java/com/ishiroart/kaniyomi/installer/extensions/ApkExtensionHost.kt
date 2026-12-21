@@ -128,7 +128,7 @@ internal class ApkExtensionHost private constructor(app: Application) {
                 Log.e(TAG, "Extension call failed", e)
                 Result.failure(e)
             }
-            result.fold(onSuccess) { onError(describeExtensionError(it)) }
+            result.fold(onSuccess) { onError(describeWithFailure(it)) }
         }
     }
 
@@ -213,7 +213,7 @@ internal class ApkExtensionHost private constructor(app: Application) {
             } catch (e: Throwable) {
                 Log.e(TAG, "Cannot load ${candidate.pkg}", e)
                 val entry = describe(candidate, id = 0, name = loader.readMeta(candidate.pkg).text("name") ?: candidate.label)
-                JSONArray().put(entry.put("error", describeExtensionError(e)))
+                JSONArray().put(entry.put("error", describeExtensionError(e)).put("errorStack", failureStack(e)))
             }
             for (i in 0 until entries.length()) result.put(entries.get(i))
         }

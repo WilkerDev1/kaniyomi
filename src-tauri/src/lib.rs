@@ -558,6 +558,7 @@ async fn apk_extension_metas(
             extension.version = %source.version,
             extension.type = %source.media_type,
             error = source.error.as_deref().unwrap_or(""),
+            error.stack = source.error_stack.as_deref(),
             "Una extensión instalada no se puede cargar"
         );
     }
@@ -1161,11 +1162,11 @@ async fn get_history(state: tauri::State<'_, AppState>, limit: Option<f64>) -> C
 }
 
 #[tauri::command]
-#[tauri::command]
 async fn get_progress_page(state: tauri::State<'_, AppState>, after: Option<i64>, limit: Option<i64>) -> CmdResult<ProgressPage> {
     state.db.get_progress_page(after.unwrap_or(0), limit)
 }
 
+#[tauri::command]
 async fn get_progress_for_media(state: tauri::State<'_, AppState>, media_id: String) -> CmdResult<Vec<ProgressEntry>> {
     state.db.get_progress_for_media(&media_id)
 }
@@ -2213,6 +2214,16 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         std::env::consts::OS,
         std::env::consts::ARCH
     );
+    #[cfg(target_os = "android")]
+    {
+        let handle = app.handle().clone();
+        tauri::async_runtime::spawn(async move {
+            match handle.android_installer().process_exits().await {
+                Ok(exits) => diagnostics::exits::log(&exits),
+                Err(error) => log::warn!("[kaniyomi] cannot read how the app ended: {error}"),
+            }
+        });
+    }
     let default_user_dir = data_dir.join("extensions");
     let db = Database::open(
         &data_dir.join("kaniyomi.db"),
@@ -2375,6 +2386,7 @@ pub fn run() {
             remove_from_library,
             is_in_library,
             get_history,
+            get_progress_page,
             get_progress_for_media,
             save_progress,
             carry_progress,
@@ -2386,7 +2398,6 @@ pub fn run() {
             create_category,
             update_category,
             delete_category,
-            get_progress_page,
             reorder_categories,
             restore_backup,
             create_backup,

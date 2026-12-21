@@ -94,21 +94,23 @@ async fn serve(
         return private_image(hit);
     }
 
-    if tokio::fs::create_dir_all(&dir).await.is_err() {
+    let failed = |step: &str, error: &str| apk_image_failed(&q.source, &q.kind, &q.key, step, error);
+    if let Err(err) = tokio::fs::create_dir_all(&dir).await {
+        failed("cache", &err.to_string());
         return json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Could not open the APK image cache",
         );
     }
-    let Ok(temp) = tempfile::Builder::new()
-        .prefix("apk-image-")
-        .suffix(".part")
-        .tempfile_in(&dir)
-    else {
-        return json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Could not stage the APK image",
-        );
+    let temp = match tempfile::Builder::new().prefix("apk-image-").suffix(".part").tempfile_in(&dir) {
+        Ok(temp) => temp,
+        Err(err) => {
+            failed("cache", &err.to_string());
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not stage the APK image",
+            );
+        }
     };
     let Some(file_name) = temp.path().file_name().and_then(|name| name.to_str()) else {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Invalid APK image stage name");
@@ -130,9 +132,12 @@ async fn serve(
             );
             return Redirect::temporary(&target).into_response();
         }
-        Ok(false) => return json_error(StatusCode::NOT_FOUND, "APK image is no longer registered"),
+        Ok(false) => {
+            failed("lookup", "APK image is no longer registered");
+            return json_error(StatusCode::NOT_FOUND, "APK image is no longer registered");
+        }
         Err(err) => {
-            log::debug!("[apk image] {}: {err}", q.source);
+            failed("download", &err.to_string());
             if let Some(cooldown) = Cooldown::parse(&err.to_string()) {
                 return Reply::cooldown(&cooldown).into_response();
             }
@@ -143,6 +148,7 @@ async fn serve(
         }
     }
     let Some(mut response) = cached_image(temp.path(), &method).await else {
+        failed("read", "The APK source returned an invalid image");
         return json_error(
             StatusCode::BAD_GATEWAY,
             "The APK source returned an invalid image",

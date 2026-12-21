@@ -280,7 +280,9 @@ export function classifyError(message: string, status?: number): string {
     return 'extension.missing';
   if (has('incompatible', 'unsupported extension', 'unsupported lib', 'not compatible', 'minsdk', 'nosuchmethoderror', 'abstractmethoderror', 'noclassdeffounderror'))
     return 'extension.incompatible';
-  if (has('extension host stopped', 'extension host exited', 'extension host closed', 'extension process', 'process exited', 'panicked')) return 'extension.crash';
+  if (has('extension host stopped', 'extension host exited', 'extension host closed', 'extension host keeps crashing', 'extension process', 'process exited', 'panicked')) return 'extension.crash';
+  if (has('instead of an image', 'instead of media', 'unsupported image encoding', 'image exceeds the size', 'playlist too large', 'returned an invalid image'))
+    return 'media.invalid';
   if (has('json', 'unexpected token', 'expected value', 'invalid type', 'missing field', 'serde')) return 'parse.json';
   if (has('selector', 'html', 'parse', 'no se encontr')) return 'parse.html';
   if (has('constraint', 'foreign key')) return 'db.constraint';

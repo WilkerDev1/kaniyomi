@@ -13,6 +13,8 @@ use tauri::{
 
 mod commands;
 mod error;
+#[cfg(any(test, target_os = "android"))]
+mod failure;
 mod models;
 
 #[cfg(not(target_os = "android"))]

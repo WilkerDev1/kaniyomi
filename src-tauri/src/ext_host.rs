@@ -11,7 +11,7 @@
 //!   answers with `hostCooldown` / `hostCleared` events for what it finds out itself.
 //! * Graceful shutdown on app exit: `shutdown` message → close stdin → wait → kill.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::process::{Child, ChildStderr, ChildStdin, Command};
 use tokio::sync::{oneshot, Mutex};
 
 use crate::host_guard::HostGuard;
@@ -41,10 +41,16 @@ pub struct LaunchSpec {
 
 struct Proc {
     stdin: Mutex<Option<ChildStdin>>,
-    child: Mutex<Child>,
+    child: Arc<Mutex<Child>>,
     pending: Pending,
     alive: Arc<AtomicBool>,
+    /// We asked it to end.
+    stopping: Arc<AtomicBool>,
 }
+
+/// The last lines of its stderr, where it says why it ended.
+const TAIL_LINES: usize = 20;
+type Tail = Arc<StdMutex<VecDeque<String>>>;
 
 impl Proc {
     fn fail_all(pending: &Pending, msg: &str) {
@@ -147,7 +153,8 @@ impl ExtHost {
 
     /// Sends one request and awaits its response.
     pub async fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
-        log::debug!("[ext-host] -> {method} {}", truncate(&params.to_string(), 160));
+        // Not the parameters: they carry what the user searches, and logins.
+        log::debug!("[ext-host] -> {method} {}", params.get("sourceId").and_then(Value::as_str).unwrap_or_default());
         let mut last_err = String::new();
         // One transparent retry if the process died between spawn and write.
         for attempt in 0..2 {
@@ -265,11 +272,16 @@ impl ExtHost {
         let stderr = child.stderr.take();
         let pending: Pending = Arc::new(StdMutex::new(HashMap::new()));
         let alive = Arc::new(AtomicBool::new(true));
+        let stopping = Arc::new(AtomicBool::new(false));
+        let child = Arc::new(Mutex::new(child));
+        let tail: Tail = Default::default();
 
+        // stderr → log
+        let errors = stderr.map(|stderr| tokio::spawn(log_stderr(stderr, tail.clone())));
         // stdout → responses & events
         {
-            let pending = pending.clone();
-            let alive = alive.clone();
+            let (pending, alive, stopping, child) = (pending.clone(), alive.clone(), stopping.clone(), child.clone());
+            let (runtime, started) = (spec.runtime, Instant::now());
             let sink = self.sink.clone();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
@@ -277,32 +289,35 @@ impl ExtHost {
                     dispatch_line(&line, &pending, sink.as_ref());
                 }
                 alive.store(false, Ordering::SeqCst);
+                let waiting = pending.lock().unwrap_or_else(|p| p.into_inner()).len();
                 Proc::fail_all(&pending, "Extension host exited unexpectedly");
-                log::warn!("[ext-host] process output closed");
-            });
-        }
-        // stderr → log
-        if let Some(stderr) = stderr {
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    // The host writes everything to stderr: only what reads like a failure is a warning.
-                    let lower = line.to_ascii_lowercase();
-                    let failure = ["failed", "uncaught", "unhandled", "error", "unavailable", "malformed", "cannot"];
-                    if line.starts_with("[ext-host]") && failure.iter().any(|word| lower.contains(word)) {
-                        log::warn!("{line}");
-                    } else {
-                        log::info!("{line}");
-                    }
+                let status = exit_status(&child).await;
+                if stopping.load(Ordering::SeqCst) {
+                    log::info!("[ext-host] stopped ({status})");
+                    return;
                 }
+                // What it wrote before ending may still be on its way.
+                if let Some(errors) = errors {
+                    let _ = tokio::time::timeout(Duration::from_millis(500), errors).await;
+                }
+                let tail = Vec::from(std::mem::take(&mut *tail.lock().unwrap_or_else(|p| p.into_inner()))).join("\n");
+                tracing::error!(
+                    area = "extension",
+                    event = "extension.host_exited",
+                    error = %format!("Extension host exited: {status}"),
+                    error.stack = %tail,
+                    stats = %json!({ "runtime": runtime, "uptimeMs": started.elapsed().as_millis() as u64, "requestsLost": waiting }),
+                    "El proceso de las extensiones se cerró solo ({status})"
+                );
             });
         }
 
         Ok(Proc {
             stdin: Mutex::new(stdin),
-            child: Mutex::new(child),
+            child,
             pending,
             alive,
+            stopping,
         })
     }
 
@@ -325,7 +340,41 @@ impl ExtHost {
     }
 }
 
+async fn log_stderr(stderr: ChildStderr, tail: Tail) {
+    let mut lines = BufReader::new(stderr).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        // The host writes everything to stderr: only what reads like a failure is a warning.
+        let lower = line.to_ascii_lowercase();
+        let failure = ["failed", "uncaught", "unhandled", "error", "unavailable", "malformed", "cannot"];
+        if line.starts_with("[ext-host]") && failure.iter().any(|word| lower.contains(word)) {
+            log::warn!("{line}");
+        } else {
+            log::info!("{line}");
+        }
+        let mut tail = tail.lock().unwrap_or_else(|p| p.into_inner());
+        if tail.len() == TAIL_LINES {
+            tail.pop_front();
+        }
+        tail.push_back(truncate(&line, 300));
+    }
+}
+
+/// How the process ended. It closed its output, so it has ended or is about to; the lock is never
+/// held for long, because whoever starts the next one needs it.
+async fn exit_status(child: &Mutex<Child>) -> String {
+    for _ in 0..20 {
+        match child.lock().await.try_wait() {
+            Ok(Some(status)) => return status.to_string(),
+            Ok(None) => {}
+            Err(e) => return e.to_string(),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    "sigue abierto, pero cerró su salida".into()
+}
+
 async fn stop_proc(p: &Proc) {
+    p.stopping.store(true, Ordering::SeqCst);
     {
         let mut stdin = p.stdin.lock().await;
         if let Some(s) = stdin.as_mut() {
@@ -575,6 +624,46 @@ mod tests {
         assert_eq!(rx2.try_recv().unwrap().unwrap_err(), "boom");
         assert_eq!(events.lock().unwrap().as_slice(), ["extensionsChanged"]);
         assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_host_that_ends_alone_says_how_and_its_last_words() {
+        let _log = crate::diagnostics::capture::start();
+        let dir = tempfile::tempdir().unwrap();
+        let host = ExtHost::new(dir.path().into(), dir.path().into(), None);
+        let spec = |script: &str| LaunchSpec { program: "/bin/sh".into(), args: vec!["-c".into(), script.into()], runtime: "sh", script: "x".into() };
+        let ended = |n: usize| async move {
+            for _ in 0..100 {
+                if crate::diagnostics::capture::of("extension.host_exited").len() >= n {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            crate::diagnostics::capture::of("extension.host_exited")
+        };
+
+        let proc = Arc::new(host.spawn(&spec("read line; for i in $(seq 30); do echo \"line $i\" >&2; done; echo 'token=abcdef123456 FATAL ERROR: heap out of memory' >&2; exit 134")).unwrap());
+        *host.proc.lock().await = Some(proc);
+        let error = host.request("search", json!({ "sourceId": "echo", "query": "búsqueda privada" }), Duration::from_secs(5)).await.unwrap_err();
+        assert!(error.contains("exited"), "{error}");
+        let got = ended(1).await;
+        let entry = &got[0];
+        assert_eq!((entry.level, entry.area.as_str()), (crate::diagnostics::store::Level::Error, "extension"));
+        let error = entry.error.as_ref().unwrap();
+        assert_eq!((error.kind.as_str(), error.message.as_str()), ("extension.crash", "Extension host exited: exit status: 134"));
+        let stack = error.stack.as_deref().unwrap();
+        assert_eq!(stack.lines().count(), TAIL_LINES);
+        assert!(stack.starts_with("line 12\n") && stack.contains("heap out of memory") && !stack.contains("abcdef123456"), "{stack}");
+        assert_eq!(entry.context["stats"]["requestsLost"], 1);
+        // L4: what the user searched is nowhere.
+        assert!(!format!("{:?}", crate::diagnostics::capture::all()).contains("privada"));
+
+        // One that we stop is not a failure.
+        *host.proc.lock().await = Some(Arc::new(host.spawn(&spec("read line; exit 0")).unwrap()));
+        host.shutdown().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(ended(1).await.len(), 1);
     }
 
     #[test]

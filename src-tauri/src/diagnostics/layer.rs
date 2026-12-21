@@ -180,7 +180,10 @@ where
         if !ours(meta.target()) && level > Level::Warn {
             return;
         }
-        let Some(store) = super::store() else { return };
+        let store = super::store();
+        if store.is_none() && !cfg!(test) {
+            return;
+        }
 
         let mut inherited = Fields::default();
         if let Some(scope) = ctx.event_scope(event) {
@@ -222,7 +225,11 @@ where
             let kind = fields.error_kind.unwrap_or_else(|| redact::classify_error(&message, status).to_owned());
             entry.error = Some(ErrorInfo { kind, message: entry.message.clone(), chain: Vec::new(), stack: fields.stack });
         }
-        store.record(entry, Now::now());
+        #[cfg(test)]
+        super::capture::keep(&entry);
+        if let Some(store) = store {
+            store.record(entry, Now::read());
+        }
     }
 }
 
@@ -238,7 +245,7 @@ pub fn install_panic_hook() {
             .unwrap_or_else(|| "panic".to_owned());
         let location = info.location().map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()));
         if let Some(store) = super::store() {
-            store.record_crash(panic_entry(&message, location), Now::now());
+            store.record_crash(panic_entry(&message, location), Now::read());
         }
         previous(info);
     }));

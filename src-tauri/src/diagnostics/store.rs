@@ -234,7 +234,7 @@ pub struct Now {
 }
 
 impl Now {
-    pub fn now() -> Self {
+    pub fn read() -> Self {
         static START: OnceLock<Instant> = OnceLock::new();
         Self { wall: crate::models::now_ms(), mono: START.get_or_init(Instant::now).elapsed().as_millis() as i64 }
     }

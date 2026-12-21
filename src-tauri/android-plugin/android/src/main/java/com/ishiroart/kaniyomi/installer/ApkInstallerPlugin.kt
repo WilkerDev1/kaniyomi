@@ -24,6 +24,7 @@ import org.json.JSONObject
 import org.json.JSONTokener
 import java.io.File
 import java.lang.ref.WeakReference
+import kotlin.concurrent.thread
 
 @InvokeArg
 class InstallApkArgs {
@@ -224,6 +225,19 @@ class ApkInstallerPlugin(private val activity: Activity) : Plugin(activity) {
     fun clearHostCooldown(invoke: Invoke) = withExtensions(invoke) { args ->
         clearHostCooldown(args.optString("host").takeUnless { args.isNull("host") }, args.optString("mode"))
         JSONObject()
+    }
+
+    // Private Rust-to-Android command, like `writeApkImage`.
+    @Command
+    fun processExits(invoke: Invoke) {
+        // The trace of an ANR is read from a file.
+        thread(name = "kaniyomi-process-exits") {
+            try {
+                invoke.resolveObject(JSONObject().put("exits", ProcessExits.takeNew(activity.applicationContext)))
+            } catch (e: Throwable) {
+                invoke.reject("No se pudo leer cómo terminó la app: ${e.message}")
+            }
+        }
     }
 
     /** Answers [invoke] with what [block] returns, or with a message for the user if it fails. */
