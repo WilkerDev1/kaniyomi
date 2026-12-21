@@ -511,7 +511,8 @@ body {
   );
 }
 /* A dialog or a sheet has its buttons there: toasts go to the top edge, over the scrim. */
-:root:has([aria-modal="true"]:not([data-full-screen])) .m3-toasts {
+:root:has([aria-modal="true"]:not([data-full-screen])) .m3-toasts,
+dialog[open] .m3-toasts {
   position: fixed;
   top: calc(var(--visible-top) + 8px);
   inset-inline: 12px;

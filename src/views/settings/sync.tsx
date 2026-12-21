@@ -20,7 +20,7 @@ import { followMigrations, type FollowInput } from '@/lib/migrationFollow';
 import { logReconciled, startRunLog, statusOf, type RunLog } from '@/lib/runLog';
 import { isBackgroundCut, throughCuts } from '@/lib/sourceHealth';
 import { onStorageFailure, writeStored } from '@/lib/storage';
-import { LOG_KEY, MARKS_KEY, bringCategoriesBack, clearLibraryFor, joinLibrary, keepWithLibrary, libraryOfAnother, ownLibrary } from '@/lib/syncOwner';
+import { LOG_KEY, MARKS_KEY, bringCategoriesBack, clearLibraryFor, joinLibrary, keepWithLibrary, libraryOfAnother, ownLibrary, ownsLibrary } from '@/lib/syncOwner';
 import { cleanLibraryEntry, cleanProgressEntry, cleanRows, type LeftOutRow } from '@/lib/syncRows';
 import { OLD_SERVER_LIMITS, UPLOAD_LIMITS, uploadPlan } from '@/lib/syncUpload';
 import {
@@ -857,7 +857,18 @@ const LIBRARY_CHECK_MS = 60_000;
 const PULL_EVERY_MS = 15 * 60_000;
 
 // The browser preview runs on demo data, which must never reach a real account.
-const autoActive = () => hasDesktopBridge() && state.prefs.auto && (state.prefs.library || state.prefs.history) && getSession() !== null;
+const canSync = () => hasDesktopBridge() && (state.prefs.library || state.prefs.history) && getSession() !== null;
+
+/**
+ * The library here is of this account, which has never finished a sync here: the first one, or the one after a change of
+ * account, was cut halfway. The user already asked for it, so it goes on by itself also with the automatic sync off.
+ */
+export const isArriving = (): boolean => {
+  const account = currentAccount();
+  return Boolean(account) && ownsLibrary(account) && !Object.keys(readMarks(account)).length;
+};
+
+const autoActive = () => canSync() && (state.prefs.auto || isArriving());
 
 async function somethingToSync(): Promise<boolean> {
   if (lastSeen === null || progressDirty || Date.now() - state.lastSyncAt > PULL_EVERY_MS) return true;

@@ -337,7 +337,7 @@ const ORIGIN: Record<MissingExtensionIntervention['origin'], string> = {
   android: 'Viene de un dispositivo Android',
   desktop: 'Viene de un dispositivo con Anime Bridge',
   suwayomi: 'Viene de un dispositivo con Suwayomi',
-  backup: 'Viene de una copia de seguridad',
+  backup: 'Viene de una copia restaurada',
   unknown: 'Viene de otro dispositivo',
 };
 
@@ -357,7 +357,7 @@ function someOf(names: readonly string[], unnamed = 0): string {
 export function describe(item: SyncInterventionItem): string {
   switch (item.kind) {
     case 'missing-extension':
-      if (item.sources) return `${formatCount(item.titles.length)} títulos de tu copia de seguridad las usan${item.sources.length ? `: ${someOf(item.sources, item.unnamed)}` : ''}.`;
+      if (item.sources) return `${formatCount(item.titles.length)} títulos de tu biblioteca las usan${item.sources.length ? `: ${someOf(item.sources, item.unnamed)}` : ''}.`;
       return `${usedBy(item.titles)}. ${ORIGIN[item.origin]}.`;
     case 'category-conflict':
       return 'La cambiaste de categoría en dos dispositivos.';

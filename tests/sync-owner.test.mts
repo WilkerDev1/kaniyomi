@@ -10,7 +10,7 @@ import { createRequire } from 'node:module';
 import { HOUR, M, OLD, S, Social, add, api, both, chaptersOf, cloud, done, g, later, migrate, read, runFullSync, item, settle, signIn, site, sync, tablesOf, titles, world, type Any, type Device } from './sync-harness.mts';
 
 cloud.records = true;
-const { getSyncState, settleLibrary } = await import('../src/views/settings/sync.tsx');
+const { getSyncState, isArriving, settleLibrary } = await import('../src/views/settings/sync.tsx');
 const { createBackup } = await import('../src/views/settings/backups.ts');
 const open = () => 'abc'.split('').forEach((s) => site.set(s, chaptersOf(s, 40)));
 
@@ -307,9 +307,11 @@ test('«Unir»: friends see nothing of what was joined, not even when the upload
     cloud.news = [];
     if (cut) cloud.failAfterPush = true;
     assert.equal((await settleLibrary('join')).ok, !cut);
+    assert.equal(isArriving(), cut, 'cut halfway, it goes on by itself');
     cloud.failAfterPush = false;
     later(HOUR);
     await sync(one);
+    assert.equal(isArriving(), false);
     assert.deepEqual([sizes('u2'), cloud.news, S.readPendingOps().length], [[3, 29], [], 0]);
     await read(one, 'b', 4, 5);
     await sync(one);

@@ -9,7 +9,7 @@
  * From outside, `openSourceInBrowse(id, tab)` + `navigate('browse')` opens a catalogue too.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowRight, CircleHelp, Filter, Pin, RefreshCw, Search, Settings } from 'lucide-react';
+import { ArrowRight, CircleHelp, ExternalLink, Filter, Pin, RefreshCw, Search, Settings } from 'lucide-react';
 import type { ExtensionMeta, MediaItem, MediaType } from '@shared/types';
 import { useApp } from '@/context/AppContext';
 import { api, errorMessage } from '@/lib/api';
@@ -18,7 +18,7 @@ import { cn } from '@/lib/cn';
 import { useSwipeTabs } from '@/lib/swipeTabs';
 import { usePreferences } from '@/lib/preferences';
 import { protectedLast } from '@/lib/migrationSearch';
-import { searchProblem } from '@/lib/sourceHealth';
+import { classifyError, cooldownExplanation, searchProblem } from '@/lib/sourceHealth';
 import { needsSettings } from '@/lib/sourceSettings';
 import { Cover } from '@/components/Cover';
 import { PosterCard, PosterGrid, PosterSkeleton } from '@/components/PosterCard';
@@ -375,6 +375,19 @@ interface ListState {
 }
 const EMPTY: ListState = { items: [], page: 0, hasNextPage: false, loading: false, error: null };
 
+const OPEN_SITE = 'Abrir sitio web';
+
+/** For the `ErrorState` of a site that asks for a check: what came back is technical, and trying again gives the same. */
+const protectedWayOut = (name: string, onSite?: () => void) => ({
+  title: 'Protegida por su web',
+  message: cooldownExplanation(name, 'challenge', true),
+  action: onSite && (
+    <Button size="sm" variant="primary" icon={ExternalLink} onClick={onSite}>
+      {OPEN_SITE}
+    </Button>
+  ),
+});
+
 /** For an `ErrorState` that the source's settings can solve. */
 const settingsWayOut = (onSettings: () => void) => ({
   title: 'Revisa los ajustes de esta fuente',
@@ -463,11 +476,18 @@ function CatalogScreen({
 
   const menu = [
     ...(source.configurable ? [{ label: 'Ajustes de la fuente', onClick: onSettings }] : []),
-    ...(/^https?:/.test(source.baseUrl) ? [{ label: 'Abrir sitio web', onClick: () => void api().openExternalUrl(source.baseUrl).catch((e) => toast(errorMessage(e), 'error')) }] : []),
+    ...(/^https?:/.test(source.baseUrl) ? [{ label: OPEN_SITE, onClick: () => void api().openExternalUrl(source.baseUrl).catch((e) => toast(errorMessage(e), 'error')) }] : []),
   ];
   const paused = extensionHealth[source.id]?.status === 'cooldown';
   const nextPage = list.items.length === 0 ? 1 : list.page + 1;
-  const wayOut = source.configurable && needsSettings(list.error) ? settingsWayOut(onSettings) : undefined;
+  const problem = classifyError(list.error);
+  const site = menu.find((m) => m.label === OPEN_SITE)?.onClick;
+  const wayOut =
+    source.configurable && needsSettings(list.error)
+      ? settingsWayOut(onSettings)
+      : problem.kind === 'blocked' && (problem.reason === 'challenge' || extensionHealth[source.id]?.protectedBySite)
+        ? protectedWayOut(source.name, site)
+        : undefined;
 
   return (
     <div className="absolute inset-0 z-[7] flex flex-col overflow-x-clip bg-(--md-surface)" inert={inert}>
@@ -499,7 +519,7 @@ function CatalogScreen({
         {idle ? (
           <p className="py-16 text-center text-[14.5px] text-(--md-on-surface-variant)">Escribe un título para buscarlo en {source.name}.</p>
         ) : list.error && list.items.length === 0 ? (
-          !paused && <ErrorState {...wayOut} message={list.error} onRetry={() => void fetchPage(1)} />
+          !paused && <ErrorState message={list.error} {...wayOut} onRetry={() => void fetchPage(1)} />
         ) : list.items.length === 0 && (list.loading || list.page === 0) ? (
           <PosterGrid>
             {Array.from({ length: 18 }).map((_, i) => (
@@ -528,7 +548,7 @@ function CatalogScreen({
             <div ref={sentinelRef} className="h-px" />
             <div className="mt-6 flex justify-center">
               {list.error ? (
-                !paused && <ErrorState {...wayOut} compact message={list.error} onRetry={() => void fetchPage(list.page + 1)} />
+                !paused && <ErrorState compact message={list.error} {...wayOut} onRetry={() => void fetchPage(list.page + 1)} />
               ) : (
                 list.hasNextPage && (
                   <M3Button variant="tonal" loading={list.loading} onClick={() => void fetchPage(list.page + 1)}>

@@ -123,6 +123,9 @@ export function libraryOwner(): LibraryOwner | null {
   return last ? { account: last[0] } : null;
 }
 
+/** Written down, not guessed: a sync of `account` has started here. */
+export const ownsLibrary = (account: string): boolean => read<LibraryOwner>(OWNER_KEY)?.account === account;
+
 /** Before anything of `peer` is mixed with what is here. Returns whether it is written down: without room it is tried again in the next round. */
 export function ownLibrary(peer: SyncPeer): boolean {
   const username = getSession()?.user.username;

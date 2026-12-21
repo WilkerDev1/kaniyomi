@@ -45,7 +45,11 @@ const fileNameOf = (name: string) => `${name.trim().replace(/\.lua$/i, '').repla
 export function LuaList({ ctx, kind }: { ctx: SettingsCtx; kind: 'buttons' | 'scripts' }) {
   const { prefs, set } = ctx;
   const t = COPY[kind];
-  const exportLua = (code: string, name: string) => void saveText(code, name, 'text/x-lua').catch((e) => ctx.app.toast(withReason('No se pudo guardar el archivo', e), 'error'));
+  const exportLua = (code: string, name: string) => 
+    void saveText(code, name, 'text/x-lua').then(
+      (saved) => saved && ctx.app.toast(`Archivo guardado · ${name}`, 'success'),
+      (e) => ctx.app.toast(withReason('No se pudo guardar el archivo', e), 'error'),
+    );
   const list: Entry[] =
     kind === 'buttons'
       ? prefs.customButtons.map((b) => ({ id: b.id, name: b.name, code: b.luaCode, enabled: b.enabled }))

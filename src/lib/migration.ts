@@ -34,6 +34,7 @@ import {
   mapChapterUrls,
   mapChapters,
   needsOldList,
+  sameText,
   smartQueries,
   titleSimilarity,
   type ChapterMapping,
@@ -41,7 +42,7 @@ import {
 } from '@/lib/migrationMatch';
 import { byCoverage, compareSources, hasGoodCoverage, pickMatch, protectedLast } from '@/lib/migrationSearch';
 
-export { CONFIDENT_MATCH, MIN_MATCH, SAME_TITLE, countChapters, findDuplicates, hasNewChapters, titleSimilarity, latestNumber, type Coverage } from '@/lib/migrationMatch';
+export { CONFIDENT_MATCH, MIN_MATCH, SAME_TITLE, countChapters, findDuplicates, hasNewChapters, sameText, titleSimilarity, latestNumber, type Coverage } from '@/lib/migrationMatch';
 
 /* ═════════════════════ Small persisted stores ═════════════════════ */
 
@@ -946,7 +947,9 @@ const CANDIDATES_PER_SOURCE = 3;
 /** Best results of one source for `subject`, best first (at most three). Stops early on a confident match. */
 async function bestInSource(subject: MigrationSubject, source: ExtensionMeta, opts: MatchOptions): Promise<Array<{ item: MediaItem; score: number }>> {
   const found = new Map<string, { item: MediaItem; score: number }>();
-  const ranked = () => [...found.values()].sort((a, b) => b.score - a.score).slice(0, CANDIDATES_PER_SOURCE);
+  // Of two that say the same, the one without notes: «Title» before «Title (Something)».
+  const notes = ({ item }: { item: MediaItem }) => Number(!sameText(subject.title, item.title));
+  const ranked = () => [...found.values()].sort((a, b) => b.score - a.score || notes(a) - notes(b)).slice(0, CANDIDATES_PER_SOURCE);
   for (const query of smartQueries(subject.title, opts.deep, opts.extra)) {
     if (opts.signal?.aborted) break;
     let items: MediaItem[] = [];

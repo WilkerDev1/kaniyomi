@@ -18,6 +18,7 @@ import {
   normalizeTitle,
   smartQueries,
   stripBrackets,
+  sameText,
   titleMarkers,
   titleSimilarity,
 } from '../src/lib/migrationMatch.ts';
@@ -425,6 +426,9 @@ test('R1: colored, fan-made, remake and novel editions are not Â«the same titleÂ
     ['Naruto (Doujinshi)', 'Naruto'],
     ['Fullmetal Alchemist Remake', 'Fullmetal Alchemist'],
     ['Kimetsu no Yaiba (Novel)', 'Kimetsu no Yaiba'],
+    ['Black Clover (Pre-Serialization)', 'Black Clover'],
+    ['Black Clover [Pilot]', 'Black Clover'],
+    ['Berserk Official Anthology', 'Berserk'],
   ];
   for (const [a, b] of editions) {
     const score = titleSimilarity(a, b);
@@ -437,6 +441,9 @@ test('R1: colored, fan-made, remake and novel editions are not Â«the same titleÂ
   assert.equal(titleSimilarity('Chainsaw Man (Official Colored)', 'Chainsaw Man [Official Colored]'), 1);
   assert.equal(titleSimilarity('Bokutachi no Remake', 'Bokutachi no Remake'), 1);
   assert.deepEqual(titleMarkers('Chainsaw Man'), []);
+  // Other notes do not make it another work, but the list says them.
+  assert.equal(titleSimilarity('Berserk (Official)', 'Berserk'), 1);
+  assert.deepEqual([sameText('Berserk (Official)', 'Berserk'), sameText('BERSERK!', 'Berserk')], [false, true]);
 });
 
 test('R1: the duplicate check catches romanizations, never other seasons', () => {

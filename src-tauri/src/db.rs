@@ -1541,14 +1541,12 @@ impl Restore<'_> {
         for repo in repos {
             let own = self.summary.format == backup::FORMAT_KANIYOMI;
             let Some((url, format)) = repo_index_url(repo, own) else { continue };
-            let folder = |url: &str| url.rsplit_once('/').map_or("", |(folder, _)| folder).to_ascii_lowercase();
             let here: Vec<String> = self
                 .conn
                 .prepare_cached("SELECT url FROM external_repos WHERE type = ?1")?
                 .query_map([media_type], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
-            // The same one, whichever of its indexes it is.
-            if here.iter().any(|known| folder(known) == folder(&url)) {
+            if here.iter().any(|known| same_repository(known, &url)) {
                 continue;
             }
             let host = url::Url::parse(&url).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_default();
@@ -1850,6 +1848,18 @@ pub(crate) fn restored_tracking(title: &BackupTitle, t: &ParsedBackupTracking) -
         // Mihon keeps those of AniList out of 100.
         score: Some(if t.sync_id == TRACKER_ANILIST { t.score / 10.0 } else { t.score }).filter(|s| *s > 0.0),
     })
+}
+
+/// Whether two addresses are of one repository, whichever of its usual indexes each one is. Any other file of a folder
+/// (`manga-a.json`, `manga-b.json`) is a repository of its own.
+fn same_repository(a: &str, b: &str) -> bool {
+    let split = |url: &str| {
+        let url = url.to_ascii_lowercase();
+        let (folder, file) = url.rsplit_once('/').unwrap_or(("", &url));
+        let usual = matches!(file, "index.min.json" | "index.json" | "repo.json" | "index.pb" | "index.pb.gz");
+        (folder.to_owned(), if usual { String::new() } else { file.to_owned() })
+    };
+    split(a) == split(b)
 }
 
 /// Address of the index of a repository of extensions, and its format. Mihon keeps its folder; a copy of
@@ -3678,7 +3688,7 @@ mod tests {
     #[test]
     fn a_repository_comes_back_with_the_very_address_it_had() {
         let from = db();
-        let urls = ["https://a.example/index.pb.gz", "https://b.example/store?list=all", "https://c.example/INDEX.JSON"];
+        let urls = ["https://a.example/index.pb.gz", "https://b.example/store?list=all", "https://c.example/INDEX.JSON", "https://d.example/manga-a.json", "https://d.example/manga-b.json"];
         for url in urls {
             from.add_external_repo(url, url, "manga", crate::repo_parsers::guess_repo_format(url)).unwrap();
         }
@@ -3687,6 +3697,7 @@ mod tests {
         assert_eq!(to.restore_parsed_backup(&copy).unwrap().repos_count, urls.len());
         let all = |db: &Database| db.list_external_repos().unwrap().into_iter().map(|r| (r.url, r.format)).collect::<BTreeMap<_, _>>();
         assert_eq!(all(&to), all(&from));
+        assert!(same_repository("https://a.example/repo/index.pb", "https://a.example/repo/index.min.json"));
         // Another app keeps the folder, except when the address already names an index.
         let foreign = |url: &str| repo_index_url(&ParsedBackupExtensionRepo { url: url.into(), ..Default::default() }, false).unwrap();
         assert_eq!(foreign("https://a.example/index.pb.gz"), ("https://a.example/index.pb.gz".into(), "pb"));

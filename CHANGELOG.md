@@ -23,6 +23,9 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y e
 
 - **En Android, las copias y las exportaciones ya se guardan de verdad.** Kaniyomi pregunta dónde guardar el archivo; antes decía que estaba creado y no aparecía en el dispositivo.
 - **Cambiar de cuenta con una biblioteca grande** es mucho más rápido, y los títulos conservan la fecha en que los añadiste.
+- **Un cambio de cuenta interrumpido** continúa solo al volver a abrir la app, y la biblioteca avisa de que está llegando.
+- **Al migrar**, un piloto o una antología ya no se toman por la obra normal, y la lista enseña el título nuevo cuando no es idéntico.
+- **Los avisos se ven** también con un diálogo abierto.
 - **Dos cuentas en un dispositivo**: AniList, MyAnimeList y los marcadores van con la cuenta de cada persona. Al unir las bibliotecas nadie escribe en la lista de otro.
 - **Cerrar sesión** también retira en el servidor el acceso de ese dispositivo.
 - **Las categorías** conservan su orden, y las ocultas y vacías no se pierden, al volver a una cuenta.

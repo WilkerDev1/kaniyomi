@@ -216,6 +216,7 @@ function ConnectDialog({ provider, onClose }: { provider: TrackerProviderId; onC
   const [answer, setAnswer] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [mustWait] = useState(loginsMustWait); // said before creating anything on their site
   const errorId = useId();
   const errorRef = useRef<HTMLParagraphElement>(null);
   useEffect(() => {
@@ -252,6 +253,12 @@ function ConnectDialog({ provider, onClose }: { provider: TrackerProviderId; onC
     }
   };
 
+  if (mustWait)
+    return (
+      <Dialog title={`Conectar ${name}`} onClose={onClose} actions={<TextButton onClick={onClose}>Entendido</TextButton>}>
+        <p>{mustWait}</p>
+      </Dialog>
+    );
   return (
     <Dialog
       title={`Conectar ${name}`}

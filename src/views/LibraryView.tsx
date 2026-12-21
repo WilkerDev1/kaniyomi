@@ -35,6 +35,7 @@ import { usePreference, usePreferences, type LibraryDisplayMode } from '@/lib/pr
 import { fold } from '@/lib/text';
 import { autoColumns } from '@/lib/virtualRows';
 import { Cover } from '@/components/Cover';
+import { isArriving, runFullSync, useSyncState } from './settings/sync';
 import { VirtualList } from '@/components/VirtualList';
 import {
   BarButton,
@@ -121,6 +122,7 @@ export function LibraryView({ active, mediaType, downloadedOnly, onManageCategor
   const selectedTab = categoryStore.use()[type] ?? ALL_TAB;
   const dismissedNsfw = nsfwNoticeStore.use()[type] ?? 0;
   const refresh = useLibraryRefresh();
+  const { syncing, syncError } = useSyncState();
 
   const [query, setQuery] = useState<string | null>(null);
   const search = useDeferredValue(query ?? '');
@@ -327,6 +329,15 @@ export function LibraryView({ active, mediaType, downloadedOnly, onManageCategor
             </M3Button>
             <M3Button tone="text" onClick={() => openSettings('browse')}>
               Abrir ajuste
+            </M3Button>
+          </KaomojiEmpty>
+        ) : entries.length === 0 && isArriving() ? (
+          <KaomojiEmpty
+            face={face}
+            title={syncing || !syncError ? 'Tu biblioteca está llegando desde tu cuenta. Puede tardar un poco.' : `Tu biblioteca no ha terminado de llegar: ${syncError}`}
+          >
+            <M3Button icon={RotateCw} disabled={syncing} onClick={() => void runFullSync()}>
+              {syncing ? 'Sincronizando…' : 'Sincronizar ahora'}
             </M3Button>
           </KaomojiEmpty>
         ) : entries.length === 0 ? (

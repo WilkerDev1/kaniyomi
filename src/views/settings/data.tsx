@@ -13,7 +13,7 @@ import { formatBytes } from '@/views/DownloadsView';
 import { readBackup, setPicked } from './backupFile';
 import { saveFile, saveText } from '@/lib/saveFile';
 import { BACKUPS_EVENT, dateStamp, deleteStoredBackup, listStoredBackups, restoreTachibk, type BackupKind, type StoredBackup } from './backups';
-import { BarButton, ConfirmDialog, Dialog, Disclosure, FileName, Row, Segmented, Spinner, TextButton } from './kit';
+import { BarButton, CheckRow, ConfirmDialog, Dialog, Disclosure, FileName, Row, Segmented, Spinner, TextButton } from './kit';
 import { EXPORT_CONTENTS, exportLogs } from './logExport';
 import { EXPORT_COLUMNS, EXPORT_MIME, exportLibrary, type ExportColumn, type ExportFormat } from './libraryExport';
 import { choice, group, toggle, type ScreenDef, type SettingsCtx } from './model';
@@ -524,23 +524,15 @@ function ExportRows({ ctx }: { ctx: SettingsCtx }): ReactNode {
           }
         >
           <Segmented label="Formato" options={FORMATS} value={format} onSelect={setFormat} />
-          <fieldset className="flex flex-col pt-4">
-            <legend className="pb-1">Datos que se incluyen</legend>
-            <label className="flex min-h-11 items-center gap-4 text-[16px] text-[var(--md-on-surface)] opacity-60">
-              <input type="checkbox" checked disabled className="size-[18px] accent-[var(--md-primary)]" /> Título
-            </label>
+          <p id="export-columns" className="pt-5 pb-1">
+            Datos que se incluyen
+          </p>
+          <div role="group" aria-labelledby="export-columns" className="-mx-6 [&>button]:px-6">
+            <CheckRow title="Título" checked disabled onChange={() => undefined} />
             {EXPORT_COLUMNS.map((c) => (
-              <label key={c.id} className="flex min-h-11 cursor-pointer items-center gap-4 text-[16px] text-[var(--md-on-surface)]">
-                <input
-                  type="checkbox"
-                  checked={columns.includes(c.id)}
-                  onChange={(e) => setColumns(e.target.checked ? [...columns, c.id] : columns.filter((x) => x !== c.id))}
-                  className="size-[18px] accent-[var(--md-primary)]"
-                />
-                {c.label}
-              </label>
+              <CheckRow key={c.id} title={c.label} checked={columns.includes(c.id)} onChange={(on) => setColumns(on ? [...columns, c.id] : columns.filter((x) => x !== c.id))} />
             ))}
-          </fieldset>
+          </div>
         </Dialog>
       )}
     </>
