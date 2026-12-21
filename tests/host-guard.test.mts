@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { HostCooldownError, HostGuard, isLocal, normalizeHost } from '../runtime/hostGuard.ts';
+import { HostCooldownError, HostGuard, LIMITS, classify, isLocal, normalizeHost } from '../runtime/hostGuard.ts';
 import { KaniyomiHttpError, mapLimit } from '../packages/extension-sdk/base.ts';
 import { TrackerError, parseRetryAfter, requestJson } from '../packages/trackers/http.ts';
 import type { HostCooldown } from '../shared/types.ts';
@@ -19,13 +20,20 @@ function setup(answer: (url: string, call: number) => Answer | Promise<Answer> =
   const started: HostCooldown[] = [];
   const cleared: string[] = [];
   const calls: Array<{ url: string; at: number; init?: RequestInit }> = [];
+  const sleeping: Array<{ until: number; wake: () => void }> = [];
+  /** One at a time and in order, so that each one wakes at its own hour. */
+  const wakeNext = () => {
+    const next = sleeping.sort((a, b) => a.until - b.until).shift()!;
+    clock.now = Math.max(clock.now, next.until);
+    next.wake();
+  };
   const guard = new HostGuard({
     now: () => clock.now,
-    sleep: async (ms) => {
-      const until = clock.now + ms;
-      await Promise.resolve();
-      clock.now = Math.max(clock.now, until);
-    },
+    sleep: (ms) =>
+      new Promise<void>((wake) => {
+        sleeping.push({ until: clock.now + ms, wake });
+        setImmediate(wakeNext);
+      }),
     onCooldown: (cooldown) => started.push(cooldown),
     onCleared: (host) => cleared.push(host),
   });
@@ -400,6 +408,112 @@ test('redirects work with the real fetch', async () => {
     server.closeAllConnections();
     server.close();
   }
+});
+
+// ───────────────────────── The rules every runtime shares (host-guard-vectors.json)
+
+interface Step { class?: 'image'; status: number; headers?: Record<string, string>; body?: string; after?: number; do?: 'trial' | 'reset'; times?: number; pause?: number; strikes?: number; slow: number }
+interface AnswerRow extends Omit<Step, 'slow'> { name: string; is: string; reason?: string; wait?: number }
+const vectors = JSON.parse(readFileSync(new URL('./host-guard-vectors.json', import.meta.url), 'utf8')) as {
+  limits: Record<string, unknown>;
+  answers: AnswerRow[];
+  timelines: Array<{ name: string; steps: Step[] }>;
+  paces: Array<{ class?: 'image'; warnings: number; starts: number[] }>;
+};
+const headersOf = (row: Pick<Step, 'headers'>, now: number): Record<string, string> =>
+  Object.fromEntries(
+    Object.entries(row.headers ?? {}).map(([name, value]) => {
+      const [, kind, secs] = /^\{(unix|date)\+(\d+)\}$/.exec(value) ?? [];
+      const at = Math.floor(now / 1000) + Number(secs);
+      return [name, kind === 'unix' ? String(at) : kind ? new Date(at * 1000).toUTCString() : value];
+    }),
+  );
+/** Extensions of the desktop host ask for pages; Rust brings the images. */
+const ofPages = <T extends { class?: string }>(rows: T[]) => rows.filter((row) => row.class !== 'image');
+
+test('the limits are those of every runtime', () => {
+  const { imagesAtOnce, imageSpeed, persistOver, ...shared } = vectors.limits;
+  assert.deepEqual(LIMITS, shared);
+  assert.ok(imagesAtOnce && imageSpeed && persistOver);
+});
+
+test('answers mean the same in every runtime', () => {
+  for (const row of ofPages(vectors.answers)) {
+    const verdict = classify(new URL(site), false, row.status, new Headers(headersOf(row, START)), row.body ?? '', START);
+    const kind = ['open', 'neutral', 'suspicious'].includes(row.is) ? row.is : 'block';
+    const expected = kind === 'block' ? { kind, reason: row.is, wait: row.wait } : row.reason ? { kind, reason: row.reason } : { kind };
+    assert.deepEqual({ ...verdict }, kind === 'block' && !('wait' in verdict) ? { kind, reason: row.is } : expected, row.name);
+  }
+});
+
+test('a host that warns goes through the same steps in every runtime', async () => {
+  for (const { name, steps } of vectors.timelines.filter(({ steps }) => ofPages(steps).length === steps.length)) {
+    let step = steps[0];
+    const { guard, fetch, clock } = setup(() => ({ status: step.status, headers: headersOf(step, clock.now), body: step.body }));
+    for (const [index, next] of steps.entries()) {
+      const at = `${name}, step ${index}`;
+      step = next;
+      clock.now += step.after ?? 0;
+      // Asked to Rust, which sends its new list. A reset does not say that the pace is forgotten too.
+      if (step.do === 'trial') guard.sync(guard.cooldowns().map((cooldown) => ({ ...cooldown, until: clock.now })), []);
+      if (step.do === 'reset') break;
+      for (let i = 0; i < (step.times ?? 1); i++) {
+        const error = await fetch(site).then(() => null, (err: HostCooldownError) => err);
+        assert.deepEqual(error && [error.cooldown.until - clock.now, error.cooldown.strikes], step.pause ? [step.pause, step.strikes] : null, `${at}: ${error}`);
+      }
+      assert.equal(guard.slowness('site.test'), step.slow, at);
+    }
+  }
+});
+
+test('after a pause one goes first and the others follow at the pace of the host', async () => {
+  for (const { warnings, starts } of ofPages(vectors.paces)) {
+    let status = 429;
+    let open = () => {};
+    const gate = new Promise<void>((done) => (open = done));
+    const { fetch, paused, clock, calls } = setup(async (url) => {
+      if (url.endsWith('trial')) await gate;
+      return { status, headers: status === 429 ? { 'retry-after': '60' } : {} };
+    });
+    for (let i = 0; i < warnings; i++) {
+      await paused(site);
+      clock.now += MINUTE;
+    }
+    status = 200;
+    const sent = calls.length;
+    const trial = fetch('https://site.test/trial');
+    const others = starts.map(() => fetch(site));
+    await settle();
+    assert.equal(calls.length, sent + 1);
+    open();
+    await Promise.all([trial, ...others]);
+    const [first, ...rest] = calls.slice(sent).map((call) => call.at);
+    assert.deepEqual(rest.map((at) => at - first), starts, `${warnings} warnings`);
+  }
+});
+
+test('a host without warnings keeps its pace, and so does a video', async () => {
+  const { fetch, paused, clock, calls } = setup((url) => ({ status: url.includes('other') ? 429 : 200 }));
+  await paused('https://other.test/');
+  for (let i = 0; i < 4; i++) await fetch(site);
+  assert.deepEqual(calls.map((call) => call.at), Array(5).fill(START));
+
+  const video = setup((_, call) => ({ status: call === 1 ? 429 : 200 }));
+  await video.paused(site);
+  video.clock.now += 2 * MINUTE;
+  await video.fetch(site);
+  const from = video.clock.now + 1000;
+  video.clock.now = from;
+  for (let i = 0; i < 4; i++) await video.fetch('https://site.test/a.ts');
+  assert.equal(video.clock.now, from);
+  assert.ok(clock.now === START);
+});
+
+test('a pause that Rust knew before also slows the host down', () => {
+  const { guard } = setup();
+  const pause = (host: string, reason: HostCooldown['reason'], strikes: number): HostCooldown => ({ host, reason, strikes, until: START + MINUTE });
+  guard.sync([pause('a.test', 'rate_limited', 9), pause('b.test', 'challenge', 3)], []);
+  assert.deepEqual([guard.slowness('a.test'), guard.slowness('b.test')], [4, 0]);
 });
 
 test('SDK errors keep what the answer said', async () => {
