@@ -1812,8 +1812,9 @@ function OmittedGroup({ rows, sourceName, locked, onRestore }: { rows: Row[]; so
   const [open, setOpen] = useState(false);
   const id = useId();
   return (
-    <section aria-label="Omitidos" className="mx-auto w-full max-w-[920px] px-4 pb-6">
-      <div className="overflow-hidden rounded-3xl bg-(--md-surface-container-low)">
+    // The list hangs right from the section: inside a plain `div`, Android's tree may not hear that it opened.
+    <div className="mx-auto w-full max-w-[920px] px-4 pb-6">
+      <section aria-label="Omitidos" className="overflow-hidden rounded-3xl bg-(--md-surface-container-low)">
         <button
           type="button"
           id={OMITTED_ID}
@@ -1840,8 +1841,8 @@ function OmittedGroup({ rows, sourceName, locked, onRestore }: { rows: Row[]; so
             </li>
           ))}
         </ul>
-      </div>
-    </section>
+      </section>
+    </div>
   );
 }
 
