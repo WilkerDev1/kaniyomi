@@ -185,6 +185,7 @@ export async function readExtras(parts: { settings: boolean; sourceSettings: boo
   const extensions = await Promise.resolve()
     .then(() => bridge.listExtensions())
     .catch((err: unknown): ExtensionMeta[] => {
+      if (parts.sourceSettings || parts.logins) missing.push('Los ajustes de las fuentes');
       log.warn('backup', 'backup.extensions_unread', 'No se pudo leer qué extensiones hay para la copia', undefined, err);
       return [];
     });

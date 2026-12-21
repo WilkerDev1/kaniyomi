@@ -391,6 +391,23 @@ test('an extension that fails does not stop the copy, and it is said', async () 
   assert.equal(made?.mangaCount, 1);
 });
 
+test('without the list of extensions, it is said that their settings are missing, if they were asked for', async () => {
+  await full();
+  core.listExtensions = async () => Promise.reject(new Error('boom'));
+  assert.deepEqual((await createBackup('manual', only('sourceSettings')))?.missing, ['Los ajustes de las fuentes']);
+  assert.deepEqual((await createBackup('manual', only('library')))?.missing, []);
+});
+
+test('copies where something could not be read do not push out the whole ones, and are not made again and again', async () => {
+  await full();
+  await createBackup('auto');
+  Prefs.setPreferences({ lastBackupAt: 0 });
+  core.getSourcePreferences = async () => Promise.reject(new Error('boom'));
+  for (let i = 0; i < 6; i++) await createBackup('auto');
+  assert.deepEqual([...kept.values()].map((c) => Boolean(c.partial)).sort(), [false, true, true, true, true]);
+  assert.ok(Prefs.getPreferences().lastBackupAt);
+});
+
 /* ───────────── the sync after it ───────────── */
 
 test('only a restore with titles is noted for the sync, and it says when the progress did not come', async () => {

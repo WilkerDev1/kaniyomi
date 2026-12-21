@@ -25,7 +25,7 @@ export interface StoredBackup {
   createdAt: number;
   size: number;
   entries: number;
-  /** The user left something out. */
+  /** The user left something out, or something could not be read. */
   partial?: boolean;
   blob: Blob;
 }
@@ -157,7 +157,8 @@ export async function createBackup(kind: BackupKind, picked: Readonly<BackupPart
   if (kind === 'auto' && entries === 0) return null;
   const blob = base64ToBlob(r.dataBase64);
   const fileName = `kaniyomi_${timeStamp()}.tachibk`;
-  const partial = PARTS.some((p) => p !== 'logins' && !parts[p]);
+  const chosen = PARTS.some((p) => p !== 'logins' && !parts[p]);
+  const partial = chosen || missing.length > 0;
   const copy = { kind, fileName, createdAt: Date.now(), size: blob.size, entries, blob, ...(partial && { partial }) };
   const notKept = (level: 'warn' | 'error', err: unknown) =>
     log[level]('backup', 'backup.copy_not_kept', 'La copia no se pudo guardar dentro de la app', { op: kind, step: 'keep', stats: { bytes: blob.size, entries } }, err);
@@ -171,8 +172,9 @@ export async function createBackup(kind: BackupKind, picked: Readonly<BackupPart
       throw err;
     });
   }
-  // One of only a part does not put off the next automatic copy.
-  if (!partial) setPreferences({ lastBackupAt: copy.createdAt });
+  // One of a part that was chosen does not put off the next automatic copy. One where something could not be read does:
+  // with an extension that always fails there would be a new copy at each check.
+  if (!chosen) setPreferences({ lastBackupAt: copy.createdAt });
   return { fileName, size: blob.size, mangaCount: r.mangaCount, animeCount: r.animeCount, categoriesCount: r.categoriesCount, missing };
 }
 
