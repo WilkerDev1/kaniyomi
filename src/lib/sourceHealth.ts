@@ -11,6 +11,7 @@
  * The core enforces cooldowns. Nothing here sends requests or blocks the ones the user asks for.
  */
 import type { CooldownReason, ExtensionHealth, ExtensionMeta, HostCooldown, HostHealthEvent } from '@shared/types';
+import { connection } from './connection';
 import { log } from './diagnostics';
 
 const MINUTE = 60_000;
@@ -115,7 +116,7 @@ const HTTP_RE = /\b(?:HTTP(?:\/\d(?:\.\d)?)?(?:\s+(?:error|status))?|status(?:\s
 const CHALLENGE_RE = /cloudflare|captcha|just a moment|browser verification|verificación del navegador|ddos-guard|\bchallenge\b/i;
 const RATE_RE = /too many requests|rate.?limit|demasiadas peticiones/i;
 const NETWORK_RE =
-  /no se pudo (?:conectar|encontrar el sitio)|falló la conexión|request to \S+ failed|proxy error|unable to connect|typo in the url|network request failed|operation was aborted|tardó demasiado|no responde|did not respond|timed? ?out|unable to resolve|failed to (?:connect|fetch|lookup)|fetch failed|load failed|networkerror|network (?:error|is unreachable)|error sending request|dns error|connection (?:refused|reset|closed|aborted)|sin conexión|\b(?:ECONN\w+|ENOTFOUND|ENETUNREACH|EHOSTUNREACH|EAI_AGAIN|ETIMEDOUT|ERR_INTERNET_DISCONNECTED)\b/i;
+  /no se pudo (?:conectar|encontrar el sitio)|falló la conexión|request to \S+ failed|proxy error|unable to connect|typo in the url|network request failed|operation was aborted|tardó demasiado|no respond(?:e|ió)|did not respond|timed? ?out|unable to resolve|failed to (?:connect|fetch|lookup)|fetch failed|load failed|networkerror|network (?:error|is unreachable)|error sending request|dns error|connection (?:refused|reset|closed|aborted)|sin conexión|\b(?:ECONN\w+|ENOTFOUND|ENETUNREACH|EHOSTUNREACH|EAI_AGAIN|ETIMEDOUT|ERR_INTERNET_DISCONNECTED)\b/i;
 
 /** The local `/fetch` proxy uses these when the site never answered. */
 const BRIDGE_DOWN_RE = /fetch bridge returned HTTP 50[24]\b/i;
@@ -135,7 +136,23 @@ export function classifyError(err: unknown): ClassifiedError {
   return { kind: NETWORK_RE.test(text) ? 'network' : 'other' };
 }
 
-export const isDeviceOffline = (): boolean => typeof navigator !== 'undefined' && navigator.onLine === false;
+/** Also when Android cut the network because the app is in the background (`connection.ts`). */
+export const isDeviceOffline = (): boolean => connection.isCut() || (typeof navigator !== 'undefined' && navigator.onLine === false);
+
+/** Whether `err` is Android's cut and not the source. The first one that fails is how it is known. */
+export const isBackgroundCut = (err: unknown): boolean => classifyError(err).kind === 'network' && connection.unanswered();
+
+/** Runs `job` once there is a network, and again if Android cuts it half way. Only for what can be repeated. */
+export async function throughCuts<T>(job: () => Promise<T>, stopped: () => boolean = () => false): Promise<T> {
+  for (;;) {
+    await connection.whenBack();
+    try {
+      return await job();
+    } catch (err) {
+      if (stopped() || !isBackgroundCut(err)) throw err;
+    }
+  }
+}
 
 /* ───────────────────────── text ───────────────────────── */
 
@@ -215,9 +232,11 @@ export interface ProbePlan {
 interface EngineOptions {
   now?: () => number;
   isOffline?: () => boolean;
+  /** Told of every request nobody answered; true when that was not the site's fault. */
+  unanswered?: () => boolean;
 }
 
-export function createSourceHealth({ now = Date.now, isOffline = isDeviceOffline }: EngineOptions = {}) {
+export function createSourceHealth({ now = Date.now, isOffline = isDeviceOffline, unanswered = connection.unanswered }: EngineOptions = {}) {
   const sources = new Map<string, { name: string; host: string }>();
   const observations = new Map<string, ExtensionHealth>();
   const cooldowns = new Map<string, ActiveCooldown>();
@@ -401,6 +420,7 @@ export function createSourceHealth({ now = Date.now, isOffline = isDeviceOffline
       const { sourceId: id, startedAt, thirdParty } = token;
       const host = hostOfSource(id);
       const message = stripCooldownPrefix(err);
+      if (found.kind === 'network' && unanswered()) return found;
       if (found.kind !== 'network' && found.kind !== 'other' && found.kind !== 'cooldown') netFailures = [];
 
       if (found.cooldown) {
@@ -438,6 +458,7 @@ export function createSourceHealth({ now = Date.now, isOffline = isDeviceOffline
       const ids = [...sources].filter(([, s]) => s.host === host).map(([id]) => id);
       const message = event.message && stripCooldownPrefix(event.message);
       if (status === 'offline') {
+        if (unanswered()) return;
         networkFailure(host, ids, message);
         return;
       }

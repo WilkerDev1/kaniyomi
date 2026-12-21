@@ -12,11 +12,13 @@ import { M3Button, M3Dialog } from '@/components/m3';
 import { OutlinedField } from '@/components/social/SocialBits';
 import { api, errorMessage, hasDesktopBridge, onProgressSaved, rawApi, syncAccount } from '@/lib/api';
 import { cn } from '@/lib/cn';
+import { connection } from '@/lib/connection';
 import { log } from '@/lib/diagnostics';
 import { formatCount, formatRelative, hostOf } from '@/lib/format';
 import { loadBackupSourceNames } from '@/lib/migration';
 import { followMigrations, type FollowInput } from '@/lib/migrationFollow';
 import { logReconciled, startRunLog, statusOf, type RunLog } from '@/lib/runLog';
+import { isBackgroundCut, throughCuts } from '@/lib/sourceHealth';
 import { onStorageFailure, writeStored } from '@/lib/storage';
 import { OLD_SERVER_LIMITS, UPLOAD_LIMITS, uploadPlan } from '@/lib/syncUpload';
 import {
@@ -369,7 +371,7 @@ async function syncRound(trigger: Trigger): Promise<Received & { pending: number
       diary?.run.end('failed', { step: 'download' });
     } else if (diary) diary.abort('download', err);
     else {
-      const level = !isOfflineError(err) ? 'error' : state.syncError === null ? 'warn' : 'info';
+      const level = isBackgroundCut(err) ? 'info' : !isOfflineError(err) ? 'error' : state.syncError === null ? 'warn' : 'info';
       log[level]('sync', 'sync.failed', 'La sincronización automática no pudo leer el servidor', { step: 'download', 'http.status_code': statusOf(err) }, err);
     }
     throw err;
@@ -589,7 +591,7 @@ export async function runFullSync(): Promise<{ ok: boolean; text: string }> {
   update({ syncing: true, outcome: null });
   let outcome: { ok: boolean; text: string } = { ok: true, text: 'Todo al día' };
   try {
-    const got = await enqueue(() => syncAll('manual'));
+    const got = await throughCuts(() => enqueue(() => syncAll('manual')));
     const parts = [
       got.library ? count(got.library, 'obra recibida', 'obras recibidas') : '',
       got.moved ? count(got.moved, 'cambio de categoría', 'cambios de categoría') : '',
@@ -653,8 +655,8 @@ function postpone(outdated: boolean): void {
 }
 
 async function autoSync(): Promise<void> {
-  // A clock set back must not leave it waiting for hours.
-  if (!autoActive() || (Date.now() < retryAt && retryAt - Date.now() <= OUTDATED_RETRY_MS)) return;
+  // The `online` event brings it back after a cut. A clock set back must not leave it waiting for hours.
+  if (!autoActive() || connection.isCut() || (Date.now() < retryAt && retryAt - Date.now() <= OUTDATED_RETRY_MS)) return;
   try {
     const got = await enqueue(async () => (autoActive() && (await somethingToSync()) ? syncAll('auto') : null));
     if (!got) return;
@@ -662,6 +664,7 @@ async function autoSync(): Promise<void> {
     update({ lastSyncAt: Date.now(), syncError: null, outdated: false });
     if (got.library || got.moved || got.progress || got.removed) appliedListeners.forEach((l) => l());
   } catch (e) {
+    if (isBackgroundCut(e)) return; // nothing failed: it waits for the app to be in view
     postpone(isOutdated(e));
     update({ syncError: errorMessage(e), outdated: isOutdated(e) }); // everything stays pending for the next attempt
     if (e instanceof SocialApiError && e.unauthorized) void fetchMe().catch(() => undefined);

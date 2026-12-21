@@ -6,7 +6,7 @@
  * when every source answered; otherwise it can be tried again, and is never hidden.
  */
 import type { MediaItem } from '@shared/types';
-import { classifyError, isDeviceOffline, sourceHealth, type ErrorKind, type SourceHealth } from './sourceHealth';
+import { classifyError, isBackgroundCut, isDeviceOffline, sourceHealth, type ErrorKind, type SourceHealth } from './sourceHealth';
 import { CONFIDENT_MATCH } from './migrationMatch';
 import { pickMatch } from './migrationSearch';
 import { reviewReason, type MatchResult, type MigrationMode, type MigrationSubject } from './migration';
@@ -20,7 +20,7 @@ export interface SourceFailure {
   kind: 'paused' | 'offline' | 'network' | 'error';
 }
 
-export function failureOf(source: { id: string; name: string }, err: unknown, health: Pick<SourceHealth, 'cooldownForSource'> = sourceHealth, offline = isDeviceOffline()): SourceFailure {
+export function failureOf(source: { id: string; name: string }, err: unknown, health: Pick<SourceHealth, 'cooldownForSource'> = sourceHealth, offline = isBackgroundCut(err) || isDeviceOffline()): SourceFailure {
   const { kind } = classifyError(err);
   const paused = kind === 'cooldown' || Boolean(health.cooldownForSource(source.id));
   // Offline, an error in words nobody knows is also the connection; one with an answer of the site is not.

@@ -50,9 +50,10 @@ import type { M3Icon } from '@/components/m3';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { useAsync } from '@/lib/hooks';
 import { cn } from '@/lib/cn';
+import { connection } from '@/lib/connection';
 import { formatNumber, formatRelative, formatTime, itemShort, normalizeTs, sortItemsAsc } from '@/lib/format';
 import { FREQUENCY_MS, formatPreferredDate, getPreferences, usePreference } from '@/lib/preferences';
-import { classifyError, hostGate, isDeviceOffline, sourceHealth, stripCooldownPrefix } from '@/lib/sourceHealth';
+import { classifyError, hostGate, isDeviceOffline, sourceHealth, stripCooldownPrefix, throughCuts } from '@/lib/sourceHealth';
 import { writeRaw } from '@/lib/storage';
 import { startUpdateLog, type UpdateLog } from '@/lib/updateLog';
 import { Cover } from '@/components/Cover';
@@ -529,16 +530,19 @@ async function checkTitles(targets: LibraryEntry[], now: number, diary: UpdateLo
     let silentInARow = 0;
     for (const [i, entry] of entries.entries()) {
       const left = entries.length - i;
+      await connection.whenBack(); // in the background: it goes on when the app is in view again
       if (run.offline || isDeviceOffline()) {
         run.offline = true;
         diary.failed(entries.slice(i), 'Sin conexión: el dispositivo se quedó sin red');
         return;
       }
       try {
-        const items = await hostGate.run(host, () => api().getChaptersOrEpisodes(entry.sourceId, entry.url), {
-          timeoutMs: SOURCE_TIMEOUT,
-          guard: () => sourceHealth.assertNotPaused(entry.sourceId),
-        });
+        const items = await throughCuts(() =>
+          hostGate.run(host, () => api().getChaptersOrEpisodes(entry.sourceId, entry.url), {
+            timeoutMs: SOURCE_TIMEOUT,
+            guard: () => sourceHealth.assertNotPaused(entry.sourceId),
+          }),
+        );
         run.checked += 1;
         run.reached += 1;
         silentInARow = 0;

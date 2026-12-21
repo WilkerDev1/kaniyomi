@@ -12,7 +12,7 @@ import { createMockApi } from './mockApi';
 import { getPreferences } from './preferences';
 import { bumpImageCacheGeneration, isOfflineFileUrl } from './proxy';
 import { getSession } from './socialClient';
-import { sourceHealth, stripCooldownPrefix } from './sourceHealth';
+import { isBackgroundCut, sourceHealth, stripCooldownPrefix } from './sourceHealth';
 import { writeStored } from './storage';
 import { parseSourceId, queuePendingOps, recordTombstone, setSyncAccountSource } from './syncResolver';
 
@@ -268,8 +268,9 @@ async function observed<T>(method: string, sourceId: string, itemUrl: unknown, c
     return result;
   } catch (err) {
     const found = sourceHealth.failed(token, err);
+    const cut = isBackgroundCut(err);
     const url = typeof itemUrl === 'string' && itemUrl ? itemUrl : undefined;
-    log[found.kind === 'cooldown' ? 'warn' : 'error'](
+    log[found.kind === 'cooldown' || cut ? 'warn' : 'error'](
       'source',
       `source.${step}_failed`,
       errorMessage(err),
@@ -279,7 +280,7 @@ async function observed<T>(method: string, sourceId: string, itemUrl: unknown, c
         'item.url': step === 'search' ? undefined : url,
         ...(url && hostOf(url) && { 'url.host': hostOf(url) }),
         step,
-        reason: found.kind,
+        reason: cut ? 'background' : found.kind,
         duration_ms: Date.now() - startedAt,
       },
       err,

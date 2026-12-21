@@ -80,7 +80,7 @@ import {
 } from '@/lib/migrationBatch';
 import { userLangs } from '@/lib/migrationSearch';
 import { startRunLog, type RunLog } from '@/lib/runLog';
-import { formatPause, isDeviceOffline, sourceHealth } from '@/lib/sourceHealth';
+import { formatPause, isDeviceOffline, sourceHealth, throughCuts } from '@/lib/sourceHealth';
 import { Cover } from '@/components/Cover';
 import { M3KaomojiEmpty, M3Snackbar, m3Ripple } from '@/components/m3';
 import { Skeleton, Spinner } from '@/components/ui';
@@ -974,7 +974,7 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
     const controller = new AbortController();
     controllers.current.set(`apply:${id}`, controller);
     try {
-      const plan = await planRow(row, match, controller.signal);
+      const plan = await throughCuts(() => planRow(row, match, controller.signal), () => controller.signal.aborted);
       // Leaving the screen while it was reading: nothing has been written, so stop here.
       if (controller.signal.aborted || !mounted.current) return;
       if (!plan) {
@@ -1022,7 +1022,7 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
       const id = row.subject.mediaId;
       setRun((r) => ({ mode, index: i, total: todo.length, title: row.subject.title, stopping: r?.stopping ?? false }));
       try {
-        const plan = await planRow(row, row.match!);
+        const plan = await throughCuts(() => planRow(row, row.match!), () => stopRun.current);
         // «Detener» while it was reading: nothing of this title has been written yet.
         if (stopRun.current || !mounted.current) break;
         if (!plan) {
