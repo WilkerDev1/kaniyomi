@@ -5,10 +5,11 @@
  * languages in use (Explorar → Filtrar idiomas) — not every language of every multi-language
  * source — or only the pinned ones, and puts the best match on top.
  */
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Check, CircleAlert, Eye, Hourglass, Languages, Pin, RefreshCw, Search, SearchX, Settings2, Sparkles, TriangleAlert, type LucideIcon } from 'lucide-react';
-import type { ExtensionMeta, MediaItem } from '@shared/types';
+import type { ExtensionMeta, MediaItem, ProgressEntry } from '@shared/types';
 import { useApp } from '@/context/AppContext';
+import { api } from '@/lib/api';
 import { cn } from '@/lib/cn';
 import { useBackHandler, BACK_PRIORITY } from '@/lib/backHandler';
 import { usePreference } from '@/lib/preferences';
@@ -16,16 +17,20 @@ import {
   CONFIDENT_MATCH,
   MIN_MATCH,
   SAME_TITLE,
-  defaultSourceTier,
-  lastReadNumber,
+  gated,
+  latestNumber,
   migrationPrefsStore,
   migrationPreviewStore,
   previewFromMigration,
   titleSimilarity,
   useMigrationStore,
+  withDeadline,
   type MigrationOutcome,
   type MigrationSubject,
 } from '@/lib/migration';
+import { mapChapters, type Coverage } from '@/lib/migrationMatch';
+import { compareSources, hasGoodCoverage, pickMatch, placeRows, userLangs, type Rankable, type RowState } from '@/lib/migrationSearch';
+import { isDeviceOffline } from '@/lib/sourceHealth';
 import { Cover } from '@/components/Cover';
 import { M3KaomojiEmpty, m3Ripple } from '@/components/m3';
 import { Skeleton } from '@/components/ui';
@@ -46,34 +51,162 @@ import {
 import { useMultiSearch } from '../MigrateView';
 import { MigrateDialog } from './MigrateDialog';
 import { MigrationSettingsPanel } from './SettingsPanel';
-import { CoverRowSkeleton, LinearProgress, Notice, SubjectHeader, useAppear, useFlip, useSourceLabel } from './common';
+import { CoverRowSkeleton, LinearProgress, Notice, SubjectHeader, useAppear, useLayerFocus, usePressGuard, useSourceLabel } from './common';
 
 interface Scored {
   item: MediaItem;
   score: number;
 }
 
-interface Best {
+/** What one source has like the title, best first. */
+interface SourceHits {
   source: ExtensionMeta;
-  item: MediaItem;
-  score: number;
+  /** Position of the source in the priority order. */
+  rank: number;
+  hits: Scored[];
 }
 
-/** 3 «Mismo título», 2 confident, 1 a candidate: the card only moves to a strictly higher one. */
-const tierOf = (score: number) => (score >= SAME_TITLE ? 3 : score >= CONFIDENT_MATCH ? 2 : score >= MIN_MATCH ? 1 : 0);
+interface Best extends Scored {
+  source: ExtensionMeta;
+  /** How much of what was read this source has, once compared. */
+  coverage?: Coverage;
+}
+
+/** With a «Mismo título» in hand, how long «Mejor coincidencia» waits for the sources still answering. */
+const BEST_GRACE_MS = 4000;
+/** Sources compared by their chapters: a few at a time, and none once one has what was read. */
+const COMPARED = 9;
+const COMPARED_AT_ONCE = 3;
+/** Results of one source to compare, as in mass migration. */
+const COMPARED_PER_SOURCE = 3;
+const COMPARE_TIMEOUT_MS = 8000;
+
+type Compared = Best & Rankable;
+
+/** Coverage of each result read in this search, by `source::item`, so none is asked twice; null: no answer, or no chapters. */
+type CoverageCache = Map<string, Coverage | null>;
+
+/** Reads the results of one source, best title first, until one has what was read. */
+async function compareSource({ source, rank, hits }: SourceHits, progress: readonly ProgressEntry[], cache: CoverageCache, signal: AbortSignal): Promise<Compared[]> {
+  const read: Compared[] = [];
+  for (const hit of hits.slice(0, COMPARED_PER_SOURCE)) {
+    const key = `${source.id}::${hit.item.url}`;
+    if (!cache.has(key)) {
+      const chapters = await withDeadline(gated(source.id, () => api().getChaptersOrEpisodes(source.id, hit.item.url), signal), COMPARE_TIMEOUT_MS, signal).catch(() => []);
+      if (signal.aborted) return read;
+      cache.set(key, chapters.length ? mapChapters(progress, chapters).coverage : null);
+    }
+    const coverage = cache.get(key);
+    if (!coverage) continue;
+    read.push({ ...hit, source, rank, coverage });
+    if (hasGoodCoverage({ coverage })) break;
+  }
+  return read;
+}
 
 /**
- * Keeps «Mejor coincidencia» where it is once shown: results arriving later replace it only with a
- * strictly better tier, never with a tie, so a quick tap never lands on a source it just switched to.
- * It starts over with a new search.
+ * The result to suggest, chosen like mass migration does (`findMatch`): among the confident titles, or
+ * the most alike one when there is none, `pickMatch`. `settled`: it has what was read, so
+ * the sources still answering cannot change it.
  */
-function useStableBest(candidate: Best | null, present: (b: Best) => boolean, searchKey: string): Best | null {
-  const [state, setState] = useState<{ key: string; best: Best | null }>({ key: searchKey, best: null });
-  let shown = state.key === searchKey ? state.best : null;
-  if (shown && !present(shown)) shown = null;
-  if (candidate && (!shown || tierOf(candidate.score) > tierOf(shown.score))) shown = candidate;
-  if (state.key !== searchKey || state.best !== shown) setState({ key: searchKey, best: shown });
-  return shown;
+async function compareBest(candidates: readonly SourceHits[], progress: readonly ProgressEntry[], cache: CoverageCache, signal: AbortSignal): Promise<{ best: Best | null; settled: boolean }> {
+  const top = Math.max(0, ...candidates.map((c) => c.hits[0].score));
+  const bar = top >= CONFIDENT_MATCH ? CONFIDENT_MATCH : top;
+  const alike = candidates.map((c) => ({ ...c, hits: c.hits.filter((h) => h.score >= bar) })).filter((c) => c.hits.length > 0);
+  const first: Best | null = alike.length ? { ...alike[0].hits[0], source: alike[0].source } : null;
+  // Nothing to compare, or nothing to lose.
+  if ((alike.length === 1 && alike[0].hits.length === 1) || !progress.length) return { best: first, settled: true };
+  const compared: Compared[] = [];
+  for (let i = 0; i < Math.min(alike.length, COMPARED) && !signal.aborted; i += COMPARED_AT_ONCE) {
+    const wave = await Promise.all(alike.slice(i, i + COMPARED_AT_ONCE).map((c) => compareSource(c, progress, cache, signal)));
+    compared.push(...wave.flat());
+    if (compared.some(hasGoodCoverage)) break;
+  }
+  const best = pickMatch(compared);
+  return { best: best ?? first, settled: best !== null && hasGoodCoverage(best) };
+}
+
+interface BestState {
+  key: string;
+  best: Best | null;
+  busy: boolean;
+  /** Compared before the search ended. */
+  early: boolean;
+  /** Sources it was compared among. */
+  of: number;
+}
+
+const NOT_COMPARED = { best: null, busy: false, early: false, of: 0 };
+
+/** 2 a confident title, 1 a doubtful one, 0 none. */
+const tier = (score: number | undefined): number => (score === undefined ? 0 : score >= CONFIDENT_MATCH ? 2 : 1);
+
+/**
+ * «Mejor coincidencia»: decided once per search and shown only then, so it never switches source under
+ * the finger. After «Reintentar» it is only replaced if it was doubtful or lacked part of what was read.
+ * `candidates` come in priority order; `progress` is null while it loads.
+ */
+function useBestMatch(candidates: readonly SourceHits[], progress: readonly ProgressEntry[] | null, searching: boolean, searchKey: string): { best: Best | null; comparing: boolean } {
+  const [state, setState] = useState<BestState>({ key: searchKey, ...NOT_COMPARED });
+  const { best, busy, early, of } = state.key === searchKey ? state : NOT_COMPARED;
+  const [waited, setWaited] = useState<string | null>(null);
+  const run = useRef<{ controller: AbortController; cache: CoverageCache } | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    run.current = { controller, cache: new Map() };
+    return () => controller.abort();
+  }, [searchKey]);
+
+  const top = candidates.reduce((max, c) => Math.max(max, c.hits[0].score), 0);
+  const same = top >= SAME_TITLE;
+  useEffect(() => {
+    if (!same || !searching) return;
+    const timer = window.setTimeout(() => setWaited(searchKey), BEST_GRACE_MS);
+    return () => window.clearTimeout(timer);
+  }, [same, searching, searchKey]);
+
+  const incomplete = Boolean(best?.coverage && !hasGoodCoverage({ coverage: best.coverage }));
+  const better = candidates.length > 0 && (tier(top) > tier(best?.score) || (incomplete && candidates.length > of));
+  const due = progress !== null && !busy && better && (!searching || (same && waited === searchKey && !early));
+  useEffect(() => {
+    if (!due || !progress || !run.current) return;
+    const { controller, cache } = run.current;
+    setState({ key: searchKey, best, busy: true, early, of });
+    void compareBest(candidates, progress, cache, controller.signal).then((next) => {
+      if (controller.signal.aborted) return;
+      // While sources still answer, only one that has what was read is final.
+      const final = next.settled || !searching;
+      setState({ key: searchKey, best: final ? next.best : best, busy: false, early: true, of: final ? candidates.length : of });
+    });
+    // The candidates are the ones there are when it starts.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [due, searchKey]);
+
+  return { best, comparing: busy || due };
+}
+
+/** Ids of the rows to show, in order (see `placeRows`). It starts over with a new search. */
+function useStableRows(states: readonly Omit<RowState, 'at'>[], searchKey: string): string[] {
+  const [placed, setPlaced] = useState<{ key: string; ids: string[] }>({ key: searchKey, ids: [] });
+  const answered = useRef<{ key: string; at: Map<string, number> }>({ key: searchKey, at: new Map() });
+  const [, tick] = useState(0);
+  const ids = placed.key === searchKey ? placed.ids : [];
+  useLayoutEffect(() => {
+    if (answered.current.key !== searchKey) answered.current = { key: searchKey, at: new Map() };
+    const { at } = answered.current;
+    const now = performance.now();
+    for (const s of states) {
+      if (s.state === 'loading') at.delete(s.id);
+      else if (!at.has(s.id)) at.set(s.id, now);
+    }
+    const next = placeRows(ids, states.map((s) => ({ ...s, at: at.get(s.id) ?? now })), now);
+    if (placed.key !== searchKey || next.shown.join('\n') !== ids.join('\n')) setPlaced({ key: searchKey, ids: next.shown });
+    if (next.wait === null) return;
+    const timer = window.setTimeout(() => tick((n) => n + 1), next.wait);
+    return () => window.clearTimeout(timer);
+  });
+  return ids;
 }
 
 export function MigrationSearchScreen({
@@ -97,7 +230,7 @@ export function MigrationSearchScreen({
   /** After «Migrar» / «Copiar» worked. */
   onMigrated?: (outcome: MigrationOutcome) => void;
 }) {
-  const { extensions, extensionHealth, retryPausedSource } = useApp();
+  const { extensions, extensionHealth, retryPausedSource, settings } = useApp();
   const hideNsfw = usePreference('hideNsfwSources');
   const pinned = useStore(pinnedStore);
   const enabledLangs = useStore(enabledLangsStore);
@@ -112,15 +245,20 @@ export function MigrationSearchScreen({
   const [pending, setPending] = useState<{ item: MediaItem; source: ExtensionMeta } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [langsOpen, setLangsOpen] = useState(false);
-  /** Last chapter / episode read; null while it loads, -1 for none. */
-  const [lastRead, setLastRead] = useState<number | null>(null);
+  /** Saved progress of the title; null while it loads. */
+  const [progress, setProgress] = useState<ProgressEntry[] | null>(null);
   useEffect(() => {
     let live = true;
-    void lastReadNumber(subject.mediaId).then((n) => live && setLastRead(n));
+    void api()
+      .getProgressForMedia(subject.mediaId)
+      .catch(() => [])
+      .then((p) => live && setProgress(p));
     return () => {
       live = false;
     };
   }, [subject.mediaId]);
+  /** Last chapter / episode read; -1 for none. */
+  const lastRead = useMemo(() => latestNumber((progress ?? []).filter((p) => p.completed).map((p) => ({ number: p.itemNumber, name: p.itemName }))), [progress]);
 
   useBackHandler(!preview && !pending && !settingsOpen, BACK_PRIORITY.DETAIL + 7, () => {
     onClose();
@@ -141,72 +279,55 @@ export function MigrationSearchScreen({
   );
   const pinnedHere = !sourcesOverride && eligible.some((e) => pinned.includes(e.id));
   const scope = prefs.scope === 'pinned' && pinnedHere ? 'pinned' : 'all';
-  const sources = useMemo(
-    () => (sourcesOverride ? [...sourcesOverride] : scope === 'pinned' ? eligible.filter((e) => pinned.includes(e.id) || e.id === subject.sourceId) : eligible),
-    [sourcesOverride, eligible, scope, pinned, subject.sourceId],
-  );
-  /** Priority of each source when the list was given in order. */
-  const priority = useMemo(() => (sourcesOverride ? new Map(sourcesOverride.map((s, i) => [s.id, i])) : null), [sourcesOverride]);
+  /** In priority order: the one given, or the default one. */
+  const sources = useMemo(() => {
+    if (sourcesOverride) return [...sourcesOverride];
+    const langs = userLangs(settings?.preferredLangs, enabledLangs);
+    return eligible.filter((e) => scope === 'all' || pinned.includes(e.id) || e.id === subject.sourceId).sort((a, b) => compareSources(a, b, { pinned, langs }));
+  }, [sourcesOverride, eligible, scope, pinned, enabledLangs, settings?.preferredLangs, subject.sourceId]);
   const { results, retry } = useMultiSearch(sources, submitted);
+  const searchKey = `${submitted}\n${sources.map((x) => x.id).join(',')}`;
 
-  /** The subject's own language, else the first one in use: ties go to it. */
-  const ownLang = useMemo(() => {
-    const own = extensions.find((e) => e.id === subject.sourceId)?.lang;
-    return own ? langKey(own) : enabledLangs[0];
-  }, [extensions, subject.sourceId, enabledLangs]);
-  const rankOf = (source: ExtensionMeta) =>
-    priority ? (priority.get(source.id) ?? Infinity) : Number(!pinned.includes(source.id)) * 10 + defaultSourceTier(source);
-
-  const rows = useMemo(() => {
-    const scored = sources.map((source) => {
-      const result = results[source.id];
-      const items: Scored[] = (result?.items ?? [])
-        .filter((item) => item.id !== subject.mediaId)
-        .map((item) => ({ item, score: titleSimilarity(subject.title, item.title) }))
-        .sort((a, b) => b.score - a.score)
-        .slice(0, 12);
-      const status = items.length ? 0 : !result || result.status === 'loading' ? 1 : result.status === 'done' ? 3 : 2;
-      return { source, result, items, best: items[0]?.score ?? -1, status };
-    });
-    const sameLang = (s: ExtensionMeta) => Number(langKey(s.lang) === ownLang);
-    return scored.sort(
-      (a, b) =>
-        a.status - b.status ||
-        tierOf(b.best) - tierOf(a.best) ||
-        sameLang(b.source) - sameLang(a.source) ||
-        b.best - a.best ||
-        rankOf(a.source) - rankOf(b.source) ||
-        a.source.name.localeCompare(b.source.name, 'es'),
-    );
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sources, results, subject.mediaId, subject.title, pinned, ownLang, priority]);
-
-  /** Best first result of any source: tier, then the subject's language, then score, then priority. */
-  const candidate = useMemo<Best | null>(() => {
-    const first = rows.find((r) => r.items[0] && r.items[0].score >= MIN_MATCH);
-    return first ? { source: first.source, ...first.items[0] } : null;
-  }, [rows]);
-  const best = useStableBest(
-    candidate,
-    (b) => rows.some((r) => r.source.id === b.source.id && r.items.some((x) => x.item.id === b.item.id)),
-    `${submitted}\n${sources.map((x) => x.id).join(',')}`,
+  const rows = useMemo(
+    () =>
+      sources.map((source) => {
+        const result = results[source.id];
+        const items: Scored[] = (result?.items ?? [])
+          .filter((item) => item.id !== subject.mediaId)
+          .map((item) => ({ item, score: titleSimilarity(subject.title, item.title) }))
+          .sort((a, b) => b.score - a.score)
+          .slice(0, 12);
+        const state: RowState['state'] = items.length ? (items[0].score >= MIN_MATCH ? 'hit' : 'weak') : !result || result.status === 'loading' ? 'loading' : 'none';
+        return { id: source.id, source, result, items, state };
+      }),
+    [sources, results, subject.mediaId, subject.title],
   );
 
   const answered = sources.filter((s) => results[s.id] && results[s.id].status !== 'loading').length;
   /** Nothing to search yet (a title of only spaces, or the field cleared): no source is asked. */
   const empty = !submitted;
   const searching = !empty && answered < sources.length;
-  const hits = rows.filter((r) => r.items.length > 0);
-  const loadingRows = rows.filter((r) => r.status === 1);
-  const emptyRows = rows.filter((r) => r.status === 3);
+  const shownIds = useStableRows(rows, searchKey);
+  const shown = shownIds.flatMap((id) => rows.find((r) => r.id === id) ?? []);
+  const candidates = useMemo<SourceHits[]>(
+    () => rows.flatMap((r, rank) => (r.state === 'hit' ? [{ source: r.source, rank, hits: r.items.filter((x) => x.score >= MIN_MATCH) }] : [])),
+    [rows],
+  );
+  const { best, comparing } = useBestMatch(candidates, progress, searching, searchKey);
+  /** Answered or not, still without a place: their covers go where the placeholders are. */
+  const waiting = rows.filter((r) => r.state === 'loading' || (r.state !== 'none' && !shownIds.includes(r.id))).length;
+  const emptyRows = rows.filter((r) => r.state === 'none' && r.result?.status === 'done');
   const failedRows = rows.filter((r) => r.result?.status === 'error');
   const pausedRows = rows.filter((r) => r.result?.status === 'paused');
-  const withHits = hits.length;
+  const withHits = rows.filter((r) => r.items.length > 0).length;
+  /** Nobody said yes or no: it is not that the title is not there. */
+  const unanswered = !searching && withHits === 0 && emptyRows.length === 0;
+  const offline = failedRows.length > 0 && isDeviceOffline();
   const setPrefs = (patch: Partial<typeof prefs>) => migrationPrefsStore.set({ ...migrationPrefsStore.get(), ...patch });
 
   const rootRef = useRef<HTMLDivElement>(null);
-  const listRef = useRef<HTMLDivElement>(null);
-  useFlip(listRef);
+  useLayerFocus(rootRef);
+  const guard = usePressGuard();
 
   const choose = (item: MediaItem, source: ExtensionMeta) => (onPick ? onPick(item, source) : setPending({ item, source }));
   const show = (item: MediaItem) => previewFromMigration({ sourceId: item.sourceId, url: item.url, seed: item });
@@ -215,14 +336,32 @@ export function MigrationSearchScreen({
     input?.focus();
     input?.select();
   };
+  const retryFailed = () => failedRows.forEach((r) => void retry(r.id));
   const retryPaused = async () => {
     for (const { source } of pausedRows) await retryPausedSource(source.id, () => retry(source.id, true));
   };
+  // Back online: what failed for lack of connection is asked again by itself.
+  const reconnect = useRef<() => void>(() => undefined);
+  useEffect(() => {
+    reconnect.current = () => failedRows.forEach((r) => r.result?.kind === 'network' && void retry(r.id));
+  });
+  useEffect(() => {
+    const onOnline = () => reconnect.current();
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, []);
   const names = (list: typeof rows) => list.map((r) => r.source.name).join(', ');
 
   const noun = subject.type === 'anime' ? 'anime' : 'manga';
+  const noAnswer = offline
+    ? 'Sin conexión a internet.'
+    : failedRows.length === 0
+      ? 'Las fuentes están en pausa.'
+      : failedRows.every((r) => r.result?.kind === 'network')
+        ? 'Las fuentes no respondieron. Puede que no haya conexión.'
+        : 'Las fuentes no respondieron.';
   const progressLine =
-    lastRead === null ? (
+    progress === null ? (
       <Skeleton className="mt-0.5 h-3.5 w-28" />
     ) : (
       // Nothing finished yet: the line stays empty (an unfinished chapter is still progress).
@@ -230,130 +369,138 @@ export function MigrationSearchScreen({
     );
 
   return (
-    <div ref={rootRef} data-no-tab-swipe className="absolute inset-0 z-[7] flex flex-col bg-(--md-surface)">
-      <div className="flex shrink-0 items-center pr-1.5">
-        <div className="min-w-0 flex-1">
-          <M3SearchBar value={query} onChange={setQuery} onSubmit={setSubmitted} onBack={onClose} autoFocus={empty} placeholder="Buscar en tus fuentes…" />
+    <div ref={rootRef} {...guard} data-no-tab-swipe className="absolute inset-0 z-[7] flex flex-col bg-(--md-surface)">
+      {/* `inert` and not only `aria-modal` on the settings: Android ignores it and reads what is under them. */}
+      <div className="contents" inert={settingsOpen}>
+        <div className="flex shrink-0 items-center pr-1.5">
+          <div className="min-w-0 flex-1">
+            <M3SearchBar value={query} onChange={setQuery} onSubmit={setSubmitted} onBack={onClose} autoFocus={empty} placeholder="Buscar en tus fuentes…" />
+          </div>
+          <M3IconButton icon={Settings2} label="Ajustes de migración" onClick={() => setSettingsOpen(true)} />
         </div>
-        <M3IconButton icon={Settings2} label="Ajustes de migración" onClick={() => setSettingsOpen(true)} />
-      </div>
-      {/* Space kept even when idle, so the list does not move when a search starts or ends. */}
-      <LinearProgress
-        value={sources.length ? answered / sources.length : 0}
-        label="Progreso de la búsqueda"
-        flat
-        className={cn('shrink-0 transition-opacity duration-300', !searching && 'opacity-0')}
-      />
-      {sources.length > 0 && !empty && (
-        <div className="mx-auto flex w-full max-w-[920px] shrink-0 items-center gap-2 px-4 py-3">
-          {pinnedHere && (
-            <M3Chip selected={scope === 'pinned'} onClick={() => setPrefs({ scope: 'pinned' })}>
-              <Pin size={14} aria-hidden /> Fijadas
-            </M3Chip>
-          )}
-          {pinnedHere && (
-            <M3Chip selected={scope === 'all'} onClick={() => setPrefs({ scope: 'all' })}>
-              Todas
-            </M3Chip>
-          )}
-          <span aria-hidden className="ml-auto truncate text-[13px] text-(--md-on-surface-variant) tabular-nums">
-            {searching ? `Buscando… ${answered}/${sources.length}` : `${withHits} de ${sources.length} con resultados`}
-          </span>
-        </div>
-      )}
-      {/* Said once when it starts and once when it ends, not on every source. */}
-      <p role="status" aria-live="polite" className="sr-only">
-        {sources.length === 0 || empty
-          ? ''
-          : searching
-            ? `Buscando «${submitted}» en ${sources.length} fuentes`
-            : `Búsqueda terminada: ${withHits} de ${sources.length} fuentes con resultados.${best ? ` Mejor coincidencia: ${best.item.title}, en ${best.source.name}.` : ''}`}
-      </p>
+        {/* Space kept even when idle, so the list does not move when a search starts or ends. */}
+        <LinearProgress
+          value={sources.length ? answered / sources.length : 0}
+          label="Progreso de la búsqueda"
+          flat
+          className={cn('shrink-0 transition-opacity duration-300', !searching && 'opacity-0')}
+        />
+        {sources.length > 0 && !empty && (
+          <div className="mx-auto flex w-full max-w-[920px] shrink-0 items-center gap-2 px-4 py-3">
+            {pinnedHere && (
+              <M3Chip selected={scope === 'pinned'} onClick={() => setPrefs({ scope: 'pinned' })}>
+                <Pin size={14} aria-hidden /> Fijadas
+              </M3Chip>
+            )}
+            {pinnedHere && (
+              <M3Chip selected={scope === 'all'} onClick={() => setPrefs({ scope: 'all' })}>
+                Todas
+              </M3Chip>
+            )}
+            <span aria-hidden className="ml-auto truncate text-[13px] text-(--md-on-surface-variant) tabular-nums">
+              {searching ? `Buscando… ${answered}/${sources.length}` : unanswered ? '' : `${withHits} de ${sources.length} con resultados`}
+            </span>
+          </div>
+        )}
+        {/* Said once when it starts and once when it ends, not on every source. */}
+        <p role="status" aria-live="polite" className="sr-only">
+          {sources.length === 0 || empty
+            ? ''
+            : searching || comparing
+              ? `Buscando «${submitted}» en ${sources.length} fuentes`
+              : unanswered
+                ? noAnswer
+                : `Búsqueda terminada: ${withHits} de ${sources.length} fuentes con resultados.${best ? ` Mejor coincidencia: ${best.item.title}, en ${best.source.name}.` : ''}`}
+        </p>
 
-      <div className="k-scroll m3-safe-bottom min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto w-full max-w-[920px] pb-8">
-          <SubjectHeader subject={subject} sourceName={from.missing ? `${from.name} (no instalada)` : from.name}>
-            {progressLine}
-          </SubjectHeader>
+        <div className="k-scroll m3-safe-bottom min-h-0 flex-1 overflow-y-auto">
+          <div className="mx-auto w-full max-w-[920px] pb-8">
+            <SubjectHeader subject={subject} sourceName={from.missing ? `${from.name} (no instalada)` : from.name}>
+              {progressLine}
+            </SubjectHeader>
 
-          {sources.length === 0 ? (
-            <M3KaomojiEmpty message={`No tienes fuentes de ${noun} en tus idiomas.`} action={{ label: 'Elegir idiomas', icon: Languages, onClick: () => setLangsOpen(true) }} />
-          ) : empty ? (
-            <p className="flex items-center gap-2 px-4 pt-2 text-[14px] text-(--md-on-surface-variant)">
-              <Search size={18} aria-hidden className="shrink-0" />
-              Escribe el nombre para buscar
-            </p>
-          ) : !searching && withHits === 0 ? (
-            <M3KaomojiEmpty message={`Ninguna fuente tiene «${submitted}».`} action={{ label: 'Probar otro nombre', icon: Search, onClick: editQuery }} />
-          ) : (
-            <>
-              {best ? (
-                <BestMatch key={`${best.source.id}:${best.item.id}`} best={best} pick={Boolean(onPick)} onChoose={() => choose(best.item, best.source)} onShow={() => show(best.item)} />
-              ) : searching ? (
-                <BestMatchSkeleton />
-              ) : (
-                <Notice tone="info" icon={Search} className="mx-4 mb-2">
-                  Ninguno se parece lo bastante. Revisa los resultados o prueba otro nombre.
-                </Notice>
-              )}
+            {sources.length === 0 ? (
+              <M3KaomojiEmpty message={`No tienes fuentes de ${noun} en tus idiomas.`} action={{ label: 'Elegir idiomas', icon: Languages, onClick: () => setLangsOpen(true) }} />
+            ) : empty ? (
+              <p className="flex items-center gap-2 px-4 pt-2 text-[14px] text-(--md-on-surface-variant)">
+                <Search size={18} aria-hidden className="shrink-0" />
+                Escribe el nombre para buscar
+              </p>
+            ) : unanswered ? (
+              <M3KaomojiEmpty message={noAnswer} action={{ label: 'Reintentar', icon: RefreshCw, onClick: () => (failedRows.length ? retryFailed() : void retryPaused()) }} />
+            ) : (
+              <>
+                {!searching && withHits === 0 ? (
+                  <M3KaomojiEmpty
+                    message={failedRows.length + pausedRows.length ? `Las fuentes que respondieron no tienen «${submitted}».` : `Ninguna fuente tiene «${submitted}».`}
+                    action={{ label: 'Probar otro nombre', icon: Search, onClick: editQuery }}
+                  />
+                ) : best ? (
+                  <BestMatch best={best} pick={Boolean(onPick)} onChoose={() => choose(best.item, best.source)} onShow={() => show(best.item)} />
+                ) : searching || comparing || progress === null ? (
+                  <BestMatchSkeleton comparing={comparing} />
+                ) : (
+                  <Notice tone="info" icon={Search} className="mx-4 mb-2">
+                    Ninguno se parece lo bastante. Revisa los resultados o prueba otro nombre.
+                  </Notice>
+                )}
 
-              <div ref={listRef}>
-                {[...hits, ...(prefs.onlyHits ? [] : loadingRows)].map(({ source, result, items }) => (
-                  <section key={source.id} data-flip={source.id} aria-label={source.name} className="pt-2">
-                    <div className="flex min-h-12 items-center gap-2 px-4">
-                      <h3 className="truncate text-[15px] font-medium tracking-normal text-(--md-on-surface)">{source.name}</h3>
-                      <span className="shrink-0 text-[13px] text-(--md-on-surface-variant)">{langName(source.lang)}</span>
-                      {source.id === subject.sourceId && (
-                        <span className="shrink-0 rounded-full bg-(--md-secondary-container) px-2 py-0.5 text-[11px] font-medium text-(--md-on-secondary-container)">Actual</span>
-                      )}
-                      {pinned.includes(source.id) && <Pin size={13} className="shrink-0 text-(--md-on-surface-variant)" aria-label="Fijada" />}
-                      <HealthPill health={extensionHealth[source.id]} />
-                    </div>
-                    {!result || result.status === 'loading' ? (
-                      <CoverRowSkeleton />
-                    ) : (
+                <div>
+                  {shown.map(({ source, items }) => (
+                    <section key={source.id} aria-label={source.name} className="pt-2">
+                      <div className="flex min-h-12 items-center gap-2 px-4">
+                        <h3 className="truncate text-[15px] font-medium tracking-normal text-(--md-on-surface)">{source.name}</h3>
+                        <span className="shrink-0 text-[13px] text-(--md-on-surface-variant)">{langName(source.lang)}</span>
+                        {source.id === subject.sourceId && (
+                          <span className="shrink-0 rounded-full bg-(--md-secondary-container) px-2 py-0.5 text-[11px] font-medium text-(--md-on-secondary-container)">Actual</span>
+                        )}
+                        {pinned.includes(source.id) && <Pin size={13} className="shrink-0 text-(--md-on-surface-variant)" aria-label="Fijada" />}
+                        <HealthPill health={extensionHealth[source.id]} />
+                      </div>
                       <ul className="k-noscroll flex gap-3 overflow-x-auto px-4 pb-3">
                         {items.map(({ item, score }, i) => (
                           <ResultCard key={item.id} index={i} item={item} score={score} pick={Boolean(onPick)} onChoose={() => choose(item, source)} onShow={() => show(item)} />
                         ))}
                       </ul>
-                    )}
-                  </section>
-                ))}
+                    </section>
+                  ))}
+                  {/* The next source to have a place takes the first one: nothing above moves. */}
+                  {!prefs.onlyHits && Array.from({ length: Math.min(waiting, shown.length ? 1 : 3) }, (_, i) => <RowSkeleton key={i} />)}
 
-                {/* Sources without results, failed or paused: one compact line each, not a card per source. */}
-                {(failedRows.length > 0 || pausedRows.length > 0 || (!prefs.onlyHits && emptyRows.length > 0)) && (
-                  <div data-flip="summary" className="mx-4 mt-3 flex flex-col overflow-hidden rounded-3xl bg-(--md-surface-container-low)">
-                    {failedRows.length > 0 && (
-                      <SummaryRow
-                        icon={CircleAlert}
-                        title={failedRows.length === 1 ? '1 fuente no respondió' : `${failedRows.length} fuentes no respondieron`}
-                        detail={names(failedRows)}
-                        action={
-                          <M3Button icon={RefreshCw} label="Reintentar las fuentes que no respondieron" onClick={() => failedRows.forEach((r) => void retry(r.source.id))}>
-                            Reintentar
-                          </M3Button>
-                        }
-                      />
-                    )}
-                    {pausedRows.length > 0 && (
-                      <SummaryRow
-                        icon={Hourglass}
-                        title={pausedRows.length === 1 ? '1 fuente en pausa' : `${pausedRows.length} fuentes en pausa`}
-                        detail={`${names(pausedRows)}. No se buscó en ellas para no saturarlas.`}
-                        action={
-                          <M3Button icon={RefreshCw} label="Reintentar ahora las fuentes en pausa" onClick={() => void retryPaused()}>
-                            Reintentar
-                          </M3Button>
-                        }
-                      />
-                    )}
-                    {!prefs.onlyHits && emptyRows.length > 0 && <SummaryRow icon={SearchX} title={`Sin resultados en ${emptyRows.length}`} detail={names(emptyRows)} />}
-                  </div>
-                )}
-              </div>
-            </>
-          )}
+                  {/* Sources without results, failed or paused: one compact line each, once the search ends. */}
+                  {!searching && (failedRows.length > 0 || pausedRows.length > 0 || (!prefs.onlyHits && emptyRows.length > 0)) && (
+                    <div className="mx-4 mt-3 flex flex-col overflow-hidden rounded-3xl bg-(--md-surface-container-low)">
+                      {failedRows.length > 0 && (
+                        <SummaryRow
+                          icon={CircleAlert}
+                          title={failedRows.length === 1 ? '1 fuente no respondió' : `${failedRows.length} fuentes no respondieron`}
+                          detail={names(failedRows)}
+                          action={
+                            <M3Button icon={RefreshCw} label="Reintentar las fuentes que no respondieron" onClick={retryFailed}>
+                              Reintentar
+                            </M3Button>
+                          }
+                        />
+                      )}
+                      {pausedRows.length > 0 && (
+                        <SummaryRow
+                          icon={Hourglass}
+                          title={pausedRows.length === 1 ? '1 fuente en pausa' : `${pausedRows.length} fuentes en pausa`}
+                          detail={`${names(pausedRows)}. No se buscó en ellas para no saturarlas.`}
+                          action={
+                            <M3Button icon={RefreshCw} label="Reintentar ahora las fuentes en pausa" onClick={() => void retryPaused()}>
+                              Reintentar
+                            </M3Button>
+                          }
+                        />
+                      )}
+                      {!prefs.onlyHits && emptyRows.length > 0 && <SummaryRow icon={SearchX} title={`Sin resultados en ${emptyRows.length}`} detail={names(emptyRows)} />}
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
         </div>
       </div>
 
@@ -380,7 +527,7 @@ export function MigrationSearchScreen({
 /* ═════════════════════ Pieces ═════════════════════ */
 
 function BestMatch({ best, pick, onChoose, onShow }: { best: Best; pick: boolean; onChoose: () => void; onShow: () => void }) {
-  const appear = useAppear();
+  const appear = useAppear(0, 'animate-fade-in');
   const same = best.score >= SAME_TITLE;
   const doubtful = best.score < CONFIDENT_MATCH;
   const Hint = same ? Check : doubtful ? TriangleAlert : Sparkles;
@@ -394,7 +541,7 @@ function BestMatch({ best, pick, onChoose, onShow }: { best: Best; pick: boolean
       <h3 id="best-match-title" className="flex items-center gap-1.5 pb-3 text-[13px] font-medium tracking-normal text-(--md-primary)">
         <Sparkles size={16} aria-hidden /> Mejor coincidencia
       </h3>
-      <div className="flex items-center gap-4">
+      <div className="flex min-h-[92px] items-center gap-4">
         <button
           type="button"
           aria-label={`Ver ${best.item.title}`}
@@ -411,7 +558,10 @@ function BestMatch({ best, pick, onChoose, onShow }: { best: Best; pick: boolean
           </span>
           <span className="flex items-center gap-1 text-[12.5px] text-(--md-on-surface-variant)">
             <Hint size={14} aria-hidden className="shrink-0" />
-            {same ? 'Mismo título' : doubtful ? 'Comprueba que sea la misma obra' : 'Título muy parecido'}
+            <span className="truncate">
+              {same ? 'Mismo título' : doubtful ? 'Comprueba que sea la misma obra' : 'Título muy parecido'}
+              {best.coverage && best.coverage.total > 0 && ` · Progreso: ${best.coverage.covered} de ${best.coverage.total}`}
+            </span>
           </span>
         </div>
       </div>
@@ -427,14 +577,14 @@ function BestMatch({ best, pick, onChoose, onShow }: { best: Best; pick: boolean
   );
 }
 
-/** Holds the place of «Mejor coincidencia» while the sources answer. */
-function BestMatchSkeleton() {
+/** Holds the place of «Mejor coincidencia», at its size, until it is decided. */
+function BestMatchSkeleton({ comparing }: { comparing: boolean }) {
   return (
     <section aria-hidden className="mx-4 mb-2 rounded-3xl bg-(--md-surface-container-low) p-4">
       <p className="flex items-center gap-1.5 pb-3 text-[13px] font-medium text-(--md-on-surface-variant)">
-        <Sparkles size={16} /> Buscando la mejor coincidencia…
+        <Sparkles size={16} /> {comparing ? 'Comparando capítulos…' : 'Buscando la mejor coincidencia…'}
       </p>
-      <div className="flex items-center gap-4">
+      <div className="flex min-h-[92px] items-center gap-4">
         <Skeleton className="h-[84px] w-14 shrink-0 rounded-xl" />
         <div className="flex min-w-0 flex-1 flex-col gap-2">
           <Skeleton className="h-4 w-[80%]" />
@@ -446,6 +596,18 @@ function BestMatchSkeleton() {
         <Skeleton className="h-10 w-28 rounded-full" />
       </div>
     </section>
+  );
+}
+
+/** A source still to come, the size of a real row. */
+function RowSkeleton() {
+  return (
+    <div aria-hidden className="pt-2">
+      <div className="flex min-h-12 items-center px-4">
+        <Skeleton className="h-4 w-32" />
+      </div>
+      <CoverRowSkeleton />
+    </div>
   );
 }
 
@@ -476,7 +638,7 @@ function ResultCard({ item, score, index, pick, onChoose, onShow }: { item: Medi
         )}
       </div>
       {/* The cover button already names it for screen readers; this is a bigger target for fingers. */}
-      <span aria-hidden onClick={onChoose} className="line-clamp-2 min-h-[34px] cursor-pointer text-[12.5px] leading-snug text-(--md-on-surface)">
+      <span aria-hidden onClick={onChoose} className="line-clamp-2 min-h-[35px] cursor-pointer text-[12.5px] leading-snug text-(--md-on-surface)">
         {item.title}
       </span>
     </li>

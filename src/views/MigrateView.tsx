@@ -15,7 +15,7 @@ import { useApp } from '@/context/AppContext';
 import { api, errorMessage } from '@/lib/api';
 import { useAsync, useStoredState } from '@/lib/hooks';
 import { getPreferences } from '@/lib/preferences';
-import { classifyError, hostGate, sourceHealth } from '@/lib/sourceHealth';
+import { classifyError, hostGate, sourceHealth, type ErrorKind } from '@/lib/sourceHealth';
 import { startMigration, subjectFromEntry } from '@/lib/migration';
 import { cn } from '@/lib/cn';
 import { Cover } from '@/components/Cover';
@@ -32,9 +32,12 @@ export interface SourceResult {
   status: 'loading' | 'done' | 'error' | 'paused';
   items: MediaItem[];
   error?: string;
+  /** What went wrong; `network` when nobody answered. */
+  kind?: ErrorKind;
 }
 
 const SEARCH_TIMEOUT = 30_000;
+const NO_RESULTS: Record<string, SourceResult> = {};
 
 /**
  * Searches `query` on all `sources` and reports each one as it answers. As many hosts at once as
@@ -48,9 +51,13 @@ export function useMultiSearch(
   /** Asks one source again. After «Reintentar ahora» it goes through the pause. */
   retry: (sourceId: string, throughPause?: boolean) => Promise<void>;
 } {
-  const [results, setResults] = useState<Record<string, SourceResult>>({});
-  const runId = useRef(0);
   const ids = sources.map((s) => s.id).join('\n');
+  const key = `${query}\n${ids}`;
+  const [state, setState] = useState<{ key: string; results: Record<string, SourceResult> }>({ key, results: {} });
+  // The answers to another search are not answers to this one, not even until its effect runs.
+  const results = state.key === key ? state.results : NO_RESULTS;
+  const runId = useRef(0);
+  const setOne = (id: string, result: SourceResult) => setState((s) => ({ ...s, results: { ...s.results, [id]: result } }));
 
   const searchOne = async (id: string, run: number, throughPause = false) => {
     let next: SourceResult;
@@ -62,15 +69,16 @@ export function useMultiSearch(
       const { items } = await hostGate.run(sourceHealth.hostOfSource(id), () => api().search(id, query, 1), { timeoutMs: SEARCH_TIMEOUT, guard });
       next = { status: 'done', items };
     } catch (err) {
-      next = { status: classifyError(err).kind === 'cooldown' ? 'paused' : 'error', items: [], error: errorMessage(err) };
+      const { kind } = classifyError(err);
+      next = { status: kind === 'cooldown' ? 'paused' : 'error', items: [], error: errorMessage(err), kind };
     }
-    if (run === runId.current) setResults((r) => ({ ...r, [id]: next }));
+    if (run === runId.current) setOne(id, next);
   };
 
   useEffect(() => {
     const run = ++runId.current;
     const all = query && ids ? ids.split('\n') : [];
-    setResults(Object.fromEntries(all.map((id) => [id, { status: 'loading', items: [] }])));
+    setState({ key, results: Object.fromEntries(all.map((id) => [id, { status: 'loading', items: [] }])) });
     const byHost = new Map<string, string[]>();
     for (const id of all) {
       const host = sourceHealth.hostOfSource(id);
@@ -88,7 +96,7 @@ export function useMultiSearch(
   }, [ids, query]);
 
   const retry = (id: string, throughPause = false) => {
-    setResults((r) => ({ ...r, [id]: { status: 'loading', items: [] } }));
+    setOne(id, { status: 'loading', items: [] });
     return searchOne(id, runId.current, throughPause);
   };
   return { results, retry };

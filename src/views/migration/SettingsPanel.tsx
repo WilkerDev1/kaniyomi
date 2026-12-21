@@ -2,14 +2,14 @@
  * «Ajustes de migración» opened with the gear of the migration screens: the same rows as Ajustes →
  * Explorar → Migración, over the screen that opened it, so nothing in progress there is lost.
  */
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { useApp } from '@/context/AppContext';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { usePreferences } from '@/lib/preferences';
 import { AppBar } from '../settings/kit';
 import { migrationScreen } from '../settings/migration';
 import { Entries, type SettingsCtx } from '../settings/model';
-import { useAppear } from './common';
+import { useAppear, useLayerFocus } from './common';
 
 export function MigrationSettingsPanel({ onClose }: { onClose: () => void }) {
   const app = useApp();
@@ -18,12 +18,7 @@ export function MigrationSettingsPanel({ onClose }: { onClose: () => void }) {
   const appear = useAppear(0, 'animate-slide-in-right');
   const ref = useRef<HTMLDivElement>(null);
 
-  // Focus goes to «Atrás» and, on closing, back to the gear that opened it.
-  useEffect(() => {
-    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    ref.current?.querySelector<HTMLElement>('button')?.focus({ preventScroll: true });
-    return () => previous?.focus({ preventScroll: true });
-  }, []);
+  useLayerFocus(ref);
 
   useBackHandler(true, BACK_PRIORITY.DETAIL + 9, () => {
     onClose();

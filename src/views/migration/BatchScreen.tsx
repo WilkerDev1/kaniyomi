@@ -49,6 +49,7 @@ import {
   type MigrationSearchPrefs,
   type MigrationSubject,
 } from '@/lib/migration';
+import { userLangs } from '@/lib/migrationSearch';
 import { Cover } from '@/components/Cover';
 import { M3KaomojiEmpty, M3Snackbar, m3Ripple } from '@/components/m3';
 import { Skeleton, Spinner } from '@/components/ui';
@@ -69,7 +70,7 @@ import {
   pinnedStore,
   useStore,
 } from '../ExtensionsView';
-import { LinearProgress, Notice, doneWord, itemsNoun, itemsNounOf, recordMigrated, reducedMotionNow, useAppear, useSourceLabel } from './common';
+import { LinearProgress, Notice, doneWord, itemsNoun, itemsNounOf, recordMigrated, reducedMotionNow, useAppear, useLayerFocus, useSourceLabel } from './common';
 import { MigrationSearchScreen } from './SearchScreen';
 import { MigrationSettingsPanel } from './SettingsPanel';
 
@@ -132,7 +133,7 @@ const typeNoun = (type: MediaType) => (type === 'anime' ? 'anime' : 'manga');
 /* ═════════════════════ Config ═════════════════════ */
 
 function BatchConfig({ subjects, active, onClose, onStart }: { subjects: MigrationSubject[]; active: boolean; onClose: () => void; onStart: (s: RunSettings) => void }) {
-  const { extensions, extensionsLoading } = useApp();
+  const { extensions, extensionsLoading, settings } = useApp();
   const prefs = useMigrationStore(migrationPrefsStore);
   const flags = useMigrationStore(migrationFlagsStore);
   const pinned = useStore(pinnedStore);
@@ -154,14 +155,15 @@ function BatchConfig({ subjects, active, onClose, onStart }: { subjects: Migrati
   /** Every candidate of each type, excluded ones included, in the order the user set. */
   const listed = useMemo(() => {
     const map = new Map<MediaType, ExtensionMeta[]>();
+    const order = userLangs(settings?.preferredLangs, langs);
     for (const type of types) {
       const candidates = extensions.filter(
         (e) => isEnabled(e) && e.type === type && (langs.includes(langKey(e.lang)) || pinned.includes(e.id)) && !(hideNsfw && e.nsfw),
       );
-      map.set(type, orderSources(candidates, { order: prefs.order, excluded: [] }, pinned));
+      map.set(type, orderSources(candidates, { order: prefs.order, excluded: [] }, pinned, order));
     }
     return map;
-  }, [types, extensions, langs, pinned, hideNsfw, prefs.order]);
+  }, [types, extensions, langs, pinned, hideNsfw, prefs.order, settings?.preferredLangs]);
 
   const excluded = useMemo(() => new Set(prefs.excluded), [prefs.excluded]);
   const selectedOf = (type: MediaType) => (listed.get(type) ?? []).filter((s) => !excluded.has(s.id));
@@ -213,144 +215,147 @@ function BatchConfig({ subjects, active, onClose, onStart }: { subjects: Migrati
 
   return (
     <>
-      <M3TopBar title="Migración masiva" subtitle={plural(subjects.length, 'título', 'títulos')} onBack={onClose}>
-        <M3IconButton icon={Settings2} label="Ajustes de migración" onClick={() => setSettingsOpen(true)} />
-      </M3TopBar>
-      <div className="k-scroll min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto flex w-full max-w-[920px] flex-col gap-2 pb-6">
-          <section aria-labelledby="batch-data">
-            <SectionHeader>
-              <span id="batch-data">Datos que se llevan</span>
-            </SectionHeader>
-            <div role="group" aria-labelledby="batch-data" className="flex flex-wrap gap-2 px-4">
-              <FilterChip selected={flags.progress} onClick={() => setFlag('progress', !flags.progress)}>
-                Progreso
-              </FilterChip>
-              <FilterChip selected={flags.bookmarks} onClick={() => setFlag('bookmarks', !flags.bookmarks)}>
-                Marcadores
-              </FilterChip>
-              <FilterChip selected={flags.category} onClick={() => setFlag('category', !flags.category)}>
-                Categoría
-              </FilterChip>
-              <FilterChip selected={flags.trackers} onClick={() => setFlag('trackers', !flags.trackers)}>
-                Trackers
-              </FilterChip>
-            </div>
-          </section>
-
-          <section aria-labelledby="batch-sources">
-            <SectionHeader>
-              <span id="batch-sources">Dónde buscar</span>
-            </SectionHeader>
-            {loading ? (
-              <div aria-hidden className="mx-4">
-                <Skeleton className="h-[72px] w-full rounded-3xl" />
+      {/* `inert` and not only `aria-modal` on what covers it: Android ignores that and reads this too. */}
+      <div className="contents" inert={editing !== null || settingsOpen}>
+        <M3TopBar title="Migración masiva" subtitle={plural(subjects.length, 'título', 'títulos')} onBack={onClose}>
+          <M3IconButton icon={Settings2} label="Ajustes de migración" onClick={() => setSettingsOpen(true)} />
+        </M3TopBar>
+        <div className="k-scroll min-h-0 flex-1 overflow-y-auto">
+          <div className="mx-auto flex w-full max-w-[920px] flex-col gap-2 pb-6">
+            <section aria-labelledby="batch-data">
+              <SectionHeader>
+                <span id="batch-data">Datos que se llevan</span>
+              </SectionHeader>
+              <div role="group" aria-labelledby="batch-data" className="flex flex-wrap gap-2 px-4">
+                <FilterChip selected={flags.progress} onClick={() => setFlag('progress', !flags.progress)}>
+                  Progreso
+                </FilterChip>
+                <FilterChip selected={flags.bookmarks} onClick={() => setFlag('bookmarks', !flags.bookmarks)}>
+                  Marcadores
+                </FilterChip>
+                <FilterChip selected={flags.category} onClick={() => setFlag('category', !flags.category)}>
+                  Categoría
+                </FilterChip>
+                <FilterChip selected={flags.trackers} onClick={() => setFlag('trackers', !flags.trackers)}>
+                  Trackers
+                </FilterChip>
               </div>
-            ) : (
-              <div className="flex flex-col gap-2 px-4">
-                {types.map((type) => {
-                  const all = listed.get(type) ?? [];
-                  const on = selectedOf(type).length;
-                  if (all.length === 0) {
-                    return (
-                      <Notice
-                        key={type}
-                        tone="warning"
-                        icon={Languages}
-                        title={`No hay fuentes de ${typeNoun(type)} en tus idiomas`}
-                        actions={<M3Button onClick={() => setLangsOpen(true)}>Elegir idiomas</M3Button>}
-                      />
-                    );
-                  }
-                  return (
-                    <button
-                      key={type}
-                      type="button"
-                      onPointerDown={m3Ripple}
-                      onClick={() => setEditing(type)}
-                      className="m3-state-layer m3-press flex min-h-[72px] w-full items-center gap-4 rounded-3xl bg-(--md-surface-container) px-4 py-3 text-left text-(--md-on-surface)"
-                    >
-                      <span className="flex size-10 shrink-0 items-center justify-center rounded-full bg-(--md-secondary-container) text-(--md-on-secondary-container)">
-                        <ListOrdered size={20} aria-hidden />
-                      </span>
-                      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                        <span className="text-[16px] leading-6">{types.length > 1 ? `Fuentes de ${typeNoun(type)}` : 'Fuentes y prioridad'}</span>
-                        <span className={cn('truncate text-[13px]', on ? 'text-(--md-on-surface-variant)' : 'text-(--md-error)')}>
-                          {on ? `${on} de ${all.length} · ${prefs.order.length ? 'orden personalizado' : 'orden por defecto'}` : 'Ninguna seleccionada'}
-                        </span>
-                      </span>
-                      <ChevronRight size={20} aria-hidden className="shrink-0 text-(--md-on-surface-variant)" />
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </section>
+            </section>
 
-          <section aria-label="Más opciones" className="mx-4 mt-2 overflow-hidden rounded-3xl bg-(--md-surface-container-low)">
-            <button
-              type="button"
-              aria-expanded={moreOpen}
-              aria-controls="batch-more"
-              onPointerDown={m3Ripple}
-              onClick={() => setMoreOpen((o) => !o)}
-              className="m3-state-layer flex min-h-[64px] w-full items-center gap-4 px-4 py-3 text-left text-(--md-on-surface)"
-            >
-              <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                <span className="text-[16px] leading-6">Más opciones</span>
-                <span className="truncate text-[13px] text-(--md-on-surface-variant)">{advanced.length ? advanced.join(' · ') : 'Búsqueda, filtros y descargas'}</span>
-              </span>
-              <ChevronDown size={20} aria-hidden className={cn('m3-spring shrink-0 text-(--md-on-surface-variant) transition-[rotate]', moreOpen && 'rotate-180')} />
-            </button>
-            {moreOpen && (
-              <div id="batch-more" className="animate-fade-up pb-2">
-                <div className="px-4 pt-1 pb-2">
-                  <label className="flex flex-col gap-1.5">
-                    <span className="text-[13px] font-medium text-(--md-on-surface-variant)">Palabras adicionales</span>
-                    <input
-                      value={extra}
-                      onChange={(e) => setExtra(e.target.value)}
-                      placeholder="p. ej. manhwa"
-                      autoCapitalize="off"
-                      spellCheck={false}
-                      className="h-12 w-full rounded-xl bg-(--md-surface-container-highest) px-4 text-[15px] text-(--md-on-surface) placeholder:text-(--md-on-surface-variant) focus:outline-2 focus:outline-(--md-primary)"
-                    />
-                    <span className="text-[12.5px] text-(--md-on-surface-variant)">Se añaden a cada búsqueda, solo esta vez.</span>
-                  </label>
+            <section aria-labelledby="batch-sources">
+              <SectionHeader>
+                <span id="batch-sources">Dónde buscar</span>
+              </SectionHeader>
+              {loading ? (
+                <div aria-hidden className="mx-4">
+                  <Skeleton className="h-[72px] w-full rounded-3xl" />
                 </div>
-                <SwitchRow title="Ocultar sin coincidencia" subtitle="Quita los títulos que no se encuentren" checked={prefs.hideUnmatched} onChange={(v) => setPrefs({ hideUnmatched: v })} />
-                <SwitchRow
-                  title="Solo con capítulos nuevos"
-                  subtitle={`Quita los que no tengan nada sin ${allAnime ? 'ver' : anyAnime ? 'leer o ver' : 'leer'}`}
-                  checked={prefs.onlyWithNewChapters}
-                  onChange={(v) => setPrefs({ onlyWithNewChapters: v })}
-                />
-                <SwitchRow title="Búsqueda avanzada" subtitle="Prueba también variantes del título" checked={prefs.deep} onChange={(v) => setPrefs({ deep: v })} />
-                <SwitchRow
-                  title="Elegir la fuente con más capítulos"
-                  subtitle="Busca en todas, no solo hasta la primera"
-                  checked={prefs.preferMoreChapters}
-                  onChange={(v) => setPrefs({ preferMoreChapters: v })}
-                />
-                {(prefs.deep || prefs.preferMoreChapters) && (
-                  <Notice tone="warning" icon={Gauge} className="mx-4 my-2">
-                    Más lento y con más peticiones. Úsalo con pocas fuentes.
-                  </Notice>
-                )}
-                <SwitchRow title="Borrar descargas" subtitle="De la fuente anterior, solo al migrar" checked={flags.deleteDownloads} onChange={(v) => setFlag('deleteDownloads', v)} />
-              </div>
-            )}
-          </section>
+              ) : (
+                <div className="flex flex-col gap-2 px-4">
+                  {types.map((type) => {
+                    const all = listed.get(type) ?? [];
+                    const on = selectedOf(type).length;
+                    if (all.length === 0) {
+                      return (
+                        <Notice
+                          key={type}
+                          tone="warning"
+                          icon={Languages}
+                          title={`No hay fuentes de ${typeNoun(type)} en tus idiomas`}
+                          actions={<M3Button onClick={() => setLangsOpen(true)}>Elegir idiomas</M3Button>}
+                        />
+                      );
+                    }
+                    return (
+                      <button
+                        key={type}
+                        type="button"
+                        onPointerDown={m3Ripple}
+                        onClick={() => setEditing(type)}
+                        className="m3-state-layer m3-press flex min-h-[72px] w-full items-center gap-4 rounded-3xl bg-(--md-surface-container) px-4 py-3 text-left text-(--md-on-surface)"
+                      >
+                        <span className="flex size-10 shrink-0 items-center justify-center rounded-full bg-(--md-secondary-container) text-(--md-on-secondary-container)">
+                          <ListOrdered size={20} aria-hidden />
+                        </span>
+                        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                          <span className="text-[16px] leading-6">{types.length > 1 ? `Fuentes de ${typeNoun(type)}` : 'Fuentes y prioridad'}</span>
+                          <span className={cn('truncate text-[13px]', on ? 'text-(--md-on-surface-variant)' : 'text-(--md-error)')}>
+                            {on ? `${on} de ${all.length} · ${prefs.order.length ? 'orden personalizado' : 'orden por defecto'}` : 'Ninguna seleccionada'}
+                          </span>
+                        </span>
+                        <ChevronRight size={20} aria-hidden className="shrink-0 text-(--md-on-surface-variant)" />
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+
+            <section aria-label="Más opciones" className="mx-4 mt-2 overflow-hidden rounded-3xl bg-(--md-surface-container-low)">
+              <button
+                type="button"
+                aria-expanded={moreOpen}
+                aria-controls="batch-more"
+                onPointerDown={m3Ripple}
+                onClick={() => setMoreOpen((o) => !o)}
+                className="m3-state-layer flex min-h-[64px] w-full items-center gap-4 px-4 py-3 text-left text-(--md-on-surface)"
+              >
+                <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                  <span className="text-[16px] leading-6">Más opciones</span>
+                  <span className="truncate text-[13px] text-(--md-on-surface-variant)">{advanced.length ? advanced.join(' · ') : 'Búsqueda, filtros y descargas'}</span>
+                </span>
+                <ChevronDown size={20} aria-hidden className={cn('m3-spring shrink-0 text-(--md-on-surface-variant) transition-[rotate]', moreOpen && 'rotate-180')} />
+              </button>
+              {moreOpen && (
+                <div id="batch-more" className="animate-fade-up pb-2">
+                  <div className="px-4 pt-1 pb-2">
+                    <label className="flex flex-col gap-1.5">
+                      <span className="text-[13px] font-medium text-(--md-on-surface-variant)">Palabras adicionales</span>
+                      <input
+                        value={extra}
+                        onChange={(e) => setExtra(e.target.value)}
+                        placeholder="p. ej. manhwa"
+                        autoCapitalize="off"
+                        spellCheck={false}
+                        className="h-12 w-full rounded-xl bg-(--md-surface-container-highest) px-4 text-[15px] text-(--md-on-surface) placeholder:text-(--md-on-surface-variant) focus:outline-2 focus:outline-(--md-primary)"
+                      />
+                      <span className="text-[12.5px] text-(--md-on-surface-variant)">Se añaden a cada búsqueda, solo esta vez.</span>
+                    </label>
+                  </div>
+                  <SwitchRow title="Ocultar sin coincidencia" subtitle="Quita los títulos que no se encuentren" checked={prefs.hideUnmatched} onChange={(v) => setPrefs({ hideUnmatched: v })} />
+                  <SwitchRow
+                    title="Solo con capítulos nuevos"
+                    subtitle={`Quita los que no tengan nada sin ${allAnime ? 'ver' : anyAnime ? 'leer o ver' : 'leer'}`}
+                    checked={prefs.onlyWithNewChapters}
+                    onChange={(v) => setPrefs({ onlyWithNewChapters: v })}
+                  />
+                  <SwitchRow title="Búsqueda avanzada" subtitle="Prueba también variantes del título" checked={prefs.deep} onChange={(v) => setPrefs({ deep: v })} />
+                  <SwitchRow
+                    title="Elegir la fuente con más capítulos"
+                    subtitle="Busca en todas, no solo hasta la primera"
+                    checked={prefs.preferMoreChapters}
+                    onChange={(v) => setPrefs({ preferMoreChapters: v })}
+                  />
+                  {(prefs.deep || prefs.preferMoreChapters) && (
+                    <Notice tone="warning" icon={Gauge} className="mx-4 my-2">
+                      Más lento y con más peticiones. Úsalo con pocas fuentes.
+                    </Notice>
+                  )}
+                  <SwitchRow title="Borrar descargas" subtitle="De la fuente anterior, solo al migrar" checked={flags.deleteDownloads} onChange={(v) => setFlag('deleteDownloads', v)} />
+                </div>
+              )}
+            </section>
+          </div>
         </div>
-      </div>
-      <div className="m3-safe-bottom shrink-0 bg-(--md-surface-container)">
-        <div className="mx-auto flex w-full max-w-[920px] items-center gap-3 px-4 py-3">
-          <span role="status" className={cn('min-w-0 flex-1 text-[13px]', missingType ? 'text-(--md-error)' : 'text-(--md-on-surface-variant)')}>
-            {missingType ? `Elige al menos una fuente de ${typeNoun(missingType)}` : plural(selectedCount, 'fuente', 'fuentes')}
-          </span>
-          <M3Button variant="filled" icon={Search} disabled={Boolean(missingType) || loading} onClick={start} label="Iniciar la búsqueda">
-            Buscar
-          </M3Button>
+        <div className="m3-safe-bottom shrink-0 bg-(--md-surface-container)">
+          <div className="mx-auto flex w-full max-w-[920px] items-center gap-3 px-4 py-3">
+            <span role="status" className={cn('min-w-0 flex-1 text-[13px]', missingType ? 'text-(--md-error)' : 'text-(--md-on-surface-variant)')}>
+              {missingType ? `Elige al menos una fuente de ${typeNoun(missingType)}` : plural(selectedCount, 'fuente', 'fuentes')}
+            </span>
+            <M3Button variant="filled" icon={Search} disabled={Boolean(missingType) || loading} onClick={start} label="Iniciar la búsqueda">
+              Buscar
+            </M3Button>
+          </div>
         </div>
       </div>
 
@@ -378,12 +383,15 @@ function BatchConfig({ subjects, active, onClose, onStart }: { subjects: Migrati
 /** «Fuentes y prioridad»: the full list, over the config, with its own way back. */
 function SourcesEditor({ onClose, children }: { onClose: () => void; children: ReactNode }) {
   const appear = useAppear(0, 'animate-slide-in-right');
+  const ref = useRef<HTMLDivElement>(null);
+  useLayerFocus(ref);
   useBackHandler(true, BACK_PRIORITY.DETAIL + 8, () => {
     onClose();
     return true;
   });
   return (
     <div
+      ref={ref}
       role="dialog"
       aria-modal="true"
       aria-label="Fuentes y prioridad"
@@ -933,6 +941,13 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
     setManualFor((m) => (m === id ? null : m));
     setJustSkipped(row.subject);
   };
+  /** Searches again a title no source answered for. */
+  const retry = (id: string) => {
+    started.current.delete(id);
+    manualIds.current.delete(id);
+    search.current(id);
+  };
+
   const restore = (id: string) => {
     removed.current.delete(id);
     patch(id, { skipped: false });
@@ -956,7 +971,9 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
   const review = shown.filter((r) => r.match && !isIncluded(r, flags.progress));
   /** Included though part of what was read is not there. */
   const lossy = flags.progress ? included.filter((r) => missingOf(r.match!.coverage) > 0).length : 0;
-  const noMatch = shown.filter((r) => !r.match).length;
+  /** Found nothing because no source answered; the rest really have no alternative. */
+  const noAnswer = shown.filter((r) => !r.match && r.error).length;
+  const noMatch = shown.filter((r) => !r.match).length - noAnswer;
   const busy = run !== null || rows.some((r) => r.busy);
   const canApply = allDone && included.length > 0 && !busy;
   const manualRow = manualFor ? rows.find((r) => r.subject.mediaId === manualFor) : undefined;
@@ -976,9 +993,9 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
       ? `Buscando… ${done} de ${shown.length}`
       : noMatch === shown.length
         ? 'Ningún título tiene alternativa'
-        : [included.length && plural(included.length, 'listo', 'listos'), review.length && `${review.length} por revisar`, noMatch && `${noMatch} sin alternativa`].filter(Boolean).join(' · ');
+        : [included.length && plural(included.length, 'listo', 'listos'), review.length && `${review.length} por revisar`, noMatch && `${noMatch} sin alternativa`, noAnswer && `${noAnswer} sin respuesta`].filter(Boolean).join(' · ');
   /** Titles «Migrar» leaves as they are, said before confirming. */
-  const leftOut = [review.length && `${review.length} por revisar`, noMatch && `${noMatch} sin alternativa`].filter(Boolean) as string[];
+  const leftOut = [review.length && `${review.length} por revisar`, noMatch && `${noMatch} sin alternativa`, noAnswer && `${noAnswer} sin respuesta`].filter(Boolean) as string[];
 
   /** «Revisar»: takes the user to the first row waiting for it. */
   const goToReview = () => {
@@ -994,52 +1011,56 @@ function BatchList({ subjects, settings, active, onClose }: { subjects: Migratio
 
   return (
     <>
-      <M3TopBar title="Migración masiva" subtitle={plural(shown.length, 'título', 'títulos')} onBack={() => setConfirmStop(true)} />
+      {/* `inert` and not only `aria-modal` on what covers it: Android ignores that and reads this too. */}
+      <div className="contents" inert={Boolean(manualRow)}>
+        <M3TopBar title="Migración masiva" subtitle={plural(shown.length, 'título', 'títulos')} onBack={() => setConfirmStop(true)} />
 
-      <div className="shrink-0">
-        <div className="mx-auto w-full max-w-[920px] px-4 pb-3">
-          <p role="status" aria-live="polite" className="text-[13px] text-(--md-on-surface-variant) tabular-nums">
-            {statusText}
-            {hiddenTotal > 0 && ` · ${plural(hiddenTotal, 'oculto', 'ocultos')}`}
-          </p>
-          <LinearProgress
-            value={shown.length ? done / shown.length : 0}
-            label="Títulos buscados"
-            className={cn('mt-2 transition-opacity duration-300', allDone && 'opacity-0')}
-          />
-        </div>
-      </div>
-
-      <div className="k-scroll min-h-0 flex-1 overflow-y-auto">
-        {shown.length === 0 && omitted.length > 0 && <p className="mx-auto w-full max-w-[920px] px-4 py-6 text-center text-[14px] text-(--md-on-surface-variant)">No queda ningún título para migrar.</p>}
-        <ul aria-label="Títulos a migrar" className="mx-auto w-full max-w-[920px] pb-6">
-          {shown.map((row, i) => (
-            <RowItem
-              key={row.subject.mediaId}
-              index={i}
-              row={row}
-              sourceName={label(row.subject.sourceId).name}
-              issue={reviewReason(row, flags.progress)}
-              locked={run !== null}
-              onAccept={(accepted) => patch(row.subject.mediaId, { accepted })}
-              onManual={() => setManualFor(row.subject.mediaId)}
-              onSkip={() => skip(row)}
-              onApply={(mode) => void migrateOne(row, mode)}
+        <div className="shrink-0">
+          <div className="mx-auto w-full max-w-[920px] px-4 pb-3">
+            <p role="status" aria-live="polite" className="text-[13px] text-(--md-on-surface-variant) tabular-nums">
+              {statusText}
+              {hiddenTotal > 0 && ` · ${plural(hiddenTotal, 'oculto', 'ocultos')}`}
+            </p>
+            <LinearProgress
+              value={shown.length ? done / shown.length : 0}
+              label="Títulos buscados"
+              className={cn('mt-2 transition-opacity duration-300', allDone && 'opacity-0')}
             />
-          ))}
-        </ul>
-        {omitted.length > 0 && <OmittedGroup rows={omitted} sourceName={(id) => label(id).name} locked={run !== null} onRestore={restore} />}
-      </div>
+          </div>
+        </div>
 
-      {/* One primary action: Migrar. Copiar stays beside it, quieter. */}
-      <div className="m3-safe-bottom shrink-0 bg-(--md-surface-container)">
-        <div className="mx-auto flex w-full max-w-[920px] items-center justify-end gap-2 px-4 py-3">
-          <M3Button icon={Copy} disabled={!canApply} onClick={() => setConfirmMode('copy')} label={canApply ? `Copiar ${plural(included.length, 'título', 'títulos')}` : 'Copiar'}>
-            Copiar
-          </M3Button>
-          <M3Button variant="filled" icon={ArrowRightLeft} disabled={!canApply} onClick={() => setConfirmMode('migrate')} label={canApply ? `Migrar ${plural(included.length, 'título', 'títulos')}` : 'Migrar'}>
-            {canApply ? `Migrar ${included.length}` : 'Migrar'}
-          </M3Button>
+        <div className="k-scroll min-h-0 flex-1 overflow-y-auto">
+          {shown.length === 0 && omitted.length > 0 && <p className="mx-auto w-full max-w-[920px] px-4 py-6 text-center text-[14px] text-(--md-on-surface-variant)">No queda ningún título para migrar.</p>}
+          <ul aria-label="Títulos a migrar" className="mx-auto w-full max-w-[920px] pb-6">
+            {shown.map((row, i) => (
+              <RowItem
+                key={row.subject.mediaId}
+                index={i}
+                row={row}
+                sourceName={label(row.subject.sourceId).name}
+                issue={reviewReason(row, flags.progress)}
+                locked={run !== null}
+                onAccept={(accepted) => patch(row.subject.mediaId, { accepted })}
+                onRetry={() => retry(row.subject.mediaId)}
+                onManual={() => setManualFor(row.subject.mediaId)}
+                onSkip={() => skip(row)}
+                onApply={(mode) => void migrateOne(row, mode)}
+              />
+            ))}
+          </ul>
+          {omitted.length > 0 && <OmittedGroup rows={omitted} sourceName={(id) => label(id).name} locked={run !== null} onRestore={restore} />}
+        </div>
+
+        {/* One primary action: Migrar. Copiar stays beside it, quieter. */}
+        <div className="m3-safe-bottom shrink-0 bg-(--md-surface-container)">
+          <div className="mx-auto flex w-full max-w-[920px] items-center justify-end gap-2 px-4 py-3">
+            <M3Button icon={Copy} disabled={!canApply} onClick={() => setConfirmMode('copy')} label={canApply ? `Copiar ${plural(included.length, 'título', 'títulos')}` : 'Copiar'}>
+              Copiar
+            </M3Button>
+            <M3Button variant="filled" icon={ArrowRightLeft} disabled={!canApply} onClick={() => setConfirmMode('migrate')} label={canApply ? `Migrar ${plural(included.length, 'título', 'títulos')}` : 'Migrar'}>
+              {canApply ? `Migrar ${included.length}` : 'Migrar'}
+            </M3Button>
+          </div>
         </div>
       </div>
 
@@ -1217,39 +1238,11 @@ function WarnedSummary({ summary, warned }: { summary: string; warned: Warned[] 
   );
 }
 
-/** The control under a touch, or the element itself when it is not on one. */
-const controlOf = (target: EventTarget) => (target instanceof Element ? (target.closest('button, a, input, label, li') ?? target) : null);
-
-/**
- * The manual search for one row, sliding in over the list.
- *
- * Its results reorder as the sources answer, and on touch screens the click goes to whatever is under
- * the finger when it is lifted: a press started on one cover could pick another one that had just moved
- * there. A click only goes through on the control where the press started.
- */
+/** The manual search for one row, sliding in over the list. */
 function ManualLayer({ children }: { children: ReactNode }) {
   const appear = useAppear(0, 'animate-slide-in-right');
-  const pressed = useRef<Element | null>(null);
   return (
-    <div
-      onPointerDownCapture={(e) => {
-        pressed.current = controlOf(e.target);
-      }}
-      onPointerCancelCapture={() => {
-        pressed.current = null;
-      }}
-      onClickCapture={(e) => {
-        const from = pressed.current;
-        pressed.current = null;
-        // `detail` 0: from the keyboard or a screen reader, without a press.
-        if (from && e.detail > 0 && from !== controlOf(e.target)) {
-          e.preventDefault();
-          e.stopPropagation();
-        }
-      }}
-      className={cn('absolute inset-0 z-10 flex flex-col bg-(--md-surface)', appear.className)}
-      onAnimationEnd={appear.onAnimationEnd}
-    >
+    <div className={cn('absolute inset-0 z-10 flex flex-col bg-(--md-surface)', appear.className)} onAnimationEnd={appear.onAnimationEnd}>
       {children}
     </div>
   );
@@ -1266,6 +1259,7 @@ function RowItem({
   issue,
   locked,
   onAccept,
+  onRetry,
   onManual,
   onSkip,
   onApply,
@@ -1277,6 +1271,7 @@ function RowItem({
   issue: string | null;
   locked: boolean;
   onAccept: (accepted: boolean) => void;
+  onRetry: () => void;
   onManual: () => void;
   onSkip: () => void;
   onApply: (mode: MigrationMode) => void;
@@ -1293,7 +1288,7 @@ function RowItem({
   else if (match) {
     items.push({ label: 'Migrar ahora', icon: ArrowRightLeft, onClick: () => onApply('migrate') });
     items.push({ label: 'Copiar ahora', icon: Copy, onClick: () => onApply('copy') });
-  }
+  } else if (row.error) items.unshift({ label: 'Volver a buscar', icon: RotateCcw, onClick: onRetry });
   items.push({ label: 'No migrar', icon: X, onClick: onSkip });
 
   return (
@@ -1637,7 +1632,8 @@ function RowMenu({ title, items, disabled, busy }: { title: string; items: RowMe
               role="menuitem"
               tabIndex={-1}
               onClick={() => {
-                setOpen(false);
+                // Focus goes back to the button first, so what the option opens can return there.
+                close(true);
                 it.onClick();
               }}
               className="flex h-12 w-full items-center gap-3 px-4 text-left text-[14.5px] whitespace-nowrap text-(--md-on-surface) outline-none hover:bg-(--md-on-surface)/8 focus-visible:bg-(--md-on-surface)/12"

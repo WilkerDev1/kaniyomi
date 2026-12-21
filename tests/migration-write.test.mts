@@ -501,6 +501,36 @@ test('a title with no progress takes the first source: nothing to cover', async 
   });
 });
 
+test('B3: no source answers: an error, never «no alternative»', async () => {
+  const subject = await reader('Dandadan', 1);
+  const api = rawApi();
+  await withSources({ o1: [{ title: 'Dandadan', chapters: [1] }], o2: [], o3: [] }, async (list) => {
+    const answer = api.search;
+    const failing = (...ids: string[]) => {
+      api.search = async (id, ...rest) => {
+        if (ids.includes(id)) throw new Error('fetch bridge returned HTTP 502');
+        return answer(id, ...rest);
+      };
+    };
+    failing('o1', 'o2', 'o3');
+    await assert.rejects(M.findMatch(subject, list, OPTS), /no respondieron/);
+    // One that answered without it is an answer.
+    failing('o1', 'o2');
+    assert.equal(await M.findMatch(subject, list, OPTS), null);
+    failing('o2');
+    assert.equal((await M.findMatch(subject, list, OPTS))?.source.id, 'o1');
+  });
+});
+
+test('orderSources: the order of the user first, then the default one with their languages', () => {
+  const src = (id: string, name: string, lang: string) => ({ id, name, lang }) as Ext;
+  const list = [src('p', 'MANGA Plus', 'en'), src('k', 'MangaKatana', 'en'), src('de', 'MangaDex', 'en'), src('ds', 'MangaDex', 'es')];
+  const ids = (order: string[], pinned: string[] = [], excluded: string[] = []) => M.orderSources(list, { order, excluded }, pinned, ['es', 'en']).map((s) => s.id);
+  assert.deepEqual(ids([]), ['ds', 'de', 'k', 'p']);
+  assert.deepEqual(ids(['k', 'p']), ['k', 'p', 'ds', 'de']);
+  assert.deepEqual(ids([], ['p'], ['de']), ['p', 'ds', 'k']);
+});
+
 test('unreadable progress is an error, never «nothing read»', async () => {
   const subject = await reader('Dandadan', 1);
   const api = rawApi();

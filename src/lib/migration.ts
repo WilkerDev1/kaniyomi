@@ -21,11 +21,9 @@ import { queuePendingOp } from '@/lib/syncResolver';
 import { bindingsFor, copyTrackerBindings, removeTrackerBindings } from '@/lib/trackerStore';
 import {
   CONFIDENT_MATCH,
-  GOOD_COVERAGE,
   MIN_MATCH,
   chaptersLeftBehind,
   countChapters,
-  coverageRatio,
   latestNumber,
   mapChapterUrls,
   mapChapters,
@@ -34,6 +32,7 @@ import {
   type ChapterMapping,
   type Coverage,
 } from '@/lib/migrationMatch';
+import { byCoverage, compareSources, hasGoodCoverage, pickMatch } from '@/lib/migrationSearch';
 
 export { CONFIDENT_MATCH, MIN_MATCH, SAME_TITLE, countChapters, findDuplicates, hasNewChapters, titleSimilarity, latestNumber, type Coverage } from '@/lib/migrationMatch';
 
@@ -118,7 +117,7 @@ export interface MigrationSearchPrefs {
   scope: 'all' | 'pinned';
   /** Search screen: hide sources without results. */
   onlyHits: boolean;
-  /** Mass migration: source ids in priority order. Sources missing from it go after, by name. */
+  /** Mass migration: source ids in priority order. Sources missing from it go after, in the default order. */
   order: string[];
   /** Mass migration: source ids left out. */
   excluded: string[];
@@ -261,21 +260,10 @@ export function gated<T>(sourceId: string, job: () => Promise<T>, signal?: Abort
 }
 
 /**
- * Orders sources by the priority the user chose in mass migration; those not in it go after,
- * pinned first and then by name. Excluded ones are left out.
+ * Orders sources by the priority the user chose in mass migration; those not in it go after, in the
+ * default order (see `compareSources`). Excluded ones are left out. `langs`: the user's, in order.
  */
-/**
- * Default rank of a source when the user has not ordered them: MangaDex first (full catalogue, every
- * scanlation), official sites that only host the first and latest chapters (MANGA Plus) last.
- */
-export function defaultSourceTier(source: Pick<ExtensionMeta, 'name'>): number {
-  const name = source.name.toLowerCase();
-  if (/mangadex/.test(name)) return 0;
-  if (/manga\s*plus/.test(name)) return 2;
-  return 1;
-}
-
-export function orderSources(sources: readonly ExtensionMeta[], prefs: Pick<MigrationSearchPrefs, 'order' | 'excluded'>, pinned: readonly string[] = []): ExtensionMeta[] {
+export function orderSources(sources: readonly ExtensionMeta[], prefs: Pick<MigrationSearchPrefs, 'order' | 'excluded'>, pinned: readonly string[] = [], langs: readonly string[] = []): ExtensionMeta[] {
   const rank = new Map(prefs.order.map((id, i) => [id, i]));
   const excluded = new Set(prefs.excluded);
   return sources
@@ -283,10 +271,7 @@ export function orderSources(sources: readonly ExtensionMeta[], prefs: Pick<Migr
     .sort((a, b) => {
       const ra = rank.get(a.id) ?? Infinity;
       const rb = rank.get(b.id) ?? Infinity;
-      if (ra !== rb) return ra - rb;
-      const pa = pinned.includes(a.id) ? 0 : 1;
-      const pb = pinned.includes(b.id) ? 0 : 1;
-      return pa - pb || defaultSourceTier(a) - defaultSourceTier(b) || a.name.localeCompare(b.name, 'es');
+      return ra !== rb ? ra - rb : compareSources(a, b, { pinned, langs });
     });
 }
 
@@ -739,7 +724,11 @@ export interface MatchOptions {
   signal?: AbortSignal;
   /** Called when a source starts being searched (for the «Buscando en …» line). */
   onSource?: (source: ExtensionMeta) => void;
+  /** Called when a source could not be searched. */
+  onFailed?: (source: ExtensionMeta) => void;
 }
+
+const NO_ANSWER = 'Las fuentes no respondieron';
 
 /** Candidates of one source to try, best first. */
 const CANDIDATES_PER_SOURCE = 3;
@@ -754,7 +743,8 @@ async function bestInSource(subject: MigrationSubject, source: ExtensionMeta, op
     try {
       items = (await gated(source.id, () => api().search(source.id, query, 1), opts.signal)).items;
     } catch {
-      // A source that fails or is paused simply has no (more) matches.
+      // A source that fails or is paused has no (more) matches, but it did not say it has none.
+      if (!found.size) opts.onFailed?.(source);
       break;
     }
     for (const item of items) {
@@ -789,10 +779,6 @@ async function readCandidate(c: Candidate, progress: readonly ProgressEntry[], s
   }
 }
 
-const isGood = (m: MatchResult) => coverageRatio(m.coverage) >= GOOD_COVERAGE;
-/** Most of the progress first, then the more alike title, then priority. */
-const byCoverage = (a: Ranked, b: Ranked) => coverageRatio(b.coverage) - coverageRatio(a.coverage) || b.score - a.score || a.rank - b.rank;
-
 /**
  * Reads the chapters of the confident results of one source, best title first, until one covers what
  * was read. An empty or incomplete first one does not hide the next. The doubtful ones are left for later: they
@@ -804,7 +790,7 @@ async function searchSource(subject: MigrationSubject, source: ExtensionMeta, ra
   for (const c of candidates.filter((x) => x.score >= CONFIDENT_MATCH)) {
     const match = await readCandidate(c, progress, opts.signal);
     if (match) confident.push(match);
-    if (match && isGood(match)) break;
+    if (match && hasGoodCoverage(match)) break;
   }
   return { confident, doubtful: candidates.filter((x) => x.score < CONFIDENT_MATCH) };
 }
@@ -820,7 +806,7 @@ async function bestDoubtful(candidates: readonly Candidate[], progress: readonly
     if (best && c.score < best.score) break;
     const match = await readCandidate(c, progress, signal);
     if (match && (!best || byCoverage(match, best) < 0)) best = match;
-    if (best && isGood(best)) break;
+    if (best && hasGoodCoverage(best)) break;
   }
   return best;
 }
@@ -837,7 +823,8 @@ async function bestDoubtful(candidates: readonly Candidate[], progress: readonly
  *   then to priority.
  *
  * A title without saved progress has nothing to cover, so any source with chapters is good. Fails
- * if the saved progress cannot be read: it must not be taken for none.
+ * if the saved progress cannot be read (it must not be taken for none), and if no source answered:
+ * without a connection the title is not missing from them.
  */
 export async function findMatch(subject: MigrationSubject, sources: readonly ExtensionMeta[], opts: MatchOptions): Promise<MatchResult | null> {
   const progress = await api().getProgressForMedia(subject.mediaId);
@@ -845,21 +832,31 @@ export async function findMatch(subject: MigrationSubject, sources: readonly Ext
   const doubtful: Candidate[] = [];
   const queue = sources.map((source, rank) => ({ source, rank }));
   let found: Ranked | undefined;
+  const failed = new Set<string>();
+  const searchOpts: MatchOptions = {
+    ...opts,
+    onFailed: (source) => {
+      failed.add(source.id);
+      opts.onFailed?.(source);
+    },
+  };
   const worker = async () => {
     for (let next = queue.shift(); next && !found && !opts.signal?.aborted; next = queue.shift()) {
       opts.onSource?.(next.source);
-      const result = await searchSource(subject, next.source, next.rank, progress, opts);
+      const result = await searchSource(subject, next.source, next.rank, progress, searchOpts);
       confident.push(...result.confident);
       doubtful.push(...result.doubtful);
-      if (!opts.preferMoreChapters) found = result.confident.find(isGood);
+      if (!opts.preferMoreChapters) found = result.confident.find(hasGoodCoverage);
     }
   };
   // By priority they go one by one, or a slower first source could lose to the second.
   await Promise.all(Array.from({ length: opts.preferMoreChapters ? Math.min(3, queue.length) : 1 }, worker));
   if (opts.signal?.aborted) return null;
   if (found) return found;
-  if (confident.length) return confident.sort(opts.preferMoreChapters ? (a, b) => b.count - a.count || byCoverage(a, b) : byCoverage)[0];
-  return bestDoubtful(doubtful, progress, opts.signal);
+  if (confident.length) return opts.preferMoreChapters ? confident.sort((a, b) => b.count - a.count || byCoverage(a, b))[0] : pickMatch(confident);
+  const best = await bestDoubtful(doubtful, progress, opts.signal);
+  if (!best && sources.length > 0 && failed.size === sources.length && !opts.signal?.aborted) throw new Error(NO_ANSWER);
+  return best;
 }
 
 /** Latest chapter number read in a title, or -1 (to tell whether a match has newer chapters). */

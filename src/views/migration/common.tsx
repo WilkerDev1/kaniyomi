@@ -2,7 +2,7 @@
  * Pieces shared by the migration screens (Explorar → Migrar, the search for one title and mass
  * migration).
  */
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type AnimationEvent, type CSSProperties, type ReactNode, type RefObject } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type AnimationEvent, type CSSProperties, type MouseEvent, type PointerEvent, type ReactNode, type RefObject } from 'react';
 import { CircleAlert, Info, TriangleAlert, type LucideIcon } from 'lucide-react';
 import type { ChapterOrEpisode, ExtensionMeta, MediaType } from '@shared/types';
 import { useApp } from '@/context/AppContext';
@@ -157,28 +157,59 @@ export function useAppear(
 }
 
 /**
- * Animates the direct children marked with `data-flip="<key>"` from where they were to where they
- * are after a render (FLIP), so a list that reorders as sources answer slides instead of jumping.
+ * For a screen that opens over another one: focus goes to its first button («Volver») and, when it
+ * closes, back to where it was, so screen readers and keyboards never stay on what it covers.
  */
-export function useFlip(ref: RefObject<HTMLElement | null>): void {
-  const tops = useRef(new Map<string, number>());
+export function useLayerFocus(ref: RefObject<HTMLElement | null>): void {
+  const previous = useRef<HTMLElement | null>(null);
+  // Before painting: what is under the layer turns `inert` with it, and then the browser drops its focus.
   useLayoutEffect(() => {
-    const root = ref.current;
-    // Hidden behind a preview: positions are all 0 there, keep the last real ones.
-    if (!root || root.offsetParent === null) return;
-    const animate = !reducedMotionNow();
-    const next = new Map<string, number>();
-    for (const child of root.querySelectorAll<HTMLElement>(':scope > [data-flip]')) {
-      const key = child.dataset.flip ?? '';
-      const top = child.offsetTop;
-      next.set(key, top);
-      const before = tops.current.get(key);
-      if (animate && before !== undefined && before !== top) {
-        child.animate([{ transform: `translateY(${before - top}px)` }, { transform: 'none' }], { duration: 320, easing: 'cubic-bezier(0.2, 0, 0, 1)' });
-      }
+    const layer = ref.current;
+    const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    // A field with `autoFocus` already has it.
+    if (!layer?.contains(active)) {
+      previous.current = active;
+      layer?.querySelector<HTMLElement>('button')?.focus({ preventScroll: true });
     }
-    tops.current = next;
-  });
+  }, [ref]);
+  // Once closed and painted: only then is what was under it no longer `inert`.
+  useEffect(() => {
+    const layer = ref.current;
+    return () => {
+      // Unless it was moved somewhere else meanwhile.
+      const now = document.activeElement;
+      if (!now || now === document.body || layer?.contains(now)) previous.current?.focus({ preventScroll: true });
+    };
+  }, [ref]);
+}
+
+/** The control under a touch, or the element itself when it is not on one. */
+const controlOf = (target: EventTarget) => (target instanceof Element ? (target.closest('button, a, input, label, li') ?? target) : null);
+
+/**
+ * Handlers for a screen whose content changes while sources answer. On touch screens the click goes to
+ * whatever is under the finger when it is lifted, so a press could land on a card that has just
+ * appeared there. A click only goes through on the control where the press started.
+ */
+export function usePressGuard() {
+  const pressed = useRef<Element | null>(null);
+  return {
+    onPointerDownCapture: (e: PointerEvent) => {
+      pressed.current = controlOf(e.target);
+    },
+    onPointerCancelCapture: () => {
+      pressed.current = null;
+    },
+    onClickCapture: (e: MouseEvent) => {
+      const from = pressed.current;
+      pressed.current = null;
+      // `detail` 0: from the keyboard or a screen reader, without a press.
+      if (from && e.detail > 0 && from !== controlOf(e.target)) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    },
+  };
 }
 
 /* ═════════════════════ Feedback ═════════════════════ */
@@ -240,14 +271,14 @@ export function LinearProgress({ value, label, flat, className }: { value?: numb
   );
 }
 
-/** Placeholder of a row of result covers, the size of the real ones so nothing jumps when they come. */
+/** Placeholder of a row of result covers, exactly the size of the real ones so nothing jumps when they come. */
 export function CoverRowSkeleton({ count = 4 }: { count?: number }) {
   return (
     <div aria-hidden className="flex gap-3 overflow-hidden px-4 pb-3">
       {Array.from({ length: count }, (_, i) => (
         <div key={i} className="flex w-[116px] shrink-0 flex-col gap-1.5">
           <Skeleton className="aspect-[2/3] w-full rounded-lg" />
-          <div className="flex h-[34px] flex-col justify-center gap-1.5">
+          <div className="flex h-[35px] flex-col justify-center gap-1.5">
             <Skeleton className="h-3 w-[85%]" />
             <Skeleton className="h-3 w-1/2" />
           </div>

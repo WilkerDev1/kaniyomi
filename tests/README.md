@@ -74,6 +74,14 @@ npx tsx tests/host-guard.test.mts
 
 Verifies per-host concurrency, rate limits, `Retry-After` (seconds & HTTP-date), `X-RateLimit-Retry-After`, Cloudflare/challenge detection, and loopback/LAN exemptions.
 
+## Migration search (offline, ~1 s)
+
+```sh
+npx tsx tests/migration-search.test.mts
+```
+
+The default order of the sources, which result is suggested first and rows that never move once shown.
+
 ## Reader page cache, tab swipes & skip intro (offline, ~1 s)
 
 ```sh
