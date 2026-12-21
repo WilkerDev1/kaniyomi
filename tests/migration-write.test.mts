@@ -322,13 +322,25 @@ test('apply: carried rows keep when they were read (History)', async () => {
   // The mock dates every save «now»: give the old row the date it was really read.
   const progress = base.progress.map((p) => ({ ...p, updatedAt: 5_000 }));
   const plan = { ...base, progress, mapping: mapChapters(progress, base.chapters) };
-  const outcome = await M.applyMigration(plan, M.DEFAULT_FLAGS, 'copy');
+  const read = api.getProgressForMedia;
+  api.getProgressForMedia = async (id) => (id === base.subject.mediaId ? progress : read.call(api, id));
+  const outcome = await M.applyMigration(plan, M.DEFAULT_FLAGS, 'copy').finally(() => void (api.getProgressForMedia = read));
   assert.equal(outcome.written, 3);
   const mine = new Map((await api.getProgressForMedia(target.id)).map((p) => [p.itemUrl, p.updatedAt]));
   assert.equal(mine.get('/new/c/3'), 5_000);
   // Inferred chapters go just before it, so the one read stays the latest of the title.
   assert.equal(mine.get('/new/c/1'), 4_999);
   assert.equal(mine.get('/new/c/2'), 4_999);
+});
+
+test('apply: what was marked as unread while the dialog was open does not come back (Codex)', async () => {
+  const target: MediaItem = { id: 'new::/u', sourceId: 'new', type: 'manga', url: '/u', title: 'Título' };
+  const read = (n: number) => row({ itemUrl: `/c/${n}`, itemNumber: n, itemName: `Capítulo ${n}`, completed: true, position: 0 });
+  const { api, plan } = await setup([read(1), read(3)], target);
+  assert.equal(plan.mapping.moves.length, 3);
+  await api.deleteHistoryEntry(plan.subject.mediaId, '/c/3');
+  await M.applyMigration(plan, M.DEFAULT_FLAGS, 'copy');
+  assert.deepEqual((await api.getProgressForMedia(target.id)).map((p) => p.itemUrl), ['/new/c/1'], 'neither chapter 3 nor what it implied');
 });
 
 test('plan: chapters a screen already has are not read again', async () => {

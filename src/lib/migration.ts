@@ -549,19 +549,18 @@ async function logged({ subject, target }: MigrationPlan, mode: MigrationMode, j
 }
 
 /**
- * The progress of the old title and where it goes, with what was saved after the plan was read: rows it did
- * not have, or further than it had. Another migration may have brought them (two copies of one title in the
- * same batch), and removing the old title without them would leave them behind.
+ * The progress of the old title as it is now, and where it goes. The dialog may have been open for a while: another
+ * migration may have brought rows (two copies of one title in the same batch), which would be left behind, and a sync
+ * may have marked chapters as unread, which must not come back in the new title.
  */
-async function withLaterProgress(plan: MigrationPlan): Promise<Pick<MigrationPlan, 'progress' | 'mapping'>> {
+async function currentProgress(plan: MigrationPlan): Promise<Pick<MigrationPlan, 'progress' | 'mapping'>> {
+  const progress = await api().getProgressForMedia(plan.subject.mediaId);
   const planned = new Map(plan.progress.map((p) => [p.itemUrl, p]));
-  const later = (await api().getProgressForMedia(plan.subject.mediaId)).filter((now) => {
+  const same = (now: ProgressEntry) => {
     const before = planned.get(now.itemUrl);
-    return !before || (!before.completed && (now.completed || now.position > before.position));
-  });
-  if (!later.length) return plan;
-  for (const row of later) planned.set(row.itemUrl, row);
-  const progress = [...planned.values()];
+    return before !== undefined && before.completed === now.completed && before.position === now.position && before.updatedAt === now.updatedAt;
+  };
+  if (progress.length === planned.size && progress.every(same)) return plan;
   return { progress, mapping: mapChapters(progress, plan.chapters, { old: plan.oldChapters, titles: [plan.target.title] }) };
 }
 
@@ -633,7 +632,7 @@ async function writeMigration(plan: MigrationPlan, flags: MigrationFlags, mode: 
   const library = await api().getLibrary();
   const old = library.find((e) => e.mediaId === subject.mediaId) ?? subject.entry;
   const existing = library.find((e) => e.mediaId === target.id);
-  const { progress, mapping } = flags.progress ? await withLaterProgress(plan) : plan;
+  const { progress, mapping } = flags.progress ? await currentProgress(plan) : plan;
   const moves = flags.progress ? mapping.moves : [];
   const total = moves.length + 2;
   let done = 0;
