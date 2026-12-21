@@ -6,6 +6,8 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y e
 
 ## [Sin publicar]
 
+## [0.5.1] - 2026-12-21
+
 ### Añadido
 
 - **Elige qué guardar en una copia de seguridad**: biblioteca, progreso, marcadores, seguimiento, categorías, repositorios, ajustes de la app, ajustes de las fuentes e inicios de sesión. Kaniyomi recuerda la elección.

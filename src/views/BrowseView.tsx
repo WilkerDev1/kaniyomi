@@ -381,10 +381,11 @@ const OPEN_SITE = 'Abrir sitio web';
 const protectedWayOut = (name: string, onSite?: () => void) => ({
   title: 'Protegida por su web',
   message: cooldownExplanation(name, 'challenge', true),
+  plain: true,
   action: onSite && (
-    <Button size="sm" variant="primary" icon={ExternalLink} onClick={onSite}>
+    <M3Button variant="filled" icon={ExternalLink} onClick={onSite}>
       {OPEN_SITE}
-    </Button>
+    </M3Button>
   ),
 });
 

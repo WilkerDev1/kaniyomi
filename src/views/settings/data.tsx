@@ -356,7 +356,9 @@ function StoredCopies({ onRestore, onClose, ctx }: { onRestore: (b: StoredBackup
               <div className="flex min-w-0 flex-1 flex-col">
                 <span className="text-[16px] leading-6 text-[var(--md-on-surface)]">{new Date(b.createdAt).toLocaleString('es', { dateStyle: 'medium', timeStyle: 'short' })}</span>
                 <span className="text-[13px]">
-                  {[COPY_KIND[b.kind], b.partial && 'solo una parte', (b.entries > 0 || !b.partial) && plural(b.entries, 'obra', 'obras'), formatBytes(b.size)].filter(Boolean).join(' · ')}
+                  {[COPY_KIND[b.kind], b.partial && 'solo una parte', (b.entries > 0 || !b.partial) && plural(b.entries, 'obra', 'obras'), formatBytes(b.size)]
+                    .flatMap((part) => (part ? [part.replace(/ /g, '\u00a0')] : []))
+                    .join('\u00a0· ')}
                 </span>
               </div>
               <BarButton icon={History} size={20} label="Restaurar esta copia" onClick={() => onRestore(b)} />

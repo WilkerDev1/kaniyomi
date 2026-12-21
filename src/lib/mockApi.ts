@@ -276,7 +276,7 @@ async function byRow<I, T>(rows: readonly I[], write: (row: I) => Promise<T>): P
 }
 
 export function createMockApi(): KaniyomiApi {
-  const diagnostics = createMockDiagnostics('0.5.0');
+  const diagnostics = createMockDiagnostics('0.5.1');
   let settings: AppSettings = {
     preferredLangs: ['es', 'en'],
     readerMode: 'single',
@@ -402,7 +402,7 @@ export function createMockApi(): KaniyomiApi {
 
   const api: KaniyomiApi = {
     async getAppInfo() {
-      return { name: 'Kaniyomi', version: '0.5.0', platform: 'web-preview', proxyBaseUrl: '', userExtensionsDir: settings.userExtensionsDir };
+      return { name: 'Kaniyomi', version: '0.5.1', platform: 'web-preview', proxyBaseUrl: '', userExtensionsDir: settings.userExtensionsDir };
     },
     async getSettings() { return settings; },
     async updateSettings(patch) { settings = { ...settings, ...patch }; return settings; },
@@ -903,20 +903,20 @@ export function createMockApi(): KaniyomiApi {
     },
     async clearHostCooldown() {},
 
-    // Built-in updater (preview): pretends a signed v0.5.0 exists so the dialog can be designed.
+    // Built-in updater (preview): pretends a signed v0.5.1 exists so the dialog can be designed.
     async checkForUpdates(): Promise<UpdateInfo> {
       await wait(700);
       const narrow = typeof window !== 'undefined' && window.matchMedia?.('(max-width: 839px)').matches;
       return {
         available: true,
-        currentVersion: '0.5.0',
-        latestVersion: '0.5.0',
-        releaseName: 'Kaniyomi v0.5.0 — Marea alta',
+        currentVersion: '0.5.1',
+        latestVersion: '0.5.1',
+        releaseName: 'Kaniyomi v0.5.1 — Marea alta',
         publishedAt: new Date(Date.now() - 2 * 86_400_000).toISOString(),
-        htmlUrl: 'https://github.com/WilkerDev1/kaniyomi/releases/tag/v0.5.0',
+        htmlUrl: 'https://github.com/WilkerDev1/kaniyomi/releases/tag/v0.5.1',
         platform: narrow ? 'android' : 'linux',
-        assetName: narrow ? 'kaniyomi-0.5.0-arm64-v8a.apk' : 'kaniyomi_0.5.0_amd64.AppImage',
-        assetUrl: 'https://github.com/WilkerDev1/kaniyomi/releases/download/v0.5.0/kaniyomi-preview.bin',
+        assetName: narrow ? 'kaniyomi-0.5.1-arm64-v8a.apk' : 'kaniyomi_0.5.1_amd64.AppImage',
+        assetUrl: 'https://github.com/WilkerDev1/kaniyomi/releases/download/v0.5.1/kaniyomi-preview.bin',
         sizeBytes: narrow ? 38_412_288 : 92_274_688,
         sha256: '9f2c4e7a1b3d5f60718293a4b5c6d7e8f9012a3b4c5d6e7f8091a2b3c4d5e6f7',
         signed: true,

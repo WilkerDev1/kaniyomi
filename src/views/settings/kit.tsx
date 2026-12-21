@@ -416,7 +416,7 @@ export function TextButton({
 }
 
 export const fieldCls =
-  'w-full rounded-lg border border-[var(--md-outline)] bg-transparent px-3.5 py-3 text-[16px] text-[var(--md-on-surface)] placeholder:text-[var(--md-on-surface-variant)] placeholder:opacity-70 focus:border-[var(--md-primary)] focus:outline-1 focus:-outline-offset-2 focus:outline-[var(--md-primary)]';
+  'w-full rounded-lg border border-[var(--md-outline)] bg-transparent px-3.5 py-3 text-[16px] text-[var(--md-on-surface)] placeholder:text-[var(--md-on-surface-variant)] placeholder:opacity-70 focus:border-[var(--md-primary)] focus:outline-2 focus:-outline-offset-2 focus:outline-[var(--md-primary)]';
 
 /** Something to read only if wanted: «Ver cuáles», «Ver 2 avisos». */
 export function Disclosure({ label, children }: { label: string; children: ReactNode }) {

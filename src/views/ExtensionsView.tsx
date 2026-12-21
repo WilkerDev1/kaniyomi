@@ -2164,11 +2164,11 @@ export function RepoManagerDialog({ open, onClose }: { open: boolean; onClose: (
       {repos.error && <p className="mb-3">{repos.error}</p>}
       <ul className="-mx-2 flex flex-col">
         {(repos.data ?? []).map((repo) => (
-          <li key={repo.id} className="flex min-h-14 items-center gap-3 px-2">
+          <li key={repo.id} className="flex min-h-14 items-center gap-3 px-2 py-1">
             {repo.type === 'manga' ? <BookOpen size={19} className="shrink-0" /> : <Clapperboard size={19} className="shrink-0" />}
             <span className="flex min-w-0 flex-1 flex-col leading-snug">
               <span className="truncate text-(--md-on-surface)">{repo.name}</span>
-              <span className="truncate text-[12px]">{repo.url}</span>
+              <span className="line-clamp-2 text-[12px] break-all">{repo.url}</span>
             </span>
             {confirmId === repo.id ? (
               <M3Button variant="danger" label={`Confirmar: quitar ${repo.name}`} onClick={() => void remove(repo)}>

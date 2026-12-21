@@ -81,6 +81,18 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.5.1" date="2026-12-21" type="stable">
+      <url type="details">https://github.com/WilkerDev1/kaniyomi/releases/tag/v0.5.1</url>
+      <description>
+        <ul>
+          <li>Choose what goes in a backup, and what to restore from one</li>
+          <li>On Android, backups and exports are really written to a file</li>
+          <li>Changing accounts with a large library is much faster and resumes after a cut</li>
+          <li>Each account keeps its own AniList and MyAnimeList logins and bookmarks</li>
+          <li>The reader starts with single pages, right to left</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.5.0" date="2026-12-21" type="stable">
       <url type="details">https://github.com/WilkerDev1/kaniyomi/releases/tag/v0.5.0</url>
       <description>

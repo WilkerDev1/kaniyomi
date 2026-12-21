@@ -22,6 +22,7 @@ import { plainSentence, withReason } from '@/lib/plainErrors';
 import { usePreference } from '@/lib/preferences';
 import {
   CONFIDENT_MATCH,
+  SAME_TITLE,
   applyMigration,
   describeOutcome,
   findMatch,
@@ -1729,7 +1730,7 @@ function RowBody({ row, sourceName, issue, locked, actions }: RowProps) {
         )}
         <div className="flex min-w-0 flex-1 flex-col gap-0.5 pl-1">
           <span className="line-clamp-2 text-[14.5px] leading-snug text-(--md-on-surface)">{subject.title}</span>
-          {match && !sameText(subject.title, match.item.title) && (
+          {match && (match.score < SAME_TITLE || !sameText(subject.title, match.item.title)) && (
             <span className="line-clamp-2 text-[12.5px] leading-snug text-(--md-on-surface)">
               <span className="sr-only">En la nueva fuente: </span>«{match.item.title}»
             </span>

@@ -500,7 +500,8 @@ class ApkInstallerPlugin(private val activity: Activity) : Plugin(activity) {
             } catch (e: Exception) {
                 // Half a copy looks like a good one.
                 runCatching { DocumentsContract.deleteDocument(resolver, target) }
-                invoke.reject("No se pudo escribir el archivo: ${e.message}")
+                val full = e.message.orEmpty().contains("ENOSPC")
+                invoke.reject(if (full) "No queda espacio en la ubicación elegida" else "La ubicación elegida no dejó escribirlo (${e.message})")
             }
         }
     }
