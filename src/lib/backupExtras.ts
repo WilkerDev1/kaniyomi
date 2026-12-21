@@ -10,6 +10,7 @@ import { rawApi } from './api';
 import { log } from './diagnostics';
 import { formatCount } from './format';
 import { BACKEND_SETTING_KEYS, exportPreferences, importPreferences, pickBackendSettings } from './preferences';
+import { loginsMustWait } from './syncOwner';
 import { PROVIDER_LABEL, exportTrackerLogins, importTrackerLogins } from './trackerStore';
 
 type Values = Record<string, SourcePreferenceValue>;
@@ -54,6 +55,9 @@ export async function restoreAppSettings(saved: unknown, apply: (patch: Partial<
     out.preferences = true;
   }
   const patch = portable(settings);
+  const here = Object.entries(patch).length ? await rawApi().getSettings().catch(() => null) : null;
+  // The same address, which here has the user and the password that the copy leaves out: this one is better.
+  for (const key of Object.keys(patch) as Array<keyof AppSettings>) if (here && patch[key] !== here[key] && patch[key] === withoutAccount(here[key])) delete patch[key];
   if (Object.keys(patch).length) {
     try {
       await apply(patch);
@@ -71,7 +75,7 @@ export async function restoreAppSettings(saved: unknown, apply: (patch: Partial<
 const plainKey = (key: string) => key.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
 /** The same words as `is_forbidden` and `is_secret` of the core. */
 const FORBIDDEN = /cookie|applock|session|deviceid|synctoken/;
-const SECRET = /password|passwd|token|secret|apikey/;
+const SECRET = /pass|pwd|token|secret|apikey|opds|contrase[nñ]a|clave|credential/;
 
 const VALUED = ['text', 'list', 'multi', 'switch', 'checkbox', 'slider'];
 type Valued = SourcePreference & { value?: string | string[] | boolean | number };
@@ -85,7 +89,8 @@ export function splitPreferences(prefs: readonly SourcePreference[]): { open: Va
     if (JSON.stringify(p.value) === JSON.stringify((p as { defaultValue?: unknown }).defaultValue)) continue;
     const key = plainKey(p.key);
     if (FORBIDDEN.test(key)) continue;
-    const secret = SECRET.test(key) || (p.type === 'text' && p.input === 'password');
+    // Extensions of other people: the title may say it better than the key.
+    const secret = SECRET.test(key) || SECRET.test(plainKey(p.title ?? '')) || (p.type === 'text' && p.input === 'password') || withoutAccount(p.value) !== p.value;
     out[secret ? 'secret' : 'open'][p.id] = p.value;
   }
   return out;
@@ -239,7 +244,9 @@ export async function restoreExtras(
     return done.done;
   };
   if (sourceSettings !== undefined) out.sourceSettings = await put(sourceSettings);
-  if (isRecord(logins)) {
+  const wait = isRecord(logins) ? loginsMustWait() : null;
+  if (wait) out.warnings.push(`Los inicios de sesión no se restauraron. ${wait}`);
+  else if (isRecord(logins)) {
     const accounts = importTrackerLogins(logins);
     out.logins = accounts.added.length + (await put(logins.sources));
     for (const p of accounts.kept) out.warnings.push(`Aquí ya había una cuenta de ${PROVIDER_LABEL[p]} conectada y sigue siendo esa`);

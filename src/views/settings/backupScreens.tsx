@@ -95,7 +95,8 @@ export function BackupCreateScreen({ ctx, onBack }: { ctx: SettingsCtx; onBack: 
   const choice = Object.fromEntries(Object.entries(parts).map(([p, on]) => [p, on && has[p as BackupPart]])) as unknown as BackupParts;
 
   const create = async () => {
-    const picked = normalizeParts(choice);
+    // Without a source that has settings there is nothing of that to leave out: the copy is whole.
+    const picked = normalizeParts({ ...choice, sourceSettings: choice.sourceSettings || !withSettings });
     log.breadcrumb('user', `Crear copia · ${partNames(picked)}`);
     rememberParts(parts);
     setBusy(true);

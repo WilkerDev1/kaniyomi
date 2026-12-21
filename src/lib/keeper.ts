@@ -15,8 +15,8 @@ export interface Kept<T> {
 export interface Keeper {
   /** `to` uses its own things from now on; those in use (of `from`, if nobody is written down) are put aside. False: no room, nothing changed. */
   handOver(from: string, to: string): boolean;
-  /** Those of `owner` stay in use, for whoever gets its library. */
-  leaveWithLibrary(owner: string): boolean;
+  /** Those of `owner` stay in use, for `to`, who gets its library. What `to` will use of its own instead waits for `owner`. */
+  leaveWithLibrary(owner: string, to: string): boolean;
 }
 
 interface Store<T> {
@@ -26,6 +26,8 @@ interface Store<T> {
   empty: T;
   /** Two sets of the same person; `mine` wins. */
   join: (mine: T, theirs: T) => T;
+  /** What is lost of `theirs` when they are joined; undefined when nothing is. */
+  displaced?: (mine: T, theirs: T) => T | undefined;
 }
 
 /** The fields that go beside `mine` in the stored value; none while a single account uses the device. */
@@ -41,12 +43,13 @@ export function parseAside<T>(value: unknown, parse: (v: unknown) => T): Omit<Ke
   return { ...(typeof holder === 'string' && holder ? { holder } : null), others: Object.fromEntries(sets.map(([user, v]) => [user, parse(v)])) };
 }
 
-export function createKeeper<T>({ read, write, empty, join }: Store<T>): Keeper {
+export function createKeeper<T>({ read, write, empty, join, displaced }: Store<T>): Keeper {
   const isEmpty = (v: T) => JSON.stringify(v) === JSON.stringify(empty);
   const change = (kept: Kept<T>, from: string, to: string): Kept<T> => {
     const holder = kept.holder ?? from;
     const { [to]: theirs, ...others } = kept.others;
-    if (holder === to) return theirs ? { mine: join(kept.mine, theirs), holder: to, others } : kept;
+    // What is in use may have come with a library that was joined: their own login goes first.
+    if (holder === to) return theirs ? { mine: join(theirs, kept.mine), holder: to, others } : kept;
     if (!isEmpty(kept.mine)) others[holder] = others[holder] ? join(kept.mine, others[holder]) : kept.mine;
     return { mine: theirs ?? empty, holder: to, others };
   };
@@ -56,10 +59,12 @@ export function createKeeper<T>({ read, write, empty, join }: Store<T>): Keeper 
       const kept = read();
       return save(kept, change(kept, from, to));
     },
-    leaveWithLibrary: (owner) => {
+    leaveWithLibrary: (owner, to) => {
       const kept = read();
       const next = change(kept, owner, owner);
-      return save(kept, next.holder ? { mine: next.mine, others: next.others } : next);
+      const lost = owner !== to && next.others[to] && displaced?.(next.others[to], next.mine);
+      if (!next.holder && !lost) return save(kept, next);
+      return save(kept, { mine: next.mine, others: lost ? { ...next.others, [owner]: lost } : next.others });
     },
   };
 }

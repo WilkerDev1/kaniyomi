@@ -490,6 +490,36 @@ test('«Unir», or the same person signing in again: everything stays, and what 
   assert.equal(asked.at(-1)?.token, 'ana', 'and it goes on updating their list');
 });
 
+test('«Unir» when both have a login: the one who joins goes on with their own, and the other one finds theirs when they come back', async () => {
+  const [one] = await withThings();
+  await replace(one);
+  await T.connectAniList('luis');
+  link('c::/m');
+  await other('u1');
+  await replace(one);
+  await other('u2');
+  assert.equal((await tryToSync(one)).asked, true);
+  assert.equal((await settleLibrary('join')).ok, true);
+  assert.deepEqual([inUse()[0], T.getTrackerState().viewers.anilist?.name], ['luis', 'luis']);
+  assert.deepEqual(Object.keys(T.getTrackerState().bindings).sort(), ['a::/m', 'c::/m']);
+  asked = [];
+  await chapterRead();
+  assert.ok(asked.length && asked.every((x) => x.token === 'luis'), 'nothing is written in the list of the other person');
+  await other('u1');
+  await replace(one);
+  assert.equal(inUse()[0], 'ana');
+});
+
+test('while the library is of another account no login can be added, and it is said why', async () => {
+  const { loginsMustWait } = await import('../src/lib/syncOwner.ts');
+  const [one] = await withThings();
+  assert.match(loginsMustWait() ?? '', /biblioteca de otra cuenta/);
+  await replace(one);
+  assert.equal(loginsMustWait(), null);
+  Social.logout();
+  assert.equal(loginsMustWait(), null);
+});
+
 test('an empty library asks nothing, and the trackers of whoever left are not used either', async () => {
   const [one] = await withThings();
   await other('u1');

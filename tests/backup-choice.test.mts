@@ -314,6 +314,24 @@ test('of a source, only what was changed goes in the copy, with the passwords ap
   assert.deepEqual(Extras.splitPreferences(PREFERENCES), { open: { quality: '720p', user: 'someone' }, secret: { pw: 'SECRET-source' } });
 });
 
+test('a password is one by its key, its title or the user in an address', () => {
+  const text = (key: string, title: string, value: string) => ({ type: 'text', id: key, key, title, value, defaultValue: '' }) as unknown as SourcePreference;
+  const secret = [text('smb_pwd', 'Red', 'x'), text('userPass', 'Red', 'x'), text('field3', 'Contraseña', 'x'), text('field4', 'Clave de acceso', 'x'), text('url', 'Servidor', 'https://me:x@host.example/')];
+  const open = [text('address', 'Servidor', 'https://host.example/'), text('domain', 'Dominio', 'example.org')];
+  const { open: seen, secret: apart } = Extras.splitPreferences([...secret, ...open]);
+  assert.deepEqual([Object.keys(seen), Object.keys(apart)], [['address', 'domain'], ['smb_pwd', 'userPass', 'field3', 'field4', 'url']]);
+});
+
+test('an address of here keeps its user and password when the copy has the same one without them', async () => {
+  const whole = await copyOf(ALL);
+  const url = async () => (await core.getSettings()).suwayomiUrl;
+  await restore(whole, ALL);
+  assert.equal(await url(), 'https://me:SECRET-url@host.example/');
+  await core.updateSettings({ suwayomiUrl: 'https://me:x@other.example/' });
+  await restore(whole, ALL);
+  assert.equal(await url(), 'https://host.example/');
+});
+
 test('the choice is remembered, but the logins always start off', async () => {
   await empty();
   assert.deepEqual(Parts.rememberedParts(), Parts.USUAL_PARTS);

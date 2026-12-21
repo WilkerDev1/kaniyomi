@@ -203,15 +203,24 @@ export const trackerKeeper = createKeeper<TrackerState>({
   },
   empty: DEFAULT_STATE,
   join: joinStates,
+  // Only the logins: the links to titles are the same for everyone.
+  displaced: (mine, theirs) => {
+    const lost = PROVIDERS.filter((p) => mine.credentials[p] && theirs.credentials[p]);
+    const of = <T>(all: Partial<Record<TrackerProviderId, T>>) => Object.fromEntries(lost.filter((p) => all[p]).map((p) => [p, all[p]]));
+    return lost.length ? { ...theirs, bindings: {}, credentials: of(theirs.credentials), viewers: of(theirs.viewers) } : undefined;
+  },
 });
 
 function joinStates(mine: TrackerState, theirs: TrackerState): TrackerState {
   const out: TrackerState = { ...theirs, ...mine, credentials: { ...theirs.credentials, ...mine.credentials }, viewers: {}, bindings: { ...theirs.bindings } };
+  /** Whose login of `p` stays: its token is renewed with the id of the app that asked for it. */
+  const from = (p: TrackerProviderId) => (theirs.credentials[p] && !mine.credentials[p] ? theirs : mine);
   for (const p of PROVIDERS) {
-    const viewer = (mine.credentials[p] ? mine : theirs).viewers[p];
+    const viewer = from(p).viewers[p];
     if (viewer) Object.assign(out.viewers, { [p]: viewer });
   }
-  for (const key of ['anilistClientId', 'malClientId', 'malRedirectUri', 'malProxyPrefix'] as const) out[key] = mine[key] || theirs[key];
+  const keys = { anilistClientId: 'anilist', malClientId: 'mal', malRedirectUri: 'mal', malProxyPrefix: 'mal' } as const;
+  for (const [key, p] of Object.entries(keys) as Array<[keyof typeof keys, TrackerProviderId]>) out[key] = from(p)[key] || mine[key] || theirs[key];
   for (const [mediaId, list] of Object.entries(mine.bindings)) {
     const others = (theirs.bindings[mediaId] ?? []).filter((t) => !list.some((b) => b.provider === t.provider));
     out.bindings[mediaId] = [...list, ...others];

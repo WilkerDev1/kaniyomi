@@ -67,6 +67,13 @@ export function keepWithLibrary(): void {
   if (owner && peer && userOf(owner.account) === userOf(peer.account)) handOver(owner, peer);
 }
 
+/** Why no login can be added yet: the library, and the trackers in use, are still of the account that was here before. */
+export function loginsMustWait(): string | null {
+  const [owner, peer] = [libraryOwner(), syncPeer()];
+  if (!owner || !peer || userOf(owner.account) === userOf(peer.account)) return null;
+  return 'Este dispositivo aún tiene la biblioteca de otra cuenta. Sincroniza y elige qué hacer con ella antes de conectar la tuya.';
+}
+
 /* The server only knows the category of each title: their order, the hidden ones and the empty ones are of this device. */
 
 const CATEGORIES_KEY = 'kaniyomi:sync.categories';
@@ -161,7 +168,7 @@ export function joinLibrary(peer: SyncPeer): void {
   mustBeSignedInAs(peer);
   // First, without a name on them: closed right here they are still of the first one, and after the next line of `peer`.
   const owner = libraryOwner();
-  if (owner) eachKeeper((k) => k.leaveWithLibrary(userOf(owner.account)));
+  if (owner) eachKeeper((k) => k.leaveWithLibrary(userOf(owner.account), userOf(peer.account)));
   if (!ownLibrary(peer)) throw new Error(NO_ROOM);
   const { [peer.account]: _old, ...others } = marks();
   writeStored(MARKS_KEY, others);

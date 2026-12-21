@@ -6,6 +6,7 @@ import { useApp } from '@/context/AppContext';
 import { api } from '@/lib/api';
 import { cn } from '@/lib/cn';
 import { formatCount } from '@/lib/format';
+import { loginsMustWait } from '@/lib/syncOwner';
 import {
   ANILIST_PIN_REDIRECT,
   PROVIDER_LABEL,
@@ -225,7 +226,9 @@ function ConnectDialog({ provider, onClose }: { provider: TrackerProviderId; onC
   const ready = Boolean(answer.trim()) && (!mal || Boolean(t.malPkceVerifier));
 
   const authorize = () => {
-    setError(null);
+    const wait = loginsMustWait();
+    setError(wait);
+    if (wait) return;
     try {
       const url = mal ? startMalAuth() : anilistTokenUrl(clientId);
       if (url) openUrl(url);
@@ -235,8 +238,10 @@ function ConnectDialog({ provider, onClose }: { provider: TrackerProviderId; onC
   };
   const connect = async () => {
     if (!ready || busy) return;
+    const wait = loginsMustWait();
+    setError(wait);
+    if (wait) return;
     setBusy(true);
-    setError(null);
     try {
       const viewer = await (mal ? finishMalAuth(answer) : connectAniList(answer));
       onClose();

@@ -214,7 +214,7 @@ fn is_forbidden(key: &str) -> bool {
 
 /// Allowed only among the logins.
 fn is_secret(key: &str) -> bool {
-    ["password", "passwd", "token", "secret", "apikey"].iter().any(|k| key.contains(k))
+    ["pass", "pwd", "token", "secret", "apikey", "opds", "contraseña", "contrasena", "clave", "credential"].iter().any(|k| key.contains(k))
 }
 
 /// The renderer already leaves these keys out: this is the second lock, both when writing a copy
@@ -2300,14 +2300,14 @@ mod tests {
     #[test]
     fn what_must_never_travel_does_not_travel() {
         let source = |values: Json| serde_json::json!({ "apk-manga::org.secretscans::1": { "name": "Secret Scans", "values": values } });
-        let values = serde_json::json!({ "lang": "es", "api_key": "a-secret", "Cookie": "a-cookie" });
+        let values = serde_json::json!({ "lang": "es", "api_key": "a-secret", "smb_pwd": "a-secret", "userPass": "a-secret", "Contraseña": "a-secret", "Cookie": "a-cookie" });
         let mut backup = ParsedBackup {
             format: FORMAT_KANIYOMI.into(),
             settings: Some(careless_settings()),
             source_settings: Some(source(values.clone())),
             logins: Some(Logins(serde_json::json!({
                 "anilist": { "credentials": { "accessToken": "a-secret" } },
-                "sources": source(values),
+                "sources": source(values.clone()),
                 "kaniyomi": { "password": "session-id" },
                 "mal": {},
             }))),
@@ -2323,7 +2323,9 @@ mod tests {
         assert_eq!(decoded.source_settings, Some(source(serde_json::json!({ "lang": "es" }))));
         let logins = decoded.logins.unwrap();
         assert_eq!(logins.kinds(), ["anilist", "sources"]);
-        assert_eq!(logins.0["sources"], source(serde_json::json!({ "lang": "es", "api_key": "a-secret" })));
+        let mut without_cookie = values;
+        without_cookie.as_object_mut().unwrap().remove("Cookie");
+        assert_eq!(logins.0["sources"], source(without_cookie));
 
         assert!(text(&backup).contains("a-secret"), "picked, they are there");
         backup.keep_only(BackupParts::USUAL);

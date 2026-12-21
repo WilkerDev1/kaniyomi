@@ -241,11 +241,11 @@ Si el servidor exige una más alta (`KANIYOMI_MIN_SYNC_PROTOCOL`), responde `426
 
 **Seguimientos y marcadores** (`keeper.ts`). Solo están en este dispositivo y son de una persona, así que van con la biblioteca:
 
-- Con «Usar solo lo de esta cuenta», o si la anterior no dejó nada, sus sesiones de AniList y MyAnimeList, los vínculos de las obras y los marcadores se apartan a su nombre y los de la cuenta que entra se ponen en uso. Al volver, cada una encuentra los suyos. Con «Unir» se quedan, y se les suma lo que esa cuenta tuviera apartado.
+- Con «Usar solo lo de esta cuenta», o si la anterior no dejó nada, sus sesiones de AniList y MyAnimeList, los vínculos de las obras y los marcadores se apartan a su nombre y los de la cuenta que entra se ponen en uso. Al volver, cada una encuentra los suyos. Con «Unir» se quedan, y se les suma lo que esa cuenta tuviera apartado. Si las dos tenían sesión en el mismo seguimiento, se usa la de la cuenta que entra y la otra se aparta para su dueña: nunca se escribe en la lista de otra persona.
 - Lo que está en uso, de quién es y lo apartado comparten la misma clave de `localStorage`: el cambio es **una sola escritura**, antes de quitar la primera obra. Cerrar la app en cualquier punto nunca deja las sesiones de una cuenta en manos de otra, ni las pierde. Si no cabe, no se quita nada.
 - Una actualización que estaba en camino no envía ninguna petición más. Si MyAnimeList renovó la sesión mientras tanto, la nueva se guarda con la cuenta a la que pertenece.
 - La copia de seguridad y las pantallas solo ven lo que está en uso.
-- Mientras la pregunta sigue sin contestar, la biblioteca es de la primera cuenta y sus seguimientos siguen en uso.
+- Mientras la pregunta sigue sin contestar, la biblioteca es de la primera cuenta y sus seguimientos siguen en uso. Hasta entonces no se puede conectar AniList ni MyAnimeList, ni restaurar inicios de sesión de una copia (`loginsMustWait`): irían a nombre de la otra.
 
 **Una migración o una restauración.** Las que escriben en la base se turnan (`databaseTurn`, `changeTurn`):
 

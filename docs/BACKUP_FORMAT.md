@@ -20,6 +20,8 @@ El usuario elige al crear y al restaurar. Las mismas reglas están en `BackupPar
 | `logins` | Cuentas de AniList y MyAnimeList y contraseñas de las fuentes | |
 
 - Sin elección (copias automáticas y las de cambio de cuenta) va todo menos `logins`.
+- Un ajuste de una fuente cuenta como contraseña por su clave, por su título, por ser un campo oculto o porque su valor es una dirección con usuario (`https://usuario:clave@…`). Entonces solo va en `logins`.
+- Las direcciones de los ajustes de la app se guardan sin usuario ni contraseña. Al restaurar, si la de aquí es la misma, se conserva con los suyos.
 - La elección se recuerda, salvo `logins`, que siempre empieza sin marcar.
 - El `.json` de Kaniyomi pasa por la misma pantalla y las mismas reglas; no lleva `sourceSettings` ni `logins`.
 - Restaurar añade: nunca quita títulos, progreso ni categorías. Los ajustes sí sustituyen a los que hay, y la pantalla lo dice.
