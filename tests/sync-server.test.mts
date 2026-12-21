@@ -211,6 +211,20 @@ test('migrated without a session and signed in later, with another account on th
   assert.deepEqual(await rowsOf(s, other), { library: 'a', progress: 0, migrations: 0, gone: '' });
 });
 
+test('signing out in one device: its token stops working at once, and the other device goes on', server, async () => {
+  const s = await new Server().start();
+  const { two, token: phone } = await pair(s, 'salida');
+  const laptop = (await Social.login('salida', PASSWORD, s.url)).token;
+  const status = (token: string) => realFetch(`${s.url}/api/auth/me`, { headers: { Authorization: `Bearer ${token}` } }).then((r) => r.status);
+  assert.deepEqual([await status(phone), await status(laptop)], [200, 200]);
+  Social.logout();
+  for (let i = 0; i < 50 && (await status(laptop)) === 200; i++) await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual([await status(phone), await status(laptop)], [200, 401]);
+  await Social.login('salida', PASSWORD, s.url);
+  await sync(two);
+  await s.stop();
+});
+
 test('friends see what was read, not the migration', server, async () => {
   const s = await new Server().start();
   const { one, two, token } = await pair(s, 'ana');

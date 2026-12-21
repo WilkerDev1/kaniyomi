@@ -197,13 +197,42 @@ export function setServerUrl(url: string): void {
   const serverUrl = normalizeServerUrl(url);
   if (state.session && state.session.serverUrl !== serverUrl) {
     // Different server ⇒ the token is meaningless there.
+    const { session } = state;
     setState({ serverUrl, session: null });
+    revoke(session);
   } else {
     setState({ serverUrl });
   }
 }
 
+const REVOKE_TIMEOUT_MS = 5_000;
+/**
+ * The server forgets a token this device no longer keeps. Nobody waits for it: without a connection, or in a server that
+ * cannot do it, signing out here is all there is.
+ */
+function revoke({ serverUrl, token }: Pick<AuthSession, 'serverUrl' | 'token'>): void {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), REVOKE_TIMEOUT_MS);
+  void (async () => fetch(`${serverUrl}/api/auth/logout`, { method: 'POST', headers: { Accept: 'application/json', Authorization: `Bearer ${token}` }, signal: ctrl.signal }))()
+    .then(
+      (res) => res.status,
+      () => undefined,
+    )
+    .then((status) => {
+      clearTimeout(timer);
+      if (status !== 200) log.info('network', 'server.session_not_revoked', 'El servidor no pudo cerrar la sesión: su clave sigue siendo válida allí, aunque ya no está en este dispositivo', { 'url.host': hostOf(serverUrl), 'http.status_code': status });
+    });
+}
+
+/** The user signs out: only this device. */
 export function logout(): void {
+  const { session } = state;
+  endSession();
+  if (session) revoke(session);
+}
+
+/** The server does not take the token any more. */
+function endSession(): void {
   setState({ session: null });
 }
 
@@ -491,7 +520,7 @@ export async function fetchMe(): Promise<UserProfile> {
   try {
     return updateSessionUser(await request<UserProfile>('/api/auth/me'), asked);
   } catch (err) {
-    if (err instanceof SocialApiError && err.unauthorized && state.session?.token === asked?.token) logout();
+    if (err instanceof SocialApiError && err.unauthorized && state.session?.token === asked?.token) endSession();
     throw err;
   }
 }
@@ -510,7 +539,7 @@ export async function healSession(): Promise<void> {
     renameSyncAccount(`${mine.serverUrl}|undefined`, `${mine.serverUrl}|${user.id}`);
     setState({ session: { ...mine, user }, serverUrl: mine.serverUrl });
   } catch (err) {
-    if (err instanceof SocialApiError && err.unauthorized && nameless === mine) logout();
+    if (err instanceof SocialApiError && err.unauthorized && nameless === mine) endSession();
   }
 }
 if (nameless && typeof window !== 'undefined') {

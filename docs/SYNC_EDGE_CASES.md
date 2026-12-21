@@ -228,6 +228,7 @@ Si el servidor exige una más alta (`KANIYOMI_MIN_SYNC_PROTOCOL`), responde `426
 - La ronda se detiene (`AccountChangedError`). La cuenta nueva no recibe ni guarda nada de la anterior, y tiene su propia sincronización.
 - La cola, los tombstones y los registros de migración esperan a que vuelva su dueña.
 - Una respuesta que llega tarde (`/me`, un `401`) no cambia la sesión nueva ni la cierra.
+- Al cerrar sesión, el servidor olvida la clave de este dispositivo y solo esa (`POST /api/auth/logout`). Nadie espera por ello: sin conexión, o con un servidor anterior, la sesión se cierra igual aquí y la clave sigue siendo válida allí.
 
 **La biblioteca del dispositivo es de otra cuenta** (`syncOwner.ts`, `mustOwnLibrary`). La primera ronda de una cuenta se queda con la biblioteca que encuentra y lo anota en `kaniyomi:sync.owner`; con una versión anterior, la dueña es la última cuenta que sincronizó. Si entra otra, ninguna ronda llega a preguntar al servidor: la automática abre la pregunta una vez y «Sincronizar ahora» siempre. La misma persona desde otra dirección del servidor no cuenta como otra.
 
