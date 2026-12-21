@@ -4,24 +4,28 @@
  */
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { Download, LoaderCircle, Share2 } from 'lucide-react';
-import type { DiagnosticsConfigPatch, DiagnosticsExportInput, DiagnosticsStatus } from '@shared/types';
+import type { DiagnosticsConfigPatch, DiagnosticsStatus } from '@shared/types';
 import { api, errorMessage } from '@/lib/api';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
-import { log, redactUrl } from '@/lib/diagnostics';
+import { log } from '@/lib/diagnostics';
 import { formatCount } from '@/lib/format';
-import { getServerUrl, getSession } from '@/lib/socialClient';
 import { formatBytes } from '@/views/DownloadsView';
-import { downloadBlob } from './backups';
-import { ChoiceDialog, ConfirmDialog, Row, SwitchRow } from './kit';
+import { ChoiceDialog, ConfirmDialog, Row, SwitchRow, TextButton } from './kit';
+import { EXPORT_CONTENTS, answerOr, exportLogs } from './logExport';
 import { group, type Group, type SettingsCtx } from './model';
 
 /* ───────────── state shared by the rows ───────────── */
 
 let status: DiagnosticsStatus | null = null;
+/** The core did not say how the logs are, and nothing is known from before. */
+let unknown = false;
 const listeners = new Set<() => void>();
-const publish = (next: DiagnosticsStatus) => {
-  status = next;
-  log.configure(next);
+const publish = (next: DiagnosticsStatus | null) => {
+  unknown = !next && !status;
+  if (next) {
+    status = next;
+    log.configure(next);
+  }
   listeners.forEach((l) => l());
 };
 const subscribe = (l: () => void) => {
@@ -29,10 +33,12 @@ const subscribe = (l: () => void) => {
   return () => void listeners.delete(l);
 };
 const useStatus = () => useSyncExternalStore(subscribe, () => status);
+const useUnknown = () => useSyncExternalStore(subscribe, () => unknown);
 
+/** Never fails: a core that errs or does not answer leaves the last known status. */
 async function refresh(): Promise<void> {
-  await log.flush(true); // so that the size counts what just happened
-  publish(await api().getDiagnosticsStatus());
+  await answerOr(() => log.flush(true), undefined); // so that the size counts what just happened
+  publish(await answerOr<DiagnosticsStatus | null>(() => api().getDiagnosticsStatus(), null));
 }
 
 async function change(ctx: SettingsCtx, patch: DiagnosticsConfigPatch): Promise<void> {
@@ -57,69 +63,6 @@ export function describeLogs(s: DiagnosticsStatus, now = Date.now()): string {
   return [formatBytes(s.bytes), s.entries === 1 ? '1 entrada' : `${formatCount(s.entries)} entradas`, hours === 1 ? 'última hora' : `últimas ${hours} h`].join(' · ');
 }
 
-const pad = (n: number) => String(n).padStart(2, '0');
-export const logsFileName = (d = new Date()): string =>
-  `kaniyomi-logs-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}.json`;
-
-/** State of the app that explains most failures. Nothing secret: no tokens, PIN, scripts or accounts. */
-async function exportInput(ctx: SettingsCtx): Promise<DiagnosticsExportInput> {
-  const { app, prefs, settings } = ctx;
-  const [library, categories] = await Promise.all([api().getLibrary().catch(() => []), api().listCategories().catch(() => [])]);
-
-  const extensions = new Map<string, DiagnosticsExportInput['extensions'][number]>();
-  for (const e of app.extensions) {
-    const id = e.apkPkg ?? e.id;
-    const known = extensions.get(id);
-    if (known) {
-      known.sources = (known.sources ?? 1) + 1;
-      if (known.lang !== e.lang) known.lang = 'all';
-      known.enabled ||= e.enabled !== false;
-      continue;
-    }
-    extensions.set(id, { id, name: e.name, pkg: e.apkPkg, version: e.version, lang: e.lang, type: e.type, enabled: e.enabled !== false, sources: 1, origin: e.sourceOrigin });
-  }
-
-  const installed = new Set(app.extensions.map((e) => e.id));
-  const unknownSources: Record<string, number> = {};
-  for (const e of library) if (!installed.has(e.sourceId)) unknownSources[e.sourceId] = (unknownSources[e.sourceId] ?? 0) + 1;
-
-  return {
-    webview: navigator.userAgent,
-    settingsSummary: {
-      languages: settings?.preferredLangs,
-      suwayomiEnabled: settings?.suwayomiEnabled,
-      suwayomiUrl: settings?.suwayomiEnabled ? redactUrl(settings.suwayomiUrl) : undefined,
-      animeBridgeEnabled: settings?.animeBridgeEnabled,
-      animeBridgeUrl: settings?.animeBridgeEnabled ? redactUrl(settings.animeBridgeUrl) : undefined,
-      proxyPort: settings?.proxyPort,
-      syncSignedIn: getSession() !== null,
-      syncServer: redactUrl(getServerUrl()),
-      online: navigator.onLine,
-      showNsfw: prefs.showNsfw,
-      globalSearchConcurrent: prefs.globalSearchConcurrent,
-      globalUpdateFrequency: prefs.globalUpdateFrequency,
-      autoBackupFrequency: prefs.autoBackupFrequency,
-      dohProvider: prefs.dohProvider,
-      customUserAgent: prefs.customUserAgent !== '',
-      incognitoMode: prefs.incognitoMode,
-      readerMode: prefs.readerMode,
-      readerPreload: prefs.readerPreload,
-      readerBuffer: prefs.readerBuffer,
-      playerBackend: prefs.playerBackend,
-      decoderHwdec: prefs.decoderHwdec,
-      downloadWifiOnly: prefs.downloadWifiOnly,
-      saveAsCbz: prefs.saveAsCbz,
-    },
-    extensions: [...extensions.values()],
-    library: {
-      manga: library.filter((e) => e.type === 'manga').length,
-      anime: library.filter((e) => e.type === 'anime').length,
-      categories: categories.length,
-      unknownSources,
-    },
-  };
-}
-
 /* ───────────── rows ───────────── */
 
 /** Whether the dialog of a row is open. Android's back button closes it. */
@@ -134,9 +77,30 @@ function useDialog() {
 
 function EnabledRow({ ctx }: { ctx: SettingsCtx }) {
   const s = useStatus();
+  const failed = useUnknown();
+  const [retrying, setRetrying] = useState(false);
   useEffect(() => {
-    void refresh().catch(() => undefined);
+    void refresh();
   }, []);
+  if (failed) {
+    return (
+      <Row
+        title={ENABLED.title}
+        subtitle="No se pudo leer el estado de los registros"
+        trailing={
+          <TextButton
+            busy={retrying}
+            onClick={() => {
+              setRetrying(true);
+              void refresh().finally(() => setRetrying(false));
+            }}
+          >
+            Reintentar
+          </TextButton>
+        }
+      />
+    );
+  }
   const enabled = s?.enabled ?? true;
   return (
     <SwitchRow
@@ -166,10 +130,10 @@ function LevelRow({ ctx }: { ctx: SettingsCtx }) {
   );
 }
 
-const DAYS = [
-  { value: '1', label: '1 día' },
+const DAYS: ReadonlyArray<{ value: '1' | '2'; label: string; hint?: string }> = [
+  { value: '1', label: '1 día', hint: 'Al elegirlo se borran los registros más antiguos' },
   { value: '2', label: '2 días' },
-] as const;
+];
 
 function RetentionRow({ ctx }: { ctx: SettingsCtx }) {
   const s = useStatus();
@@ -188,6 +152,7 @@ function RetentionRow({ ctx }: { ctx: SettingsCtx }) {
 function ExportRow({ ctx }: { ctx: SettingsCtx }) {
   const { app } = ctx;
   const s = useStatus();
+  const unknownSize = useUnknown();
   const [busy, setBusy] = useState(false);
   const android = app.appInfo?.platform?.toLowerCase() === 'android';
   const Icon = android ? Share2 : Download;
@@ -195,16 +160,8 @@ function ExportRow({ ctx }: { ctx: SettingsCtx }) {
   const run = async () => {
     setBusy(true);
     try {
-      await log.flush(true);
-      const input = await exportInput(ctx);
-      const name = logsFileName();
-      if (android) {
-        // Its webview ignores downloads: the share sheet saves the file or sends it.
-        await api().shareDiagnostics(input, name);
-      } else {
-        downloadBlob(new Blob([await api().exportDiagnostics(input)], { type: 'application/json' }), name);
-        app.toast(`Registros exportados a Descargas · ${name}`, 'success');
-      }
+      const done = await exportLogs({ extensions: app.extensions, settings: ctx.settings });
+      if (done) app.toast(done, 'success');
       await refresh();
     } catch (e) {
       app.toast(`No se pudieron exportar: ${errorMessage(e)}`, 'error');
@@ -216,8 +173,9 @@ function ExportRow({ ctx }: { ctx: SettingsCtx }) {
   return (
     <Row
       title={EXPORT.title}
-      subtitle={s ? describeLogs(s) : 'Calculando el tamaño…'}
-      disabled={busy || !s?.entries}
+      subtitle={`${s ? describeLogs(s) : unknownSize ? 'Tamaño desconocido' : 'Calculando el tamaño…'}${s && !s.entries ? '' : `\n${EXPORT_CONTENTS}`}`}
+      // With the status unknown the file may still come out, and that is when it is needed.
+      disabled={busy || !(unknownSize || s?.entries)}
       onClick={() => void run()}
       trailing={
         <span aria-hidden className="flex size-10 shrink-0 items-center justify-center rounded-full bg-[var(--md-primary)] text-[var(--md-on-primary)]">
