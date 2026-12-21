@@ -22,6 +22,7 @@ import type {
 import { joinProgress } from './joinProgress';
 import { mergeRecords, parseRecord, recordsAbout, resolveMigrations, type LeftOut, type MigrationRecord } from './migrationRecords';
 import { writeRaw } from './storage';
+import { cleanLibraryEntry, cleanProgressEntry } from './syncRows';
 
 export type { LeftOut, MigrationRecord } from './migrationRecords';
 
@@ -285,7 +286,8 @@ export interface SyncReconcileResult {
 const DEFAULT_CATEGORY = 'Default';
 /** Differences below this are network latency, not a wrong clock. */
 const CLOCK_TOLERANCE_MS = 2 * 60_000;
-const TOMBSTONE_TTL_MS = 180 * 24 * 60 * 60_000;
+const DAY_MS = 24 * 60 * 60_000;
+const TOMBSTONE_TTL_MS = 180 * DAY_MS;
 /** Going back less than this share of an item is normal reading. */
 const REGRESSION_SHARE = 0.25;
 
@@ -298,14 +300,13 @@ export const progressKey = (p: { mediaId: string; itemUrl: string }): string => 
 const isMediaType = (v: unknown): v is MediaType => v === 'manga' || v === 'anime';
 
 const validEntries = (list: readonly LibraryEntry[] | undefined): LibraryEntry[] =>
-  (Array.isArray(list) ? (list as LibraryEntry[]) : [])
-    .filter((e) => e && text(e.mediaId) && text(e.sourceId) && text(e.title) && isMediaType(e.type))
-    .map((e) => ({ ...e, category: categoryName(e.category), addedAt: num(e.addedAt), lastUpdatedAt: num(e.lastUpdatedAt) }));
+  (Array.isArray(list) ? (list as LibraryEntry[]) : []).flatMap((row) => {
+    const e = cleanLibraryEntry(row);
+    return e ? { ...e, category: categoryName(e.category) } : [];
+  });
 
 const validProgress = (list: readonly SyncProgressEntry[] | undefined): SyncProgressEntry[] =>
-  (Array.isArray(list) ? (list as SyncProgressEntry[]) : [])
-    .filter((p) => p && text(p.mediaId) && text(p.itemUrl))
-    .map((p) => ({ ...p, position: num(p.position), total: num(p.total), completed: Boolean(p.completed), updatedAt: num(p.updatedAt) }));
+  (Array.isArray(list) ? (list as SyncProgressEntry[]) : []).flatMap((p) => cleanProgressEntry(p) ?? []);
 
 const validTombstones = (list: readonly SyncTombstone[] | undefined): SyncTombstone[] =>
   (Array.isArray(list) ? (list as SyncTombstone[]) : []).filter((t) => t && text(t.mediaId) && num(t.deletedAt) > 0);
@@ -1113,7 +1114,10 @@ export function reconcileSyncState(local: LocalSyncState, remote: RemoteSyncStat
       log('category', `«${title}» queda en «${categoryLabel(entry.category)}» (${decision.winner === 'local' ? 'la nube' : 'este dispositivo'} tenía «${categoryLabel(decision.winner === 'local' ? r.category : l.category)}»).`, id);
     }
     merged.set(id, entry);
-    const pushes = (decision.winner === 'local' && differs) || entry.lastUpdatedAt > r.lastUpdatedAt || entry.addedAt > r.addedAt;
+    // A date far in the future says nothing: read as «now», it would be newer than the server's at every sync.
+    const here = rawLibrary.get(id);
+    const impossible = Math.max(num(here?.addedAt), num(here?.lastUpdatedAt)) > now + DAY_MS;
+    const pushes = (decision.winner === 'local' && differs) || (!impossible && (entry.lastUpdatedAt > r.lastUpdatedAt || entry.addedAt > r.addedAt));
     if (pushes && !unsettled.has(id)) plan.push.library.push({ ...entry, lastUpdatedAt: Math.max(entry.lastUpdatedAt, remoteLibraryStamp.get(id) ?? 0) });
   }
 

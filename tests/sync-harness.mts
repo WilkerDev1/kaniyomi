@@ -207,6 +207,8 @@ export const cloud = {
   cutAfter: Infinity,
   /** Largest body accepted, in characters. */
   maxBody: Infinity,
+  /** Something else it does not accept. */
+  refuses: (_body: Any): boolean => false,
 };
 export const tablesOf = (user: string): Tables => {
   if (user === 'u1') return cloud;
@@ -216,13 +218,28 @@ export const tablesOf = (user: string): Tables => {
 export function resetCloud(): void {
   for (const t of [cloud.library, cloud.progress, cloud.migrations]) t.clear();
   others.clear();
-  Object.assign(cloud, { offline: false, pushes: 0, batches: [], news: [], failAfterPush: false, cutAfter: Infinity, maxBody: Infinity, minProtocol: 0 });
+  Object.assign(cloud, { offline: false, pushes: 0, batches: [], news: [], failAfterPush: false, cutAfter: Infinity, maxBody: Infinity, minProtocol: 0, refuses: () => false });
 }
 const put = (table: Map<string, Row>, id: string, at: number, data: string) => {
   const cur = table.get(id);
   if (!cur || at > cur.at || (at === cur.at && !cur.deleted)) table.set(id, { at, deleted: false, data });
 };
 const serverTime = () => now;
+/** What the types of `sync-server/src/models.rs` refuse: one value like these and the whole body gets a 422. */
+const STATUSES = ['UNKNOWN', 'ONGOING', 'COMPLETED', 'LICENSED', 'HIATUS', 'CANCELLED'];
+const whole = (v: Any) => Number.isSafeInteger(v);
+const optional = (v: Any, valid: (v: Any) => boolean) => v === undefined || v === null || valid(v);
+const isText = (v: Any) => typeof v === 'string';
+const texts = (row: Any, ...fields: string[]) => fields.every((f) => isText(row[f]));
+const kind = (v: Any) => v === 'manga' || v === 'anime';
+const ACCEPTS: Record<string, (row: Any) => boolean> = {
+  library: (e) => texts(e, 'mediaId', 'sourceId', 'url', 'title', 'category') && kind(e.type) && optional(e.thumbnailUrl, isText) && optional(e.author, isText) && optional(e.status, (s) => STATUSES.includes(s)) && whole(e.addedAt) && whole(e.lastUpdatedAt) && optional(e.unreadCount, whole),
+  progress: (p) => texts(p, 'mediaId', 'sourceId', 'mediaTitle', 'mediaUrl', 'itemUrl', 'itemName') && kind(p.type) && optional(p.thumbnailUrl, isText) && ['itemNumber', 'position', 'total'].every((f) => typeof p[f] === 'number') && typeof p.completed === 'boolean' && whole(p.updatedAt),
+  externalRepos: (r) => texts(r, 'id', 'name', 'url') && kind(r.type) && (r.format === 'pb' || r.format === 'json') && typeof r.enabled === 'boolean' && whole(r.addedAt),
+  deletedMediaIds: (d) => isText(d) || (isText(d.mediaId) && optional(d.deletedAt, whole) && optional(d.removedAt, whole)),
+};
+/** Half of an emoji, which `serde_json` does not take. */
+const halfEmoji = (raw: string) => /(?<!\\)(?:\\\\)*\\ud[89a-f]/i.test(raw);
 const refuse = (status: number, error: string) => ({ status, body: { ok: false, error } });
 function answer(url: URL, user: string, raw: string | undefined): { status: number; body: Any } {
   const path = url.pathname;
@@ -247,6 +264,8 @@ function answer(url: URL, user: string, raw: string | undefined): { status: numb
   if (path.endsWith('/push')) {
     if ((raw?.length ?? 0) > cloud.maxBody) return refuse(413, 'length limit exceeded');
     if (cloud.pushes >= cloud.cutAfter) throw new Error('se cortó la conexión');
+    if (halfEmoji(raw ?? '')) return refuse(400, 'Failed to parse the request body as JSON');
+    if (Object.entries(ACCEPTS).some(([list, valid]) => (body[list] ?? []).some((row: Any) => !valid(row))) || cloud.refuses(body)) return refuse(422, 'Failed to deserialize the JSON body into the target type');
     cloud.pushes++;
     const rows = (['library', 'progress', 'deletedMediaIds', 'migrations'] as const).reduce((n, k) => n + (body[k]?.length ?? 0), 0);
     cloud.batches.push({ rows, chars: raw?.length ?? 0 });

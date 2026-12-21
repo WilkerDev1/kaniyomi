@@ -251,6 +251,31 @@ test('20 000 chapters: bounded uploads, and the server killed halfway loses noth
   assert.equal(done(two, 'a'), 20_000);
 });
 
+test('a library with damaged values: the real server takes everything else', server, async () => {
+  const s = await new Server().start();
+  const token = await account(s, 'ana');
+  const [one, two] = [new Device('uno'), new Device('dos')];
+  await add(one, 'a');
+  await read(one, 'a', 1, 20);
+  const half = '😀'.slice(0, 1);
+  const title = { sourceId: 'a', type: 'manga', url: '/x', title: 'Obra', category: 'Default', addedAt: 5, lastUpdatedAt: 5 };
+  const chapter = { mediaId: 'a::/m', sourceId: 'a', type: 'manga', mediaTitle: 'Título', mediaUrl: '/m', itemName: 'Capítulo', itemNumber: 1, position: 3, total: 20, completed: false, updatedAt: 5 };
+  [{ status: 'ongoing' }, { status: 'x' }, { addedAt: 1.5 }, { lastUpdatedAt: NaN }, { addedAt: 1e300 }, { unreadCount: 2.5 }, { title: `Obra ${half}` }, { author: 4 }, { headers: { a: half } }, { category: null }, { type: 'novel' }]
+    .forEach((change, i) => one.db.library.set(`a::/t${i}`, { ...title, ...change, mediaId: `a::/t${i}` } as Any));
+  [{ position: NaN }, { total: Infinity }, { itemNumber: null }, { updatedAt: 2.5 }, { completed: null }, { itemName: undefined }, { mediaTitle: half }, { type: null }]
+    .forEach((change, i) => one.db.progress.set(`a::/m|/z${i}`, { ...chapter, ...change, itemUrl: `/z${i}` } as Any));
+  one.use();
+  const r = await runFullSync();
+  assert.deepEqual([r.ok, /2 elementos dañados/.test(r.text)], [true, true], r.text);
+  const there = await rowsOf(s, token);
+  assert.deepEqual([there.library.length, there.progress], [11, 27]);
+  await sync(two);
+  assert.deepEqual([two.db.library.size, two.db.progress.size], [11, 27]);
+  const uploads = pushes;
+  await settle(one, two);
+  assert.equal(pushes, uploads);
+});
+
 /* ───────────── 0.4.2 and the update ───────────── */
 
 test('0.4.2 when the server asks to update: nothing is lost, the session stays, and after updating everything is uploaded', oldApp, async () => {

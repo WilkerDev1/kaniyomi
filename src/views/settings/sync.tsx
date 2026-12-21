@@ -20,6 +20,7 @@ import { followMigrations, type FollowInput } from '@/lib/migrationFollow';
 import { logReconciled, startRunLog, statusOf, type RunLog } from '@/lib/runLog';
 import { isBackgroundCut, throughCuts } from '@/lib/sourceHealth';
 import { onStorageFailure, writeStored } from '@/lib/storage';
+import { cleanLibraryEntry, cleanProgressEntry, cleanRows, type LeftOutRow } from '@/lib/syncRows';
 import { OLD_SERVER_LIMITS, UPLOAD_LIMITS, uploadPlan } from '@/lib/syncUpload';
 import {
   AccountChangedError,
@@ -236,6 +237,17 @@ export async function sourceContextFor(extensions: readonly ExtensionMeta[]): Pr
   };
 }
 
+/** Said once: it is the same at every sync, until the row changes. */
+const saidLeftOut = new Set<string>();
+function sayLeftOut(diary: RunLog, rows: readonly LeftOutRow[]): void {
+  for (const { list, mediaId, title, itemUrl, reason } of rows) {
+    const key = `${list}|${mediaId}|${itemUrl}|${title}`;
+    if (saidLeftOut.has(key)) continue;
+    saidLeftOut.add(key);
+    diary.run.warn('sync.row_left_out', `Un dato dañado se queda en este dispositivo sin sincronizar (${list})`, { 'media.id': mediaId, 'media.title': title, 'item.url': itemUrl, reason });
+  }
+}
+
 interface Received {
   library: number;
   moved: number;
@@ -363,7 +375,7 @@ async function syncAll(trigger: Trigger): ReturnType<typeof wholeRound> {
  * Null when a backup was restored before it wrote anything: what it had read is old. It is all for `peer`: if another
  * account signs in, it stops where it is, with the queue as it was.
  */
-async function syncRound(peer: SyncPeer, trigger: Trigger): Promise<Received & { pending: number; remembered: boolean; follow: Omit<FollowInput, 'manual' | 'peer'> } | null> {
+async function syncRound(peer: SyncPeer, trigger: Trigger): Promise<Received & { pending: number; damaged: number; remembered: boolean; follow: Omit<FollowInput, 'manual' | 'peer'> } | null> {
   const { account } = peer;
   const { library: withLibrary, history: withHistory } = state.prefs;
   const sameAccount = () => mustBeSignedInAs(peer);
@@ -408,7 +420,7 @@ async function syncRound(peer: SyncPeer, trigger: Trigger): Promise<Received & {
     // Before the database: a migration writes its record after the new title, so one read here is complete.
     if (withLibrary) claimMigrations(account);
     const migrations = withLibrary ? unsentMigrations(account) : undefined;
-    const [data, categories, extensions] = await Promise.all([
+    const [found, categories, extensions] = await Promise.all([
       collectLocalSyncData((what, err, mediaId) => {
         if (mediaId) damaged.add(mediaId);
         historyCut ||= what === 'history';
@@ -424,6 +436,12 @@ async function syncRound(peer: SyncPeer, trigger: Trigger): Promise<Received & {
           return [];
         }),
     ]);
+    const leftOut: LeftOutRow[] = [];
+    const data = {
+      ...found,
+      library: cleanRows('biblioteca', found.library, cleanLibraryEntry, leftOut),
+      progress: cleanRows('progreso', found.progress, cleanProgressEntry, leftOut),
+    };
     // After the database: a migration queues what it is about to write before writing it.
     const ops = pendingOpsOf(account);
     if (historyCut) {
@@ -489,7 +507,7 @@ async function syncRound(peer: SyncPeer, trigger: Trigger): Promise<Received & {
 
     step = 'apply';
     const got = await databaseTurn(async () =>
-      restoresSoFar() === restoresBefore ? applyPlan(sameAccount, result.plan.local, data.progress, { ledger, dirty: appliedLedgerSize(ledger) < appliedLedgerSize(known), clockIsSlow }, diary) : null,
+      restoresSoFar() === restoresBefore ? applyPlan(sameAccount, result.plan.local, found.progress, { ledger, dirty: appliedLedgerSize(ledger) < appliedLedgerSize(known), clockIsSlow }, diary) : null,
     );
     if (!got) {
       diary.run.end('partial', { step, reason: 'Se restauró un respaldo mientras tanto: empieza de nuevo' });
@@ -513,7 +531,7 @@ async function syncRound(peer: SyncPeer, trigger: Trigger): Promise<Received & {
     const { push } = result.plan;
     step = 'upload';
     if (push.library.length || push.progress.length || push.deletedMediaIds.length || push.migrations.length || externalRepos.length) {
-      await uploadPlan(peer, push, externalRepos, getDeviceId(), snapshot.migrations ? UPLOAD_LIMITS : OLD_SERVER_LIMITS).catch((err: unknown) => {
+      const refused = await uploadPlan(peer, push, externalRepos, getDeviceId(), snapshot.migrations ? UPLOAD_LIMITS : OLD_SERVER_LIMITS).catch((err: unknown) => {
         // Too many rows for the server or the connection: how much was sent tells.
         diary.run.warn(
           'sync.upload_failed',
@@ -534,8 +552,10 @@ async function syncRound(peer: SyncPeer, trigger: Trigger): Promise<Received & {
         throw err;
       });
       sameAccount();
+      leftOut.push(...refused);
     }
 
+    sayLeftOut(diary, leftOut);
     step = 'confirm'; // from here on it does not wait for anything
     const left = ops.flatMap((op) => restoreLeft(op, { library: withLibrary, history: withHistory, unread: damaged }));
     queuePendingOps(left, ops.filter((op) => !waitsForRow(op)));
@@ -569,6 +589,7 @@ async function syncRound(peer: SyncPeer, trigger: Trigger): Promise<Received & {
       sent: { library: push.library.length, progress: push.progress.length, deleted: push.deletedMediaIds.length, repositories: externalRepos.length },
       waiting: result.interventions.length,
       autoResolved: result.autoResolved.length,
+      leftOut: leftOut.length,
     });
     const follow = {
       follow: result.follow,
@@ -576,7 +597,7 @@ async function syncRound(peer: SyncPeer, trigger: Trigger): Promise<Received & {
       extensions,
       sourceMappings: result.sourceMappings,
     };
-    return { ...got, pending: result.interventions.length, remembered: !forgotten.size, follow };
+    return { ...got, pending: result.interventions.length, damaged: leftOut.length, remembered: !forgotten.size, follow };
   } catch (err) {
     diary.abort(step, err);
     progressDirty = true;
@@ -608,6 +629,7 @@ export async function runFullSync(): Promise<{ ok: boolean; text: string }> {
       got.progress ? count(got.progress, 'avance recibido', 'avances recibidos') : '',
       got.removed ? count(got.removed, 'obra quitada', 'obras quitadas') : '',
       got.pending ? `${formatCount(got.pending)} por revisar` : '',
+      got.damaged ? `${count(got.damaged, 'elemento dañado', 'elementos dañados')} sin sincronizar` : '',
       got.remembered ? '' : 'Sin espacio para recordar lo sincronizado: algunos cambios pueden repetirse',
     ].filter(Boolean);
     outcome = { ok: true, text: parts.length ? parts.join(' · ') : 'Todo al día' };
