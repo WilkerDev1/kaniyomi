@@ -20,6 +20,7 @@ import { followMigrations, type FollowInput } from '@/lib/migrationFollow';
 import { logReconciled, startRunLog, statusOf, type RunLog } from '@/lib/runLog';
 import { isBackgroundCut, throughCuts } from '@/lib/sourceHealth';
 import { onStorageFailure, writeStored } from '@/lib/storage';
+import { MARKS_KEY, clearLibraryFor, joinLibrary, libraryOfAnother, ownLibrary } from '@/lib/syncOwner';
 import { cleanLibraryEntry, cleanProgressEntry, cleanRows, type LeftOutRow } from '@/lib/syncRows';
 import { OLD_SERVER_LIMITS, UPLOAD_LIMITS, uploadPlan } from '@/lib/syncUpload';
 import {
@@ -86,12 +87,12 @@ import {
 } from '@/lib/syncResolver';
 import { loadRepoEntries } from '@/views/ExtensionsView';
 import { Row, Spinner } from './kit';
+import { createBackup } from './backups';
 import { group, type ScreenDef, type SettingsCtx } from './model';
 
 /* ───────────── store ───────────── */
 
 const PREFS_KEY = 'kaniyomi:sync.prefs';
-const MARKS_KEY = 'kaniyomi:sync.lastSync';
 const LOG_KEY = 'kaniyomi:sync.log';
 const TOKEN_KEY = 'kaniyomi:sync.suwayomiToken';
 
@@ -115,8 +116,20 @@ interface SyncState {
   outdated: boolean;
   /** The user has been told, here or in the notice of `App`: once per run is enough. */
   toldOutdated: boolean;
+  /** The library here is of another account: nothing is synced until the user says what to do with it (`settleLibrary`). */
+  otherLibrary: OtherLibrary | null;
+  /** The question is on screen. */
+  asking: boolean;
   /** What was decided without asking, newest first. */
   log: AutoResolution[];
+}
+export interface OtherLibrary {
+  /** The account that has signed in. */
+  account: string;
+  username: string;
+  /** Whose library it is, when it is known. */
+  owner?: string;
+  titles: number;
 }
 
 function read<T>(key: string): T | null {
@@ -134,6 +147,8 @@ let state: SyncState = {
   syncError: null,
   outdated: false,
   toldOutdated: false,
+  otherLibrary: null,
+  asking: false,
   log: read<AutoResolution[]>(LOG_KEY) ?? [],
 };
 const listeners = new Set<() => void>();
@@ -146,6 +161,7 @@ const subscribe = (l: () => void) => {
   return () => void listeners.delete(l);
 };
 const getState = () => state;
+export const getSyncState = getState;
 
 export const useSyncState = () => useSyncExternalStore(subscribe, getState, getState);
 
@@ -385,10 +401,66 @@ async function wholeRound(peer: SyncPeer, trigger: Trigger) {
   }
 }
 
+class OtherLibraryError extends Error {
+  constructor() {
+    super('Elige primero qué hacer con la biblioteca de este dispositivo.');
+    this.name = 'OtherLibraryError';
+  }
+}
+
+/** Stops before anything of one account goes to another one. An automatic sync asks once, «Sincronizar ahora» every time. */
+async function mustOwnLibrary(peer: SyncPeer, trigger: Trigger): Promise<void> {
+  const other = await libraryOfAnother(peer);
+  mustBeSignedInAs(peer);
+  if (!other) {
+    if (state.otherLibrary && !settling) update({ otherLibrary: null, asking: false });
+    return;
+  }
+  const first = !state.otherLibrary;
+  if (first) log.info('sync', 'sync.other_library', 'La biblioteca de este dispositivo es de otra cuenta: no se sincroniza hasta que el usuario elija', { reason: trigger, count: other.titles });
+  if (first || trigger === 'manual') {
+    update({ otherLibrary: { account: peer.account, username: getSession()?.user.username ?? '', owner: other.owner.username, titles: other.titles }, asking: true });
+  }
+  throw new OtherLibraryError();
+}
+
+/** The answer is being applied: the question stays on screen until the library is here. */
+let settling = false;
+export const dismissOtherLibrary = (): void => update({ asking: false });
+
+/**
+ * The answer: `replace` leaves only what the account has, `join` puts both together in it. Then it syncs. Throws if it
+ * could not get that far: then it can be asked again.
+ */
+export async function settleLibrary(how: 'replace' | 'join'): Promise<{ ok: boolean; text: string }> {
+  log.breadcrumb('user', how === 'replace' ? 'Usar solo lo de esta cuenta' : 'Unir las dos bibliotecas');
+  const peer = syncPeer();
+  if (!peer || peer.account !== state.otherLibrary?.account) throw new AccountChangedError();
+  settling = true;
+  try {
+    await enqueue(async () => {
+      if (how === 'join') return joinLibrary(peer);
+      // Nothing is removed until it is known that there is something to put in its place, and a way back.
+      await throughCuts(() => fetchSnapshot(peer));
+      await createBackup('auto');
+      await clearLibraryFor(peer);
+    });
+    lastSeen = null;
+    heldBack = null;
+    clearSyncInterventions();
+    const done = await runFullSync();
+    update({ otherLibrary: null, asking: false });
+    return done;
+  } finally {
+    settling = false;
+  }
+}
+
 /** A round, and another one if it found something read in titles that are other ones now. */
 async function syncAll(trigger: Trigger): ReturnType<typeof wholeRound> {
   const peer = syncPeer();
   if (!peer) throw new Error('Inicia sesión para sincronizar.');
+  await mustOwnLibrary(peer, trigger);
   const first = await wholeRound(peer, trigger);
   if (!(await followMigrations({ ...first.follow, manual: trigger === 'manual', peer }))) return first;
   const second = await wholeRound(peer, trigger);
@@ -425,6 +497,8 @@ async function syncRound(peer: SyncPeer, trigger: Trigger, known: { surroundings
     }
     throw err;
   }
+  sameAccount();
+  ownLibrary(peer); // before anything is mixed
   diary ??= start();
   let step = 'read';
   const startedAt = Date.now();
@@ -656,7 +730,8 @@ export function onSyncApplied(listener: () => void): () => void {
   return () => void appliedListeners.delete(listener);
 }
 
-export async function runFullSync(): Promise<{ ok: boolean; text: string }> {
+/** `asked`: it did not start, because the user has something to decide first, and is already seeing it. */
+export async function runFullSync(): Promise<{ ok: boolean; text: string; asked?: true }> {
   if (state.syncing) return { ok: true, text: 'Sincronización en curso' };
   log.breadcrumb('user', 'Sincronizar ahora');
   update({ syncing: true, outcome: null });
@@ -676,6 +751,7 @@ export async function runFullSync(): Promise<{ ok: boolean; text: string }> {
     retryNow();
     update({ outcome, lastSyncAt: Date.now(), syncError: null, outdated: false });
   } catch (e) {
+    if (e instanceof OtherLibraryError) return { ok: false, text: e.message, asked: true };
     outcome = { ok: false, text: errorMessage(e) };
     update({ outcome, outdated: isOutdated(e) });
     if (e instanceof SocialApiError && e.unauthorized) void fetchMe().catch(() => undefined); // closes an expired session
@@ -738,6 +814,7 @@ async function autoSync(): Promise<void> {
   } catch (e) {
     if (isBackgroundCut(e)) return; // nothing failed: it waits for the app to be in view
     if (e instanceof AccountChangedError) return; // the new session has its own sync
+    if (e instanceof OtherLibraryError) return; // it waits for the user
     postpone(isOutdated(e));
     update({ syncError: errorMessage(e), outdated: isOutdated(e) }); // everything stays pending for the next attempt
     if (e instanceof SocialApiError && e.unauthorized) void fetchMe().catch(() => undefined);
@@ -784,7 +861,7 @@ export function startAutoSync(): void {
     retryNow();
     clearSyncInterventions();
     writeStored(LOG_KEY, null);
-    update({ log: [], lastSyncAt: 0, outcome: null, syncError: null, outdated: false });
+    update({ log: [], lastSyncAt: 0, outcome: null, syncError: null, outdated: false, otherLibrary: null, asking: false });
     void autoSync();
   });
 }
@@ -966,7 +1043,7 @@ export function useLastSync(): { lastSyncAt: number; lastError: string | null } 
 
 /** Signing out lives in «Mi perfil», one row above. */
 function SyncAction({ onUpdate }: { onUpdate: () => void }) {
-  const { prefs, syncing, outcome, outdated } = useSyncState();
+  const { prefs, syncing, outcome, outdated, otherLibrary } = useSyncState();
   const box = useRef<HTMLDivElement>(null);
   // Ajustes stays mounted behind the other screens: only once this is on view has it been read.
   useEffect(() => {
@@ -997,11 +1074,13 @@ function SyncAction({ onUpdate }: { onUpdate: () => void }) {
             ? 'Activa abajo qué quieres sincronizar.'
             : outdated
               ? 'Actualiza Kaniyomi para seguir sincronizando. Lo que hagas mientras tanto se guarda aquí y se subirá después.'
-              : outcome
-                ? outcome.ok
-                  ? `${when} · ${outcome.text}`
-                  : `No se pudo sincronizar. ${outcome.text}`
-                : when}
+              : otherLibrary
+                ? 'En pausa: este dispositivo tiene la biblioteca de otra cuenta. Pulsa el botón para elegir qué hacer con ella.'
+                : outcome
+                  ? outcome.ok
+                    ? `${when} · ${outcome.text}`
+                    : `No se pudo sincronizar. ${outcome.text}`
+                  : when}
       </p>
     </div>
   );

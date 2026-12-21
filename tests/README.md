@@ -130,6 +130,7 @@ Two devices with their own database, a port of the sync server and the real `app
 
 ```bash
 npx tsx tests/sync-races.test.mts      # another account signs in, a title is migrated, a chapter is read
+npx tsx tests/sync-owner.test.mts      # an account signs in where the library of another one is
 npx tsx tests/sync-broken.test.mts     # rows the server does not take
 npx tsx tests/session.test.mts         # answers that are not from a Kaniyomi server
 npx tsx tests/sync-stories.test.mts    # all of it at random, with two and three devices

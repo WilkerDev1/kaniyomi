@@ -199,6 +199,7 @@ export function useLibrarySync(onDone?: () => void) {
     setSyncing(true);
     try {
       const res = await runFullSync();
+      if (res.asked) return;
       if (res.ok) {
         toast(res.text === 'Todo al día' ? 'Biblioteca sincronizada' : `Sincronizado: ${res.text}`, 'success');
       } else {

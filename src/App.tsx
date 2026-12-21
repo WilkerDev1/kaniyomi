@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import type { MediaType, ProgressEntry } from '@shared/types';
 import { AppProvider, isSubScreen, useApp, type ModeFilter, type ViewKey } from '@/context/AppContext';
+import { LibraryOwnerDialog } from '@/components/LibraryOwnerDialog';
 import { NavRail } from '@/components/NavRail';
 import { TopBar } from '@/components/TopBar';
 import { Toasts } from '@/components/Toasts';
@@ -302,6 +303,7 @@ function Shell() {
         onResolved={() => bumpData()}
       />
       <OutdatedNotice hidden={Boolean(reader || player)} onUpdate={() => void app.checkForUpdatesNow(true)} />
+      <LibraryOwnerDialog hidden={Boolean(reader || player)} />
       <RecoveredNotice />
       <M3Snackbar open={exitPrompt} message="Pulsa atrás de nuevo para salir" duration={BACK_EXIT_WINDOW_MS} onClose={hideExitPrompt} />
       <Toasts />

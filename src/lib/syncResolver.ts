@@ -1614,6 +1614,13 @@ export function restoreLeft(op: PendingOp, synced: { library: boolean; history: 
   return ids.length ? [{ ...op, ids, half: 'history' }] : [];
 }
 
+/** Everything written down for the next sync, of any account. Only for a device whose library is about to be replaced. */
+export function forgetChanges(): void {
+  for (const key of ['tombstones', 'pendingOps'] as const) writeSyncStorage(SYNC_STORAGE_KEYS[key], []);
+  writeSyncStorage(SYNC_STORAGE_KEYS.migrations, {});
+  saveAppliedLedger(emptyAppliedLedger());
+}
+
 /** Call with the same list given to `reconcileSyncState`, once the push was accepted. */
 export function confirmPendingOps(sent: readonly PendingOp[]): void {
   writeSyncStorage(SYNC_STORAGE_KEYS.pendingOps, acknowledgePendingOps(readPendingOps(), sent));

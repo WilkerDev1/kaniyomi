@@ -10,6 +10,7 @@ import assert from 'node:assert/strict';
 import { DAY, Device, HOUR, M, OLD, S, Social, add, api, both, chaptersOf, clock, cloud, done, item, later, migrate, now, pageOf, range, rawApi, read, rowOf, runFullSync, settle, signIn, site, sync, tablesOf, titles, world, type Any } from './sync-harness.mts';
 
 cloud.records = true;
+const { settleLibrary } = await import('../src/views/settings/sync.tsx');
 
 /** `n` chapters in every source, unless given. */
 function open(lists: Record<string, number> = { a: 40, b: 40, c: 40 }): void {
@@ -454,16 +455,23 @@ test('progress left out of the migration stays under A, also what is read later'
 
 /* ───────────── accounts and servers ───────────── */
 
+/** The library here is of another account: the user puts both together. */
+async function joinHere(d: Device) {
+  d.use();
+  assert.equal((await runFullSync()).asked, true);
+  assert.equal((await settleLibrary('join')).ok, true);
+}
+
 test('another account on this device never gets the migrations of the first', async () => {
   const [one] = await pair();
   await migrate(one, 'a', 'b');
   Social.logout();
   await signIn('u2');
-  await sync(one);
+  await joinHere(one);
   assert.equal(tablesOf('u2').migrations.size, 0);
   Social.logout();
   await signIn();
-  await sync(one);
+  await joinHere(one);
   assert.equal(cloud.migrations.size, 1);
   assert.equal(tablesOf('u2').migrations.size, 0);
 });
@@ -479,7 +487,7 @@ test('a migration made without a session belongs to the first account it was sen
   cloud.failAfterPush = false;
   Social.logout();
   await signIn('u2');
-  await sync(one);
+  await joinHere(one);
   assert.equal(tablesOf('u2').migrations.size, 0);
 });
 

@@ -12,6 +12,7 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y e
 - **Elige qué llevarte al migrar**: progreso con la página exacta, marcadores, categoría y seguimiento. Antes de escribir nada, Kaniyomi dice cuántos capítulos tiene la fuente nueva y qué se quedaría fuera.
 - **Migración masiva**: selecciona varios títulos y Kaniyomi busca cada uno por orden de prioridad de fuentes. Lo dudoso, como otra temporada, otra edición o menos capítulos, queda aparte para que lo revises.
 - **Un título migrado es el mismo en todos tus dispositivos.** Funciona también si migraste sin sesión iniciada o si dos dispositivos lo llevaron a fuentes distintas: gana la migración más reciente y se conserva lo leído en ambos.
+- **Entrar con otra cuenta en el mismo dispositivo ya no mezcla las bibliotecas.** Kaniyomi pregunta antes de sincronizar: usar solo lo de esa cuenta, con una copia de seguridad de lo que había, o unir las dos.
 - **Ajustes → Avanzado → Registros de diagnóstico**: qué ha fallado en las últimas 48 horas, para verlo o exportarlo en JSON. Las contraseñas, los tokens y las cookies se ocultan antes de guardarse.
 - **Restaurar una copia dañada** recupera todo lo que está sano y enumera lo que no se pudo leer.
 - Al añadir un título que ya tienes desde otra fuente, Kaniyomi ofrece migrarlo.
