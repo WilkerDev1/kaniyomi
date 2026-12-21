@@ -1,0 +1,304 @@
+/**
+ * Devices that sync, for the tests: each with its own database (a port of `src-tauri/src/db.rs`) and storage,
+ * running the real `applyMigration` and `runFullSync` against a server that merges like `sync-server/src/db.rs`.
+ * `cloud.records` says which server: with migration records, or the one before them. Not a test by itself.
+ */
+import assert from 'node:assert/strict';
+import Module from 'node:module';
+import type { ChapterOrEpisode, LibraryEntry, MediaItem, ProgressEntry } from '../shared/types.ts';
+
+/* ───────────── just enough browser to load the sync screen ───────────── */
+
+export type Any = any; // eslint-disable-line @typescript-eslint/no-explicit-any
+export const g = globalThis as Any;
+const noop = () => undefined;
+class Storage {
+  items = new Map<string, string>();
+  quota = Infinity;
+  getItem = (k: string) => this.items.get(k) ?? null;
+  setItem = (k: string, v: string) => {
+    const others = [...this.items].reduce((n, [key, value]) => n + (key === k ? 0 : key.length + value.length), 0);
+    if (others + k.length + v.length > this.quota) throw new Error('QuotaExceededError');
+    this.items.set(k, String(v));
+  };
+  removeItem = (k: string) => void this.items.delete(k);
+}
+const element = (): Any => ({ style: { setProperty: noop }, dataset: {}, classList: { add: noop, remove: noop, toggle: noop }, setAttribute: noop, appendChild: noop, addEventListener: noop });
+g.localStorage = new Storage();
+g.window = Object.assign(g, { addEventListener: noop, removeEventListener: noop, matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }) });
+g.document = { documentElement: element(), body: element(), head: element(), createElement: element, addEventListener: noop, querySelector: () => null, getElementById: () => null, hidden: false };
+(Module as Any)._extensions['.svg'] = (Module as Any)._extensions['.css'] = (m: Any) => void (m.exports = '');
+
+/* ───────────── clock ───────────── */
+
+export const HOUR = 3_600_000;
+export const DAY = 24 * HOUR;
+export let now = Date.UTC(2026, 11, 1);
+let tick = performance.now();
+/** Real time plus what `later` adds. Every reading moves it a little, so nothing happens at the same instant. */
+export const clock = () => {
+  const t = performance.now();
+  now += 1 + Math.floor(t - tick);
+  tick = t;
+  return now;
+};
+Date.now = clock;
+export const later = (ms: number) => void (now += ms);
+
+/* ───────────── database (src-tauri/src/db.rs) ───────────── */
+
+/** Chapters each source lists. Empty: none of them answers. */
+export const site = new Map<string, ChapterOrEpisode[]>();
+
+class Database {
+  library = new Map<string, LibraryEntry>();
+  progress = new Map<string, ProgressEntry>();
+  /** Installed sources, and whether they answer (they also need chapters in `site`). */
+  sources = new Set(['a', 'b', 'c']);
+  offline = false;
+  /** Chapter lists asked for. */
+  requests = 0;
+  /** Rows that cannot be read. */
+  damaged = new Set<string>();
+  key = (p: { mediaId: string; itemUrl: string }) => `${p.mediaId}|${p.itemUrl}`;
+  upsert(out: ProgressEntry, force: boolean, keepCompleted: boolean) {
+    const here = this.progress.get(this.key(out));
+    if (here && !force && out.updatedAt < here.updatedAt) return;
+    this.progress.set(this.key(out), { ...out, completed: out.completed || (keepCompleted && Boolean(here?.completed)) });
+    const lib = this.library.get(out.mediaId);
+    if (lib) lib.lastUpdatedAt = Math.max(lib.lastUpdatedAt, out.updatedAt);
+  }
+  rowOf(e: Any, updatedAt: number): ProgressEntry {
+    const { mediaId, sourceId, type, mediaTitle, mediaUrl, thumbnailUrl, itemUrl, itemName, itemNumber, position, total, completed, headers } = e;
+    return { mediaId, sourceId, type, mediaTitle, mediaUrl, thumbnailUrl, itemUrl, itemName, itemNumber, position, total, completed, updatedAt, headers };
+  }
+  api: Any = {
+    getAppInfo: async () => ({ platform: 'linux', proxyBaseUrl: '' }),
+    getSettings: async () => ({ suwayomiEnabled: false, animeBridgeEnabled: false, suwayomiUrl: '', animeBridgeUrl: '' }),
+    listExtensions: async () => [...this.sources].map((id) => ({ id, name: id, type: 'manga', lang: 'es', version: '1', baseUrl: '', supportsLatest: true, enabled: true })),
+    listExternalRepos: async () => [],
+    listCategories: async () => [],
+    createCategory: async (c: Any) => c,
+    listDownloads: async () => [],
+    getChaptersOrEpisodes: async (sourceId: string) => {
+      this.requests++;
+      const list = site.get(sourceId);
+      if (!list || this.offline || !this.sources.has(sourceId)) throw new Error('sin conexión');
+      return structuredClone(list);
+    },
+    getDetails: async () => null,
+    getLibrary: async () => [...this.library.values()].map((e) => ({ ...e })),
+    addToLibrary: async (item: MediaItem, category = 'Default', addedAt?: number) => {
+      const at = Date.now();
+      const old = this.library.get(item.id);
+      const entry = { mediaId: item.id, sourceId: item.sourceId, type: item.type, url: item.url, title: item.title, category, addedAt: old?.addedAt ?? (addedAt && addedAt > 0 && addedAt <= at ? addedAt : at), lastUpdatedAt: at } as LibraryEntry;
+      this.library.set(item.id, entry);
+      return { ...entry };
+    },
+    setLibraryCategory: async (id: string, category: string) => Object.assign(this.library.get(id) as LibraryEntry, { category }),
+    removeFromLibrary: async (id: string) => void this.library.delete(id),
+    // Few rows per page, so every test crosses several.
+    getProgressPage: async (after = 0) => {
+      const all = [...this.progress.values()];
+      const page = all.slice(after, after + 7);
+      return {
+        entries: page.filter((p) => !this.damaged.has(this.key(p))).map((p) => ({ ...p })),
+        next: after + 7 < all.length ? after + 7 : null,
+        unreadable: page.filter((p) => this.damaged.has(this.key(p))).map(({ mediaId }) => ({ mediaId, error: 'Database error: Invalid column type' })),
+      };
+    },
+    getProgressForMedia: async (id: string) => [...this.progress.values()].filter((p) => p.mediaId === id).map((p) => ({ ...p })),
+    saveProgress: async (e: Any) => {
+      const at = e.updatedAt > 0 ? e.updatedAt : undefined;
+      const row = this.rowOf(e, at ?? Date.now());
+      this.upsert(row, Boolean(e.reset), at === undefined && !e.reset);
+      return { ...(this.progress.get(this.key(row)) as ProgressEntry) };
+    },
+    deleteHistoryEntry: async (id: string, url?: string) => {
+      for (const [k, p] of this.progress) if (p.mediaId === id && (!url || p.itemUrl === url)) this.progress.delete(k);
+    },
+    carryProgress: async (e: Any, guard: Any) => {
+      const at = Date.now();
+      const row = this.rowOf(e, guard.at > 0 ? Math.min(guard.at, at) : at);
+      const here = this.progress.get(this.key(row));
+      const written = !here || (!here.completed && here.updatedAt <= guard.notAfter && guard.sourceUpdatedAt !== undefined && (row.completed || here.updatedAt < guard.sourceUpdatedAt));
+      if (written) this.upsert(row, true, false);
+      return { written, entry: { ...(this.progress.get(this.key(row)) as ProgressEntry) } };
+    },
+    deleteProgressIfUnchanged: async (id: string, url: string, updatedAt: number) => {
+      const k = `${id}|${url}`;
+      return this.progress.get(k)?.updatedAt === updatedAt && this.progress.delete(k);
+    },
+  };
+}
+
+/* ───────────── server (sync-server/src/db.rs, last write wins) ───────────── */
+
+type Row = { at: number; deleted: boolean; data: string };
+type Tables = { library: Map<string, Row>; progress: Map<string, Row>; migrations: Map<string, Any> };
+const emptyTables = (): Tables => ({ library: new Map(), progress: new Map(), migrations: new Map() });
+const others = new Map<string, Tables>();
+export const cloud = {
+  /** Tables of `u1`; those of any other user are in `tablesOf`. */
+  ...emptyTables(),
+  /** Keeps and serves migration records. Off: the server before them. */
+  records: false,
+  /** Lowest sync protocol accepted (0: any). */
+  minProtocol: 0,
+  offline: false,
+  pushes: 0,
+  /** Rows of each upload, and its size. */
+  batches: [] as Array<{ rows: number; chars: number }>,
+  failAfterPush: false,
+  /** Uploads accepted before the connection is cut. */
+  cutAfter: Infinity,
+  /** Largest body accepted, in characters. */
+  maxBody: Infinity,
+};
+export const tablesOf = (user: string): Tables => {
+  if (user === 'u1') return cloud;
+  if (!others.has(user)) others.set(user, emptyTables());
+  return others.get(user) as Tables;
+};
+export function resetCloud(): void {
+  for (const t of [cloud.library, cloud.progress, cloud.migrations]) t.clear();
+  others.clear();
+  Object.assign(cloud, { offline: false, pushes: 0, batches: [], failAfterPush: false, cutAfter: Infinity, maxBody: Infinity, minProtocol: 0 });
+}
+const put = (table: Map<string, Row>, id: string, at: number, data: string) => {
+  const cur = table.get(id);
+  if (!cur || at > cur.at || (at === cur.at && !cur.deleted)) table.set(id, { at, deleted: false, data });
+};
+const serverTime = () => now;
+const refuse = (status: number, error: string) => ({ status, body: { ok: false, error } });
+function answer(url: URL, user: string, raw: string | undefined): { status: number; body: Any } {
+  const path = url.pathname;
+  const body = raw ? JSON.parse(raw) : undefined;
+  if (path.endsWith('/login')) return { status: 200, body: { token: body.username, user: { id: body.username, username: body.username, displayName: body.username, role: 'user' } } };
+  if (path.startsWith('/api/sync/') && Number(url.searchParams.get('protocol') ?? 1) < cloud.minProtocol) return refuse(426, 'Actualiza Kaniyomi para seguir sincronizando');
+  const t = tablesOf(user);
+  if (path.endsWith('/snapshot')) {
+    const live = [...t.library].filter(([, r]) => !r.deleted);
+    return {
+      status: 200,
+      body: {
+        library: live.map(([, r]) => JSON.parse(r.data)),
+        progress: [...t.progress.values()].map((r) => JSON.parse(r.data)),
+        deletedMediaIds: [...t.library].filter(([, r]) => r.deleted).map(([mediaId, r]) => ({ mediaId, deletedAt: r.at })),
+        externalRepos: [],
+        ...(cloud.records ? { migrations: structuredClone([...t.migrations.values()]) } : null),
+        serverTime: serverTime(),
+      },
+    };
+  }
+  if (path.endsWith('/push')) {
+    if ((raw?.length ?? 0) > cloud.maxBody) return refuse(413, 'length limit exceeded');
+    if (cloud.pushes >= cloud.cutAfter) throw new Error('se cortó la conexión');
+    cloud.pushes++;
+    const rows = (['library', 'progress', 'deletedMediaIds', 'migrations'] as const).reduce((n, k) => n + (body[k]?.length ?? 0), 0);
+    cloud.batches.push({ rows, chars: raw?.length ?? 0 });
+    for (const m of (cloud.records && body.migrations) || []) if (!t.migrations.has(m.id)) t.migrations.set(m.id, { ...m, at: Math.min(m.at, serverTime() + 300_000) });
+    for (const e of body.library ?? []) put(t.library, e.mediaId, e.lastUpdatedAt, JSON.stringify(e));
+    for (const d of body.deletedMediaIds ?? []) {
+      const cur = t.library.get(d.mediaId);
+      if (!cur || (cur.deleted ? d.deletedAt > cur.at : d.deletedAt >= cur.at)) t.library.set(d.mediaId, { at: d.deletedAt, deleted: true, data: '' });
+    }
+    for (const p of body.progress ?? []) put(t.progress, `${p.mediaId}|${p.itemUrl}`, p.updatedAt, JSON.stringify(p));
+    if (cloud.failAfterPush) throw new Error('se cortó la conexión');
+    const stats = {};
+    // The server before the records answers with everything it has, whatever was asked.
+    return { status: 200, body: cloud.records && url.searchParams.get('reply') === 'stats' ? { stats, serverTime: serverTime() } : { stats, library: [], progress: [], serverTime: serverTime() } };
+  }
+  return { status: 200, body: {} };
+}
+g.fetch = async (url: string, init: Any = {}) => {
+  if (cloud.offline) throw new Error('offline');
+  const { status, body } = answer(new URL(url), /^Bearer (.+)$/.exec(init.headers?.Authorization ?? '')?.[1] ?? '', init.body);
+  return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+};
+
+/* ───────────── devices ───────────── */
+
+export class Device {
+  db = new Database();
+  storage = new Storage();
+  constructor(readonly name: string) {}
+  use() {
+    g.localStorage = this.storage;
+    g.kaniyomi = this.db.api;
+    return this;
+  }
+}
+new Device('load').use();
+export const M = await import('../src/lib/migration.ts');
+export const { api, rawApi } = await import('../src/lib/api.ts');
+export const { runFullSync } = await import('../src/views/settings/sync.tsx');
+export const Social = await import('../src/lib/socialClient.ts');
+export const S = await import('../src/lib/syncResolver.ts');
+export const signIn = (user = 'u1') => Social.login(user, 'x', 'https://sync.example');
+export const HISTORY_FLAGS = { ...M.DEFAULT_FLAGS };
+
+export const item = (source: string): MediaItem => ({ id: `${source}::/m`, sourceId: source, type: 'manga', url: '/m', title: 'Título' });
+export const chaptersOf = (source: string, n: number): ChapterOrEpisode[] =>
+  Array.from({ length: n }, (_, i) => ({ id: `${source}::/m/${i + 1}`, sourceId: source, mediaUrl: '/m', url: `/${source}/${i + 1}`, name: `Capítulo ${i + 1}`, number: i + 1 }));
+export const CHAPTERS = 30;
+export const range = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => from + i);
+
+/** When the first title was added and read: more than a year before anything else. */
+export let OLD = 0;
+
+/** Two devices with an empty account. */
+export async function world() {
+  OLD = Date.now();
+  later(400 * DAY);
+  resetCloud();
+  await signIn();
+  return [new Device('uno'), new Device('dos')] as const;
+}
+export async function add(d: Device, source: string, addedAt = Date.now()) {
+  d.use();
+  await rawApi().addToLibrary(item(source), 'Default', addedAt);
+}
+/** Reads in `source`, at a date. `page` leaves it half read. */
+export async function read(d: Device, source: string, from: number, to: number, at = Date.now(), page?: number) {
+  d.use();
+  for (let n = from; n <= to; n++) {
+    const it = item(source);
+    await rawApi().saveProgress({ mediaId: it.id, sourceId: source, type: 'manga', mediaTitle: it.title, mediaUrl: it.url, itemUrl: `/${source}/${n}`, itemName: `Capítulo ${n}`, itemNumber: n, position: page ?? 0, total: 20, completed: page === undefined, updatedAt: at + n } as Any);
+  }
+}
+export async function plan(d: Device, from: string, to: string, chapters = CHAPTERS) {
+  d.use();
+  const entry = (await api().getLibrary()).find((e) => e.mediaId === item(from).id);
+  return M.planMigration(M.subjectFromMedia(item(from), entry), item(to), undefined, { chapters: chaptersOf(to, chapters) });
+}
+export async function migrate(d: Device, from: string, to: string, mode: 'migrate' | 'copy' = 'migrate') {
+  later(1_000);
+  return M.applyMigration(await plan(d, from, to), HISTORY_FLAGS, mode);
+}
+export async function sync(d: Device) {
+  later(1_000);
+  d.use();
+  const r = await runFullSync();
+  assert.equal(r.ok, true, `${d.name}: ${r.text}`);
+}
+export const titles = (d: Device) => [...d.db.library.keys()].map((id) => id.split('::')[0]).sort().join('');
+/** Chapters finished in a title, and the pages of the half read ones. */
+export const done = (d: Device, source: string) => [...d.db.progress.values()].filter((p) => p.sourceId === source && p.completed).length;
+export const pageOf = (d: Device, source: string, n: number) => d.db.progress.get(`${source}::/m|/${source}/${n}`)?.position;
+export const rowOf = (d: Device, source: string, n: number) => d.db.progress.get(`${source}::/m|/${source}/${n}`);
+
+/** Both devices with A and 20 chapters read long ago, synced. */
+export async function both() {
+  const [one, two] = await world();
+  await add(one, 'a', OLD);
+  await read(one, 'a', 1, 20, OLD);
+  await sync(one);
+  await sync(two);
+  assert.equal(titles(two), 'a');
+  assert.equal(done(two, 'a'), 20);
+  return [one, two] as const;
+}
+export const settle = async (...devices: Device[]) => {
+  for (let i = 0; i < 2; i++) for (const d of devices) await sync(d);
+};
