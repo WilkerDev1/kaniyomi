@@ -242,12 +242,29 @@ impl AniyomiClient {
         self.media_page(base, request).await
     }
 
-    pub async fn search(&self, base: &str, token: &str, source_id: &str, query: &str, page: u32) -> Result<Value, String> {
-        let request = self
+    pub async fn search(
+        &self,
+        base: &str,
+        token: &str,
+        source_id: &str,
+        query: &str,
+        page: u32,
+        filters: Option<&Value>,
+    ) -> Result<Value, String> {
+        let mut request = self
             .request(base, token, Method::GET, &["sources", source_id, "search"])?
             .query(&[("q", query)])
             .query(&[("page", page)]);
+        if let Some(filters) = filters.filter(|v| !v.is_null()) {
+            request = request.query(&[("filters", filters.to_string())]);
+        }
         self.media_page(base, request).await
+    }
+
+    pub async fn get_filters(&self, base: &str, token: &str, source_id: &str) -> Result<Value, String> {
+        let request = self.request(base, token, Method::GET, &["sources", source_id, "filters"])?;
+        let value = self.send(base, request, SOURCE_TIMEOUT).await?;
+        if value.is_array() { Ok(value) } else { Err(invalid_answer(&normalize_base_url(base))) }
     }
 
     async fn media_page(&self, base: &str, request: RequestBuilder) -> Result<Value, String> {
@@ -263,9 +280,16 @@ impl AniyomiClient {
         self.about(base, token, source_id, "episodes", media_url, Value::is_array).await
     }
 
-    /// The videos are on the sites, not on the bridge: they are played and downloaded without it.
+    /// Site videos are played without the bridge. Local extension streams come back as
+    /// `/api/local-stream?…` and are rewritten to the bridge address the player can open.
     pub async fn videos(&self, base: &str, token: &str, source_id: &str, episode_url: &str) -> Result<Value, String> {
-        self.about(base, token, source_id, "videos", episode_url, Value::is_array).await
+        let mut videos = self.about(base, token, source_id, "videos", episode_url, Value::is_array).await?;
+        let auth = match token.trim() {
+            "" => bridge_authorization(&normalize_base_url(base)),
+            token => Some(format!("Bearer {token}")),
+        };
+        absolutize_local_streams(&normalize_base_url(base), auth.as_deref(), &mut videos);
+        Ok(videos)
     }
 
     async fn about(
@@ -280,6 +304,36 @@ impl AniyomiClient {
         let request = self.request(base, token, Method::POST, &["sources", source_id, what])?.json(&json!({ "url": url }));
         let answer = self.send(base, request, SOURCE_TIMEOUT).await?;
         if expected(&answer) { Ok(answer) } else { Err(invalid_answer(&normalize_base_url(base))) }
+    }
+}
+
+fn absolutize_local_streams(base: &str, auth: Option<&str>, videos: &mut Value) {
+    let Some(list) = videos.as_array_mut() else { return };
+    for video in list {
+        let mut local = false;
+        if let Some(url) = video.get("url").and_then(Value::as_str).map(str::to_owned) {
+            if url.starts_with("/api/local-stream") {
+                video["url"] = json!(format!("{base}{url}"));
+                local = true;
+            }
+        }
+        if let Some(subs) = video.get_mut("subtitles").and_then(Value::as_array_mut) {
+            for sub in subs {
+                if let Some(url) = sub.get("url").and_then(Value::as_str).map(str::to_owned) {
+                    if url.starts_with("/api/local-stream") {
+                        sub["url"] = json!(format!("{base}{url}"));
+                    }
+                }
+            }
+        }
+        if local {
+            if let Some(auth) = auth {
+                if !video["headers"].is_object() {
+                    video["headers"] = json!({});
+                }
+                video["headers"]["Authorization"] = json!(auth);
+            }
+        }
     }
 }
 
@@ -420,7 +474,7 @@ mod tests {
         let first = |page: Value| page["items"][0]["url"].as_str().unwrap().to_owned();
         assert_eq!(first(client.browse(base, "t", ID, Browse::Popular, 1).await.unwrap()), "popular?page=1");
         assert_eq!(first(client.browse(base, "t", ID, Browse::Latest, 2).await.unwrap()), "latest?page=2");
-        assert_eq!(first(client.search(base, "t", ID, "a&b ñ", 3).await.unwrap()), "search?q=a%26b+%C3%B1&page=3");
+        assert_eq!(first(client.search(base, "t", ID, "a&b ñ", 3, None).await.unwrap()), "search?q=a%26b+%C3%B1&page=3");
         assert_eq!(client.detail(base, "t", ID, "/a?b=1").await.unwrap()["asked"], "details /a?b=1");
         assert_eq!(client.episodes(base, "t", ID, "/a").await.unwrap()[0]["asked"], "episodes /a");
         assert_eq!(client.videos(base, "t", ID, "/e/1").await.unwrap()[0]["asked"], "videos /e/1");

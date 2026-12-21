@@ -60,8 +60,8 @@ Las comprobaciones anti-bots solo se detectan: el puente nunca intenta superarla
 
 - **Sin WebView.** Las extensiones que necesitan un navegador para encontrar un video, o para pasar el
   control de Cloudflare, no lo consiguen. Si el episodio tiene otros servidores, esos sí funcionan.
-- **Sin servidores locales.** Algunas sirven el video desde `localhost`, que aquí es el contenedor y no el
-  PC. Esos videos se descartan.
+- **Servidores locales.** Algunas extensiones sirven el video desde `localhost`. El puente arranca ese
+  servidor y publica el stream en `/api/local-stream`, para que el reproductor lo abra a través del puente.
 - **Sin torrents** ni pantalla de ajustes: las extensiones que piden un usuario o una clave no funcionan.
 - QuickJS, que usan algunos extractores, solo trae binarios de Linux para x86-64.
 

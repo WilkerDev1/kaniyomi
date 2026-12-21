@@ -12,14 +12,14 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use axum::extract::{Request, State};
-use axum::http::{Method, StatusCode};
+use axum::http::{header, Method, StatusCode};
 use axum::response::Response;
 use axum::routing::any;
 use axum::{Extension, Router};
 use percent_encoding::percent_decode_str;
 
 use crate::auth::AuthUser;
-use crate::suwayomi_proxy::{climbs, refuse, relay};
+use crate::suwayomi_proxy::{climbs, refuse};
 
 /// Public path prefix; the client's bridge URL is `<server>/aniyomi`.
 pub const PREFIX: &str = "/aniyomi";
@@ -98,7 +98,79 @@ async fn forward(State(proxy): State<AniyomiProxy>, Extension(user): Extension<A
     if mutates_extensions(req.method(), &path) && !user.is_admin() {
         return refuse(StatusCode::FORBIDDEN, "only admins can install or uninstall anime extensions");
     }
-    relay("the anime bridge", &proxy.client, &format!("{}{path}", proxy.upstream), req).await
+    relay_bridge(&proxy, &path, req).await
+}
+
+/// Like [`relay`], plus Range and the public address so local extension streams can be rewritten.
+async fn relay_bridge(proxy: &AniyomiProxy, path: &str, req: Request) -> Response {
+    let mut url = format!("{}{path}", proxy.upstream);
+    if let Some(q) = req.uri().query() {
+        url.push('?');
+        url.push_str(q);
+    }
+    let host = req.headers().get(header::HOST).cloned();
+    let proto = req
+        .headers()
+        .get("x-forwarded-proto")
+        .cloned()
+        .unwrap_or_else(|| header::HeaderValue::from_static("https"));
+    let range = req.headers().get(header::RANGE).cloned();
+    let mut upstream_req = proxy.client.request(req.method().clone(), &url);
+    for name in [
+        header::CONTENT_TYPE,
+        header::ACCEPT,
+        header::IF_NONE_MATCH,
+        header::IF_MODIFIED_SINCE,
+    ] {
+        if let Some(v) = req.headers().get(&name) {
+            upstream_req = upstream_req.header(name, v);
+        }
+    }
+    if let Some(range) = range {
+        upstream_req = upstream_req.header(header::RANGE, range);
+    }
+    if let Some(host) = host {
+        upstream_req = upstream_req.header("X-Forwarded-Host", host);
+    }
+    upstream_req = upstream_req.header("X-Forwarded-Proto", proto);
+    upstream_req = upstream_req.header("X-Forwarded-Prefix", PREFIX);
+    let body = match axum::body::to_bytes(req.into_body(), 1 << 20).await {
+        Ok(b) => b,
+        Err(_) => return refuse(StatusCode::PAYLOAD_TOO_LARGE, "request body too large for the anime bridge"),
+    };
+    if !body.is_empty() {
+        upstream_req = upstream_req.body(body);
+    }
+    let upstream = match upstream_req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(error = %e, "proxy: anime bridge request failed");
+            return if e.is_timeout() {
+                refuse(StatusCode::GATEWAY_TIMEOUT, "the anime bridge did not answer in time")
+            } else {
+                refuse(StatusCode::BAD_GATEWAY, "the anime bridge is not reachable from the sync server")
+            };
+        }
+    };
+    let mut resp = Response::builder().status(upstream.status().as_u16());
+    for name in [
+        header::CONTENT_TYPE,
+        header::CACHE_CONTROL,
+        header::ETAG,
+        header::LAST_MODIFIED,
+        header::CONTENT_DISPOSITION,
+        header::CONTENT_LENGTH,
+        header::CONTENT_RANGE,
+        header::ACCEPT_RANGES,
+        header::RETRY_AFTER,
+        header::HeaderName::from_static("x-kaniyomi-cooldown"),
+    ] {
+        if let Some(v) = upstream.headers().get(&name) {
+            resp = resp.header(name, v);
+        }
+    }
+    resp.body(axum::body::Body::from_stream(upstream.bytes_stream()))
+        .unwrap_or_else(|_| refuse(StatusCode::BAD_GATEWAY, "invalid response from the anime bridge"))
 }
 
 #[cfg(test)]

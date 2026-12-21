@@ -6,6 +6,7 @@ import eu.kanade.tachiyomi.animesource.AnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
 import eu.kanade.tachiyomi.animesource.model.FetchType
 import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.HttpServer
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
@@ -37,6 +38,9 @@ private val TRANSPORT_HEADERS =
 /** Maps the bridge's API to an Aniyomi [AnimeSource]. The `id` is the one that the source computes. */
 internal class AnimeCalls(private val items: ItemStore) {
 
+    /** Local servers of the sources that rewrite their streams, kept while the bridge runs. */
+    private val servers = ConcurrentHashMap<Long, HttpServer>()
+
     /** By source, so that a slow one does not hold up the others. */
     private val hosterPermits = ConcurrentHashMap<Long, Semaphore>()
 
@@ -54,8 +58,12 @@ internal class AnimeCalls(private val items: ItemStore) {
         return calls.shared("latest\n$id\n$page") { list(id, source, source.getLatestUpdates(page)) }
     }
 
-    suspend fun search(id: Long, source: AnimeSource, query: String, page: Int): MediaPage =
-        calls.shared("search\n$id\n$page\n$query") { list(id, source, source.getSearchAnime(page, query, source.getFilterList())) }
+    suspend fun search(id: Long, source: AnimeSource, query: String, page: Int, filters: org.json.JSONArray? = null): MediaPage =
+        calls.shared("search\n$id\n$page\n$query\n${filters ?: ""}") {
+            list(id, source, source.getSearchAnime(page, query, FilterJson.applyAnime(source.getFilterList(), filters)))
+        }
+
+    fun filters(source: AnimeSource) = FilterJson.fromAnime(source.getFilterList())
 
     private fun list(id: Long, source: AnimeSource, page: AnimesPage): MediaPage {
         val animes = page.animes.distinctBy { it.url }
@@ -143,19 +151,41 @@ internal class AnimeCalls(private val items: ItemStore) {
             results = results + lazy.mapAsync { attempt { videosOf(http, it, permits) } }
         }
         val found = results.flatMap { it.getOrNull().orEmpty() }
-        val playable = found.filter { (_, video) -> isReachable(video.videoUrl) }
+            .map { (hoster, video) -> hoster to withLocalServer(id, http, video) }
+        val playable = found.map { (hoster, video) -> hoster to publishLocal(video) }
+            .filter { (_, video) -> isReachable(video.videoUrl) }
         if (playable.isEmpty()) {
             results.firstNotNullOfOrNull { it.exceptionOrNull() }?.let { throw it }
             throw when {
                 found.isEmpty() -> notFound("No se encontraron videos para este episodio")
                 found.any { (_, video) -> video.videoUrl.startsWith("http", ignoreCase = true) } ->
-                    sourceFailed("Los videos de esta fuente necesitan un servidor local de Android y no funcionan en el PC")
+                    sourceFailed("Los videos de esta fuente necesitan un servidor local que el puente no pudo iniciar")
                 else -> sourceFailed("Kaniyomi no puede reproducir torrents")
             }
         }
         return playable
             .sortedByDescending { (_, video) -> video.preferred } // Stable: keeps the source's order.
             .map { (hoster, video) -> toVideo(hoster, video, http) }
+    }
+
+    private fun withLocalServer(id: Long, source: AnimeHttpSource, video: Video): Video {
+        if (!video.usesHttpServer()) return video
+        val server = servers[id] ?: source.createHttpServer()?.also { servers[id] = it } ?: return video
+        synchronized(server) { if (!server.isRunning()) server.start() }
+        if (!server.isRunning()) return video
+        return video.copyHttpServer(server.listeningPort)
+    }
+
+    /** Local streams leave through the bridge, so a player on another machine can open them. */
+    private fun publishLocal(video: Video): Video {
+        if (!isStartedLocal(video.videoUrl) && video.subtitleTracks.none { isStartedLocal(it.url) } && video.audioTracks.none { isStartedLocal(it.url) }) {
+            return video
+        }
+        return video.copy(
+            videoUrl = LocalStream.publish(video.videoUrl),
+            subtitleTracks = video.subtitleTracks.map { it.copy(url = LocalStream.publish(it.url)) },
+            audioTracks = video.audioTracks.map { it.copy(url = LocalStream.publish(it.url)) },
+        )
     }
 
     private suspend fun hosters(source: AnimeHttpSource, episode: SEpisode): List<Hoster> =
@@ -198,12 +228,20 @@ internal class AnimeCalls(private val items: ItemStore) {
     )
 
     /**
-     * Whether the player, which runs on another machine, can open [url]. Some extensions serve their
-     * streams from localhost, or write files: in Aniyomi the player is on the same device.
+     * Whether the player can open [url]. Local streams are published as `/api/local-stream`.
+     * Unstarted `localhost` urls and files stay unreachable.
      */
     private fun isReachable(url: String): Boolean {
+        if (url.startsWith(LocalStream.PATH)) return true
         val host = url.toHttpUrlOrNull()?.host ?: return false
         return host != "localhost" && host != "::1" && host != "0.0.0.0" && !host.matches(Regex("""127\.\d+\.\d+\.\d+"""))
+    }
+
+    private fun isStartedLocal(url: String): Boolean {
+        val parsed = url.toHttpUrlOrNull() ?: return false
+        val host = parsed.host
+        val local = host == "localhost" || host == "::1" || host == "0.0.0.0" || host.matches(Regex("""127\.\d+\.\d+\.\d+"""))
+        return local && parsed.port != 1
     }
 
     /** Whether the extension itself, not the shim, defines any of these [methods]. */

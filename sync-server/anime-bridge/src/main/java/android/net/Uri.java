@@ -42,6 +42,10 @@ public final class Uri implements Comparable<Uri> {
         return new Uri(uriString);
     }
 
+    public Builder buildUpon() {
+        return new Builder(this);
+    }
+
     public static Uri fromFile(File file) {
         return new Uri("file://" + encode(file.getAbsolutePath(), "/"));
     }
@@ -204,5 +208,96 @@ public final class Uri implements Comparable<Uri> {
     @Override
     public String toString() {
         return text;
+    }
+
+    /** Enough of Android's builder for extensions that add or replace query parameters. */
+    public static final class Builder {
+        private String scheme;
+        private String authority;
+        private String path;
+        private String fragment;
+        private final List<String[]> query = new ArrayList<>();
+
+        private Builder(Uri uri) {
+            scheme = uri.scheme;
+            authority = uri.authority;
+            path = uri.path;
+            fragment = uri.fragment;
+            query.addAll(uri.queryParameters());
+        }
+
+        public Builder scheme(String scheme) {
+            this.scheme = scheme;
+            return this;
+        }
+
+        public Builder encodedAuthority(String authority) {
+            this.authority = authority;
+            return this;
+        }
+
+        public Builder authority(String authority) {
+            this.authority = authority == null ? null : encode(authority, ":@[]");
+            return this;
+        }
+
+        public Builder path(String path) {
+            this.path = path == null ? null : encode(path, "/");
+            return this;
+        }
+
+        public Builder encodedPath(String path) {
+            this.path = path;
+            return this;
+        }
+
+        public Builder appendPath(String path) {
+            return appendEncodedPath(path == null ? null : encode(path, "/"));
+        }
+
+        public Builder appendEncodedPath(String path) {
+            if (path == null) return this;
+            String base = this.path == null ? "" : this.path;
+            if (!base.endsWith("/") && !path.startsWith("/")) base += "/";
+            if (base.endsWith("/") && path.startsWith("/")) path = path.substring(1);
+            this.path = base + path;
+            return this;
+        }
+
+        public Builder appendQueryParameter(String key, String value) {
+            query.add(new String[] {key, value == null ? "" : value});
+            return this;
+        }
+
+        public Builder clearQuery() {
+            query.clear();
+            return this;
+        }
+
+        public Builder fragment(String fragment) {
+            this.fragment = fragment == null ? null : encode(fragment, null);
+            return this;
+        }
+
+        public Uri build() {
+            StringBuilder out = new StringBuilder();
+            if (scheme != null) out.append(scheme).append(':');
+            if (authority != null) out.append("//").append(authority);
+            if (path != null) out.append(path);
+            if (!query.isEmpty()) {
+                out.append('?');
+                for (int i = 0; i < query.size(); i++) {
+                    if (i > 0) out.append('&');
+                    out.append(encode(query.get(i)[0])).append('=').append(encode(query.get(i)[1]));
+                }
+            }
+            if (fragment != null) out.append('#').append(fragment);
+            return new Uri(out.toString());
+        }
+
+        @Override
+        public String toString() {
+            return build().toString();
+        }
     }
 }

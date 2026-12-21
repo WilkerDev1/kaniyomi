@@ -62,6 +62,7 @@ class HttpApi(private val bridge: AnimeBridge, address: InetSocketAddress) {
             }
             Response(error.status, ApiJson.encodeToString(ErrorBody(error = error.message.orEmpty(), retryAfterSec = error.retryAfterSec)), headers)
         }
+        if (response.status == 0) return@use
         try {
             val bytes = response.json.toByteArray()
             exchange.responseHeaders["Content-Type"] = "application/json; charset=utf-8"
@@ -81,6 +82,11 @@ class HttpApi(private val bridge: AnimeBridge, address: InetSocketAddress) {
     private fun route(exchange: HttpExchange): Response {
         val method = exchange.requestMethod.let { if (it == "HEAD") "GET" else it }
         val path = exchange.requestURI.rawPath.trim('/').split('/').map(Uri::decode)
+        if (path == listOf("api", "local-stream")) {
+            if (method != "GET") throw BridgeException(405, "Método no admitido: se esperaba GET")
+            LocalStream.serve(exchange)
+            return Response(0, "")
+        }
         val query = Uri.parse("?" + exchange.requestURI.rawQuery.orEmpty())
 
         fun expect(expected: String) {
@@ -111,13 +117,23 @@ class HttpApi(private val bridge: AnimeBridge, address: InetSocketAddress) {
         if (path.size == 4 && path[0] == "api" && path[1] == "sources") {
             val id = path[2]
             when (path[3]) {
-                "popular", "latest", "search" -> {
+                "popular", "latest", "search", "filters" -> {
                     expect("GET")
+                    if (path[3] == "filters") {
+                        return Response(200, call { bridge.filters(id) }.toString())
+                    }
                     val page = query.page()
                     return when (path[3]) {
                         "popular" -> ok(call { bridge.popular(id, page) })
                         "latest" -> ok(call { bridge.latest(id, page) })
-                        else -> ok(call { bridge.search(id, query.getQueryParameter("q").orEmpty().trim(), page) })
+                        else -> ok(call {
+                            bridge.search(
+                                id,
+                                query.getQueryParameter("q").orEmpty().trim(),
+                                page,
+                                FilterJson.parse(query.getQueryParameter("filters")),
+                            )
+                        })
                     }
                 }
                 "details", "episodes", "videos" -> {

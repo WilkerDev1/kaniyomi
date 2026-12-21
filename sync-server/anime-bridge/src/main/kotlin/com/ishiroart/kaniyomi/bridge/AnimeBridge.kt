@@ -169,8 +169,10 @@ class AnimeBridge internal constructor(
 
     suspend fun popular(sourceId: String, page: Int): MediaPage = find(sourceId).let { (id, source) -> calls.popular(id, source, page) }
     suspend fun latest(sourceId: String, page: Int): MediaPage = find(sourceId).let { (id, source) -> calls.latest(id, source, page) }
-    suspend fun search(sourceId: String, query: String, page: Int): MediaPage =
-        find(sourceId).let { (id, source) -> calls.search(id, source, query, page) }
+    suspend fun search(sourceId: String, query: String, page: Int, filters: org.json.JSONArray? = null): MediaPage =
+        find(sourceId).let { (id, source) -> calls.search(id, source, query, page, filters) }
+
+    suspend fun filters(sourceId: String) = find(sourceId).let { (_, source) -> calls.filters(source) }
 
     suspend fun details(sourceId: String, url: String): MediaItem = find(sourceId).let { (id, source) -> calls.details(id, source, url) }
     suspend fun episodes(sourceId: String, url: String): List<ChapterOrEpisode> =

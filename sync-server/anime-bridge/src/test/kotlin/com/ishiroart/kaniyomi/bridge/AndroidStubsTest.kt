@@ -32,6 +32,9 @@ class AndroidStubsTest {
         assertEquals("", Uri.EMPTY.toString())
         assertEquals("a%20%C3%B1%2F%F0%9F%98%80", Uri.encode("a ñ/😀"))
         assertEquals("a ñ/😀+%zz%4", Uri.decode("a%20%C3%B1%2F%F0%9F%98%80+%zz%4"))
+        val built = uri.buildUpon().appendQueryParameter("page", "2").build()
+        assertEquals("2", built.getQueryParameter("page"))
+        assertEquals("uno dos", built.getQueryParameter("q"))
     }
 
     @Test
