@@ -30,6 +30,8 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y e
 - **Un dato dañado ya no detiene la sincronización**: se queda en el dispositivo, se anota en los registros y el resto se sincroniza.
 - Cambiar de cuenta en mitad de una sincronización ya no mezcla los datos de las dos.
 - Un ajuste cambiado justo antes de cerrarse la app ya no se pierde.
+- **Android: la app ya no se cierra si el sistema termina el proceso que dibuja la pantalla.** Se recarga sola y ofrece seguir con el capítulo, el episodio o la sincronización.
+- **Historial y Estadísticas** ya no se quedan vacíos en Anime cuando hay más de 500 mangas leídos después, ni al revés.
 - Los cortes de red de Android con la app en segundo plano ya no cuentan como fallos de las fuentes.
 - La copia de seguridad lee todo el historial, no solo los 1.000 títulos más recientes.
 

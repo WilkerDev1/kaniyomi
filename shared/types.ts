@@ -672,8 +672,10 @@ export interface KaniyomiApi {
   removeFromLibrary(mediaId: string): Promise<void>;
   isInLibrary(mediaId: string): Promise<boolean>;
   setLibraryCategory(mediaId: string, category: string): Promise<LibraryEntry>;
-  /** Latest entry of each title, newest first: up to 1,000 titles. To read everything: `getProgressPage`. */
-  /** The last entry of each title, newest first. `limit` counts only those of `type`, when given: ask for it whenever only one type is shown. */
+  /**
+   * Latest entry of each title, newest first: up to 1,000 titles. To read everything: `getProgressPage`.
+   * `limit` counts only those of `type`, when given: ask for it whenever only one type is shown.
+   */
   getHistory(limit?: number, type?: MediaType): Promise<ProgressEntry[]>;
   /** Every progress row, in pages of up to 2,000 (1,000 by default). `after` is the `next` of the page before. */
   getProgressPage(after?: number, limit?: number): Promise<ProgressPage>;
