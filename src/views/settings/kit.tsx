@@ -2,8 +2,8 @@
  * Material 3 pieces shared by every settings screen. Metrics follow Aniyomi's preference widgets
  * (`BasePreferenceWidget`: 16dp paddings, 16sp titles, 56dp minimum height).
  */
-import { useEffect, useId, useRef, useState, type ButtonHTMLAttributes, type CSSProperties, type ReactNode } from 'react';
-import { ArrowLeft, Check, Info, LoaderCircle, type LucideIcon } from 'lucide-react';
+import { useId, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type CSSProperties, type ReactNode } from 'react';
+import { ArrowLeft, Check, ChevronDown, Info, LoaderCircle, type LucideIcon } from 'lucide-react';
 import { cn } from '@/lib/cn';
 
 const FOCUS = 'focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--md-primary)]';
@@ -31,14 +31,14 @@ export function AppBar({
   return (
     <header
       className={cn(
-        'flex h-16 shrink-0 items-center gap-1 pr-1 transition-colors',
+        'flex min-h-16 shrink-0 items-center gap-1 py-1 pr-1 transition-colors',
         onBack ? 'pl-1' : 'pl-4',
         scrolled ? 'bg-[var(--md-surface-container)]' : 'bg-[var(--md-surface)]',
       )}
     >
       {onBack && <BarButton icon={ArrowLeft} label="Atrás" onClick={onBack} className="text-[var(--md-on-surface)]" />}
       {children ?? (
-        <h1 className="min-w-0 flex-1 truncate font-[inherit] text-[22px] leading-7 font-normal tracking-normal text-[var(--md-on-surface)]">{title}</h1>
+        <h1 className="line-clamp-3 min-w-0 flex-1 font-[inherit] text-[22px] leading-7 break-words hyphens-auto font-normal tracking-normal text-[var(--md-on-surface)]">{title}</h1>
       )}
       {actions}
     </header>
@@ -252,7 +252,7 @@ export function Segmented<T extends string>({
   label: string;
 }) {
   return (
-    <div role="group" aria-label={label} className="flex w-full overflow-hidden rounded-full border border-[var(--md-outline)]">
+    <div role="group" aria-label={label} className="flex w-full overflow-hidden rounded-[26px] border border-[var(--md-outline)]">
       {options.map((o, i) => {
         const on = value !== undefined && o.value === value;
         return (
@@ -270,7 +270,7 @@ export function Segmented<T extends string>({
             )}
           >
             {o.busy ? <LoaderCircle size={18} className="shrink-0 animate-spin" /> : on ? <Check size={18} className="shrink-0" /> : null}
-            <span className="truncate">{o.label}</span>
+            <span className="min-w-0 py-1 leading-5 break-words">{o.label}</span>
           </button>
         );
       })}
@@ -286,15 +286,18 @@ export function TextButton({
   filled,
   busy,
   className,
-  disabled,
+  onClick,
   ...rest
 }: { danger?: boolean; filled?: boolean; busy?: boolean } & ButtonHTMLAttributes<HTMLButtonElement>) {
   return (
     <button
       type="button"
-      disabled={disabled || busy}
+      // Busy is not `disabled`: that would drop the keyboard focus while it works.
+      aria-disabled={busy || undefined}
+      onClick={busy ? (e) => e.preventDefault() : onClick}
       className={cn(
-        'inline-flex min-h-10 shrink-0 items-center justify-center gap-2 rounded-full px-4 text-[14px] font-medium disabled:opacity-40',
+        // `after` stretches the 40px button to a 48px touch target.
+        'relative inline-flex min-h-10 shrink-0 items-center justify-center gap-2 rounded-full px-4 text-[14px] font-medium after:absolute after:inset-x-0 after:-inset-y-1 disabled:opacity-40 aria-disabled:opacity-40',
         filled
           ? 'bg-[var(--md-primary)] text-[var(--md-on-primary)] hover:opacity-90'
           : cn(danger ? 'text-[var(--md-error)]' : 'text-[var(--md-primary)]', STATE),
@@ -312,7 +315,57 @@ export function TextButton({
 export const fieldCls =
   'w-full rounded-lg border border-[var(--md-outline)] bg-transparent px-3.5 py-3 text-[16px] text-[var(--md-on-surface)] placeholder:text-[var(--md-on-surface-variant)] placeholder:opacity-70 focus:border-[var(--md-primary)] focus:outline-1 focus:outline-[var(--md-primary)]';
 
+/** Something to read only if wanted: «Ver cuáles», «Ver 2 avisos». */
+export function Disclosure({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <details className="group">
+      <summary className={cn('-mx-2 flex min-h-12 cursor-pointer list-none items-center gap-1 rounded-lg px-2 font-medium text-[var(--md-primary)] [&::-webkit-details-marker]:hidden', FOCUS)}>
+        {label} <ChevronDown size={20} aria-hidden className="shrink-0 transition-transform group-open:rotate-180" />
+      </summary>
+      {children}
+    </details>
+  );
+}
+
 /* ───────────── Dialogs ───────────── */
+
+/** What had the focus before the first of the dialogs on screen, or of a chain of them (confirm → progress → result). */
+let opener: HTMLElement | null = null;
+
+const focusLost = () => !document.activeElement || document.activeElement === document.body;
+
+/** For a row that is disabled by its own action: the focus it loses goes to the one before it. */
+export function focusBefore(el: Element | null) {
+  window.requestAnimationFrame(() => {
+    if (!el || !focusLost()) return;
+    const rows = [...(el.closest('.k-scroll') ?? document).querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled)')];
+    rows.filter((r) => r.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING && !el.contains(r)).at(-1)?.focus({ preventScroll: true });
+  });
+}
+
+/**
+ * Once a dialog closes, the browser gives the focus back to what it had before. It cannot when that was another dialog that
+ * is gone, a row still disabled by what the dialog started, or the row it has just deleted.
+ */
+function returnFocus() {
+  window.requestAnimationFrame(() => {
+    const under = [...document.querySelectorAll<HTMLDialogElement>('dialog[open]')].at(-1);
+    if (under) {
+      if (focusLost() || !under.contains(document.activeElement)) under.querySelector<HTMLElement>('button:not(:disabled)')?.focus({ preventScroll: true });
+      return;
+    }
+    const back = opener;
+    opener = null;
+    if (!back?.isConnected || !focusLost()) return;
+    if (!back.matches(':disabled')) return back.focus({ preventScroll: true });
+    const enabled = new MutationObserver(() => {
+      if (back.matches(':disabled')) return;
+      enabled.disconnect();
+      if (focusLost()) back.focus({ preventScroll: true });
+    });
+    enabled.observe(back, { attributes: true, attributeFilter: ['disabled'] });
+  });
+}
 
 /**
  * M3 dialog on top of the native `<dialog>`: focus trapping, Escape and stacking come from the
@@ -339,10 +392,18 @@ export function Dialog({
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const id = useId();
-  useEffect(() => {
+  // A layout effect: its cleanup closes the dialog while it is still in the page, and only then does the browser give the
+  // focus back.
+  useLayoutEffect(() => {
     const el = ref.current;
-    if (el && !el.open) el.showModal();
-    return () => el?.close();
+    if (!el) return;
+    if (document.activeElement instanceof HTMLElement && !focusLost() && !document.activeElement.closest('dialog')) opener = document.activeElement;
+    if (!el.open) el.showModal();
+    el.querySelector<HTMLElement>('[data-autofocus]')?.focus();
+    return () => {
+      el.close();
+      returnFocus();
+    };
   }, []);
   return (
     <dialog
@@ -355,7 +416,11 @@ export function Dialog({
       onPointerDown={(e) => {
         if (e.target === e.currentTarget && !busy) onClose();
       }}
-      onKeyDown={(e) => e.stopPropagation()}
+      onKeyDown={(e) => {
+        e.stopPropagation();
+        // Enter in a field may save and close: the focus is then on the row that opened this, and the same key would press it.
+        if (e.key === 'Enter' && e.target instanceof HTMLInputElement && !e.target.form) e.preventDefault();
+      }}
       className={cn(
         'top-(--visible-top) bottom-(--visible-bottom) m-auto max-h-[min(86dvh,760px,100%-40px-var(--visible-top)-var(--visible-bottom))] w-[calc(100vw-40px)] flex-col overflow-hidden rounded-[28px] bg-[var(--md-surface-container-high)] p-0 text-[var(--md-on-surface)] shadow-xl open:flex backdrop:bg-black/60',
         wide ? 'max-w-[680px]' : 'max-w-[420px]',
@@ -368,7 +433,7 @@ export function Dialog({
         </h2>
       </div>
       <div className="k-scroll min-h-0 flex-1 overflow-y-auto px-6 text-[14px] leading-5 text-[var(--md-on-surface-variant)]">{children}</div>
-      {actions && <div className="flex shrink-0 flex-wrap items-center justify-end gap-1 px-4 pt-4 pb-4">{actions}</div>}
+      {actions && <div className="flex shrink-0 flex-wrap items-center justify-end gap-x-1 gap-y-2 px-4 pt-4 pb-4">{actions}</div>}
     </dialog>
   );
 }
@@ -437,7 +502,7 @@ export function ChoiceDialog<T extends string>({
               type="button"
               role="radio"
               aria-checked={on}
-              autoFocus={on}
+              data-autofocus={on || undefined}
               onClick={() => {
                 onPick(o.value);
                 onClose();

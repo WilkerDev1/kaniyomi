@@ -22,7 +22,7 @@ function LanguageChips({ ctx }: { ctx: SettingsCtx }) {
   };
   return (
     <Row title="Idiomas preferidos" subtitle="Ordenan las fuentes de Explorar. El orden en que los eliges marca la prioridad">
-      <span role="group" aria-label="Idiomas preferidos" className="flex flex-wrap gap-2 pt-2.5">
+      <span role="group" aria-label="Idiomas preferidos" className="flex flex-wrap gap-x-2 gap-y-3 pt-2.5">
         {LANGS.map((l) => {
           const at = langs.indexOf(l.code);
           const on = at >= 0;
@@ -34,7 +34,8 @@ function LanguageChips({ ctx }: { ctx: SettingsCtx }) {
               disabled={!ctx.settings}
               onClick={() => flip(l.code)}
               className={cn(
-                'inline-flex h-10 items-center gap-2 rounded-lg border px-3.5 text-[14px] font-medium focus-visible:outline-2 focus-visible:outline-[var(--md-primary)] disabled:opacity-40',
+                // `after` stretches the 40px chip to a 48px touch target.
+                'relative inline-flex min-h-10 items-center gap-2 rounded-lg border px-3.5 after:absolute after:-inset-x-px after:-inset-y-[5px] text-[14px] font-medium focus-visible:outline-2 focus-visible:outline-[var(--md-primary)] disabled:opacity-40',
                 on
                   ? 'border-transparent bg-[var(--md-secondary-container)] text-[var(--md-on-secondary-container)]'
                   : 'border-[var(--md-outline)] text-[var(--md-on-surface-variant)] hover:bg-[var(--md-surface-container)]',

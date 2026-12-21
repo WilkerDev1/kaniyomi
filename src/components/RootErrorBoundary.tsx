@@ -5,7 +5,7 @@
  */
 import { Component, type ErrorInfo, type ReactNode } from 'react';
 import { describeError, log } from '@/lib/diagnostics';
-import { errorMessage } from '@/lib/api';
+import { withReason } from '@/lib/plainErrors';
 import { TextButton } from '@/views/settings/kit';
 import { EXPORT_CONTENTS, exportLogs } from '@/views/settings/logExport';
 
@@ -34,31 +34,34 @@ export class RootErrorBoundary extends Component<{ children: ReactNode }, State>
   /** Straight to the core: neither Ajustes nor the toasts may be there. */
   private exportLogs = async (): Promise<void> => {
     this.setState({ exporting: true, result: null });
-    const result = await exportLogs().catch((err: unknown) => `No se pudieron exportar: ${errorMessage(err)}`);
+    const result = await exportLogs().catch((err: unknown) => withReason('No se pudieron exportar', err));
     this.setState({ exporting: false, result });
   };
 
   render(): ReactNode {
     if (!this.state.failed) return this.props.children;
     return (
-      <div role="alert" className="flex h-dvh flex-col items-center justify-center gap-4 bg-[var(--md-surface)] px-8 text-center text-[var(--md-on-surface)]">
-        <h1 className="font-[inherit] text-[24px] leading-8 font-normal">Algo ha fallado</h1>
-        <p className="max-w-[420px] text-[14px] leading-5 text-[var(--md-on-surface-variant)]">
-          Kaniyomi ha encontrado un error y no puede mostrar esta pantalla. Tu biblioteca y tu progreso están a salvo.
-        </p>
-        <p className="max-w-[420px] text-[14px] leading-5 text-[var(--md-on-surface-variant)]">Si se repite, exporta los registros para encontrar la causa. {EXPORT_CONTENTS}.</p>
-        <div className="flex flex-wrap justify-center gap-2">
-          <TextButton onClick={() => this.setState({ failed: false, result: null })}>Reintentar</TextButton>
-          <TextButton busy={this.state.exporting} onClick={() => void this.exportLogs()}>
-            Exportar registros
-          </TextButton>
-          <TextButton filled onClick={() => window.location.reload()}>
-            Recargar la app
-          </TextButton>
+      // `m-auto` centres it when it fits and, unlike `justify-center`, lets it be scrolled whole when it does not.
+      <div role="alert" className="k-scroll flex h-dvh overflow-y-auto bg-[var(--md-surface)] text-[var(--md-on-surface)]">
+        <div className="m-auto flex w-full flex-col items-center gap-4 px-8 pt-[calc(var(--safe-top)+24px)] pb-[calc(var(--safe-bottom)+24px)] text-center">
+          <h1 className="font-[inherit] text-[24px] leading-8 font-normal">Algo ha fallado</h1>
+          <p className="max-w-[420px] text-[14px] leading-5 text-[var(--md-on-surface-variant)]">
+            Kaniyomi ha encontrado un error y no puede mostrar esta pantalla. Tu biblioteca y tu progreso están a salvo.
+          </p>
+          <p className="max-w-[420px] text-[14px] leading-5 text-[var(--md-on-surface-variant)]">Si se repite, exporta los registros para encontrar la causa. {EXPORT_CONTENTS}.</p>
+          <div className="flex flex-wrap justify-center gap-2">
+            <TextButton onClick={() => this.setState({ failed: false, result: null })}>Reintentar</TextButton>
+            <TextButton busy={this.state.exporting} onClick={() => void this.exportLogs()}>
+              Exportar registros
+            </TextButton>
+            <TextButton filled onClick={() => window.location.reload()}>
+              Recargar la app
+            </TextButton>
+          </div>
+          <p role="status" className="min-h-5 max-w-[420px] text-[14px] leading-5 break-words text-[var(--md-on-surface-variant)]">
+            {this.state.result}
+          </p>
         </div>
-        <p role="status" className="min-h-5 max-w-[420px] text-[14px] leading-5 break-words text-[var(--md-on-surface-variant)]">
-          {this.state.result}
-        </p>
       </div>
     );
   }

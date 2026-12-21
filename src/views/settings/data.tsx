@@ -1,18 +1,20 @@
 /** «Datos y almacenamiento»: location, backups, storage usage and export. */
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { ChevronDown, ChevronRight, CircleAlert, CircleCheck, Download, History, Trash2, TriangleAlert } from 'lucide-react';
-import type { BackupRestoreSummary, StorageStats } from '@shared/types';
+import { ChevronRight, CircleAlert, CircleCheck, Download, History, Trash2, TriangleAlert } from 'lucide-react';
+import type { StorageStats } from '@shared/types';
 import { api, errorMessage } from '@/lib/api';
 import { exportBackup, restoreBackupFile } from '@/lib/backup';
 import { log } from '@/lib/diagnostics';
 import { loadBackupSourceNames, useBackupSourceNames } from '@/lib/migration';
+import { plainSentence, plainSentences, withReason } from '@/lib/plainErrors';
 import { formatCount, formatRelative } from '@/lib/format';
 import { formatBytes } from '@/views/DownloadsView';
 import { BACKUPS_EVENT, createBackup, dateStamp, deleteStoredBackup, downloadBlob, downloadText, listStoredBackups, restoreTachibk, type StoredBackup } from './backups';
-import { BarButton, ConfirmDialog, Dialog, Row, Segmented, Spinner, TextButton } from './kit';
+import { BarButton, ConfirmDialog, Dialog, Disclosure, Row, Segmented, Spinner, TextButton } from './kit';
 import { EXPORT_CONTENTS, exportLogs } from './logExport';
 import { EXPORT_COLUMNS, EXPORT_MIME, exportLibrary, type ExportColumn, type ExportFormat } from './libraryExport';
 import { choice, group, toggle, type ScreenDef, type SettingsCtx } from './model';
+import { NOT_INCLUDED, RESTORE_TITLES, countedRows, restoreOutcome, type RestoreResult, type Skipped } from './restoreResult';
 
 /* ───────────── storage stats, shared by three rows ───────────── */
 
@@ -111,7 +113,7 @@ function ClearCacheRow({ ctx }: { ctx: SettingsCtx }) {
       const { freedBytes } = await api().clearChapterCache();
       ctx.app.toast(freedBytes > 0 ? `Caché limpiada · ${formatBytes(freedBytes)} liberados` : 'La caché ya estaba vacía', 'success');
     } catch (e) {
-      ctx.app.toast(`No se pudo limpiar la caché: ${errorMessage(e)}`, 'error');
+      ctx.app.toast(withReason('No se pudo limpiar la caché', e), 'error');
     } finally {
       setBusy(false);
       void refreshStats();
@@ -130,20 +132,11 @@ function ClearCacheRow({ ctx }: { ctx: SettingsCtx }) {
 
 /* ───────────── backups ───────────── */
 
-/** What a restore left out: the same in both kinds of copy. */
-type Skipped = Pick<BackupRestoreSummary, 'skippedTitles' | 'skippedItems' | 'skippedChapters' | 'skipped' | 'skippedUnlisted'>;
-
+/** Only what the dialog shows. */
 const skippedOf = ({ skippedTitles, skippedItems, skippedChapters, skipped, skippedUnlisted }: Skipped): Skipped => ({ skippedTitles, skippedItems, skippedChapters, skipped, skippedUnlisted });
 
-interface RestoreResult extends Skipped {
-  file: string;
-  rows: Array<[label: string, value: string]>;
-  warnings: string[];
-  /** Something else than rows is missing, such as the whole library: `warnings` says what. */
-  partial?: boolean;
-  /** Entries came from another app's sources: some may need «Migrar». */
-  migrate: boolean;
-}
+/** For what the core says in technical words: the text itself is in its log. */
+const UNREADABLE = 'Una parte de la copia no se pudo leer';
 
 export async function restoreFile(file: Blob, name: string, ctx: SettingsCtx): Promise<RestoreResult> {
   if (/\.json$/i.test(name)) {
@@ -153,15 +146,15 @@ export async function restoreFile(file: Blob, name: string, ctx: SettingsCtx): P
       file: name,
       rows: [
         ['Obras nuevas', formatCount(s.library)],
-        ['Progreso / Historial', formatCount(s.progress)],
+        ['Capítulos con progreso', formatCount(s.progress)],
         ['Marcadores', formatCount(s.bookmarks)],
         ['Seguimientos', formatCount(s.trackers)],
         ['Repositorios', formatCount(s.repos)],
-        ['Preferencias', s.preferences ? 'Restauradas' : 'No incluidas'],
+        ['Preferencias', s.preferences ? 'Restauradas' : NOT_INCLUDED],
         ['Omitidos (ya existían)', formatCount(s.existing)],
       ],
       warnings: s.warnings,
-      partial: s.warnings.length > 0,
+      titles: s.library + s.existing,
       migrate: false,
     };
   }
@@ -175,20 +168,23 @@ export async function restoreFile(file: Blob, name: string, ctx: SettingsCtx): P
       ['Mangas', formatCount(s.mangaCount)],
       ['Animes', formatCount(s.animeCount)],
       ['Categorías', formatCount(s.categoriesCount)],
-      ['Progreso / Historial', formatCount(s.progressCount)],
+      ['Capítulos con progreso', formatCount(s.progressCount)],
       ['Marcadores', formatCount(s.bookmarks)],
       ['Seguimientos', formatCount(s.trackers)],
       ['Repositorios', formatCount(s.reposCount)],
-      ['Fuentes mapeadas', formatCount(s.sourcesMapped)],
+      ['Fuentes reconocidas', formatCount(s.sourcesMapped)],
     ],
     warnings: s.warnings,
+    titles: s.mangaCount + s.animeCount,
     migrate: s.mangaCount + s.animeCount > 0,
   };
 }
 
 const plural = (n: number, one: string, many: string) => `${formatCount(n)} ${n === 1 ? one : many}`;
 
-export function SkippedNote({ result, ctx }: { result: Skipped; ctx: SettingsCtx }) {
+const NOTE = 'mt-3 flex flex-col rounded-xl bg-[color-mix(in_srgb,var(--md-on-surface)_7%,transparent)] px-4 py-3';
+
+export function SkippedNote({ result, ctx }: { result: Skipped & Pick<RestoreResult, 'titles'>; ctx: SettingsCtx }) {
   const { skippedTitles, skippedItems, skippedChapters, skipped, skippedUnlisted: rest } = result;
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
@@ -203,7 +199,7 @@ export function SkippedNote({ result, ctx }: { result: Skipped; ctx: SettingsCtx
   const run = async () => {
     setBusy(true);
     // Said here: the dialog covers the toasts.
-    setMessage(await exportLogs({ extensions: ctx.app.extensions, settings: ctx.settings }).catch((e: unknown) => `No se pudieron exportar: ${errorMessage(e)}`));
+    setMessage(await exportLogs({ extensions: ctx.app.extensions, settings: ctx.settings }).catch((e: unknown) => withReason('No se pudieron exportar', e)));
     setBusy(false);
   };
   const exporter = (
@@ -217,7 +213,7 @@ export function SkippedNote({ result, ctx }: { result: Skipped; ctx: SettingsCtx
     </>
   );
   return (
-    <section className="mt-3 flex flex-col rounded-xl bg-[color-mix(in_srgb,var(--md-on-surface)_7%,transparent)] px-4 py-3">
+    <section className={NOTE}>
       {skippedTitles > 0 && <p className="text-[var(--md-on-surface)]">{plural(skippedTitles, 'título no se pudo restaurar', 'títulos no se pudieron restaurar')}</p>}
       {skippedItems > 0 && (
         <p className={skippedTitles ? 'text-[13px]' : 'text-[var(--md-on-surface)]'}>
@@ -226,23 +222,20 @@ export function SkippedNote({ result, ctx }: { result: Skipped; ctx: SettingsCtx
             : `${items.join(' y ')} ${skippedItems === 1 ? 'no se pudo restaurar' : 'no se pudieron restaurar'}`}
         </p>
       )}
-      <p className="pt-0.5 text-[13px]">El resto de la copia está en tu biblioteca.</p>
+      {result.titles > 0 && <p className="pt-0.5 text-[13px]">El resto de la copia está en tu biblioteca.</p>}
       {skipped.length > 0 && (
-        <details className="group">
-          <summary className="flex min-h-12 cursor-pointer items-center gap-1 font-medium text-[var(--md-primary)]">
-            Ver cuáles <ChevronDown size={20} aria-hidden className="transition-transform group-open:rotate-180" />
-          </summary>
+        <Disclosure label="Ver cuáles">
           <ul className="flex flex-col gap-3 pb-2">
             {skipped.map((e, i) => (
               <li key={i} className="flex flex-col break-words">
                 <span className="text-[var(--md-on-surface)]">{e.title}</span>
-                <span className="text-[13px] leading-[18px]">{[sourceLabel(e.source), e.reason].filter(Boolean).join(' · ')}</span>
+                <span className="text-[13px] leading-[18px]">{[sourceLabel(e.source), e.reason && plainSentence(e.reason, 'no se pudo leer').slice(0, -1)].filter(Boolean).join(' · ')}</span>
               </li>
             ))}
             {rest > 0 && <li className="text-[13px]">Y {formatCount(rest)} más</li>}
           </ul>
           {exporter}
-        </details>
+        </Disclosure>
       )}
       {skipped.length === 0 && exporter}
     </section>
@@ -255,19 +248,22 @@ function ResultDialog({ result, ctx, onClose }: { result: RestoreResult; ctx: Se
     ctx.app.navigate(view);
   };
   const skipped = result.skippedTitles + result.skippedItems > 0;
-  const incomplete = skipped || result.partial;
-  // Rows of zero only add noise, unless nothing at all came in.
-  const counted = result.rows.filter(([, value]) => value !== '0');
-  const rows = counted.length ? counted : result.rows;
+  const outcome = restoreOutcome(result);
+  const rows = countedRows(result);
+  const warnings = plainSentences(result.warnings, UNREADABLE);
   return (
     <Dialog
-      icon={incomplete ? CircleAlert : CircleCheck}
-      title={incomplete ? 'Restauración completada con avisos' : 'Restauración completada'}
+      icon={outcome === 'complete' ? CircleCheck : CircleAlert}
+      title={RESTORE_TITLES[outcome]}
       onClose={onClose}
       actions={
         <>
           <TextButton onClick={onClose}>Cerrar</TextButton>
-          <TextButton filled onClick={() => goTo('library')}>Ver biblioteca</TextButton>
+          {result.titles > 0 && (
+            <TextButton filled onClick={() => goTo('library')}>
+              Ver biblioteca
+            </TextButton>
+          )}
         </>
       }
     >
@@ -281,6 +277,19 @@ function ResultDialog({ result, ctx, onClose }: { result: RestoreResult; ctx: Se
         ))}
       </dl>
       {skipped && <SkippedNote result={result} ctx={ctx} />}
+      {warnings.length > 0 && (
+        <section className={`${NOTE} py-0!`}>
+          <Disclosure label={warnings.length === 1 ? 'Ver 1 aviso' : `Ver ${formatCount(warnings.length)} avisos`}>
+            <ul className="flex flex-col gap-2 pb-3 text-[var(--md-on-surface)]">
+              {warnings.map((w) => (
+                <li key={w} className="break-words">
+                  {w}
+                </li>
+              ))}
+            </ul>
+          </Disclosure>
+        </section>
+      )}
       {result.migrate && (
         <button
           type="button"
@@ -294,20 +303,6 @@ function ResultDialog({ result, ctx, onClose }: { result: RestoreResult; ctx: Se
           <ChevronRight size={20} aria-hidden className="shrink-0" />
         </button>
       )}
-      {result.warnings.length > 0 && (
-        <details className="mt-3">
-          <summary className="flex min-h-10 cursor-pointer items-center gap-2 text-[var(--md-error)]">
-            <TriangleAlert size={18} /> {result.warnings.length === 1 ? '1 aviso' : `${result.warnings.length} avisos`}
-          </summary>
-          <ul className="flex flex-col gap-1.5 pt-1 text-[13px]">
-            {result.warnings.map((w, i) => (
-              <li key={i} className="break-words">
-                {w}
-              </li>
-            ))}
-          </ul>
-        </details>
-      )}
     </Dialog>
   );
 }
@@ -319,7 +314,7 @@ function StoredCopies({ onRestore, onClose, ctx }: { onRestore: (b: StoredBackup
     const load = () =>
       listStoredBackups().then(setCopies, (e) => {
         setCopies([]);
-        ctx.app.toast(`No se pudieron leer las copias: ${errorMessage(e)}`, 'error');
+        ctx.app.toast(withReason('No se pudieron leer las copias', e), 'error');
       });
     void load();
     window.addEventListener(BACKUPS_EVENT, load);
@@ -378,7 +373,7 @@ function BackupRows({ ctx }: { ctx: SettingsCtx }) {
       const r = await createBackup('manual');
       if (r) app.toast(`Copia creada · ${r.fileName} (${r.mangaCount} mangas, ${r.animeCount} animes)`, 'success');
     } catch (e) {
-      app.toast(`No se pudo crear la copia: ${errorMessage(e)}`, 'error');
+      app.toast(withReason('No se pudo crear la copia', e), 'error');
     } finally {
       setBusy(null);
     }
@@ -390,7 +385,7 @@ function BackupRows({ ctx }: { ctx: SettingsCtx }) {
     try {
       setResult(await restoreFile(blob, name, ctx));
     } catch (e) {
-      setFailure(errorMessage(e));
+      setFailure(plainSentence(e, 'la copia no se pudo leer. Para saber por qué, exporta los registros en Ajustes → Avanzado'));
     } finally {
       setBusy(null);
       // Library, categories and history reload from here, also after a partial restore.
@@ -452,8 +447,8 @@ function BackupRows({ ctx }: { ctx: SettingsCtx }) {
       )}
       {result && <ResultDialog result={result} ctx={ctx} onClose={() => setResult(null)} />}
       {failure && (
-        <Dialog icon={TriangleAlert} title="Ha fallado la restauración" onClose={() => setFailure(null)} actions={<TextButton onClick={() => setFailure(null)}>Cerrar</TextButton>}>
-          <p className="break-words">{failure}</p>
+        <Dialog icon={TriangleAlert} title="No se pudo restaurar la copia" onClose={() => setFailure(null)} actions={<TextButton onClick={() => setFailure(null)}>Cerrar</TextButton>}>
+          <p className="text-[var(--md-on-surface)] break-words">{failure}</p>
           <p className="pt-3">Se admiten copias de Aniyomi, Mihon y Tachiyomi (.tachibk, .proto.gz) y los respaldos .json de Kaniyomi.</p>
         </Dialog>
       )}
@@ -497,7 +492,7 @@ function ExportRows({ ctx }: { ctx: SettingsCtx }): ReactNode {
         app.toast(`La biblioteca se ha exportado · ${library.length === 1 ? '1 obra' : `${library.length} obras`}`, 'success');
         setOpen(false);
       } catch (e) {
-        app.toast(`No se pudo exportar: ${errorMessage(e)}`, 'error');
+        app.toast(withReason('No se pudo exportar', e), 'error');
       } finally {
         setBusy(null);
       }

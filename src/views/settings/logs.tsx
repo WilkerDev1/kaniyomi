@@ -2,15 +2,16 @@
  * Ajustes → Avanzado → Registros de diagnóstico: on/off, detail, retention, export and delete.
  * The entries are kept by the core (`src-tauri/src/diagnostics`); this only shows what it reports.
  */
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Download, LoaderCircle, Share2 } from 'lucide-react';
 import type { DiagnosticsConfigPatch, DiagnosticsStatus } from '@shared/types';
-import { api, errorMessage } from '@/lib/api';
+import { api } from '@/lib/api';
+import { withReason } from '@/lib/plainErrors';
 import { BACK_PRIORITY, useBackHandler } from '@/lib/backHandler';
 import { log } from '@/lib/diagnostics';
 import { formatCount } from '@/lib/format';
 import { formatBytes } from '@/views/DownloadsView';
-import { ChoiceDialog, ConfirmDialog, Row, SwitchRow, TextButton } from './kit';
+import { ChoiceDialog, ConfirmDialog, Row, SwitchRow, TextButton, focusBefore } from './kit';
 import { EXPORT_CONTENTS, answerOr, exportLogs } from './logExport';
 import { group, type Group, type SettingsCtx } from './model';
 
@@ -48,7 +49,7 @@ async function change(ctx: SettingsCtx, patch: DiagnosticsConfigPatch): Promise<
     publish(await api().setDiagnosticsConfig(patch));
   } catch (e) {
     if (before) publish(before);
-    ctx.app.toast(`No se pudo guardar: ${errorMessage(e)}`, 'error');
+    ctx.app.toast(withReason('No se pudo guardar', e), 'error');
   }
 }
 
@@ -109,7 +110,8 @@ function EnabledRow({ ctx }: { ctx: SettingsCtx }) {
   return (
     <SwitchRow
       title={ENABLED.title}
-      subtitle={s?.writeError ? writeProblem(s.writeError) : enabled ? ENABLED.subtitle : 'Solo se guardan los cierres inesperados'}
+      // With the logs off, that they cannot be written does not matter.
+      subtitle={!enabled ? 'Solo se guardan los cierres inesperados' : s?.writeError ? writeProblem(s.writeError) : ENABLED.subtitle}
       checked={enabled}
       disabled={!s}
       onChange={(v) => void change(ctx, { enabled: v })}
@@ -168,7 +170,7 @@ function ExportRow({ ctx }: { ctx: SettingsCtx }) {
       if (done) app.toast(done, 'success');
       await refresh();
     } catch (e) {
-      app.toast(`No se pudieron exportar: ${errorMessage(e)}`, 'error');
+      app.toast(withReason('No se pudieron exportar', e), 'error');
     } finally {
       setBusy(false);
     }
@@ -193,24 +195,27 @@ function ExportRow({ ctx }: { ctx: SettingsCtx }) {
 function ClearRow({ ctx }: { ctx: SettingsCtx }) {
   const s = useStatus();
   const [asking, setAsking] = useDialog();
+  const row = useRef<HTMLDivElement>(null);
   const clear = async () => {
     try {
       await log.flush(true);
       publish(await api().clearDiagnostics());
       ctx.app.toast('Registros borrados', 'success');
+      // There is nothing left to delete, so this row is disabled now.
+      focusBefore(row.current);
     } catch (e) {
-      ctx.app.toast(`No se pudieron borrar: ${errorMessage(e)}`, 'error');
+      ctx.app.toast(withReason('No se pudieron borrar', e), 'error');
     }
   };
   return (
-    <>
+    <div ref={row}>
       <Row title={CLEAR.title} danger disabled={!s?.entries} onClick={() => setAsking(true)} />
       {asking && (
         <ConfirmDialog title="¿Borrar los registros?" confirm="Borrar" danger onClose={() => setAsking(false)} onConfirm={() => void clear()}>
           Si buscas la causa de un fallo, expórtalos antes: no se pueden recuperar.
         </ConfirmDialog>
       )}
-    </>
+    </div>
   );
 }
 

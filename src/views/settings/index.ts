@@ -43,7 +43,7 @@ export const MAIN_LIST: ReadonlyArray<{ id: SettingsSection; icon: LucideIcon; t
   { id: 'browse', icon: Compass, title: 'Explorar', subtitle: 'Fuentes, extensiones, migración y búsqueda global' },
   { id: 'data', icon: Server, title: 'Datos y almacenamiento', subtitle: 'Copias de seguridad manuales y automáticas, almacenamiento' },
   { id: 'security', icon: ShieldHalf, title: 'Seguridad y privacidad', subtitle: 'Bloqueo de aplicación con PIN, pantalla segura, modo incógnito' },
-  { id: 'advanced', icon: CodeXml, title: 'Avanzado', subtitle: 'Registros de diagnóstico, User-Agent, DoH, puerto del proxy, carpeta de extensiones' },
+  { id: 'advanced', icon: CodeXml, title: 'Avanzado', subtitle: 'Registros de diagnóstico, User-Agent, DoH, puerto del proxy' },
   { id: 'about', icon: Info, title: 'Acerca de' },
 ];
 
