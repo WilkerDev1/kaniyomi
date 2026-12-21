@@ -16,7 +16,9 @@ name: kaniyomi
 services:
   kaniyomi-sync:
     build: .
-    image: kaniyomi-sync:0.1.0
+    # Its own tag per version (the one in Cargo.toml): a build must never take the tag of the image to go back to.
+    # See README: "Actualizar" and "Volver a la versión anterior".
+    image: kaniyomi-sync:${KANIYOMI_SYNC_TAG:-0.2.0}
     container_name: kaniyomi-sync
     restart: unless-stopped
     # Must own ./data on the host (see README: "Permisos").

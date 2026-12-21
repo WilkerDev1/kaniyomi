@@ -32,6 +32,8 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
+**Actualizar `kaniyomi-sync` y volver atrás.** La carpeta de producción es una copia de `sync-server/`, no un clon de git. El orden es: enviar los archivos con `rsync` (sin `.env` ni `data`), comprobar que la imagen nueva tiene un nombre distinto de la que está en uso, construir, copiar `data` con el servidor parado y arrancar. Para volver atrás se pone la versión anterior en `KANIYOMI_SYNC_TAG` (`.env`) y se arranca con `--no-build`. Los comandos están en [Actualizar](../sync-server/README.md#actualizar) y [Volver a la versión anterior](../sync-server/README.md#volver-a-la-versión-anterior).
+
 > **Nota sobre Suwayomi + Keiyoushi:** En la WebUI de Suwayomi (solo accesible en LAN o túnel privado), añade el repositorio de extensiones usando la URL `https://raw.githubusercontent.com/keiyoushi/extensions/repo/repo.json` (Suwayomi v2.4 usa `repo.json` para poblar las 1,724 extensiones; la app Kaniyomi consume además `index.pb` directamente).
 
 ---

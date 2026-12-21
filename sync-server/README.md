@@ -20,8 +20,8 @@ Consumo típico: **~7–20 MB de RAM** (medido: 7 MiB en reposo), imagen de ~135
 ## 1. Despliegue en `naski` (paso a paso)
 
 ```bash
-# 1) Copia la carpeta sync-server/ a naski (o clona el repo allí)
-rsync -av sync-server/ naski:~/kaniyomi-sync/
+# 1) Copia la carpeta sync-server/ a naski
+rsync -av --exclude /target --exclude /data --exclude /.env sync-server/ naski:~/kaniyomi-sync/
 ssh naski
 cd ~/kaniyomi-sync
 
@@ -96,14 +96,63 @@ Para no usarlo, deja `ANIYOMI_BRIDGE_URL=` vacío en `.env` y arranca solo los d
 
 ### Actualizar
 
+La carpeta de `naski` es una copia, no un clon de git: los archivos nuevos se envían desde el repositorio.
+Cada versión del servidor construye su propia imagen (`kaniyomi-sync:<versión>`), así que la anterior sigue disponible.
+
 ```bash
-cd ~/kaniyomi-sync && git pull   # o vuelve a hacer rsync
-docker compose stop kaniyomi-sync && cp -a data "data.$(date +%F)"   # copia en frío, por si acaso
-docker compose up -d --build
+# 1) En tu equipo, desde la raíz del repositorio. No toca `.env` ni los datos de naski
+rsync -av --exclude /target --exclude /data --exclude '/data.*' --exclude /.env sync-server/ naski:~/kaniyomi-sync/
+
+# 2) En naski: la imagen en uso (apúntala, es a la que se vuelve) y la que se va a construir
+ssh naski
+cd ~/kaniyomi-sync
+docker inspect -f '{{.Config.Image}}' kaniyomi-sync
+docker compose config --images | grep kaniyomi-sync
+
+# 3) Construir. El servidor sigue funcionando mientras tanto
+docker compose build kaniyomi-sync
+
+# 4) Copia en frío de los datos y arranque con la imagen nueva
+docker compose stop kaniyomi-sync && cp -a data "data.$(date +%F-%H%M)"
+docker compose up -d --no-build --wait kaniyomi-sync
+
+# 5) Comprobar la versión
+curl -s http://localhost:8787/api/health
 ```
 
-La base se actualiza sola al arrancar y conserva los datos. La versión 4 solo añade una tabla (`title_migrations`),
-así que se puede volver a la imagen anterior con la misma carpeta `data`: ignora esa tabla, y al actualizar de nuevo sigue ahí.
+**Las dos imágenes del paso 2 deben ser distintas.** Si son la misma, no construyas todavía: la imagen nueva se quedaría con el
+nombre de la que está en uso. Si `.env` tiene una línea `KANIYOMI_SYNC_TAG` de una vuelta atrás, quítala. Si no la tiene,
+el servidor cambió sin subir de versión: pon en `.env` un nombre sin usar, por ejemplo `KANIYOMI_SYNC_TAG=0.2.0-2`.
+
+Al cambiar el código del servidor, sube la versión en `Cargo.toml`, en `Cargo.lock` y en `docker-compose.yml`.
+
+La base se actualiza sola al arrancar y conserva los datos.
+
+### Volver a la versión anterior
+
+```bash
+cd ~/kaniyomi-sync
+docker image ls kaniyomi-sync              # las versiones disponibles
+nano .env                                  # KANIYOMI_SYNC_TAG=0.1.0 (la que apuntaste)
+docker compose up -d --no-build --wait kaniyomi-sync
+curl -s http://localhost:8787/api/health
+```
+
+- `--no-build` es importante: si esa imagen ya no existe, el comando falla en lugar de construir el código nuevo con el nombre antiguo.
+  Por eso, no ejecutes `docker image prune -a` hasta que la versión nueva lleve unos días funcionando.
+- Los datos no se tocan. La versión 4 de la base solo añade una tabla (`title_migrations`): la imagen anterior la ignora
+  y al actualizar de nuevo sigue ahí.
+- La línea de `.env` manda sobre `docker-compose.yml`. Quítala antes de volver a actualizar.
+
+Solo si la base se ha dañado, recupera también la copia del paso 4. Se pierden las cuentas y la actividad de Comunidad posteriores
+a ella. Los dispositivos vuelven a subir su biblioteca y su progreso; de una obra migrada después de la copia puede reaparecer
+el historial del título anterior ([casos límite](../docs/SYNC_EDGE_CASES.md)):
+
+```bash
+docker compose stop kaniyomi-sync
+mv data data.danada && cp -a data.<fecha> data
+docker compose up -d --no-build --wait kaniyomi-sync
+```
 
 ### Exigir una versión mínima de la app
 

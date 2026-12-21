@@ -483,8 +483,16 @@ pub mod tests {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(body["ok"], true);
         assert_eq!(body["service"], "kaniyomi-sync");
-        assert_eq!(body["version"], "0.1.0");
+        assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
         assert!(body["uptimeSecs"].is_u64());
+    }
+
+    /// Each version builds its own image: with a tag left behind, a build would take the name of the one to go back to.
+    #[test]
+    fn the_image_has_the_tag_of_this_version() {
+        let compose = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docker-compose.yml")).unwrap();
+        let image = format!("image: kaniyomi-sync:${{KANIYOMI_SYNC_TAG:-{}}}", env!("CARGO_PKG_VERSION"));
+        assert!(compose.contains(&image), "docker-compose.yml must have `{image}`");
     }
 
     #[tokio::test]

@@ -1,6 +1,6 @@
 [package]
 name = "kaniyomi-sync"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Kaniyomi Sync Server: self-hosted multi-user library/progress sync, social features + extension repo mirror"
 license = "MIT"
