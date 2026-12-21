@@ -8,7 +8,7 @@
  * everything again.
  */
 import type { DiagnosticsArea, DiagnosticsCrumb, DiagnosticsEntryInput, DiagnosticsLevel } from '@shared/types';
-import { cleanText, cleanUrl, isSensitiveName, truncate } from './redaction';
+import { cleanText, trimChars, cleanUrl, isSensitiveName, truncate } from './redaction';
 
 export { isSensitiveName, isSensitiveParam, truncate } from './redaction';
 
@@ -218,7 +218,10 @@ export function fingerprint(area: string, event: string, kind: string, message: 
   );
 }
 
-const QUIET_RE = /[a-z][a-z0-9+.-]*:\/\/[^ \t\r\n"'<>«»]+|«[^«»]*»/g;
+/** What is examined of an error to tell its kind, as in redact.rs: a source can put a whole page in it. */
+const MAX_CLASSIFIED = 8192;
+// The scheme is bounded: without that, a long word without spaces is walked again from each of its letters.
+const QUIET_RE = /[a-z][a-z0-9+.-]{0,31}:\/\/[^ \t\r\n"'<>«»]+|«[^«»]*»/g;
 const HTTP_RE =
   /\b(?:http(?:\/[0-9](?:\.[0-9])?)?(?:[ \t]+(?:error|status))?|status(?:[ \t]+code)?|response(?:[ \t]+(?:code|status))?|respond(?:ed|ió)(?:[ \t]+(?:with|con))?)[ \t\r\n:=]*([1-5][0-9][0-9])\b/;
 const CODE_RE = /(?:nullpointer|classcast|indexoutofbounds|numberformat|illegalstate|nosuchelement)exception/;
@@ -229,6 +232,7 @@ const CANCEL_MESSAGES = new Set(['cancelado', 'canceled', 'download canceled', '
 /** Stable error codes; the order of the checks and the reasons are those of `classify_error` in redact.rs. */
 export function classifyError(message: string, status?: number): string {
   const lower = String(message ?? '')
+    .slice(0, MAX_CLASSIFIED)
     .toLowerCase()
     .replace(QUIET_RE, ' ');
   const has = (...list: string[]): boolean => list.some((w) => lower.includes(w));
@@ -239,7 +243,7 @@ export function classifyError(message: string, status?: number): string {
   if (code === 429) return 'http.rate_limited';
   if (code !== undefined && code >= 400 && code <= 499) return 'http.4xx';
   if (code !== undefined && code >= 500 && code <= 599) return 'http.5xx';
-  const whole = lower.replace(/^[ .\t\r\n]+|[ .\t\r\n]+$/g, '');
+  const whole = trimChars(lower, ' .\t\r\n');
   if (CANCEL_MESSAGES.has(whole) || /(?:^|: )aborterror(?::|$)/.test(whole)) return 'cancelled';
   if (cloudflare && code === undefined) return 'http.cloudflare';
   if (has('too many requests', 'rate limit', 'rate-limit', 'demasiadas peticiones')) return 'http.rate_limited';

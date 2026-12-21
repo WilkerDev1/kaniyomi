@@ -289,6 +289,9 @@ pub fn fingerprint(area: &str, event: &str, kind: &str, message: &str, context: 
 /// The texts the app itself uses for «the user cancelled»: whole messages, never words inside one.
 const CANCEL_MESSAGES: &[&str] = &["cancelado", "canceled", "download canceled", "la extensión falló: canceled"];
 
+/// What is examined of an error to tell its kind: a source can put a whole page in it.
+const MAX_CLASSIFIED: usize = 8192;
+
 /// Stable error codes. The order of the checks matters and is the same in diagnostics.ts.
 ///
 /// URLs and «quoted» titles are left out: a chapter called «Timeout» is not one.
@@ -299,8 +302,8 @@ pub fn classify_error(message: &str, status: Option<u16>) -> &'static str {
     static CODE: OnceLock<Regex> = OnceLock::new();
     static MISSING: OnceLock<Regex> = OnceLock::new();
     static NET: OnceLock<Regex> = OnceLock::new();
-    let lower = message.to_lowercase();
-    let lower = re(&QUIET, r#"[a-z][a-z0-9+.-]*://[^ \t\r\n"'<>«»]+|«[^«»]*»"#).replace_all(&lower, " ");
+    let lower = message.chars().take(MAX_CLASSIFIED).collect::<String>().to_lowercase();
+    let lower = re(&QUIET, r#"[a-z][a-z0-9+.-]{0,31}://[^ \t\r\n"'<>«»]+|«[^«»]*»"#).replace_all(&lower, " ");
     let has = |words: &[&str]| words.iter().any(|w| lower.contains(w));
     let status = status.or_else(|| {
         re(&HTTP, r"(?-u:\b)(?:http(?:/[0-9](?:\.[0-9])?)?(?:[ \t]+(?:error|status))?|status(?:[ \t]+code)?|response(?:[ \t]+(?:code|status))?|respond(?:ed|ió)(?:[ \t]+(?:with|con))?)[ \t\r\n:=]*([1-5][0-9][0-9])(?-u:\b)")

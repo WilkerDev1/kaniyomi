@@ -62,6 +62,34 @@ test('redacting 8 KB of anything does not block the screen', () => {
   }
 });
 
+/** A page of a source, a base64 body or a database dump inside an error: nothing caps them before they get here. */
+test('an enormous error message does not block the screen', async () => {
+  const Health = await import('../src/lib/sourceHealth.ts');
+  const { needsSettings } = await import('../src/lib/sourceSettings.ts');
+  const jobs: Record<string, (text: string) => unknown> = {
+    classifyError,
+    describeError: (text) => describeError(new Error(text, { cause: text })),
+    redactUrl,
+    normalizeMessage,
+    sanitizeContext: (text) => sanitizeContext({ reason: text, 'item.url': text, 'media.id': `a::${text}` }),
+    'sourceHealth.classifyError': Health.classifyError,
+    stripCooldownPrefix: Health.stripCooldownPrefix,
+    needsSettings,
+  };
+  const units = ['a', 'a.', 'A1b2', ' ', 'x ', '«', '"', 'http ', 'http   ', 'status', 'source "', '[cooldown ', '[cooldown host=', '[cooldown host=a until=1', 'https://', 'set ', 'server ', 'settings\n', 'request to '];
+  for (const [name, job] of Object.entries(jobs)) {
+    for (const unit of units) {
+      const text = `x${unit.repeat(200_000 / unit.length)}x`;
+      const startedAt = performance.now();
+      job(text);
+      const elapsed = performance.now() - startedAt;
+      assert.ok(elapsed < 250, `${name}(«${unit}»…): ${elapsed.toFixed(0)} ms`);
+    }
+  }
+  // What matters of a message is at its beginning.
+  assert.equal(classifyError(`HTTP 503 ${'a'.repeat(100_000)}`), 'http.5xx');
+});
+
 test('cuts are by character: never half an emoji', () => {
   for (const [text, max, expected] of vectors.truncate as Array<[string, number, string]>) assert.equal(truncate(text, max), expected);
   const cut = redactText(`${'a'.repeat(MAX_STR - 2)}😀😀😀`);

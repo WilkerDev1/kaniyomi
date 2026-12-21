@@ -32,6 +32,14 @@ export function wellFormed(s: string): string {
   return out;
 }
 
+/** Without any of `set` at the ends. `/[…]+$/` is quadratic on a long run of spaces in the middle. */
+export function trimChars(s: string, set: string): string {
+  let [from, to] = [0, s.length];
+  while (from < to && set.includes(s[from])) from++;
+  while (to > from && set.includes(s[to - 1])) to--;
+  return s.slice(from, to);
+}
+
 /** At most `max` characters, the mark of the cut included; never splits an emoji. */
 export function truncate(s: string, max: number): string {
   if (s.length <= max) return s;
@@ -653,11 +661,11 @@ export function cleanText(raw: string): string {
 }
 
 const OPAQUE = new Set(['data', 'blob', 'mailto', 'tel', 'javascript', 'about', 'magnet', 'intent']);
-const EDGE_RE = /^[ \t\r\n\v\f\u00a0]+|[ \t\r\n\v\f\u00a0]+$/g;
 
 /** A URL or a path without credentials. What is neither is treated as text. */
 export function cleanUrl(raw: string): string {
-  const s = truncate(wellFormed(raw).replace(EDGE_RE, ''), MAX_INPUT);
+  const trimmed = trimChars(raw, ' \t\r\n\v\f\u00a0');
+  const s = truncate(wellFormed(trimmed.length > MAX_INPUT * 2 ? trimmed.slice(0, MAX_INPUT * 2 + 1) : trimmed), MAX_INPUT);
   const at = s.indexOf(':');
   const scheme = at >= 0 && SCHEME_RE.test(s.slice(0, at)) ? s.slice(0, at).toLowerCase() : '';
   if (OPAQUE.has(scheme)) return `${s.slice(0, at)}:…`;

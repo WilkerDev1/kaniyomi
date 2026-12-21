@@ -59,9 +59,10 @@ function hostKeyOf({ id, baseUrl }: SourceInfo): string {
 /* ───────────────────────── errors ───────────────────────── */
 
 const REASONS: readonly CooldownReason[] = ['rate_limited', 'challenge', 'blocked'];
-const COOLDOWN_RE = /\[cooldown host=(\S+) until=(\d+) reason=(\w+)\]\s*/;
+// Bounded: an error can carry a whole page, and an open bracket would be looked for again from each one.
+const COOLDOWN_RE = /\[cooldown host=(\S{1,255}) until=(\d{1,20}) reason=(\w{1,32})\]\s*/;
 /** Also removes a malformed prefix: whatever is inside is never meant for the user. */
-const COOLDOWN_PREFIX_RE = /\[cooldown host=\S+ until=\d+ reason=\w+\]\s*|\[cooldown\b[^\]]*\]\s*/g;
+const COOLDOWN_PREFIX_RE = /\[cooldown host=\S{1,255} until=\d{1,20} reason=\w{1,32}\]\s*|\[cooldown\b[^\]]{0,400}\]\s*/g;
 
 const textOf = (err: unknown): string => (err instanceof Error ? err.message : typeof err === 'string' ? err : (JSON.stringify(err) ?? ''));
 
