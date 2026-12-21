@@ -360,6 +360,20 @@ mod tests {
         let span = tracing::info_span!("restore", area = "restore", run.id = "run-test", trace.id = "trace-test");
         span.in_scope(|| {
             tracing::warn!(event = "restore.unknown_source", source.id = "backup:1", count = 3u64, "Fuente desconocida (token=abc)");
+            for index in 0..2 {
+                restore::log_fault(
+                    &crate::backup::BackupFault {
+                        title: "One".into(),
+                        source_id: Some(77),
+                        source_name: Some("Dead Scans".into()),
+                        step: "chapter",
+                        item: Some(crate::backup::FaultItem { index, name: format!("Cap {index}") }),
+                        error: "required field \"chapter.url\" is missing".into(),
+                        ..Default::default()
+                    },
+                    false,
+                );
+            }
         });
         log::warn!("[ext-host] the extension host stopped");
         record_ui(
@@ -380,6 +394,13 @@ mod tests {
         assert_eq!(restore["area"], "restore");
         assert_eq!(restore["context"]["source.id"], "backup:1");
         assert!(!restore["message"].as_str().unwrap().contains("abc"));
+
+        // D4: which title, source, step and position broke it.
+        let skipped = got.iter().find(|l| l["event"] == "restore.item_skipped").expect("skipped row");
+        assert_eq!((&skipped["count"], &skipped["error"]["kind"]), (&serde_json::json!(2), &serde_json::json!("backup.malformed")));
+        assert_eq!(skipped["context"]["source.id"], "backup:77");
+        let samples = &skipped["context"]["samples"];
+        assert_eq!(samples[1], serde_json::json!({ "media.title": "One", "item.name": "Cap 1", "index": 1, "step": "chapter" }));
 
         let bridged = got.iter().find(|l| l["message"].as_str().is_some_and(|m| m.contains("extension host stopped"))).expect("log:: record");
         assert_eq!(bridged["area"], "extension");

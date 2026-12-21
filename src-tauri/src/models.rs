@@ -280,6 +280,25 @@ pub struct BackupRestoreSummary {
     pub progress_count: usize,
     pub sources_mapped: usize,
     pub warnings: Vec<String>,
+    /// Titles of the backup that are damaged and were left out.
+    pub skipped_titles: usize,
+    /// Chapters, episodes and history rows left out of titles that were restored.
+    pub skipped_items: usize,
+    /// Up to [`MAX_SKIPPED`] of them, titles first.
+    pub skipped: Vec<SkippedEntry>,
+}
+
+/// Entries of `BackupRestoreSummary::skipped`, at most.
+pub const MAX_SKIPPED: usize = 100;
+
+/// Something a restore left out, in words for the user. The technical cause is in the log.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkippedEntry {
+    pub title: String,
+    /// Name of the source, when the backup gives it.
+    pub source: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize)]

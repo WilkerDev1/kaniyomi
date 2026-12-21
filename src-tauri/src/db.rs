@@ -11,13 +11,13 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde_json::{Map, Value};
 
 use crate::backup::{
-    self, ParsedBackup, ParsedBackupAnime, ParsedBackupCategory, ParsedBackupChapter, ParsedBackupEpisode,
-    ParsedBackupHistory, ParsedBackupManga,
+    self, BackupFault, FaultItem, ParsedBackup, ParsedBackupAnime, ParsedBackupCategory, ParsedBackupChapter, ParsedBackupEpisode,
+    ParsedBackupHistory, ParsedBackupManga, RowFault,
 };
 use crate::models::{
     headers_from_value, now_ms, validate_media_type, AppSettings, BackupRestoreSummary, CategoryEntry,
-    ExternalRepoConfig, LibraryEntry, MediaItemInput, ProgressEntry, ProgressInput, SourceHeaders,
-    DEFAULT_SUWAYOMI_URL, LAN_SUWAYOMI_URL,
+    ExternalRepoConfig, LibraryEntry, MediaItemInput, ProgressEntry, ProgressInput, SkippedEntry, SourceHeaders,
+    DEFAULT_SUWAYOMI_URL, LAN_SUWAYOMI_URL, MAX_SKIPPED,
 };
 
 /// Progress from the bridge can carry its original timestamp and an explicit reset.
@@ -736,88 +736,41 @@ impl Database {
         })
     }
 
+    /// Restores a backup in one transaction, leaving out what is damaged: a title is restored
+    /// with its progress and its category, or stays as it was. A fault of the database or of the
+    /// device undoes everything.
     pub fn restore_parsed_backup(&self, parsed: &ParsedBackup) -> DbResult<BackupRestoreSummary> {
-        self.with(|c| {
-            let tx = c.unchecked_transaction()?;
-            let mut summary = BackupRestoreSummary {
-                format: parsed.format.clone(),
-                warnings: parsed.warnings.clone(),
-                ..Default::default()
-            };
-            let manga_categories = restore_categories(&tx, "manga", &parsed.manga_categories, &mut summary)?;
-            let anime_categories = restore_categories(&tx, "anime", &parsed.anime_categories, &mut summary)?;
-            let mut mapped_sources = HashSet::new();
+        self.restore_reporting(parsed, &mut crate::diagnostics::restore::log_fault)
+    }
 
-            for manga in &parsed.manga {
-                let (source_id, url) = backup_identity(
-                    manga.source_id,
-                    manga.source_name.as_deref(),
-                    &parsed.manga_sources,
-                    &manga.url,
-                    false,
-                    &mut mapped_sources,
-                );
-                let title = BackupTitle::new(source_id, url, "manga", &manga.title, manga.thumbnail_url.as_deref());
-                if manga.favorite {
-                    title.restore_library(
-                        &tx,
-                        manga.author.as_deref(),
-                        manga.status,
-                        manga.date_added,
-                        backup_category_name(&manga_categories, &manga.categories),
-                    )?;
-                    summary.manga_count += 1;
-                }
-                let chapters = manga.chapters.iter().map(|chapter| ProgressEntry {
-                    item_url: absolute_backup_url(&title.source_id, &chapter.url),
-                    item_name: chapter.name.clone(),
-                    item_number: chapter.chapter_number,
-                    position: chapter.last_page_read.max(0) as f64,
-                    total: 0.0,
-                    completed: chapter.read,
-                    updated_at: chapter.last_modified_at,
-                    ..title.progress()
-                });
-                summary.progress_count += title.restore_progress(&tx, chapters, &manga.history)?;
-            }
-
-            for anime in &parsed.anime {
-                let (source_id, url) = backup_identity(
-                    anime.source_id,
-                    anime.source_name.as_deref(),
-                    &parsed.anime_sources,
-                    &anime.url,
-                    true,
-                    &mut mapped_sources,
-                );
-                let title = BackupTitle::new(source_id, url, "anime", &anime.title, anime.thumbnail_url.as_deref());
-                if anime.favorite {
-                    title.restore_library(
-                        &tx,
-                        anime.author.as_deref(),
-                        anime.status,
-                        anime.date_added,
-                        backup_category_name(&anime_categories, &anime.categories),
-                    )?;
-                    summary.anime_count += 1;
-                }
-                let episodes = anime.episodes.iter().map(|episode| ProgressEntry {
-                    item_url: absolute_backup_url(&title.source_id, &episode.url),
-                    item_name: episode.name.clone(),
-                    item_number: episode.episode_number,
-                    position: episode.last_second_seen.max(0) as f64 / 1000.0,
-                    total: episode.total_seconds.max(0) as f64 / 1000.0,
-                    completed: episode.seen,
-                    updated_at: episode.last_modified_at,
-                    ..title.progress()
-                });
-                summary.progress_count += title.restore_progress(&tx, episodes, &anime.history)?;
-            }
-            summary.sources_mapped = mapped_sources.len();
-            remember_backup_source_names(&tx, parsed)?;
-            tx.commit()?;
-            Ok(summary)
-        })
+    /// `report` hears of every title and row left out, and with `true` of the fault that stopped
+    /// the restore.
+    fn restore_reporting(&self, parsed: &ParsedBackup, report: &mut dyn FnMut(&BackupFault, bool)) -> DbResult<BackupRestoreSummary> {
+        let guard = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = guard.unchecked_transaction().map_err(|e| restore_stopped(&e))?;
+        let mut restore = Restore {
+            conn: &tx,
+            summary: BackupRestoreSummary { format: parsed.format.clone(), warnings: parsed.warnings.clone(), ..Default::default() },
+            mapped: HashSet::new(),
+            titles: Vec::new(),
+            rows: Vec::new(),
+            restored: 0,
+            report,
+        };
+        restore.run(parsed).map_err(|e| restore_stopped(&e))?;
+        let mut summary = restore.summary;
+        if restore.restored == 0 && summary.skipped_titles > 0 {
+            // Nothing of it is left: dropping the transaction undoes the categories too.
+            return Err(match summary.skipped_titles {
+                1 => "La única obra de la copia está dañada, así que no se restauró nada".into(),
+                n => format!("Las {n} obras de la copia están dañadas, así que no se restauró nada"),
+            });
+        }
+        summary.sources_mapped = restore.mapped.len();
+        // Titles first: they are what the user misses.
+        summary.skipped = restore.titles.into_iter().chain(restore.rows).take(MAX_SKIPPED).collect();
+        tx.commit().map_err(|e| restore_stopped(&e))?;
+        Ok(summary)
     }
 
     pub fn export_to_parsed_backup(&self) -> DbResult<ParsedBackup> {
@@ -1155,32 +1108,299 @@ fn checked_category_name(name: &str) -> DbResult<&str> {
     Ok(name)
 }
 
-fn restore_categories<'a>(
-    conn: &Connection,
-    media_type: &str,
-    categories: &'a [ParsedBackupCategory],
-    summary: &mut BackupRestoreSummary,
-) -> rusqlite::Result<HashMap<i64, &'a str>> {
-    let mut names = HashMap::new();
-    for category in categories {
-        let name = category.name.trim();
-        if is_default_category(name) {
-            continue;
-        }
-        conn.execute(
-            "INSERT INTO categories (name, media_type, sort_order, hidden) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(name, media_type) DO UPDATE SET sort_order = excluded.sort_order, hidden = excluded.hidden",
-            params![
-                name,
-                media_type,
-                category.order,
-                summary.format == backup::FORMAT_KANIYOMI && category.flags & 1 != 0
-            ],
-        )?;
-        names.insert(category.order, name);
-        summary.categories_count += 1;
+/// A value of the backup that the database does not take. Anything else (disk full, input or
+/// output, busy, corrupt, read-only…) would also fail for every other title.
+fn is_data_fault(error: &rusqlite::Error) -> bool {
+    use rusqlite::{Error, ErrorCode};
+    match error {
+        Error::SqliteFailure(e, _) => matches!(
+            e.code,
+            ErrorCode::ConstraintViolation | ErrorCode::TypeMismatch | ErrorCode::TooBig | ErrorCode::ParameterOutOfRange
+        ),
+        Error::ToSqlConversionFailure(_)
+        | Error::FromSqlConversionFailure(..)
+        | Error::IntegralValueOutOfRange(..)
+        | Error::InvalidColumnType(..)
+        | Error::Utf8Error(_)
+        | Error::NulError(_) => true,
+        _ => false,
     }
-    Ok(names)
+}
+
+/// What the user reads when the restore was undone. The technical error is in the log.
+fn restore_stopped(error: &rusqlite::Error) -> String {
+    use rusqlite::ErrorCode;
+    let cause = match error.sqlite_error_code() {
+        Some(ErrorCode::DiskFull) => "No queda espacio en el dispositivo",
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => "La base de datos está ocupada. Vuelve a intentarlo dentro de un momento",
+        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => "La base de datos de Kaniyomi está dañada",
+        Some(ErrorCode::ReadOnly | ErrorCode::PermissionDenied | ErrorCode::CannotOpen) => "No se puede escribir en la base de datos de Kaniyomi",
+        Some(ErrorCode::SystemIoFailure) => "El almacenamiento del dispositivo falló",
+        _ => return format!("La base de datos falló y no se restauró nada ({error})"),
+    };
+    format!("{cause}. No se restauró nada")
+}
+
+/// Runs `f` so that a failure inside undoes only what it did.
+fn in_savepoint<T>(conn: &Connection, f: impl FnOnce() -> rusqlite::Result<T>) -> rusqlite::Result<T> {
+    // Cached: there is one for each title.
+    let run = |sql: &str| conn.prepare_cached(sql)?.execute([]).map(|_| ());
+    run("SAVEPOINT backup_title")?;
+    let result = f();
+    if result.is_err() {
+        if let Err(e) = run("ROLLBACK TO backup_title") {
+            // SQLite already undid the whole transaction (disk full, input or output): nothing to
+            // go on with. The first error says why.
+            return result.and(Err(e));
+        }
+    }
+    run("RELEASE backup_title")?;
+    result
+}
+
+/// A title of a backup, manga or anime.
+struct TitleToRestore<'a> {
+    anime: bool,
+    /// Position in the file.
+    index: usize,
+    source: i64,
+    source_name: Option<&'a str>,
+    url: &'a str,
+    title: &'a str,
+    thumbnail: Option<&'a str>,
+    author: Option<&'a str>,
+    status: i32,
+    date_added: i64,
+    favorite: bool,
+    category: &'a str,
+    history: &'a [ParsedBackupHistory],
+}
+
+/// A chapter or an episode. Times in seconds.
+struct ItemToRestore<'a> {
+    url: &'a str,
+    name: &'a str,
+    number: f64,
+    position: f64,
+    total: f64,
+    completed: bool,
+    updated_at: i64,
+}
+
+struct Restore<'a> {
+    conn: &'a Connection,
+    summary: BackupRestoreSummary,
+    /// Sources that Kaniyomi has, among those of the titles restored.
+    mapped: HashSet<(bool, i64)>,
+    titles: Vec<SkippedEntry>,
+    rows: Vec<SkippedEntry>,
+    restored: usize,
+    report: &'a mut dyn FnMut(&BackupFault, bool),
+}
+
+impl Restore<'_> {
+    fn run(&mut self, parsed: &ParsedBackup) -> rusqlite::Result<()> {
+        // Rows of a title that could be read; the unreadable titles go first.
+        let mut rows: HashMap<(bool, usize), Vec<&BackupFault>> = HashMap::new();
+        for fault in &parsed.faults {
+            if fault.item.is_some() {
+                rows.entry((fault.anime, fault.title_index)).or_default().push(fault);
+            } else {
+                self.skip_title(fault, "No se pudo leer: está dañada en la copia");
+            }
+        }
+        let mut lost_rows = |anime: bool, index: usize| rows.remove(&(anime, index)).unwrap_or_default();
+
+        let manga_categories = self.categories("manga", &parsed.manga_categories)?;
+        let anime_categories = self.categories("anime", &parsed.anime_categories)?;
+        for (manga, index) in parsed.manga.iter().zip(parsed.file_positions(false)) {
+            let title = TitleToRestore {
+                anime: false,
+                index,
+                source: manga.source_id,
+                source_name: manga.source_name.as_deref().or_else(|| parsed.manga_sources.get(&manga.source_id).map(String::as_str)),
+                url: &manga.url,
+                title: &manga.title,
+                thumbnail: manga.thumbnail_url.as_deref(),
+                author: manga.author.as_deref(),
+                status: manga.status,
+                date_added: manga.date_added,
+                favorite: manga.favorite,
+                category: backup_category_name(&manga_categories, &manga.categories),
+                history: &manga.history,
+            };
+            let chapters = manga.chapters.iter().map(|chapter| ItemToRestore {
+                url: &chapter.url,
+                name: &chapter.name,
+                number: chapter.chapter_number,
+                position: chapter.last_page_read.max(0) as f64,
+                total: 0.0,
+                completed: chapter.read,
+                updated_at: chapter.last_modified_at,
+            });
+            self.title(title, chapters, &lost_rows(false, index))?;
+        }
+        for (anime, index) in parsed.anime.iter().zip(parsed.file_positions(true)) {
+            let title = TitleToRestore {
+                anime: true,
+                index,
+                source: anime.source_id,
+                source_name: anime.source_name.as_deref().or_else(|| parsed.anime_sources.get(&anime.source_id).map(String::as_str)),
+                url: &anime.url,
+                title: &anime.title,
+                thumbnail: anime.thumbnail_url.as_deref(),
+                author: anime.author.as_deref(),
+                status: anime.status,
+                date_added: anime.date_added,
+                favorite: anime.favorite,
+                category: backup_category_name(&anime_categories, &anime.categories),
+                history: &anime.history,
+            };
+            let episodes = anime.episodes.iter().map(|episode| ItemToRestore {
+                url: &episode.url,
+                name: &episode.name,
+                number: episode.episode_number,
+                position: episode.last_second_seen.max(0) as f64 / 1000.0,
+                total: episode.total_seconds.max(0) as f64 / 1000.0,
+                completed: episode.seen,
+                updated_at: episode.last_modified_at,
+            });
+            self.title(title, episodes, &lost_rows(true, index))?;
+        }
+        remember_backup_source_names(self.conn, parsed)
+    }
+
+    fn categories<'c>(&mut self, media_type: &str, categories: &'c [ParsedBackupCategory]) -> rusqlite::Result<HashMap<i64, &'c str>> {
+        let mut names = HashMap::new();
+        for category in categories {
+            let name = category.name.trim();
+            if is_default_category(name) {
+                continue;
+            }
+            let saved = self.conn.execute(
+                "INSERT INTO categories (name, media_type, sort_order, hidden) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(name, media_type) DO UPDATE SET sort_order = excluded.sort_order, hidden = excluded.hidden",
+                params![
+                    name,
+                    media_type,
+                    category.order,
+                    self.summary.format == backup::FORMAT_KANIYOMI && category.flags & 1 != 0
+                ],
+            );
+            match saved {
+                Ok(_) => {
+                    names.insert(category.order, name);
+                    self.summary.categories_count += 1;
+                }
+                // Its titles go to the default one.
+                Err(e) if is_data_fault(&e) => self.summary.warnings.push(format!("Skipped a category that could not be saved: {e}")),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(names)
+    }
+
+    /// `lost`: rows of this title that could not be read.
+    fn title<'t>(&mut self, at: TitleToRestore<'t>, items: impl Iterator<Item = ItemToRestore<'t>>, lost: &[&BackupFault]) -> rusqlite::Result<()> {
+        let mut fault = BackupFault {
+            anime: at.anime,
+            title_index: at.index,
+            title: at.title.to_owned(),
+            source_id: Some(at.source),
+            source_name: at.source_name.map(str::to_owned),
+            step: "library",
+            ..Default::default()
+        };
+        if at.url.trim().is_empty() {
+            // Nothing could open it, and it would be mixed with the others of its source.
+            self.skip_title(&BackupFault { error: "the title has no url".into(), ..fault }, "La copia no guarda su dirección");
+            return Ok(());
+        }
+        let (source_id, url) = backup_identity(at.source, at.source_name, at.url, at.anime);
+        let known = !source_id.starts_with(backup::BACKUP_SOURCE_PREFIX);
+        let title = BackupTitle::new(source_id, url, if at.anime { "anime" } else { "manga" }, at.title, at.thumbnail);
+        let mut rows = Vec::new();
+        let conn = self.conn;
+        let result = in_savepoint(conn, || {
+            if at.favorite {
+                title.restore_library(conn, at.author, at.status, at.date_added, at.category)?;
+            }
+            fault.step = "progress";
+            title.restore_progress(conn, items, at.history, &mut rows)
+        });
+        let count = match result {
+            Ok(count) => count,
+            Err(e) => {
+                fault.error = e.to_string();
+                if is_data_fault(&e) {
+                    self.skip_title(&fault, "Tiene datos que no son válidos");
+                    return Ok(());
+                }
+                (self.report)(&fault, true);
+                return Err(e);
+            }
+        };
+        self.restored += 1;
+        self.summary.progress_count += count;
+        match (at.favorite, at.anime) {
+            (true, true) => self.summary.anime_count += 1,
+            (true, false) => self.summary.manga_count += 1,
+            _ => {}
+        }
+        if known {
+            self.mapped.insert((at.anime, at.source));
+        }
+        let mut skipped = Vec::new();
+        for lost in lost {
+            (self.report)(lost, false);
+            // Trackers are not restored anyway.
+            if lost.step != "tracking" {
+                skipped.push(lost.step);
+            }
+        }
+        for row in rows {
+            (self.report)(&BackupFault { step: row.step, item: Some(row.item), error: row.error, ..fault.clone() }, false);
+            skipped.push(row.step);
+        }
+        if !skipped.is_empty() {
+            self.summary.skipped_items += skipped.len();
+            if self.rows.len() < MAX_SKIPPED {
+                self.rows.push(skipped_entry(&fault, describe_rows(&skipped)));
+            }
+        }
+        Ok(())
+    }
+
+    fn skip_title(&mut self, fault: &BackupFault, reason: &str) {
+        (self.report)(fault, false);
+        self.summary.skipped_titles += 1;
+        if self.titles.len() < MAX_SKIPPED {
+            self.titles.push(skipped_entry(fault, reason.into()));
+        }
+    }
+}
+
+fn skipped_entry(fault: &BackupFault, reason: String) -> SkippedEntry {
+    let title = fault.title.trim();
+    SkippedEntry {
+        title: if title.is_empty() { "Sin título".into() } else { title.into() },
+        source: fault.source_name.as_deref().unwrap_or_default().trim().into(),
+        reason,
+    }
+}
+
+/// «2 capítulos y 1 entrada del historial con datos dañados»
+fn describe_rows(steps: &[&str]) -> String {
+    let kinds = [("chapter", "capítulo", "capítulos"), ("episode", "episodio", "episodios"), ("history", "entrada del historial", "entradas del historial")];
+    let parts: Vec<String> = kinds
+        .iter()
+        .filter_map(|(step, one, many)| match steps.iter().filter(|s| *s == step).count() {
+            0 => None,
+            1 => Some(format!("1 {one}")),
+            n => Some(format!("{n} {many}")),
+        })
+        .collect();
+    format!("{} con datos dañados", parts.join(" y "))
 }
 
 fn backup_category_name<'a>(names: &HashMap<i64, &'a str>, orders: &[i64]) -> &'a str {
@@ -1233,21 +1453,15 @@ fn read_backup_source_names(conn: &Connection) -> rusqlite::Result<BTreeMap<Stri
 fn backup_identity(
     id: i64,
     name: Option<&str>,
-    sources: &BTreeMap<i64, String>,
     url: &str,
     anime: bool,
-    mapped: &mut HashSet<(bool, i64)>,
 ) -> (String, String) {
-    let id_name = name.or_else(|| sources.get(&id).map(String::as_str));
-    let source_id = backup::map_source_id_to_kaniyomi(id, id_name, anime);
+    let source_id = backup::map_source_id_to_kaniyomi(id, name, anime);
     let source_id = if source_id.starts_with("kaniyomi:suwayomi:") {
         source_id.trim_start_matches("kaniyomi:").to_owned()
     } else {
         source_id
     };
-    if !source_id.starts_with(backup::BACKUP_SOURCE_PREFIX) {
-        mapped.insert((anime, id));
-    }
     let url = absolute_backup_url(&source_id, url);
     (source_id, url)
 }
@@ -1319,7 +1533,7 @@ impl<'a> BackupTitle<'a> {
         date_added: i64,
         category: &str,
     ) -> rusqlite::Result<()> {
-        conn.execute(
+        conn.prepare_cached(
             "INSERT INTO library (media_id, source_id, type, url, title, thumbnail_url, author, status,
                                   category, added_at, last_updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)
@@ -1327,7 +1541,8 @@ impl<'a> BackupTitle<'a> {
                title = excluded.title, thumbnail_url = COALESCE(excluded.thumbnail_url, library.thumbnail_url),
                author = COALESCE(excluded.author, library.author), status = excluded.status,
                category = excluded.category, last_updated_at = MAX(library.last_updated_at, excluded.last_updated_at)",
-            params![
+        )?
+        .execute(params![
                 self.media_id,
                 self.source_id,
                 self.media_type,
@@ -1338,8 +1553,7 @@ impl<'a> BackupTitle<'a> {
                 backup::map_status(status),
                 category,
                 date_added
-            ],
-        )?;
+        ])?;
         Ok(())
     }
 
@@ -1362,69 +1576,83 @@ impl<'a> BackupTitle<'a> {
         }
     }
 
-    fn restore_progress(
+    /// Rows with values the database refuses go to `faults`, and the title goes on without them.
+    fn restore_progress<'i>(
         &self,
         conn: &Connection,
-        items: impl Iterator<Item = ProgressEntry>,
+        items: impl Iterator<Item = ItemToRestore<'i>>,
         history: &[ParsedBackupHistory],
+        faults: &mut Vec<RowFault>,
     ) -> rusqlite::Result<usize> {
-        let mut history_by_url = BTreeMap::new();
-        for entry in history {
+        let row_step = if self.media_type == "anime" { "episode" } else { "chapter" };
+        let mut history_by_url: BTreeMap<String, (i64, usize)> = BTreeMap::new();
+        for (index, entry) in history.iter().enumerate() {
             let url = absolute_backup_url(&self.source_id, &entry.url);
             history_by_url
                 .entry(url)
-                .and_modify(|time: &mut i64| *time = (*time).max(entry.last_read))
-                .or_insert(entry.last_read);
+                .and_modify(|(time, _)| *time = (*time).max(entry.last_read))
+                .or_insert((entry.last_read, index));
         }
         let mut count = 0;
-        for mut item in items {
-            let last_read = history_by_url.remove(&item.item_url);
-            if item.item_url.is_empty()
-                || (!item.completed && item.position == 0.0 && item.total == 0.0 && last_read.is_none())
-            {
+        // A refused row leaves the statement undone and the savepoint as it was.
+        let mut save = |step: &'static str, index: usize, name: &str, result: rusqlite::Result<()>| match result {
+            Ok(()) => {
+                count += 1;
+                Ok(())
+            }
+            Err(e) if is_data_fault(&e) => {
+                faults.push(RowFault { step, item: FaultItem { index, name: name.into() }, error: e.to_string() });
+                Ok(())
+            }
+            Err(e) => Err(e),
+        };
+        for (index, item) in items.enumerate() {
+            let item_url = absolute_backup_url(&self.source_id, item.url);
+            let last_read = if item_url.is_empty() { None } else { history_by_url.remove(&item_url).map(|(time, _)| time) };
+            if item_url.is_empty() || (!item.completed && item.position == 0.0 && item.total == 0.0 && last_read.is_none()) {
                 continue;
             }
-            item.updated_at = last_read.unwrap_or(item.updated_at);
-            upsert_backup_progress(conn, &item)?;
-            count += 1;
+            let row = ProgressEntry {
+                item_url,
+                item_name: item.name.into(),
+                item_number: item.number,
+                position: item.position,
+                total: item.total,
+                completed: item.completed,
+                updated_at: last_read.unwrap_or(item.updated_at),
+                ..self.progress()
+            };
+            save(row_step, index, item.name, upsert_backup_progress(conn, &row))?;
         }
-        for (item_url, updated_at) in history_by_url {
+        for (item_url, (updated_at, index)) in history_by_url {
             if item_url.is_empty() {
                 continue;
             }
             // History can reference a chapter absent from the backup. Keep any existing progress.
-            conn.execute(
-                "UPDATE progress SET updated_at = MAX(updated_at, ?3) WHERE media_id = ?1 AND item_url = ?2",
-                params![self.media_id, item_url, updated_at],
-            )
-            .and_then(|updated| {
-                if updated == 0 {
-                    upsert_backup_progress(
+            let saved = conn
+                .prepare_cached("UPDATE progress SET updated_at = MAX(updated_at, ?3) WHERE media_id = ?1 AND item_url = ?2")
+                .and_then(|mut stmt| stmt.execute(params![self.media_id, item_url, updated_at]))
+                .and_then(|updated| match updated {
+                    0 => upsert_backup_progress(
                         conn,
-                        &ProgressEntry {
-                            item_name: item_url.clone(),
-                            item_url,
-                            updated_at,
-                            ..self.progress()
-                        },
-                    )?;
-                }
-                Ok(())
-            })?;
-            count += 1;
+                        &ProgressEntry { item_name: item_url.clone(), item_url: item_url.clone(), updated_at, ..self.progress() },
+                    ),
+                    _ => Ok(()),
+                });
+            save("history", index, &item_url, saved)?;
         }
-        conn.execute(
+        conn.prepare_cached(
             "UPDATE library SET last_updated_at = MAX(last_updated_at, COALESCE(
                  (SELECT MAX(updated_at) FROM progress WHERE media_id = ?1), last_updated_at))
              WHERE media_id = ?1",
-            [&self.media_id],
-        )?;
+        )?
+        .execute([&self.media_id])?;
         Ok(count)
     }
 }
 
 fn upsert_backup_progress(conn: &Connection, item: &ProgressEntry) -> rusqlite::Result<()> {
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO progress (media_id, item_url, source_id, type, media_title, media_url,
                                thumbnail_url, item_name, item_number, position, total, completed, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
@@ -1435,9 +1663,9 @@ fn upsert_backup_progress(conn: &Connection, item: &ProgressEntry) -> rusqlite::
            position = excluded.position, total = CASE WHEN excluded.total > 0 THEN excluded.total ELSE progress.total END,
            completed = excluded.completed, updated_at = excluded.updated_at
          WHERE excluded.updated_at >= progress.updated_at",
-        params![item.media_id, item.item_url, item.source_id, item.media_type, item.media_title, item.media_url,
-                item.thumbnail_url, item.item_name, item.item_number, item.position, item.total, item.completed, item.updated_at],
-    )?;
+    )?
+    .execute(params![item.media_id, item.item_url, item.source_id, item.media_type, item.media_title, item.media_url,
+                     item.thumbnail_url, item.item_name, item.item_number, item.position, item.total, item.completed, item.updated_at])?;
     Ok(())
 }
 
@@ -2337,5 +2565,166 @@ mod tests {
         let st = db.get_extension_states().unwrap();
         assert_eq!(st.get("mangadex-en"), Some(&true));
         assert_eq!(st.get("other"), Some(&false));
+    }
+
+    // ------------------------------------------------------------ damaged backups
+
+    fn backup_title(url: &str, title: &str, read: &[&str]) -> backup::ParsedBackupManga {
+        backup::ParsedBackupManga {
+            source_id: 77,
+            url: url.into(),
+            title: title.into(),
+            date_added: 1_000,
+            chapters: read
+                .iter()
+                .enumerate()
+                .map(|(i, url)| backup::ParsedBackupChapter {
+                    url: (*url).into(),
+                    name: format!("Cap {}", i + 1),
+                    read: true,
+                    last_modified_at: 2_000,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn backup_of(manga: Vec<backup::ParsedBackupManga>) -> ParsedBackup {
+        ParsedBackup {
+            format: "mihon".into(),
+            manga,
+            manga_sources: BTreeMap::from([(77, "Dead Scans".to_owned())]),
+            manga_categories: vec![ParsedBackupCategory { name: "Leyendo".into(), order: 1, flags: 0 }],
+            ..Default::default()
+        }
+    }
+
+    /// The database refuses the rows that say «bad», as it does with a value out of its rules.
+    fn refusing_bad_rows() -> Database {
+        let db = db();
+        db.with(|c| {
+            c.execute_batch(
+                "CREATE TRIGGER bad_title BEFORE INSERT ON library WHEN NEW.title LIKE '%bad%' BEGIN SELECT RAISE(ABORT, 'bad title'); END;
+                 CREATE TRIGGER bad_item BEFORE INSERT ON progress WHEN NEW.item_url LIKE '%bad%' BEGIN SELECT RAISE(ABORT, 'bad row'); END;",
+            )
+        })
+        .unwrap();
+        db
+    }
+
+    #[test]
+    fn a_damaged_title_is_skipped_and_the_others_are_restored() {
+        let db = refusing_bad_rows();
+        let mut parsed = backup_of(vec![backup_title("/1", "One", &["/c1"]), backup_title("/2", "bad Two", &["/c1"]), backup_title("/3", "Three", &["/c1", "/c2"])]);
+        parsed.manga[2].categories = vec![1];
+        let summary = db.restore_parsed_backup(&parsed).unwrap();
+        let library = db.get_library().unwrap();
+        assert_eq!(library.iter().map(|e| (e.title.as_str(), e.category.as_str())).collect::<BTreeMap<_, _>>(), BTreeMap::from([("One", "Default"), ("Three", "Leyendo")]));
+        assert_eq!((summary.manga_count, summary.progress_count), (2, 3));
+        assert_eq!((summary.skipped_titles, summary.skipped_items), (1, 0));
+        assert_eq!((summary.skipped[0].title.as_str(), summary.skipped[0].source.as_str()), ("bad Two", "Dead Scans"));
+        assert!(!summary.skipped[0].reason.contains("trigger") && !summary.skipped[0].reason.contains("bad"), "{:?}", summary.skipped);
+        // Not even its progress stays behind.
+        assert!(db.get_progress_for_media("backup:77::/2").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_damaged_row_is_skipped_and_its_title_is_kept() {
+        let db = refusing_bad_rows();
+        let mut one = backup_title("/1", "One", &["/c1", "/bad-chapter", "/c3"]);
+        one.history = vec![
+            ParsedBackupHistory { url: "/bad-history".into(), last_read: 5_000, ..Default::default() },
+            ParsedBackupHistory { url: "/c3".into(), last_read: 6_000, ..Default::default() },
+        ];
+        let summary = db.restore_parsed_backup(&backup_of(vec![one])).unwrap();
+        assert_eq!((summary.manga_count, summary.progress_count), (1, 2));
+        assert_eq!((summary.skipped_titles, summary.skipped_items), (0, 2));
+        assert_eq!(summary.skipped.len(), 1);
+        assert_eq!(summary.skipped[0].title, "One");
+        let kept: Vec<String> = db.get_progress_for_media("backup:77::/1").unwrap().into_iter().map(|p| p.item_url).collect();
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert_eq!(db.get_library().unwrap()[0].last_updated_at, 6_000);
+    }
+
+    #[test]
+    fn a_title_that_is_damaged_in_the_backup_stays_as_it_was() {
+        let db = refusing_bad_rows();
+        db.restore_parsed_backup(&backup_of(vec![backup_title("/1", "One", &["/c1"])])).unwrap();
+        let state = |db: &Database| (serde_json::to_value(db.get_library().unwrap()).unwrap(), serde_json::to_value(db.get_progress_for_media("backup:77::/1").unwrap()).unwrap());
+        let before = state(&db);
+        // Its library row is accepted; what comes after fails.
+        db.with(|c| c.execute_batch("CREATE TRIGGER late BEFORE UPDATE ON library WHEN NEW.last_updated_at = 9000 BEGIN SELECT RAISE(ABORT, 'late'); END;")).unwrap();
+        let mut again = backup_title("/1", "One, renamed", &["/c1", "/c2"]);
+        again.author = Some("Someone".into());
+        again.chapters[1].last_modified_at = 9_000;
+        let summary = db.restore_parsed_backup(&backup_of(vec![again, backup_title("/9", "Nine", &[])])).unwrap();
+        assert_eq!((summary.manga_count, summary.skipped_titles), (1, 1));
+        let after = state(&db);
+        assert_eq!(after.1, before.1);
+        assert_eq!(after.0.as_array().unwrap().iter().find(|e| e["title"] == "One"), before.0.as_array().unwrap().first());
+    }
+
+    #[test]
+    fn a_full_disk_undoes_the_whole_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("k.db"), AppSettings::defaults("/tmp/x".into())).unwrap();
+        db.restore_parsed_backup(&backup_of(vec![backup_title("/0", "Zero", &["/c1"])])).unwrap();
+        // SQLite answers «database or disk is full» past this many pages.
+        db.with(|c| {
+            let pages: i64 = c.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+            c.query_row(&format!("PRAGMA max_page_count = {}", pages + 4), [], |_| Ok(()))
+        })
+        .unwrap();
+        let many = (1..500).map(|i| backup_title(&format!("/{i}"), &format!("Title {i} {}", "x".repeat(200)), &["/c1", "/c2"])).collect();
+        let error = db.restore_parsed_backup(&backup_of(many)).unwrap_err();
+        assert!(error.contains("espacio"), "{error}");
+        let library = db.get_library().unwrap();
+        assert_eq!(library.iter().map(|e| e.title.as_str()).collect::<Vec<_>>(), ["Zero"]);
+    }
+
+    #[test]
+    fn a_backup_with_every_title_damaged_fails_and_changes_nothing() {
+        let db = refusing_bad_rows();
+        let error = db.restore_parsed_backup(&backup_of(vec![backup_title("/1", "bad One", &[]), backup_title("/2", "bad Two", &[])])).unwrap_err();
+        assert!(error.contains("2 obras"), "{error}");
+        assert!(db.get_library().unwrap().is_empty());
+        assert!(db.list_categories(None).unwrap().is_empty(), "not even the categories");
+    }
+
+    /// Every fault says which title, source, step and position it was, for the log.
+    #[test]
+    fn faults_say_where_they_are_in_the_file() {
+        let db = refusing_bad_rows();
+        let mut parsed = backup_of(vec![backup_title("/1", "One", &["/c1", "/bad"]), backup_title("/3", "bad Three", &[]), backup_title("", "No address", &[])]);
+        // The second one of the file could not be read.
+        parsed.faults = vec![BackupFault { title_index: 1, title: "Two".into(), source_id: Some(77), step: "decode", error: "truncated".into(), ..Default::default() }];
+        let mut seen = Vec::new();
+        let summary = db
+            .restore_reporting(&parsed, &mut |f, fatal| seen.push((f.title.clone(), f.title_index, f.step, f.item.as_ref().map(|i| i.index), f.source_id, fatal)))
+            .unwrap();
+        let at = |title: &str, index, step, item| (title.to_owned(), index, step, item, Some(77), false);
+        assert_eq!(
+            seen,
+            [at("Two", 1, "decode", None), at("One", 0, "chapter", Some(1)), at("bad Three", 2, "library", None), at("No address", 3, "library", None)]
+        );
+        assert_eq!((summary.skipped_titles, summary.skipped_items, summary.manga_count), (3, 1, 1));
+        // Titles first, then the rows.
+        let titles: Vec<&str> = summary.skipped.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(titles, ["Two", "bad Three", "No address", "One"]);
+        assert_eq!(summary.skipped[3].reason, "1 capítulo con datos dañados");
+    }
+
+    #[test]
+    fn ten_thousand_titles_are_restored_in_a_moment() {
+        let db = refusing_bad_rows();
+        let title = |i: usize| backup_title(&format!("/{i}"), &if i % 50 == 0 { format!("bad {i}") } else { format!("Title {i}") }, &["/c1", "/c2", "/bad", "/c4"]);
+        let parsed = backup_of((0..10_000).map(title).collect());
+        let started = std::time::Instant::now();
+        let summary = db.restore_reporting(&parsed, &mut |_, _| {}).unwrap();
+        println!("10,000 titles, 40,000 chapters: {:?}", started.elapsed());
+        assert_eq!((summary.manga_count, summary.skipped_titles, summary.skipped_items), (9_800, 200, 9_800));
+        assert_eq!(summary.skipped.len(), MAX_SKIPPED);
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
     }
 }

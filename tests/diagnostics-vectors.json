@@ -155,6 +155,8 @@
     ["UNIQUE constraint failed: library.media_id", null, "db.constraint"],
     ["This is a unique title", null, "unknown"],
     ["Database error: database or disk is full", null, "io.disk_full"],
+    ["No queda espacio en el dispositivo. No se restauró nada", null, "io.disk_full"],
+    ["La base de datos está ocupada", null, "db.error"],
     ["Permission denied (os error 13)", null, "io.permission"],
     ["something odd", null, "unknown"]
   ]

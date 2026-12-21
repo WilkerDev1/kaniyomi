@@ -294,6 +294,12 @@ export interface BackupRestoreSummary {
   progressCount: number;
   sourcesMapped: number;
   warnings: string[];
+  /** Titles of the backup that are damaged and were left out. */
+  skippedTitles: number;
+  /** Chapters, episodes and history rows left out of titles that were restored. */
+  skippedItems: number;
+  /** Up to 100 of them, titles first. `source` is empty when the backup does not name it. */
+  skipped: Array<{ title: string; source: string; reason: string }>;
 }
 
 export interface BackupCreateResult {

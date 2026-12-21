@@ -284,8 +284,8 @@ export function classifyError(message: string, status?: number): string {
   if (has('json', 'unexpected token', 'expected value', 'invalid type', 'missing field', 'serde')) return 'parse.json';
   if (has('selector', 'html', 'parse', 'no se encontr')) return 'parse.html';
   if (has('constraint', 'foreign key')) return 'db.constraint';
-  if (has('no space left', 'enospc', 'disk full', 'disk is full')) return 'io.disk_full';
-  if (has('sqlite', 'database is locked', 'database')) return 'db.error';
+  if (has('no space left', 'enospc', 'disk full', 'disk is full', 'no queda espacio')) return 'io.disk_full';
+  if (has('sqlite', 'database', 'base de datos')) return 'db.error';
   if (has('permission denied', 'eacces', 'eperm', 'access is denied', 'read-only file system', 'operation not permitted')) return 'io.permission';
   if (has('no such file', 'enoent', 'not found')) return 'io.not_found';
   return 'unknown';

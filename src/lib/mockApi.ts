@@ -582,6 +582,9 @@ export function createMockApi(): KaniyomiApi {
         progressCount: data.progress.length,
         sourcesMapped: new Set(data.library.map((e) => e.sourceId)).size,
         warnings: [],
+        skippedTitles: 0,
+        skippedItems: 0,
+        skipped: [],
       };
     },
 

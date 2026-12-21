@@ -396,10 +396,10 @@ pub fn classify_error(message: &str, status: Option<u16>) -> &'static str {
     if has(&["constraint", "foreign key"]) {
         return "db.constraint";
     }
-    if has(&["no space left", "enospc", "disk full", "disk is full"]) {
+    if has(&["no space left", "enospc", "disk full", "disk is full", "no queda espacio"]) {
         return "io.disk_full";
     }
-    if has(&["sqlite", "database is locked", "database"]) {
+    if has(&["sqlite", "database", "base de datos"]) {
         return "db.error";
     }
     if has(&["permission denied", "eacces", "eperm", "access is denied", "read-only file system", "operation not permitted"]) {

@@ -1,13 +1,14 @@
-//! What a `.tachibk` restore cannot carry over, worked out from the parsed backup so the restore
-//! itself stays as it is: sources Kaniyomi has no extension for (`backup:<id>`), entries the
-//! decoder skipped, chapters without a URL, history pointing at chapters that are not there,
-//! categories that do not exist and trackers (not imported).
+//! What a `.tachibk` restore cannot carry over. Part is worked out from the parsed backup: sources
+//! Kaniyomi has no extension for (`backup:<id>`), chapters without a URL, history pointing at
+//! chapters that are not there, categories that do not exist and trackers (not imported). The
+//! rest, the titles and rows left out because they are damaged, comes from the restore itself.
 
 use std::collections::{BTreeMap, HashSet};
 
-use serde_json::json;
+use serde_json::{json, Value};
 
-use crate::backup::{self, ParsedBackup, ParsedBackupCategory, ParsedBackupHistory};
+use super::redact::MAX_SAMPLES;
+use crate::backup::{self, BackupFault, ParsedBackup, ParsedBackupCategory, ParsedBackupHistory};
 
 /// Unknown sources logged one by one, at most; the rest only count.
 const SOURCES_LOGGED: usize = 200;
@@ -20,79 +21,162 @@ pub struct UnknownSource {
     pub sample_title: String,
 }
 
+/// How many, and the first ones.
+#[derive(Debug, Default, PartialEq)]
+pub struct Finding {
+    pub count: u64,
+    pub samples: Vec<Value>,
+}
+
+impl Finding {
+    fn add(&mut self, sample: impl FnOnce() -> Value) {
+        self.count += 1;
+        if self.samples.len() < MAX_SAMPLES {
+            self.samples.push(sample());
+        }
+    }
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub struct RestoreAudit {
     /// `backup:<id>` → what is known of it.
     pub unknown_sources: BTreeMap<String, UnknownSource>,
     pub titles: u64,
-    pub titles_without_url: u64,
-    pub items_without_url: u64,
-    pub orphan_history: u64,
-    pub missing_category_refs: u64,
+    pub titles_without_url: Finding,
+    pub items_without_url: Finding,
+    pub orphan_history: Finding,
+    pub missing_category_refs: Finding,
     pub tracking_entries: u64,
     pub trackers: BTreeMap<i32, u64>,
     pub not_in_library: u64,
 }
 
-fn orphans(urls: &HashSet<&str>, history: &[ParsedBackupHistory]) -> u64 {
-    history.iter().filter(|h| !h.url.is_empty() && !urls.contains(h.url.as_str())).count() as u64
+/// What manga and anime have in common.
+struct Title<'a> {
+    anime: bool,
+    index: usize,
+    source: i64,
+    source_name: Option<&'a str>,
+    title: &'a str,
+    url: &'a str,
+    favorite: bool,
+    /// Address and name of each chapter or episode.
+    items: Vec<(&'a str, &'a str)>,
+    history: &'a [ParsedBackupHistory],
+    categories: &'a [i64],
+    known_categories: &'a [ParsedBackupCategory],
+    trackers: Vec<i32>,
 }
 
-fn missing_categories(categories: &[ParsedBackupCategory], refs: &[i64]) -> u64 {
-    let known: HashSet<i64> = categories.iter().map(|c| c.order).collect();
-    refs.iter().filter(|r| !known.contains(r)).count() as u64
+impl RestoreAudit {
+    fn title(&mut self, t: Title<'_>) {
+        let source = backup::map_source_id_to_kaniyomi(t.source, t.source_name, t.anime);
+        if source.starts_with(backup::BACKUP_SOURCE_PREFIX) {
+            let slot = self.unknown_sources.entry(source.clone()).or_insert_with(|| UnknownSource {
+                name: t.source_name.map(str::to_owned),
+                media_type: if t.anime { "anime" } else { "manga" },
+                sample_title: t.title.to_owned(),
+                ..Default::default()
+            });
+            slot.titles += 1;
+        }
+        self.titles += 1;
+        self.not_in_library += u64::from(!t.favorite);
+        if t.url.trim().is_empty() {
+            self.titles_without_url.add(|| json!({ "media.title": t.title, "source.id": source, "index": t.index }));
+        }
+        for (index, (_, name)) in t.items.iter().enumerate().filter(|(_, (url, _))| url.trim().is_empty()) {
+            self.items_without_url
+                .add(|| json!({ "media.title": t.title, "source.id": source, "item.name": name, "index": index }));
+        }
+        let urls: HashSet<&str> = t.items.iter().map(|(url, _)| *url).collect();
+        for (index, h) in t.history.iter().enumerate().filter(|(_, h)| !h.url.is_empty() && !urls.contains(h.url.as_str())) {
+            self.orphan_history.add(|| json!({ "media.title": t.title, "source.id": source, "item.url": h.url, "index": index }));
+        }
+        for order in t.categories.iter().filter(|o| !t.known_categories.iter().any(|c| c.order == **o)) {
+            self.missing_category_refs.add(|| {
+                json!({ "media.title": t.title, "source.id": source, "index": t.index, "reason": format!("categoría de orden {order}") })
+            });
+        }
+        self.tracking_entries += t.trackers.len() as u64;
+        for id in t.trackers {
+            *self.trackers.entry(id).or_default() += 1;
+        }
+    }
 }
 
 pub fn audit(parsed: &ParsedBackup) -> RestoreAudit {
-    let mut a = RestoreAudit::default();
-    let mut unknown = |id: i64, name: Option<&str>, anime: bool, title: &str| {
-        let mapped = backup::map_source_id_to_kaniyomi(id, name, anime);
-        if !mapped.starts_with(backup::BACKUP_SOURCE_PREFIX) {
-            return;
-        }
-        let slot = a.unknown_sources.entry(mapped).or_insert_with(|| UnknownSource {
-            name: name.map(str::to_owned),
-            media_type: if anime { "anime" } else { "manga" },
-            sample_title: title.to_owned(),
-            ..Default::default()
+    let mut audit = RestoreAudit::default();
+    for (m, index) in parsed.manga.iter().zip(parsed.file_positions(false)) {
+        audit.title(Title {
+            anime: false,
+            index,
+            source: m.source_id,
+            source_name: m.source_name.as_deref().or_else(|| parsed.manga_sources.get(&m.source_id).map(String::as_str)),
+            title: &m.title,
+            url: &m.url,
+            favorite: m.favorite,
+            items: m.chapters.iter().map(|c| (c.url.as_str(), c.name.as_str())).collect(),
+            history: &m.history,
+            categories: &m.categories,
+            known_categories: &parsed.manga_categories,
+            trackers: m.tracking.iter().map(|t| t.sync_id).collect(),
         });
-        slot.titles += 1;
-    };
-    for m in &parsed.manga {
-        let name = m.source_name.as_deref().or_else(|| parsed.manga_sources.get(&m.source_id).map(String::as_str));
-        unknown(m.source_id, name, false, &m.title);
     }
-    for an in &parsed.anime {
-        let name = an.source_name.as_deref().or_else(|| parsed.anime_sources.get(&an.source_id).map(String::as_str));
-        unknown(an.source_id, name, true, &an.title);
+    for (a, index) in parsed.anime.iter().zip(parsed.file_positions(true)) {
+        audit.title(Title {
+            anime: true,
+            index,
+            source: a.source_id,
+            source_name: a.source_name.as_deref().or_else(|| parsed.anime_sources.get(&a.source_id).map(String::as_str)),
+            title: &a.title,
+            url: &a.url,
+            favorite: a.favorite,
+            items: a.episodes.iter().map(|e| (e.url.as_str(), e.name.as_str())).collect(),
+            history: &a.history,
+            categories: &a.categories,
+            known_categories: &parsed.anime_categories,
+            trackers: a.tracking.iter().map(|t| t.sync_id).collect(),
+        });
     }
-    for m in &parsed.manga {
-        a.titles += 1;
-        a.titles_without_url += u64::from(m.url.trim().is_empty());
-        a.not_in_library += u64::from(!m.favorite);
-        a.items_without_url += m.chapters.iter().filter(|c| c.url.trim().is_empty()).count() as u64;
-        let urls: HashSet<&str> = m.chapters.iter().map(|c| c.url.as_str()).collect();
-        a.orphan_history += orphans(&urls, &m.history);
-        a.missing_category_refs += missing_categories(&parsed.manga_categories, &m.categories);
-        a.tracking_entries += m.tracking.len() as u64;
-        for t in &m.tracking {
-            *a.trackers.entry(t.sync_id).or_default() += 1;
-        }
+    audit
+}
+
+/// A title or a row that the restore left out, or with `fatal` the one that stopped it.
+///
+/// Called inside the `restore` span. Those with the same cause become one entry with samples.
+pub fn log_fault(fault: &BackupFault, fatal: bool) {
+    let source = fault.source_id.map(|id| backup::map_source_id_to_kaniyomi(id, fault.source_name.as_deref(), fault.anime));
+    // What the decoder says is about the file, whatever words it uses.
+    let decoding = fault.step == "decode" || (fault.item.is_some() && !fault.error.contains("constraint"));
+    let status = super::redact::classify_error(&fault.error, None);
+    let kind = if decoding && status == "unknown" { "backup.malformed" } else { status };
+    let (index, name) = fault.item.as_ref().map_or((fault.title_index, ""), |i| (i.index, i.name.as_str()));
+    macro_rules! event {
+        ($level:ident, $event:literal, $message:literal) => {
+            tracing::$level!(
+                area = "restore",
+                event = $event,
+                error = %fault.error,
+                error.kind = kind,
+                step = fault.step,
+                index = index as u64,
+                media.title = %fault.title,
+                media.type = if fault.anime { "anime" } else { "manga" },
+                source.id = source.as_deref().unwrap_or(""),
+                source.name = fault.source_name.as_deref().unwrap_or(""),
+                item.name = name,
+                $message
+            )
+        };
     }
-    for an in &parsed.anime {
-        a.titles += 1;
-        a.titles_without_url += u64::from(an.url.trim().is_empty());
-        a.not_in_library += u64::from(!an.favorite);
-        a.items_without_url += an.episodes.iter().filter(|e| e.url.trim().is_empty()).count() as u64;
-        let urls: HashSet<&str> = an.episodes.iter().map(|e| e.url.as_str()).collect();
-        a.orphan_history += orphans(&urls, &an.history);
-        a.missing_category_refs += missing_categories(&parsed.anime_categories, &an.categories);
-        a.tracking_entries += an.tracking.len() as u64;
-        for t in &an.tracking {
-            *a.trackers.entry(t.sync_id).or_default() += 1;
-        }
+    if fatal {
+        event!(error, "restore.title_failed", "La restauración se detuvo en esta obra");
+    } else if fault.item.is_some() {
+        event!(warn, "restore.item_skipped", "Fila dañada de una obra: se omitió");
+    } else {
+        event!(warn, "restore.title_skipped", "Obra dañada: se omitió");
     }
-    a
 }
 
 /// Logs the audit inside the current `restore` span (which carries `run.id`).
@@ -104,7 +188,7 @@ pub fn log_audit(parsed: &ParsedBackup, a: &RestoreAudit) {
             error.kind = "backup.malformed",
             reason = %warning,
             backup.format = %parsed.format,
-            "Entrada de la copia ilegible, se omitió"
+            "Categoría, fuente o repositorio de la copia ilegible: se omitió"
         );
     }
     for (id, source) in a.unknown_sources.iter().take(SOURCES_LOGGED) {
@@ -128,19 +212,20 @@ pub fn log_audit(parsed: &ParsedBackup, a: &RestoreAudit) {
             "Más fuentes desconocidas, no listadas una a una"
         );
     }
-    let counted: [(&str, u64, &str); 4] = [
-        ("restore.items_without_url", a.items_without_url, "Capítulos o episodios sin URL: se omiten"),
-        ("restore.titles_without_url", a.titles_without_url, "Obras sin URL"),
-        ("restore.history_mismatch", a.orphan_history, "Historial de capítulos que no están en la copia"),
-        ("restore.category_mismatch", a.missing_category_refs, "Obras con categorías que no existen en la copia: van a «Por defecto»"),
+    let counted = [
+        ("restore.items_without_url", &a.items_without_url, "Capítulos o episodios sin URL: se omiten"),
+        ("restore.titles_without_url", &a.titles_without_url, "Obras sin URL: se omiten"),
+        ("restore.history_mismatch", &a.orphan_history, "Historial de capítulos que no están en la copia"),
+        ("restore.category_mismatch", &a.missing_category_refs, "Obras con categorías que no existen en la copia: van a «Por defecto»"),
     ];
-    for (event, count, message) in counted {
-        if count > 0 {
-            tracing::warn!(area = "restore", event = event, count = count, "{message}");
+    for (event, found, message) in counted {
+        if found.count > 0 {
+            let samples = Value::Array(found.samples.clone());
+            tracing::warn!(area = "restore", event = event, count = found.count, samples = %samples, "{message}");
         }
     }
     if a.tracking_entries > 0 {
-        let stats: serde_json::Map<String, serde_json::Value> =
+        let stats: serde_json::Map<String, Value> =
             a.trackers.iter().map(|(id, n)| (format!("tracker_{id}"), json!(n))).collect();
         tracing::info!(
             area = "restore",
@@ -187,10 +272,13 @@ mod tests {
         assert_eq!(a.unknown_sources["backup:222"].name.as_deref(), Some("Dead Scans"));
         assert_eq!(a.unknown_sources["backup:333"].media_type, "anime");
         assert_eq!(a.titles, 4);
-        assert_eq!(a.titles_without_url, 2, "the second manga and the anime");
-        assert_eq!(a.items_without_url, 3);
-        assert_eq!(a.orphan_history, 3);
-        assert_eq!(a.missing_category_refs, 3);
+        assert_eq!(a.titles_without_url.count, 2, "the second manga and the anime");
+        assert_eq!(a.items_without_url.count, 3);
+        assert_eq!(a.items_without_url.samples[0], json!({ "media.title": "T111", "source.id": "backup:111", "item.name": "", "index": 1 }));
+        assert_eq!(a.orphan_history.count, 3);
+        assert_eq!(a.orphan_history.samples[2]["item.url"], "/c/404");
+        assert_eq!(a.missing_category_refs.count, 3);
+        assert_eq!(a.missing_category_refs.samples[1]["index"], 1);
         assert_eq!(a.trackers, BTreeMap::from([(2, 3)]));
         assert_eq!(a.not_in_library, 1);
     }
