@@ -1,3 +1,4 @@
+import { useLayoutEffect, useRef, useState } from 'react';
 import { useApp } from '@/context/AppContext';
 import { cn } from '@/lib/cn';
 import { NAV_BAR_IDS, useNavDestinations, type NavControl } from './m3';
@@ -12,18 +13,39 @@ export interface MobileNavBarProps extends NavControl {
   hidden?: boolean;
 }
 
+/** Whether some label is wider than its share of the bar, as with the text of the phone at 200 %. */
+function useCrowdedLabels() {
+  const nav = useRef<HTMLElement>(null);
+  const [crowded, setCrowded] = useState(false);
+  useLayoutEffect(() => {
+    const labels = [...(nav.current?.querySelectorAll<HTMLElement>('[data-label]') ?? [])];
+    // `scrollWidth` is the width of the text, also of the labels out of sight.
+    const measure = () => setCrowded(labels.some((label) => label.scrollWidth > label.closest('button')!.clientWidth));
+    measure();
+    const observer = new ResizeObserver(measure);
+    for (const label of labels) observer.observe(label);
+    if (nav.current) observer.observe(nav.current);
+    return () => observer.disconnect();
+  }, []);
+  return { nav, crowded };
+}
+
 /**
  * Bottom navigation: Anime · Manga · Comunidad · Explorar · Más.
  * 80px plus the gesture-pill inset. `.m3-nav-bar` is what sets `--m3-nav-height`,
  * so FABs and messages clear the bar exactly while it is shown.
+ * When the labels do not fit side by side, only the one of the current screen is drawn, with room to spare
+ * on both sides; screen readers still get all of them.
  */
 export function MobileNavBar({ moreBadge, hidden = false, ...control }: MobileNavBarProps) {
   const { updateInfo } = useApp();
   const { items, active, select } = useNavDestinations(NAV_BAR_IDS, control);
   const badge = moreBadge ?? Boolean(updateInfo?.available);
+  const { nav, crowded } = useCrowdedLabels();
 
   return (
     <nav
+      ref={nav}
       aria-label="Navegación principal"
       inert={hidden}
       className={cn('m3-nav-bar m3-safe-bottom shrink-0 bg-md-surface-container', hidden ? 'invisible fixed inset-x-0 bottom-0 -z-10' : 'relative z-30')}
@@ -39,7 +61,7 @@ export function MobileNavBar({ moreBadge, hidden = false, ...control }: MobileNa
               onClick={() => select(id)}
               aria-current={selected ? 'page' : undefined}
               aria-label={showBadge ? `${label}, actualización disponible` : undefined}
-              className="group flex min-w-0 flex-1 flex-col items-center gap-1 pt-3 pb-4 outline-none"
+              className={cn('group flex min-w-0 flex-1 flex-col items-center outline-none', crowded ? 'pt-2' : 'gap-1 pt-3 pb-4')}
             >
               <span
                 className={cn(
@@ -60,7 +82,14 @@ export function MobileNavBar({ moreBadge, hidden = false, ...control }: MobileNa
                 {selected ? <ActiveIcon size={24} className="relative" /> : <Icon size={24} className="relative" />}
                 {showBadge && <span className="absolute top-1 right-4 size-1.5 rounded-full bg-md-error" />}
               </span>
-              <span className={cn('max-w-full truncate text-label-medium', selected ? 'text-md-on-surface' : 'text-md-on-surface-variant')}>
+              <span
+                data-label
+                className={cn(
+                  'text-label-medium whitespace-nowrap',
+                  crowded ? !selected && 'sr-only' : 'max-w-full overflow-hidden text-ellipsis',
+                  selected ? 'text-md-on-surface' : 'text-md-on-surface-variant',
+                )}
+              >
                 {label}
               </span>
             </button>
